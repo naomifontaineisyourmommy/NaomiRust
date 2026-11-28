@@ -172,6 +172,12 @@ pub enum Icon {
     /// `stripExpandPanel`: the round under the strip's expand arrow, the arrow.
     ReactionsRoundBig,
     ReactionsExpandPanel,
+    HistoryFilePlay,
+    HistoryFileDownload,
+    MapPoint,
+    MapPointInner,
+    PollChoiceRight,
+    PollChoiceWrong,
     /// `defaultTabbedSearchBack`: out of a chosen emoji group.
     EmojiBack,
     SmallClose,
@@ -335,6 +341,12 @@ impl Icon {
             }
             Icon::ReactionsRoundBig => Source::Png(icon_bytes!("chat__reactions_round_big")),
             Icon::ReactionsExpandPanel => Source::Png(icon_bytes!("chat__reactions_expand_panel")),
+            Icon::HistoryFilePlay => Source::Png(icon_bytes!("history_file_play")),
+            Icon::HistoryFileDownload => Source::Png(icon_bytes!("history_file_download")),
+            Icon::MapPoint => Source::Png(icon_bytes!("map_point")),
+            Icon::MapPointInner => Source::Png(icon_bytes!("map_point_inner")),
+            Icon::PollChoiceRight => Source::Png(icon_bytes!("poll_choice_right")),
+            Icon::PollChoiceWrong => Source::Png(icon_bytes!("poll_choice_wrong")),
             Icon::EmojiBack => Source::Png(icon_bytes!("emoji__emoji_back")),
             Icon::SmallClose => Source::Png(icon_bytes!("simple_close")),
             Icon::MenuDiscussion => Source::Png(icon_bytes!("menu__discussion")),

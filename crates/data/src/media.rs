@@ -1,0 +1,855 @@
+//! What a message's media is, as the chat draws it (tdesktop's `Data::Media*`
+//! and the `HistoryView::*` media views' inputs): photos with their sizes,
+//! documents with their kinds and thumbnails, link previews, polls, places,
+//! contacts and the rest; where their files live (`FileLoc`) and how to
+//! download them.
+
+use std::sync::OnceLock;
+
+use tdr_api::Client;
+use tdr_tl::{enums, functions, types};
+
+use crate::{Error, Result};
+
+/// One size of a photo or a thumbnail (`photoSize`, `photoSizeProgressive`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SizeRef {
+    pub kind: String,
+    pub w: i32,
+    pub h: i32,
+    pub size: i32,
+}
+
+/// A photo (`photo`): its sizes, the tiny inline preview (`photoStrippedSize`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhotoRef {
+    pub id: i64,
+    pub access_hash: i64,
+    pub file_reference: Vec<u8>,
+    pub dc_id: i32,
+    pub sizes: Vec<SizeRef>,
+    pub stripped: Option<Vec<u8>>,
+}
+
+impl PhotoRef {
+    /// The largest size's dimensions.
+    pub fn dimensions(&self) -> (i32, i32) {
+        self.sizes
+            .iter()
+            .max_by_key(|s| i64::from(s.w) * i64::from(s.h))
+            .map_or((1, 1), |s| (s.w.max(1), s.h.max(1)))
+    }
+
+    /// The size shown in the chat (`PhotoSize::Large`: the largest up to
+    /// 1280 px, `y` or `x`).
+    pub fn large(&self) -> Option<&SizeRef> {
+        self.sizes
+            .iter()
+            .filter(|s| s.w.max(s.h) <= 1280)
+            .max_by_key(|s| i64::from(s.w) * i64::from(s.h))
+            .or_else(|| self.sizes.iter().min_by_key(|s| s.w))
+    }
+
+    pub fn file(&self, size: &SizeRef) -> FileLoc {
+        if self.dc_id == 0 {
+            return FileLoc::Demo {
+                id: self.id,
+                w: size.w,
+                h: size.h,
+            };
+        }
+        FileLoc::Photo {
+            id: self.id,
+            access_hash: self.access_hash,
+            file_reference: self.file_reference.clone(),
+            dc_id: self.dc_id,
+            size: size.kind.clone(),
+        }
+    }
+}
+
+/// What a document is (`DocumentData::type` and its flags).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocKind {
+    File,
+    Video,
+    Gif,
+    /// A round video message.
+    Round,
+    Voice,
+    /// Music (`song`).
+    Audio,
+    Sticker,
+}
+
+/// A sticker's format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StickerFormat {
+    Webp,
+    Tgs,
+    Webm,
+}
+
+/// A document (`document`) with what its attributes say.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocRef {
+    pub id: i64,
+    pub access_hash: i64,
+    pub file_reference: Vec<u8>,
+    pub dc_id: i32,
+    pub size: i64,
+    pub mime: String,
+    pub name: String,
+    pub kind: DocKind,
+    pub w: i32,
+    pub h: i32,
+    /// Seconds.
+    pub duration: f64,
+    /// A voice message's waveform, 5-bit values (`documentWaveformDecode`).
+    pub waveform: Vec<u8>,
+    pub performer: String,
+    pub title: String,
+    pub sticker: Option<StickerFormat>,
+    /// The sticker's emoji.
+    pub alt: String,
+    pub thumbs: Vec<SizeRef>,
+    pub stripped: Option<Vec<u8>>,
+    /// The document as sent (stickers are downloaded like custom emoji).
+    pub raw: Option<enums::Document>,
+}
+
+impl DocRef {
+    /// The thumbnail shown (`thumbnailLocation`: the largest `m` or `s`).
+    pub fn thumb(&self) -> Option<&SizeRef> {
+        self.thumbs
+            .iter()
+            .filter(|t| t.w > 0)
+            .max_by_key(|t| i64::from(t.w) * i64::from(t.h))
+    }
+
+    pub fn thumb_file(&self, size: &SizeRef) -> FileLoc {
+        if self.dc_id == 0 {
+            return FileLoc::Demo {
+                id: self.id,
+                w: size.w,
+                h: size.h,
+            };
+        }
+        FileLoc::DocumentThumb {
+            id: self.id,
+            access_hash: self.access_hash,
+            file_reference: self.file_reference.clone(),
+            dc_id: self.dc_id,
+            size: size.kind.clone(),
+        }
+    }
+
+    /// The file's extension, lower case (`DocumentFileNameForSave`'s).
+    pub fn extension(&self) -> String {
+        self.name
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_lowercase())
+            .unwrap_or_default()
+    }
+
+    /// An image file shown as a file (`isImage`).
+    pub fn is_image(&self) -> bool {
+        self.mime.starts_with("image/")
+    }
+}
+
+/// A link preview (`webPage`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WebPageView {
+    pub url: String,
+    pub kind: String,
+    pub site_name: String,
+    pub title: String,
+    pub description: String,
+    pub author: String,
+    pub photo: Option<PhotoRef>,
+    pub document: Option<DocRef>,
+    /// The photo is shown large under the text (`!computeDefaultSmallMedia`).
+    pub large_media: bool,
+    pub duration: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollAnswerView {
+    pub text: String,
+    pub voters: i32,
+    pub chosen: bool,
+    pub correct: bool,
+}
+
+/// A poll (`poll` with `pollResults`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollView {
+    pub question: String,
+    pub answers: Vec<PollAnswerView>,
+    pub total_voters: i32,
+    pub closed: bool,
+    pub quiz: bool,
+    pub public: bool,
+    pub multiple: bool,
+    /// We voted (some answer is `chosen`).
+    pub voted: bool,
+}
+
+/// A place (`messageMediaGeo`, `messageMediaVenue`, `messageMediaGeoLive`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeoView {
+    pub lat: f64,
+    pub long: f64,
+    pub access_hash: i64,
+    pub title: String,
+    pub address: String,
+    pub live_period: Option<i32>,
+}
+
+impl GeoView {
+    /// The map image (`LocationThumbnail`: 320 x 240 at zoom 15, scale 2).
+    pub fn map(&self) -> FileLoc {
+        if self.access_hash == 0 {
+            return FileLoc::Demo {
+                id: (self.lat * 1000.) as i64,
+                w: 320,
+                h: 240,
+            };
+        }
+        FileLoc::Map {
+            lat: self.lat.to_bits(),
+            long: self.long.to_bits(),
+            access_hash: self.access_hash,
+            w: 320,
+            h: 240,
+            zoom: 15,
+            scale: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContactView {
+    pub first_name: String,
+    pub last_name: String,
+    pub phone: String,
+    pub user_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TodoView {
+    pub title: String,
+    pub items: Vec<(String, bool)>,
+}
+
+/// A message's media as the chat shows it.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum MediaView {
+    Photo {
+        photo: PhotoRef,
+        spoiler: bool,
+    },
+    Document {
+        doc: DocRef,
+        spoiler: bool,
+    },
+    WebPage(WebPageView),
+    Poll(PollView),
+    Geo(GeoView),
+    Contact(ContactView),
+    Dice {
+        emoji: String,
+        value: i32,
+    },
+    Game {
+        title: String,
+        description: String,
+        photo: Option<PhotoRef>,
+    },
+    Invoice {
+        title: String,
+        description: String,
+        amount: i64,
+        currency: String,
+    },
+    Story,
+    Giveaway {
+        quantity: i32,
+        months: Option<i32>,
+        until_date: i32,
+    },
+    Todo(TodoView),
+    /// Media this client does not show (a placeholder line).
+    Unsupported,
+}
+
+impl MediaView {
+    /// A photo or a video in a grid (albums).
+    pub fn is_visual(&self) -> bool {
+        match self {
+            MediaView::Photo { .. } => true,
+            MediaView::Document { doc, .. } => {
+                matches!(doc.kind, DocKind::Video | DocKind::Gif)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// `documentWaveformDecode`: 5-bit values packed little-endian.
+pub fn decode_waveform(bytes: &[u8]) -> Vec<u8> {
+    let count = bytes.len() * 8 / 5;
+    (0..count)
+        .map(|i| {
+            let bit = i * 5;
+            let byte = bit / 8;
+            let shift = bit % 8;
+            let lo = u16::from(bytes[byte]);
+            let hi = u16::from(*bytes.get(byte + 1).unwrap_or(&0));
+            (((hi << 8 | lo) >> shift) & 0x1f) as u8
+        })
+        .collect()
+}
+
+fn sizes_of(list: &[enums::PhotoSize]) -> (Vec<SizeRef>, Option<Vec<u8>>) {
+    let mut sizes = Vec::new();
+    let mut stripped = None;
+    for s in list {
+        match s {
+            enums::PhotoSize::PhotoSize(s) => sizes.push(SizeRef {
+                kind: s.r#type.clone(),
+                w: s.w,
+                h: s.h,
+                size: s.size,
+            }),
+            enums::PhotoSize::PhotoCachedSize(s) => sizes.push(SizeRef {
+                kind: s.r#type.clone(),
+                w: s.w,
+                h: s.h,
+                size: s.bytes.len() as i32,
+            }),
+            enums::PhotoSize::Progressive(s) => sizes.push(SizeRef {
+                kind: s.r#type.clone(),
+                w: s.w,
+                h: s.h,
+                size: s.sizes.last().copied().unwrap_or(0),
+            }),
+            enums::PhotoSize::PhotoStrippedSize(s) => stripped = Some(s.bytes.to_vec()),
+            _ => {}
+        }
+    }
+    (sizes, stripped)
+}
+
+pub fn photo_ref(photo: &enums::Photo) -> Option<PhotoRef> {
+    let enums::Photo::Photo(p) = photo else {
+        return None;
+    };
+    let (sizes, stripped) = sizes_of(&p.sizes);
+    Some(PhotoRef {
+        id: p.id,
+        access_hash: p.access_hash,
+        file_reference: p.file_reference.to_vec(),
+        dc_id: p.dc_id,
+        sizes,
+        stripped,
+    })
+}
+
+pub fn doc_ref(
+    document: &enums::Document,
+    voice: bool,
+    round: bool,
+    video: bool,
+) -> Option<DocRef> {
+    use enums::DocumentAttribute as A;
+    let enums::Document::Document(d) = document else {
+        return None;
+    };
+    let (thumbs, stripped) = sizes_of(d.thumbs.as_deref().unwrap_or(&[]));
+    let mut out = DocRef {
+        id: d.id,
+        access_hash: d.access_hash,
+        file_reference: d.file_reference.to_vec(),
+        dc_id: d.dc_id,
+        size: d.size,
+        mime: d.mime_type.clone(),
+        name: String::new(),
+        kind: DocKind::File,
+        w: 0,
+        h: 0,
+        duration: 0.,
+        waveform: Vec::new(),
+        performer: String::new(),
+        title: String::new(),
+        sticker: None,
+        alt: String::new(),
+        thumbs,
+        stripped,
+        raw: None,
+    };
+    let (mut is_voice, mut is_round, mut is_video) = (voice, round, video);
+    let (mut audio, mut animated, mut sticker) = (false, false, false);
+    for a in &d.attributes {
+        match a {
+            A::Filename(f) => out.name = f.file_name.clone(),
+            A::ImageSize(s) => {
+                out.w = s.w;
+                out.h = s.h;
+            }
+            A::Video(v) => {
+                is_video = true;
+                is_round |= v.round_message;
+                out.w = v.w;
+                out.h = v.h;
+                out.duration = v.duration;
+            }
+            A::Audio(a) => {
+                audio = true;
+                is_voice |= a.voice;
+                out.duration = f64::from(a.duration);
+                out.title = a.title.clone().unwrap_or_default();
+                out.performer = a.performer.clone().unwrap_or_default();
+                if let Some(w) = &a.waveform {
+                    out.waveform = decode_waveform(w);
+                }
+            }
+            A::Sticker(s) => {
+                sticker = true;
+                out.alt = s.alt.clone();
+            }
+            A::Animated => animated = true,
+            _ => {}
+        }
+    }
+    out.kind = if sticker {
+        out.sticker = match out.mime.as_str() {
+            "application/x-tgsticker" => Some(StickerFormat::Tgs),
+            "video/webm" => Some(StickerFormat::Webm),
+            "image/webp" => Some(StickerFormat::Webp),
+            _ => None,
+        };
+        if out.sticker.is_some() {
+            out.raw = Some(document.clone());
+            if out.w == 0 {
+                out.w = 512;
+                out.h = 512;
+            }
+            DocKind::Sticker
+        } else {
+            DocKind::File
+        }
+    } else if is_voice {
+        DocKind::Voice
+    } else if is_round {
+        DocKind::Round
+    } else if animated && (is_video || out.mime == "image/gif") {
+        DocKind::Gif
+    } else if is_video {
+        DocKind::Video
+    } else if audio {
+        DocKind::Audio
+    } else {
+        DocKind::File
+    };
+    Some(out)
+}
+
+fn text_of(t: &enums::TextWithEntities) -> String {
+    let enums::TextWithEntities::TextWithEntities(t) = t;
+    t.text.clone()
+}
+
+fn geo_of(geo: &enums::GeoPoint) -> Option<(f64, f64, i64)> {
+    match geo {
+        enums::GeoPoint::GeoPoint(g) => Some((g.lat, g.long, g.access_hash)),
+        enums::GeoPoint::Empty => None,
+    }
+}
+
+/// The media of a message as the chat shows it.
+pub fn media_view(media: &enums::MessageMedia) -> Option<MediaView> {
+    use enums::MessageMedia as M;
+    Some(match media {
+        M::Empty => return None,
+        M::Photo(p) => MediaView::Photo {
+            photo: photo_ref(p.photo.as_ref()?)?,
+            spoiler: p.spoiler,
+        },
+        M::Document(d) => MediaView::Document {
+            doc: doc_ref(d.document.as_ref()?, d.voice, d.round, d.video)?,
+            spoiler: d.spoiler,
+        },
+        M::WebPage(w) => {
+            let enums::WebPage::WebPage(page) = &w.webpage else {
+                return None;
+            };
+            let photo = page.photo.as_ref().and_then(photo_ref);
+            let document = page
+                .document
+                .as_ref()
+                .and_then(|d| doc_ref(d, false, false, false));
+            let kind = page.r#type.clone().unwrap_or_default();
+            // `computeDefaultSmallMedia`: articles and the like show a small
+            // photo at the right; the sender may force either.
+            let small_default = !page.has_large_media
+                || matches!(
+                    kind.as_str(),
+                    "article"
+                        | "telegram_user"
+                        | "telegram_bot"
+                        | "telegram_channel"
+                        | "telegram_megagroup"
+                        | "telegram_chat"
+                );
+            let large_media = if w.force_large_media {
+                true
+            } else if w.force_small_media {
+                false
+            } else {
+                !small_default && (photo.is_some() || document.is_some())
+            };
+            MediaView::WebPage(WebPageView {
+                url: page.url.clone(),
+                kind,
+                site_name: page.site_name.clone().unwrap_or_default(),
+                title: page.title.clone().unwrap_or_default(),
+                description: page.description.clone().unwrap_or_default(),
+                author: page.author.clone().unwrap_or_default(),
+                photo,
+                document,
+                large_media,
+                duration: page.duration,
+            })
+        }
+        M::Poll(p) => {
+            let enums::Poll::Poll(poll) = &p.poll;
+            let enums::PollResults::PollResults(results) = &p.results;
+            let voters = results.results.as_deref().unwrap_or(&[]);
+            let answers: Vec<PollAnswerView> = poll
+                .answers
+                .iter()
+                .filter_map(|a| match a {
+                    enums::PollAnswer::PollAnswer(a) => Some(a),
+                    _ => None,
+                })
+                .map(|a| {
+                    let result = voters.iter().find_map(|v| {
+                        let enums::PollAnswerVoters::PollAnswerVoters(v) = v;
+                        (v.option == a.option).then_some(v)
+                    });
+                    PollAnswerView {
+                        text: text_of(&a.text),
+                        voters: result.and_then(|r| r.voters).unwrap_or(0),
+                        chosen: result.is_some_and(|r| r.chosen),
+                        correct: result.is_some_and(|r| r.correct),
+                    }
+                })
+                .collect();
+            let voted = answers.iter().any(|a| a.chosen);
+            MediaView::Poll(PollView {
+                question: text_of(&poll.question),
+                total_voters: results.total_voters.unwrap_or(0),
+                closed: poll.closed,
+                quiz: poll.quiz,
+                public: poll.public_voters,
+                multiple: poll.multiple_choice,
+                voted,
+                answers,
+            })
+        }
+        M::Geo(g) => {
+            let (lat, long, access_hash) = geo_of(&g.geo)?;
+            MediaView::Geo(GeoView {
+                lat,
+                long,
+                access_hash,
+                title: String::new(),
+                address: String::new(),
+                live_period: None,
+            })
+        }
+        M::Venue(v) => {
+            let (lat, long, access_hash) = geo_of(&v.geo)?;
+            MediaView::Geo(GeoView {
+                lat,
+                long,
+                access_hash,
+                title: v.title.clone(),
+                address: v.address.clone(),
+                live_period: None,
+            })
+        }
+        M::GeoLive(g) => {
+            let (lat, long, access_hash) = geo_of(&g.geo)?;
+            MediaView::Geo(GeoView {
+                lat,
+                long,
+                access_hash,
+                title: String::new(),
+                address: String::new(),
+                live_period: Some(g.period),
+            })
+        }
+        M::Contact(c) => MediaView::Contact(ContactView {
+            first_name: c.first_name.clone(),
+            last_name: c.last_name.clone(),
+            phone: c.phone_number.clone(),
+            user_id: c.user_id,
+        }),
+        M::Dice(d) => MediaView::Dice {
+            emoji: d.emoticon.clone(),
+            value: d.value,
+        },
+        M::Game(g) => {
+            let enums::Game::Game(game) = &g.game;
+            MediaView::Game {
+                title: game.title.clone(),
+                description: game.description.clone(),
+                photo: photo_ref(&game.photo),
+            }
+        }
+        M::Invoice(i) => MediaView::Invoice {
+            title: i.title.clone(),
+            description: i.description.clone(),
+            amount: i.total_amount,
+            currency: i.currency.clone(),
+        },
+        M::Story(_) => MediaView::Story,
+        M::Giveaway(g) => MediaView::Giveaway {
+            quantity: g.quantity,
+            months: g.months,
+            until_date: g.until_date,
+        },
+        M::ToDo(t) => {
+            let enums::TodoList::TodoList(list) = &t.todo;
+            let done: Vec<i32> = t
+                .completions
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|c| {
+                    let enums::TodoCompletion::TodoCompletion(c) = c;
+                    c.id
+                })
+                .collect();
+            MediaView::Todo(TodoView {
+                title: text_of(&list.title),
+                items: list
+                    .list
+                    .iter()
+                    .map(|i| {
+                        let enums::TodoItem::TodoItem(i) = i;
+                        (text_of(&i.title), done.contains(&i.id))
+                    })
+                    .collect(),
+            })
+        }
+        _ => MediaView::Unsupported,
+    })
+}
+
+/// Where a file is (`InputFileLocation`, or a map image on the web file DC).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum FileLoc {
+    Photo {
+        id: i64,
+        access_hash: i64,
+        file_reference: Vec<u8>,
+        dc_id: i32,
+        size: String,
+    },
+    DocumentThumb {
+        id: i64,
+        access_hash: i64,
+        file_reference: Vec<u8>,
+        dc_id: i32,
+        size: String,
+    },
+    /// `inputWebFileGeoPointLocation` (coordinates as `f64` bits).
+    Map {
+        lat: u64,
+        long: u64,
+        access_hash: i64,
+        w: i32,
+        h: i32,
+        zoom: i32,
+        scale: i32,
+    },
+    /// The demo's pictures, drawn locally (files of DC 0).
+    Demo { id: i64, w: i32, h: i32 },
+}
+
+impl FileLoc {
+    /// Its key in the file cache.
+    pub fn key(&self) -> String {
+        match self {
+            FileLoc::Photo { id, size, .. } => format!("photo:{id}:{size}"),
+            FileLoc::DocumentThumb { id, size, .. } => format!("thumb:{id}:{size}"),
+            FileLoc::Map {
+                lat, long, w, h, ..
+            } => format!("map:{lat:x}:{long:x}:{w}x{h}"),
+            FileLoc::Demo { id, w, h } => format!("demo:{id}:{w}x{h}"),
+        }
+    }
+}
+
+/// `help.getConfig`'s `webfile_dc_id`, asked for once.
+async fn webfile_dc(client: &Client) -> Result<i32> {
+    static DC: OnceLock<i32> = OnceLock::new();
+    if let Some(dc) = DC.get() {
+        return Ok(*dc);
+    }
+    let enums::Config::Config(config) = client.invoke(&functions::help::GetConfig {}).await?;
+    let _ = DC.set(config.webfile_dc_id);
+    Ok(config.webfile_dc_id)
+}
+
+/// Downloads a whole file.
+pub async fn download(client: &Client, loc: &FileLoc) -> Result<Vec<u8>> {
+    // upload.getFile: the limit must divide 1 MiB and offsets be its multiples.
+    const PART: i32 = 512 * 1024;
+    let (location, dc_id): (enums::InputFileLocation, i32) = match loc {
+        FileLoc::Photo {
+            id,
+            access_hash,
+            file_reference,
+            dc_id,
+            size,
+        } => (
+            types::InputPhotoFileLocation {
+                id: *id,
+                access_hash: *access_hash,
+                file_reference: tdr_tl::Bytes::copy_from_slice(file_reference),
+                thumb_size: size.clone(),
+            }
+            .into(),
+            *dc_id,
+        ),
+        FileLoc::DocumentThumb {
+            id,
+            access_hash,
+            file_reference,
+            dc_id,
+            size,
+        } => (
+            types::InputDocumentFileLocation {
+                id: *id,
+                access_hash: *access_hash,
+                file_reference: tdr_tl::Bytes::copy_from_slice(file_reference),
+                thumb_size: size.clone(),
+            }
+            .into(),
+            *dc_id,
+        ),
+        FileLoc::Map {
+            lat,
+            long,
+            access_hash,
+            w,
+            h,
+            zoom,
+            scale,
+        } => {
+            let dc = webfile_dc(client).await?;
+            let location: enums::InputWebFileLocation = types::InputWebFileGeoPointLocation {
+                geo_point: types::InputGeoPoint {
+                    lat: f64::from_bits(*lat),
+                    long: f64::from_bits(*long),
+                    accuracy_radius: None,
+                }
+                .into(),
+                access_hash: *access_hash,
+                w: *w,
+                h: *h,
+                zoom: *zoom,
+                scale: *scale,
+            }
+            .into();
+            let mut data = Vec::new();
+            loop {
+                let request = functions::upload::GetWebFile {
+                    location: location.clone(),
+                    offset: data.len() as i32,
+                    limit: PART,
+                };
+                let enums::upload::WebFile::WebFile(part) = client.invoke_in(dc, &request).await?;
+                let done = part.bytes.len() < PART as usize;
+                data.extend_from_slice(&part.bytes);
+                if done {
+                    return Ok(data);
+                }
+            }
+        }
+        FileLoc::Demo { .. } => return Err(Error::Unsupported("demo file")),
+    };
+    let mut data = Vec::new();
+    loop {
+        let request = functions::upload::GetFile {
+            precise: false,
+            cdn_supported: false,
+            location: location.clone(),
+            offset: data.len() as i64,
+            limit: PART,
+        };
+        let enums::upload::File::File(part) = client.invoke_in(dc_id, &request).await? else {
+            return Err(Error::Unsupported("CDN file"));
+        };
+        let done = part.bytes.len() < PART as usize;
+        data.extend_from_slice(&part.bytes);
+        if done {
+            return Ok(data);
+        }
+    }
+}
+
+/// `Images::ExpandInlineBytes`: a stripped thumbnail as a whole JPEG.
+pub fn expand_inline_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 3 || bytes[0] != 1 {
+        return None;
+    }
+    let mut out = INLINE_HEADER.to_vec();
+    out[164] = bytes[1];
+    out[166] = bytes[2];
+    out.extend_from_slice(&bytes[3..]);
+    out.extend_from_slice(&[0xff, 0xd9]);
+    Some(out)
+}
+
+include!("media_header.rs");
+
+/// The media of a cached message (its TL blob).
+pub fn of_message(raw: &Option<(i32, Vec<u8>)>) -> Option<MediaView> {
+    match crate::describe::parse::<enums::Message>(raw)? {
+        enums::Message::Message(m) => m.media.as_ref().and_then(media_view),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waveform_unpacks_five_bits() {
+        // 31, 0, 31, 0, 31, 0, ... : bits 11111 00000 repeated.
+        let bytes = [
+            0b1110_0000u8 | 0b11111,
+            0b0000_0011 | 0b0111_1100,
+            0b1111_0000 | 0b0000_1111,
+        ];
+        let values = decode_waveform(&bytes);
+        assert_eq!(values.len(), 4);
+        assert_eq!(values[0], 31);
+    }
+
+    #[test]
+    fn stripped_header_expands() {
+        let out = expand_inline_bytes(&[1, 40, 30, 0xaa]).unwrap();
+        assert_eq!(out[164], 40);
+        assert_eq!(out[166], 30);
+        assert_eq!(&out[out.len() - 2..], &[0xff, 0xd9]);
+    }
+}

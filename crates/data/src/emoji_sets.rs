@@ -437,3 +437,34 @@ pub async fn emoji_groups(client: &Client) -> Result<Vec<EmojiGroup>> {
         })
         .collect())
 }
+
+/// `messages.getStickerSet(inputStickerSetAnimatedEmoji)`: the animated
+/// version of each emoji (`Stickers::EmojiPack`), with the documents as sent.
+pub async fn animated_emoji(
+    client: &Client,
+) -> Result<(Vec<(String, EmojiDocument)>, Vec<enums::Document>)> {
+    let answer = client
+        .invoke(&functions::messages::GetStickerSet {
+            stickerset: enums::InputStickerSet::AnimatedEmoji,
+            hash: 0,
+        })
+        .await?;
+    let enums::messages::StickerSet::StickerSet(set) = answer else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let mut list = Vec::new();
+    for pack in &set.packs {
+        let enums::StickerPack::StickerPack(pack) = pack;
+        let Some(&id) = pack.documents.first() else {
+            continue;
+        };
+        let doc = set.documents.iter().find_map(|d| match d {
+            enums::Document::Document(x) if x.id == id => emoji_document(&d.clone()),
+            _ => None,
+        });
+        if let Some(doc) = doc {
+            list.push((pack.emoticon.clone(), doc));
+        }
+    }
+    Ok((list, set.documents.clone()))
+}

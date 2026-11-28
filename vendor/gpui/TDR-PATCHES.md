@@ -25,5 +25,9 @@ a `tdr patch` comment.
 4. `src/window.rs`: `Window::with_element_opacity` is public (a canvas paints
    fading parts, as reactions flying to their place).
 
+5. `src/window.rs`: `Window::paint_image_cropped` paints a part of an image
+   (a sub-rectangle of its atlas tile) with rounded corners: photos cropped to
+   their place in the chat (`Images::Prepare`'s cover crop with rounding).
+
 To update GPUI: copy the new release here, drop its examples the same way and
 apply the patches again.

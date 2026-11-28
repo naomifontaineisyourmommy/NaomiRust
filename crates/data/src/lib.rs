@@ -15,6 +15,7 @@ pub mod emoji_keywords;
 pub mod emoji_sets;
 pub mod filters;
 pub mod login;
+pub mod media;
 pub mod reactions;
 
 use std::time::{Duration, Instant};

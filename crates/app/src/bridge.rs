@@ -80,6 +80,13 @@ pub enum Command {
     LoadEmojiGroups,
     /// The server's reactions (`messages.getAvailableReactions`), once.
     LoadReactions,
+    /// A picture of a message's media (a photo size, a thumbnail, a map).
+    LoadMedia(tdr_data::media::FileLoc),
+    /// Not in the file cache (the file thread looked): download it.
+    FetchMedia(tdr_data::media::FileLoc),
+    /// The animated emoji shown for messages of one emoji
+    /// (`inputStickerSetAnimatedEmoji`), once.
+    LoadAnimatedEmoji,
     /// Our Saved Messages tags again (they changed).
     LoadSavedTags,
     /// Our reaction to a message is chosen or taken back
@@ -178,6 +185,15 @@ pub enum Update {
     },
     /// A custom emoji that could not be loaded.
     CustomEmojiFailed(i64),
+    /// A media picture came, decoded (its `FileLoc::key`).
+    MediaImage {
+        key: String,
+        image: Arc<RenderImage>,
+        size: (u32, u32),
+    },
+    MediaFailed(String),
+    /// The animated emoji for messages of one emoji: each emoji's document.
+    AnimatedEmoji(Vec<(String, tdr_data::emoji_sets::EmojiDocument)>),
     /// A language's emoji keywords since its kept version; `remote`: the
     /// languages the server has keywords for.
     EmojiKeywords {
@@ -710,6 +726,10 @@ pub struct MessageItem {
     pub thread_root: Option<i32>,
     /// Its reactions under the text (`Reactions::InlineList`).
     pub reactions: Option<MessageReactions>,
+    /// What its media is, drawn in the bubble (`HistoryView::Media`).
+    pub media_view: Option<Arc<tdr_data::media::MediaView>>,
+    /// Messages of one album share it (`groupedId`).
+    pub grouped_id: Option<i64>,
 }
 
 /// A message's reactions as drawn (`InlineListData`).
@@ -731,6 +751,18 @@ pub struct ReactionButton {
     pub userpics: Option<Vec<Author>>,
     /// A Saved Messages tag's name (set by the window from our tags).
     pub title: Option<String>,
+}
+
+/// Documents downloaded like custom emoji though `getCustomEmojiDocuments`
+/// does not know them (reaction animations, stickers): their ids are enough.
+static KNOWN_DOCS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<i64, tdr_data::tdr_tl::enums::Document>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn know_document(doc: &tdr_data::tdr_tl::enums::Document) {
+    if let tdr_data::tdr_tl::enums::Document::Document(d) = doc {
+        KNOWN_DOCS.lock().unwrap().insert(d.id, doc.clone());
+    }
 }
 
 /// The order of the server's emoji reactions (`Reactions::list(Type::All)`),
@@ -1454,6 +1486,16 @@ fn message_items(store: &Storage, peer: PeerKey, messages: &[MessageRow]) -> Vec
                     },
                 ),
                 media,
+                media_view: tdr_data::media::of_message(&m.raw).map(|v| {
+                    if let tdr_data::media::MediaView::Document { doc, .. } = &v
+                        && let Some(raw) = &doc.raw
+                    {
+                        // Stickers are downloaded like custom emoji.
+                        know_document(raw);
+                    }
+                    Arc::new(v)
+                }),
+                grouped_id: info.grouped_id,
                 service: service.filter(|_| !call),
                 edited: info.edited,
                 // Saved Messages are never unread: their outgoing ones show ✓✓.
@@ -1772,6 +1814,13 @@ async fn load_emoji_sets(
 
 /// Work for the userpic thread.
 enum PicJob {
+    /// The UI wants this media picture.
+    WantMedia(tdr_data::media::FileLoc),
+    /// A media picture was downloaded: store it and show it.
+    MediaDownloaded {
+        loc: tdr_data::media::FileLoc,
+        bytes: Vec<u8>,
+    },
     /// The UI wants this userpic.
     Want {
         peer: PeerKey,
@@ -1788,6 +1837,83 @@ enum PicJob {
         photo_id: i64,
         bytes: Vec<u8>,
     },
+}
+
+/// Media pictures are decoded at most this long on their longer side: the
+/// chat draws them at up to `maxMediaSize` (430 px) on screens up to 2x.
+const MEDIA_SIDE_MAX: u32 = 1024;
+
+/// Decodes a media picture (BGRA for GPUI) and sends it to the window.
+fn send_media_image(tx: &mpsc::UnboundedSender<Update>, key: String, bytes: &[u8]) {
+    match media_image(bytes) {
+        Some((image, size)) => {
+            let _ = tx.send(Update::MediaImage { key, image, size });
+        }
+        None => {
+            let _ = tx.send(Update::MediaFailed(key));
+        }
+    }
+}
+
+pub(crate) fn media_image(bytes: &[u8]) -> Option<(Arc<RenderImage>, (u32, u32))> {
+    let decoded = image::load_from_memory(bytes).ok()?.to_rgba8();
+    Some(bgra_image(decoded))
+}
+
+fn bgra_image(decoded: image::RgbaImage) -> (Arc<RenderImage>, (u32, u32)) {
+    let (w, h) = decoded.dimensions();
+    let side = w.max(h);
+    let mut scaled = if side > MEDIA_SIDE_MAX {
+        let (nw, nh) = (
+            (w * MEDIA_SIDE_MAX / side).max(1),
+            (h * MEDIA_SIDE_MAX / side).max(1),
+        );
+        image::imageops::resize(&decoded, nw, nh, image::imageops::FilterType::Triangle)
+    } else {
+        decoded
+    };
+    for px in scaled.pixels_mut() {
+        px.0.swap(0, 2); // GPUI wants BGRA
+    }
+    let size = scaled.dimensions();
+    (
+        Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+            scaled
+        )])),
+        size,
+    )
+}
+
+/// The demo's pictures: a soft two-color gradient with a sun and hills, its
+/// colors from `id`.
+fn demo_picture(id: i64, w: i32, h: i32) -> (Arc<RenderImage>, (u32, u32)) {
+    let (w, h) = (w.clamp(16, 1024) as u32, h.clamp(16, 1024) as u32);
+    let palette: [([u8; 3], [u8; 3]); 6] = [
+        ([255, 153, 102], [255, 94, 98]),
+        ([86, 204, 242], [47, 128, 237]),
+        ([168, 224, 99], [86, 171, 47]),
+        ([247, 151, 30], [255, 210, 0]),
+        ([142, 84, 233], [71, 118, 230]),
+        ([238, 156, 167], [255, 221, 225]),
+    ];
+    let (a, b) = palette[(id.unsigned_abs() % palette.len() as u64) as usize];
+    let mut img = image::RgbaImage::new(w, h);
+    let (sx, sy, sr) = (w as f32 * 0.7, h as f32 * 0.32, w.min(h) as f32 * 0.14);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let t = (x as f32 / w as f32 * 0.4 + y as f32 / h as f32 * 0.6).clamp(0., 1.);
+        let mix = |i: usize| (f32::from(a[i]) * (1. - t) + f32::from(b[i]) * t) as u8;
+        let mut c = [mix(0), mix(1), mix(2)];
+        let (dx, dy) = (x as f32 - sx, y as f32 - sy);
+        if dx * dx + dy * dy < sr * sr {
+            c = [255, 244, 214];
+        }
+        let hill = h as f32 * (0.78 - 0.08 * ((x as f32 / w as f32) * 6.3).sin());
+        if y as f32 > hill {
+            c = [c[0] / 2, c[1] / 2 + 40, c[2] / 3];
+        }
+        *px = image::Rgba([c[0], c[1], c[2], 255]);
+    }
+    bgra_image(img)
 }
 
 fn userpic_key(photo_id: i64) -> String {
@@ -1851,6 +1977,22 @@ fn spawn_userpics(
                             });
                         }
                     },
+                    PicJob::WantMedia(loc) => {
+                        let key = loc.key();
+                        match files.get(&key) {
+                            Ok(Some(bytes)) => send_media_image(&tx, key, &bytes),
+                            _ => {
+                                let _ = misses_cmd.send(Command::FetchMedia(loc));
+                            }
+                        }
+                    }
+                    PicJob::MediaDownloaded { loc, bytes } => {
+                        let key = loc.key();
+                        if let Err(e) = files.put(&key, &bytes) {
+                            error!("file cache: {e}");
+                        }
+                        send_media_image(&tx, key, &bytes);
+                    }
                     PicJob::WantEmoji(ids) => {
                         let mut misses = Vec::new();
                         for id in ids {
@@ -1941,6 +2083,9 @@ pub fn start(
                         }
                         Command::LoadCustomEmoji(ids) => {
                             let _ = pics_tx.send(PicJob::WantEmoji(ids));
+                        }
+                        Command::LoadMedia(loc) => {
+                            let _ = pics_tx.send(PicJob::WantMedia(loc));
                         }
                         cmd => {
                             if data_tx.send(cmd).is_err() {
@@ -2449,6 +2594,8 @@ fn send_history(
                         post: None,
                         reply: None,
                         thread_root: None,
+                        media_view: None,
+                        grouped_id: None,
                         reactions: None,
                     });
                 }
@@ -2613,10 +2760,12 @@ async fn run(
     // Custom emoji files are small and many on screen at once: their own, wider
     // limit, so they never wait behind userpics (8 at a time measured best).
     let emoji_downloads = Arc::new(tokio::sync::Semaphore::new(8));
+    let media_downloads = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut media_loading: HashSet<String> = HashSet::new();
     // Documents known without `getCustomEmojiDocuments` (the reactions'
-    // animations): downloaded like custom emoji when one is painted.
-    let known_docs: Arc<std::sync::Mutex<HashMap<i64, tdr_data::tdr_tl::enums::Document>>> =
-        Default::default();
+    // animations, stickers): downloaded like custom emoji when one is painted.
+    let known_docs: &'static std::sync::Mutex<HashMap<i64, tdr_data::tdr_tl::enums::Document>> =
+        &KNOWN_DOCS;
     let mut loading: HashSet<i64> = HashSet::new();
 
     // 3. Commands and live updates.
@@ -2864,10 +3013,11 @@ async fn run(
                         Err(e) => error!("read: {e}"),
                     },
                     Command::LoadCustomEmoji(_) => {}
+                    Command::LoadMedia(_) => {}
                     Command::LoadReactions => {
                         let client = client.clone();
                         let tx = tx.clone();
-                        let known = known_docs.clone();
+                        let known = known_docs;
                         tokio::spawn(async move {
                             match tdr_data::reactions::available(&client).await {
                                 Ok((list, raw)) => {
@@ -3051,6 +3201,42 @@ async fn run(
                                 }
                             });
                         }
+                    }
+                    Command::FetchMedia(loc) => {
+                        let key = loc.key();
+                        if media_loading.insert(key.clone()) {
+                            let client = client.clone();
+                            let done = pics.clone();
+                            let downloads = media_downloads.clone();
+                            let tx = tx.clone();
+                            tokio::spawn(async move {
+                                let _permit = downloads.acquire().await;
+                                match tdr_data::media::download(&client, &loc).await {
+                                    Ok(bytes) => {
+                                        let _ = done.send(PicJob::MediaDownloaded { loc, bytes });
+                                    }
+                                    Err(e) => {
+                                        tracing::debug!("media file: {e}");
+                                        let _ = tx.send(Update::MediaFailed(key));
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    Command::LoadAnimatedEmoji => {
+                        let client = client.clone();
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            match tdr_data::emoji_sets::animated_emoji(&client).await {
+                                Ok((list, raw)) => {
+                                    for doc in &raw {
+                                        know_document(doc);
+                                    }
+                                    let _ = tx.send(Update::AnimatedEmoji(list));
+                                }
+                                Err(e) => tracing::debug!("animated emoji: {e}"),
+                            }
+                        });
                     }
                     // Not in the file cache (the userpic thread looked): download.
                     Command::LoadUserpic { peer, photo_id, dc_id } => {
@@ -3736,6 +3922,365 @@ fn demo_toggle(
     (!r.buttons.is_empty()).then_some(r)
 }
 
+/// The demo's media messages (Daniel's chat, `--open=7`): every kind the
+/// chat draws, the pictures drawn locally (`FileLoc::Demo`).
+fn demo_media_history(start: i32) -> Vec<MessageItem> {
+    use tdr_data::media::{
+        ContactView, DocKind, DocRef, GeoView, MediaView as V, PhotoRef, PollAnswerView, PollView,
+        SizeRef, StickerFormat, WebPageView,
+    };
+    let size = |kind: &str, w: i32, h: i32| SizeRef {
+        kind: kind.into(),
+        w,
+        h,
+        size: w * h / 8,
+    };
+    let photo = |id: i64, w: i32, h: i32| PhotoRef {
+        id,
+        access_hash: 0,
+        file_reference: Vec::new(),
+        dc_id: 0,
+        sizes: vec![size("x", w, h)],
+        stripped: None,
+    };
+    let doc = |id: i64, kind: DocKind| DocRef {
+        id,
+        access_hash: 0,
+        file_reference: Vec::new(),
+        dc_id: 0,
+        size: 0,
+        mime: String::new(),
+        name: String::new(),
+        kind,
+        w: 0,
+        h: 0,
+        duration: 0.,
+        waveform: Vec::new(),
+        performer: String::new(),
+        title: String::new(),
+        sticker: None,
+        alt: String::new(),
+        thumbs: Vec::new(),
+        stripped: None,
+        raw: None,
+    };
+    let video = |id: i64, kind: DocKind, w: i32, h: i32, duration: f64, bytes: i64| DocRef {
+        w,
+        h,
+        duration,
+        size: bytes,
+        mime: "video/mp4".into(),
+        thumbs: vec![size("m", 320, 320 * h / w.max(1))],
+        ..doc(id, kind)
+    };
+    let mut entries: Vec<(bool, String, Option<V>, Option<i64>)> = Vec::new();
+    let mut push = |out: bool, text: &str, view: Option<V>, group: Option<i64>| {
+        entries.push((out, text.to_string(), view, group));
+    };
+    push(
+        false,
+        "A photo with a caption under it.",
+        Some(V::Photo {
+            photo: photo(501, 1280, 853),
+            spoiler: false,
+        }),
+        None,
+    );
+    push(
+        true,
+        "",
+        Some(V::Photo {
+            photo: photo(502, 900, 1200),
+            spoiler: false,
+        }),
+        None,
+    );
+    for (k, (w, h)) in [(1280, 960), (800, 1200), (1200, 800)]
+        .into_iter()
+        .enumerate()
+    {
+        push(
+            false,
+            if k == 0 { "An album of three" } else { "" },
+            Some(V::Photo {
+                photo: photo(503 + k as i64, w, h),
+                spoiler: false,
+            }),
+            Some(77),
+        );
+    }
+    for (k, (w, h)) in [(1000, 1000), (1280, 720), (720, 1280), (900, 900)]
+        .into_iter()
+        .enumerate()
+    {
+        push(
+            true,
+            "",
+            Some(V::Photo {
+                photo: photo(510 + k as i64, w, h),
+                spoiler: false,
+            }),
+            Some(78),
+        );
+    }
+    push(
+        false,
+        "",
+        Some(V::Document {
+            doc: video(520, DocKind::Video, 1280, 720, 95., 15_400_000),
+            spoiler: false,
+        }),
+        None,
+    );
+    push(
+        true,
+        "",
+        Some(V::Document {
+            doc: video(521, DocKind::Gif, 480, 270, 3., 820_000),
+            spoiler: false,
+        }),
+        None,
+    );
+    push(
+        false,
+        "",
+        Some(V::Document {
+            doc: video(522, DocKind::Round, 240, 240, 12., 900_000),
+            spoiler: false,
+        }),
+        None,
+    );
+    push(
+        false,
+        "",
+        Some(V::Document {
+            doc: DocRef {
+                w: 512,
+                h: 512,
+                sticker: Some(StickerFormat::Tgs),
+                alt: "🎂".into(),
+                ..doc(DEMO_CUSTOM_EMOJI[1].0, DocKind::Sticker)
+            },
+            spoiler: false,
+        }),
+        None,
+    );
+    push(true, "❤", None, None);
+    push(false, "😀😎", None, None);
+    push(true, "👍👍👍", None, None);
+    push(
+        false,
+        "",
+        Some(V::Document {
+            doc: DocRef {
+                name: "Quarterly report 2026.pdf".into(),
+                mime: "application/pdf".into(),
+                size: 2_457_600,
+                ..doc(530, DocKind::File)
+            },
+            spoiler: false,
+        }),
+        None,
+    );
+    push(
+        true,
+        "The file with a preview.",
+        Some(V::Document {
+            doc: DocRef {
+                name: "sunset.png".into(),
+                mime: "image/png".into(),
+                size: 4_812_000,
+                thumbs: vec![size("m", 320, 213)],
+                ..doc(531, DocKind::File)
+            },
+            spoiler: false,
+        }),
+        None,
+    );
+    push(
+        false,
+        "",
+        Some(V::Document {
+            doc: DocRef {
+                performer: "Daft Punk".into(),
+                title: "Get Lucky".into(),
+                duration: 248.,
+                size: 9_961_472,
+                mime: "audio/mpeg".into(),
+                ..doc(532, DocKind::Audio)
+            },
+            spoiler: false,
+        }),
+        None,
+    );
+    push(
+        true,
+        "",
+        Some(V::Document {
+            doc: DocRef {
+                duration: 12.,
+                size: 48_000,
+                mime: "audio/ogg".into(),
+                waveform: (0..100)
+                    .map(|i: i32| ((i * 37 % 29 + (i % 7) * 2) % 31) as u8)
+                    .collect(),
+                ..doc(533, DocKind::Voice)
+            },
+            spoiler: false,
+        }),
+        None,
+    );
+    let answer = |text: &str, voters: i32, chosen: bool| PollAnswerView {
+        text: text.into(),
+        voters,
+        chosen,
+        correct: false,
+    };
+    push(
+        false,
+        "",
+        Some(V::Poll(PollView {
+            question: "Which theme do you use?".into(),
+            answers: vec![
+                answer("Day", 0, false),
+                answer("Night", 0, false),
+                answer("Both, it depends", 0, false),
+            ],
+            total_voters: 128,
+            closed: false,
+            quiz: false,
+            public: false,
+            multiple: false,
+            voted: false,
+        })),
+        None,
+    );
+    push(
+        true,
+        "",
+        Some(V::Poll(PollView {
+            question: "When is the next release?".into(),
+            answers: vec![
+                answer("This week", 34, true),
+                answer("Next month", 51, false),
+                answer("When it's done", 15, false),
+            ],
+            total_voters: 100,
+            closed: false,
+            quiz: false,
+            public: true,
+            multiple: false,
+            voted: true,
+        })),
+        None,
+    );
+    push(
+        false,
+        "https://telegram.org/blog",
+        Some(V::WebPage(WebPageView {
+            url: "https://telegram.org/blog".into(),
+            kind: "photo".into(),
+            site_name: "Telegram".into(),
+            title: "Telegram Desktop: fast and secure".into(),
+            description:
+                "A new version with message effects, tags in Saved Messages and much more.".into(),
+            author: String::new(),
+            photo: Some(photo(540, 1200, 630)),
+            document: None,
+            large_media: true,
+            duration: None,
+        })),
+        None,
+    );
+    push(
+        true,
+        "https://github.com/telegramdesktop/tdesktop",
+        Some(V::WebPage(WebPageView {
+            url: "https://github.com/telegramdesktop/tdesktop".into(),
+            kind: "article".into(),
+            site_name: "GitHub".into(),
+            title: "telegramdesktop/tdesktop".into(),
+            description: "Telegram Desktop messaging app.".into(),
+            author: String::new(),
+            photo: Some(photo(541, 400, 400)),
+            document: None,
+            large_media: false,
+            duration: None,
+        })),
+        None,
+    );
+    push(
+        false,
+        "",
+        Some(V::Geo(GeoView {
+            lat: 52.52,
+            long: 13.40,
+            access_hash: 0,
+            title: "Brandenburger Tor".into(),
+            address: "Pariser Platz, 10117 Berlin".into(),
+            live_period: None,
+        })),
+        None,
+    );
+    push(
+        true,
+        "",
+        Some(V::Geo(GeoView {
+            lat: 48.85,
+            long: 2.35,
+            access_hash: 0,
+            title: String::new(),
+            address: String::new(),
+            live_period: None,
+        })),
+        None,
+    );
+    push(
+        false,
+        "",
+        Some(V::Contact(ContactView {
+            first_name: "Alice".into(),
+            last_name: "Johnson".into(),
+            phone: "+1 555 0123".into(),
+            user_id: 1,
+        })),
+        None,
+    );
+    push(false, "", Some(V::Unsupported), None);
+    let count = entries.len() as i32;
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(i, (out, text, view, group))| {
+            let date = start + i as i32 * 60;
+            MessageItem {
+                id: 3000 + i as i32,
+                out,
+                text,
+                media: None,
+                service: None,
+                edited: false,
+                read: out.then_some(i as i32 + 2 < count),
+                time: present::message_time(date),
+                date,
+                sender: None,
+                author: demo_author(out),
+                forwarded: None,
+                original: None,
+                entities: Vec::new(),
+                forward_date: None,
+                edit_date: None,
+                post: None,
+                reply: None,
+                thread_root: None,
+                media_view: view.map(Arc::new),
+                grouped_id: group,
+                reactions: None,
+            }
+        })
+        .collect()
+}
+
 /// A tag of the demo's Saved Messages put on or taken off.
 fn demo_toggle_tag(
     reactions: Option<MessageReactions>,
@@ -4202,6 +4747,8 @@ pub fn start_demo(
                     post: None,
                     reply: None,
                     thread_root: None,
+                    media_view: None,
+                    grouped_id: None,
                     reactions: None,
                 }
             })
@@ -4229,6 +4776,8 @@ pub fn start_demo(
                 post: None,
                 reply: None,
                 thread_root: None,
+                media_view: None,
+                grouped_id: None,
                 reactions: None,
             });
         }
@@ -4425,6 +4974,8 @@ pub fn start_demo(
                                 quote: false,
                             }),
                             thread_root: Some(root),
+                            media_view: None,
+                            grouped_id: None,
                             reactions: None,
                         });
                     }
@@ -4489,6 +5040,7 @@ pub fn start_demo(
                 | Command::Read { .. }
                 | Command::LoadUserpic { .. }
                 | Command::FetchCustomEmoji(_)
+                | Command::FetchMedia(_)
                 | Command::RefreshEmojiKeywords { .. }
                 | Command::ToggleEmojiSet { .. } => {}
                 Command::LoadEmojiSet(set) => {
@@ -4689,6 +5241,29 @@ pub fn start_demo(
                             .send(demo_custom_emoji(id).unwrap_or(Update::CustomEmojiFailed(id)));
                     }
                 }
+                Command::LoadMedia(loc) => {
+                    let key = loc.key();
+                    match loc {
+                        tdr_data::media::FileLoc::Demo { id, w, h } => {
+                            let (image, size) = demo_picture(id, w, h);
+                            let _ = up_tx.send(Update::MediaImage { key, image, size });
+                        }
+                        _ => {
+                            let _ = up_tx.send(Update::MediaFailed(key));
+                        }
+                    }
+                }
+                Command::LoadAnimatedEmoji => {
+                    // The demo's animations stand for a few emoji.
+                    let list = [("❤", 1usize), ("👋", 0)]
+                        .iter()
+                        .filter_map(|(e, k)| match demo_custom_emoji(DEMO_CUSTOM_EMOJI[*k].0) {
+                            Some(Update::CustomEmoji { doc, .. }) => Some(((*e).to_string(), doc)),
+                            _ => None,
+                        })
+                        .collect();
+                    let _ = up_tx.send(Update::AnimatedEmoji(list));
+                }
                 Command::LoadOlder(_) if older_left > 0 => {
                     let first = history.first().map_or(1000, |m| m.id);
                     let first_date = history.first().map_or(start, |m| m.date);
@@ -4716,6 +5291,8 @@ pub fn start_demo(
                                 post: None,
                                 reply: None,
                                 thread_root: None,
+                                media_view: None,
+                                grouped_id: None,
                                 reactions: None,
                             }
                         })
@@ -4773,6 +5350,8 @@ pub fn start_demo(
                         post: None,
                         reply: None,
                         thread_root: None,
+                        media_view: None,
+                        grouped_id: None,
                         reactions: None,
                     });
                 }
@@ -4801,7 +5380,12 @@ pub fn start_demo(
                 }
             }
             for i in 0..9 {
-                let mut messages = history.clone();
+                // Daniel's chat shows the media.
+                let mut messages = if i + 1 == 7 {
+                    demo_media_history(today(9, 0))
+                } else {
+                    history.clone()
+                };
                 // Groups (Rust Developers, Weekend Hiking, Design Team) show sender names.
                 if matches!(i + 1, 2 | 6 | 8) {
                     for m in messages

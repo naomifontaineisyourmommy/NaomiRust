@@ -1,0 +1,2743 @@
+//! Media in messages (tdesktop's `HistoryView::Media` views): photos and
+//! albums (`Photo`, `GroupedMedia` with `Ui::LayoutMediaGroup`), videos and
+//! GIFs (`Gif`), round video messages, stickers and large emoji
+//! (`UnwrappedMedia` with `Sticker` / `LargeEmoji`), files, music and voice
+//! messages (`Document`), polls (`Poll`), link previews (`WebPage`), places
+//! (`Location`), contacts (`Contact`) and cards for the rest.
+//!
+//! Nothing here reacts to clicks yet: the media look as in tdesktop before
+//! anything is downloaded (only pictures are: photos, thumbnails, maps).
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AnyElement, Bounds, Corners, DevicePixels, FontWeight, IntoElement, ParentElement, Pixels,
+    RenderImage, Styled, Window, canvas, div, point, prelude::FluentBuilder,
+};
+use tdr_data::media::{DocKind, DocRef, FileLoc, MediaView, PhotoRef, PollView};
+use tdr_data::tdr_storage::PeerKey;
+use tdr_theme::Color;
+
+use super::{MainView, c, text_width};
+use crate::bridge::{Command, MessageItem};
+use crate::icons::{Icon, icon};
+use crate::one_line::one_line;
+use crate::scale::{self, lg};
+
+/// `maxMediaSize`, `minPhotoSize`, `historyPhotoBubbleMinWidth`,
+/// `maxGifSize`, `maxVideoMessageSize`, `maxStickerSize`,
+/// `maxAnimatedEmojiSize`, `msgDateImgDelta`, `msgDateImgPadding`,
+/// `mediaInBubbleSkip`, `historyGroupSkip`, `historyGroupWidthMin`.
+pub(super) const MAX_MEDIA_SIZE: f32 = 430.;
+const MIN_PHOTO_SIZE: f32 = 100.;
+const PHOTO_BUBBLE_MIN_WIDTH: f32 = 200.;
+const MAX_GIF_SIZE: f32 = 320.;
+const MAX_VIDEO_MESSAGE_SIZE: f32 = 240.;
+const MAX_STICKER_SIZE: f32 = 224.;
+const MAX_ANIMATED_EMOJI_SIZE: f32 = 112.;
+pub(super) const DATE_IMG_DELTA: f32 = 4.;
+pub(super) const DATE_IMG_PADDING: (f32, f32) = (8., 2.);
+pub(super) const MEDIA_IN_BUBBLE_SKIP: f32 = 5.;
+const GROUP_SKIP: f32 = 4.;
+const GROUP_WIDTH_MIN: f32 = 100.;
+/// `msgFileLayout`, `msgFileThumbLayout` (padding, name top, status top,
+/// link top, thumb size, thumb skip), `msgFileMinWidth`, `msgFileTopMinus`.
+struct FileLayout {
+    padding: [f32; 4],
+    name_top: f32,
+    status_top: f32,
+    link_top: f32,
+    thumb: f32,
+    thumb_skip: f32,
+}
+const FILE: FileLayout = FileLayout {
+    padding: [12., 8., 10., 8.],
+    name_top: 12.,
+    status_top: 34.,
+    link_top: 0.,
+    thumb: 44.,
+    thumb_skip: 11.,
+};
+const FILE_THUMB: FileLayout = FileLayout {
+    padding: [6., 6., 10., 6.],
+    name_top: 11.,
+    status_top: 31.,
+    link_top: 55.,
+    thumb: 72.,
+    thumb_skip: 14.,
+};
+const FILE_MIN_WIDTH: f32 = 268.;
+const FILE_TOP_MINUS: f32 = 6.;
+/// `msgWaveformBar`, `msgWaveformSkip`, `msgWaveformMin`, `msgWaveformMax`,
+/// `kWaveformSamplesCount`.
+const WAVE_BAR: f32 = 2.;
+const WAVE_SKIP: f32 = 1.;
+const WAVE_MIN: f32 = 3.;
+const WAVE_MAX: f32 = 17.;
+const WAVE_SAMPLES: usize = 100;
+/// `largeEmojiSize`, `largeEmojiOutline`, `largeEmojiSkip`.
+const LARGE_EMOJI: f32 = 36.;
+const LARGE_EMOJI_OUTLINE: f32 = 1.;
+const LARGE_EMOJI_SKIP: f32 = 4.;
+/// `historyPollQuestionTop`, `historyPollSubtitleSkip`,
+/// `historyPollAnswersSkip`, `historyPollAnswerPaddingNoMedia`,
+/// `historyPollPercentSkip`, `historyPollFillingHeight/Top/Right/Radius/BgOpacity`,
+/// `historyPollRadio` (diameter, thickness), `historyPollTotalVotesSkip`,
+/// `historyPollBottomButtonSkip`, `historyPollBottomButtonTop`.
+const POLL_QUESTION_TOP: f32 = 7.;
+const POLL_SUBTITLE_SKIP: f32 = 4.;
+const POLL_ANSWERS_SKIP: f32 = 2.;
+const POLL_ANSWER_PADDING: [f32; 4] = [32., 10., 0., 10.];
+const POLL_PERCENT_SKIP: f32 = 5.;
+const POLL_FILLING_HEIGHT: f32 = 4.;
+const POLL_FILLING_TOP: f32 = 6.;
+const POLL_FILLING_RIGHT: f32 = 4.;
+const POLL_FILLING_RADIUS: f32 = 2.;
+const POLL_FILLING_BG_OPACITY: f32 = 0.15;
+const POLL_RADIO: f32 = 18.;
+const POLL_RADIO_THICKNESS: f32 = 2.;
+const POLL_TOTAL_VOTES_SKIP: f32 = 5.;
+const POLL_BOTTOM_BUTTON_SKIP: f32 = 15.;
+const POLL_BOTTOM_BUTTON_TOP: f32 = 4.;
+/// `historyPagePreview.padding`, `webPagePhotoDelta`, `contactsPhotoSize`,
+/// `locationSize`.
+const PAGE_PADDING: [f32; 4] = [10., 5., 7., 7.];
+const PAGE_PHOTO_DELTA: f32 = 8.;
+const CONTACT_PHOTO: f32 = 46.;
+const LOCATION_SIZE: (f32, f32) = (320., 240.);
+/// The bubble's padding (`msgPadding`).
+const PAD: [f32; 4] = [11., 8., 11., 8.];
+/// `msgFileThumbRadius*`, the media corners inside a bubble.
+const THUMB_RADIUS: f32 = 6.;
+const FONT: f32 = 13.;
+/// `msgMinWidth`.
+const MSG_MIN_WIDTH: f32 = 160.;
+const DATE_FONT: f32 = 13.;
+/// Media pictures not drawn for this long leave the GPU and memory.
+const PICTURE_KEEP: Duration = Duration::from_secs(30);
+
+/// A decoded picture and when it was last drawn.
+struct Picture {
+    image: Arc<RenderImage>,
+    size: (u32, u32),
+    used: Cell<Instant>,
+}
+
+/// The pictures of messages' media and what is asked for.
+#[derive(Default)]
+pub(super) struct MediaUi {
+    pictures: HashMap<String, Picture>,
+    asked: RefCell<HashSet<String>>,
+    wanted: RefCell<Vec<FileLoc>>,
+    failed: HashSet<String>,
+    /// Blurred previews (`thumbnailInline`, small thumbnails), by key.
+    blurred: RefCell<HashMap<String, Option<Arc<RenderImage>>>>,
+    /// The animated emoji for messages of one emoji (`EmojiPack`).
+    pub(super) animated: HashMap<String, tdr_data::emoji_sets::EmojiDocument>,
+    animated_asked: Cell<bool>,
+    /// When a message's animated emoji started (it plays once).
+    played: RefCell<HashMap<(PeerKey, i32), Instant>>,
+}
+
+/// Where the time goes over a picture (`InfoDisplayType`): on a dark pill
+/// (`Image`) or on the service color under stickers (`Background`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum InfoOver {
+    Image,
+    Background,
+}
+
+/// The time shown over media (`BottomInfo`): views, the time, the checks.
+#[derive(Clone, Debug)]
+pub(super) struct InfoLine {
+    pub(super) views: Option<String>,
+    pub(super) time: String,
+    pub(super) read: Option<bool>,
+}
+
+/// An item of a message of only emoji (`Ui::Text::IsolatedEmoji`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Isolated {
+    Emoji(u16),
+    Custom(i64),
+}
+
+/// What a message shows as media and how it sits in the bubble.
+#[derive(Clone, Debug)]
+pub(super) enum Plan {
+    Photo(PhotoRef),
+    Video(DocRef),
+    Album(Vec<Arc<MediaView>>),
+    Round(DocRef),
+    Sticker {
+        id: i64,
+        w: f32,
+        h: f32,
+        emoji: bool,
+    },
+    Large(Vec<Isolated>),
+    File(DocRef),
+    Poll(PollView),
+    WebPage(Box<tdr_data::media::WebPageView>),
+    Geo(tdr_data::media::GeoView),
+    Contact(tdr_data::media::ContactView),
+    /// Games, invoices, giveaways, stories, checklists, the unsupported.
+    Card {
+        title: String,
+        lines: Vec<String>,
+        photo: Option<PhotoRef>,
+    },
+}
+
+impl Plan {
+    /// Drawn without a bubble at all (`UnwrappedMedia`).
+    pub(super) fn unwrapped(&self) -> bool {
+        matches!(self, Plan::Round(_) | Plan::Sticker { .. } | Plan::Large(_))
+    }
+
+    /// May go without a bubble when nothing else is shown (`needsBubble`).
+    pub(super) fn bubble_optional(&self) -> bool {
+        match self {
+            Plan::Photo(_) | Plan::Video(_) | Plan::Album(_) => true,
+            Plan::Geo(g) => g.title.is_empty() && g.address.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Above the caption (`aboveTextByDefault`); link previews go under it.
+    pub(super) fn above_text(&self) -> bool {
+        !matches!(self, Plan::WebPage(_))
+    }
+
+    /// At the bubble's bottom the time goes over it (`InfoDisplayType::Image`).
+    pub(super) fn info_over(&self) -> bool {
+        match self {
+            Plan::Photo(_) | Plan::Video(_) | Plan::Album(_) => true,
+            Plan::Geo(g) => g.title.is_empty() && g.address.is_empty(),
+            _ => false,
+        }
+    }
+}
+
+/// A photo under a spoiler: its sizes kept (for the layout) but never
+/// downloaded.
+fn hidden_photo(photo: &PhotoRef) -> PhotoRef {
+    let mut hidden = photo.clone();
+    for size in &mut hidden.sizes {
+        size.kind.clear();
+    }
+    hidden
+}
+
+/// `FormatSizeText`.
+pub(super) fn format_size(size: i64) -> String {
+    if size >= 1024 * 1024 {
+        let tenth = size * 10 / (1024 * 1024);
+        format!("{}.{} MB", tenth / 10, tenth % 10)
+    } else if size >= 1024 {
+        let tenth = size * 10 / 1024;
+        format!("{}.{} KB", tenth / 10, tenth % 10)
+    } else {
+        format!("{size} B")
+    }
+}
+
+/// `FormatDurationText`: "m:ss" or "h:mm:ss".
+pub(super) fn format_duration(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// Lines of `text` at most `width` wide (words wrapped, long words cut),
+/// `max` lines at most (the last one cut with "…" when it draws).
+fn wrap(
+    window: &Window,
+    text: &str,
+    size: f32,
+    weight: FontWeight,
+    width: f32,
+    max: usize,
+) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        for word in paragraph.split(' ') {
+            let candidate = if line.is_empty() {
+                word.to_string()
+            } else {
+                format!("{line} {word}")
+            };
+            if line.is_empty() || text_width(window, &candidate, size, weight) <= width {
+                line = candidate;
+            } else {
+                lines.push(std::mem::take(&mut line));
+                line = word.to_string();
+            }
+            if lines.len() >= max {
+                return lines;
+            }
+        }
+        lines.push(line);
+        if lines.len() >= max {
+            break;
+        }
+    }
+    lines.truncate(max.max(1));
+    lines
+}
+
+/// `Ui::Text::IsolatedEmoji`: a text of one to three emoji and nothing else.
+pub(super) fn isolated_emoji(item: &MessageItem) -> Option<Vec<Isolated>> {
+    let text = item.text.as_str();
+    if text.is_empty() || item.media_view.is_some() || item.service.is_some() {
+        return None;
+    }
+    let custom: Vec<(std::ops::Range<usize>, i64)> = item
+        .entities
+        .iter()
+        .filter_map(|e| match e.kind {
+            crate::rich_text::Kind::CustomEmoji(id) => Some((e.range.clone(), id)),
+            _ => None,
+        })
+        .collect();
+    if item.entities.len() != custom.len() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < text.len() {
+        if out.len() == 3 {
+            return None;
+        }
+        if let Some((range, id)) = custom.iter().find(|(r, _)| r.start == at) {
+            out.push(Isolated::Custom(*id));
+            at = range.end;
+            continue;
+        }
+        let (emoji, len) = tdr_emoji::find(&text[at..])?;
+        out.push(Isolated::Emoji(emoji));
+        at += len;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The album a message ends (`Data::Groups`): its photos and videos, this
+/// one last; `None` for the album's other messages (the last one draws it).
+pub(super) fn album_of(messages: &[MessageItem], i: usize) -> Option<Vec<&MessageItem>> {
+    let item = &messages[i];
+    let visual = |m: &MessageItem| m.media_view.as_ref().is_some_and(|v| v.is_visual());
+    let Some(group) = item.grouped_id.filter(|_| visual(item)) else {
+        return Some(vec![item]);
+    };
+    let same = |m: &MessageItem| m.grouped_id == Some(group) && visual(m);
+    if messages.get(i + 1).is_some_and(same) {
+        return None;
+    }
+    let mut start = i;
+    while start > 0 && same(&messages[start - 1]) {
+        start -= 1;
+    }
+    Some(messages[start..=i].iter().collect())
+}
+
+/// `lng_message_unsupported`.
+pub(super) const UNSUPPORTED: &str = "This message is not supported by your version of Telegram. Please update to the latest version in Settings > Advanced, or install it from https://desktop.telegram.org";
+
+impl MainView {
+    /// A media picture: drawn when decoded, asked for once.
+    pub(super) fn media_picture(&self, loc: &FileLoc) -> Option<(Arc<RenderImage>, (u32, u32))> {
+        let key = loc.key();
+        if let Some(p) = self.media_ui.pictures.get(&key) {
+            p.used.set(Instant::now());
+            return Some((p.image.clone(), p.size));
+        }
+        if !self.media_ui.failed.contains(&key) && self.media_ui.asked.borrow_mut().insert(key) {
+            self.media_ui.wanted.borrow_mut().push(loc.clone());
+        }
+        None
+    }
+
+    /// A picture came (or failed).
+    pub(super) fn media_picture_came(
+        &mut self,
+        key: String,
+        image: Option<(Arc<RenderImage>, (u32, u32))>,
+    ) {
+        self.media_ui.asked.borrow_mut().remove(&key);
+        match image {
+            Some((image, size)) => {
+                self.media_ui.pictures.insert(
+                    key,
+                    Picture {
+                        image,
+                        size,
+                        used: Cell::new(Instant::now()),
+                    },
+                );
+            }
+            None => {
+                self.media_ui.failed.insert(key);
+            }
+        }
+    }
+
+    /// Sends what was asked for during the last frame and drops what was not
+    /// drawn for a while.
+    pub(super) fn flush_media(&mut self, window: &mut Window) {
+        for loc in self.media_ui.wanted.borrow_mut().drain(..) {
+            let _ = self.commands.send(Command::LoadMedia(loc));
+        }
+        if self.media_ui.blurred.borrow().len() > 300 {
+            self.media_ui.blurred.borrow_mut().clear();
+        }
+        let stale: Vec<String> = self
+            .media_ui
+            .pictures
+            .iter()
+            .filter(|(_, p)| p.used.get().elapsed() > PICTURE_KEEP)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in stale {
+            if let Some(p) = self.media_ui.pictures.remove(&key) {
+                let _ = window.drop_image(p.image);
+            }
+            self.media_ui.blurred.borrow_mut().remove(&key);
+        }
+    }
+
+    /// The animated version of an emoji (`EmojiPack::stickerForEmoji`),
+    /// the set asked for once.
+    fn animated_emoji_doc(&self, emoji: u16) -> Option<i64> {
+        if !self.media_ui.animated_asked.replace(true) {
+            let _ = self.commands.send(Command::LoadAnimatedEmoji);
+        }
+        let text = tdr_emoji::get(emoji)?.text();
+        let base = text.trim_end_matches('\u{fe0f}');
+        self.media_ui
+            .animated
+            .iter()
+            .find(|(e, _)| e.trim_end_matches('\u{fe0f}') == base)
+            .map(|(_, d)| d.id)
+    }
+
+    /// The animated emoji came: their documents are custom emoji.
+    pub(super) fn animated_emoji_came(
+        &mut self,
+        list: Vec<(String, tdr_data::emoji_sets::EmojiDocument)>,
+    ) {
+        for (_, doc) in &list {
+            crate::custom_emoji::remember(doc);
+        }
+        self.media_ui.animated = list.into_iter().collect();
+    }
+
+    /// A blurred version of a small picture or of an inline thumbnail
+    /// (`Images::Blur`), made once.
+    fn blurred_picture(&self, key: &str, source: BlurSource) -> Option<Arc<RenderImage>> {
+        if let Some(found) = self.media_ui.blurred.borrow().get(key) {
+            return found.clone();
+        }
+        let made = match source {
+            BlurSource::Inline(bytes) => tdr_data::media::expand_inline_bytes(bytes)
+                .and_then(|jpeg| image::load_from_memory(&jpeg).ok())
+                .map(|i| i.to_rgba8())
+                .map(|small| blur_rgba(small, true)),
+            BlurSource::Picture(image) => {
+                let size = image.size(0);
+                let (w, h) = (size.width.0 as u32, size.height.0 as u32);
+                image
+                    .as_bytes(0)
+                    .and_then(|bytes| image::RgbaImage::from_raw(w, h, bytes.to_vec()))
+                    .map(|bgra| blur_rgba(bgra, false))
+            }
+        };
+        self.media_ui
+            .blurred
+            .borrow_mut()
+            .insert(key.to_string(), made.clone());
+        made
+    }
+
+    /// What a message shows as media (`Element::refreshMedia`): its media, an
+    /// album (`group`: the album's items, this one last), or its text of only
+    /// emoji drawn large.
+    pub(super) fn media_plan(&self, item: &MessageItem, group: &[&MessageItem]) -> Option<Plan> {
+        if group.len() > 1 {
+            let parts: Vec<Arc<MediaView>> = group
+                .iter()
+                .filter_map(|m| m.media_view.clone())
+                .filter(|v| v.is_visual())
+                .collect();
+            if parts.len() > 1 {
+                return Some(Plan::Album(parts));
+            }
+        }
+        if let Some(emoji) = isolated_emoji(item) {
+            // One emoji with an animation: the animated sticker
+            // (`Sticker::EmojiSize`); else the emoji drawn large.
+            if let [Isolated::Emoji(e)] = emoji.as_slice()
+                && let Some(id) = self.animated_emoji_doc(*e)
+            {
+                let side = MAX_ANIMATED_EMOJI_SIZE;
+                return Some(Plan::Sticker {
+                    id,
+                    w: side,
+                    h: side,
+                    emoji: true,
+                });
+            }
+            return Some(Plan::Large(emoji));
+        }
+        let view = item.media_view.as_deref()?;
+        Some(match view {
+            // Under a spoiler only the blurred preview shows (the particles
+            // and the reveal are not here yet).
+            MediaView::Photo { photo, spoiler } => Plan::Photo(if *spoiler {
+                hidden_photo(photo)
+            } else {
+                photo.clone()
+            }),
+            MediaView::Document { doc, spoiler } => match doc.kind {
+                DocKind::Video | DocKind::Gif => Plan::Video(if *spoiler {
+                    DocRef {
+                        thumbs: Vec::new(),
+                        ..doc.clone()
+                    }
+                } else {
+                    doc.clone()
+                }),
+                DocKind::Round => Plan::Round(doc.clone()),
+                DocKind::Sticker => {
+                    // `Sticker::Size`: its dimensions within 224 x 224.
+                    let (w, h) = downscale(
+                        (doc.w as f32, doc.h as f32),
+                        MAX_STICKER_SIZE,
+                        MAX_STICKER_SIZE,
+                    );
+                    Plan::Sticker {
+                        id: doc.id,
+                        w,
+                        h,
+                        emoji: false,
+                    }
+                }
+                _ => Plan::File(doc.clone()),
+            },
+            MediaView::Poll(poll) => Plan::Poll(poll.clone()),
+            MediaView::WebPage(page) => Plan::WebPage(Box::new(page.clone())),
+            MediaView::Geo(geo) => Plan::Geo(geo.clone()),
+            MediaView::Contact(contact) => Plan::Contact(contact.clone()),
+            MediaView::Dice { emoji, .. } => match tdr_emoji::find(emoji) {
+                Some((e, _)) => Plan::Large(vec![Isolated::Emoji(e)]),
+                None => Plan::Card {
+                    title: emoji.clone(),
+                    lines: Vec::new(),
+                    photo: None,
+                },
+            },
+            MediaView::Game {
+                title,
+                description,
+                photo,
+            } => Plan::Card {
+                title: title.clone(),
+                lines: vec![description.clone()],
+                photo: photo.clone(),
+            },
+            MediaView::Invoice {
+                title,
+                description,
+                amount,
+                currency,
+            } => Plan::Card {
+                title: title.clone(),
+                lines: vec![description.clone(), format_amount(*amount, currency)],
+                photo: None,
+            },
+            MediaView::Giveaway {
+                quantity, months, ..
+            } => Plan::Card {
+                title: "Giveaway Prizes".into(),
+                lines: vec![match months {
+                    Some(m) => format!(
+                        "{quantity} Telegram Premium subscription{} for {m} month{}.",
+                        if *quantity == 1 { "" } else { "s" },
+                        if *m == 1 { "" } else { "s" }
+                    ),
+                    None => format!("{quantity} prize{}.", if *quantity == 1 { "" } else { "s" }),
+                }],
+                photo: None,
+            },
+            MediaView::Story => Plan::Card {
+                title: "Story".into(),
+                lines: vec!["This story is not shown here yet.".into()],
+                photo: None,
+            },
+            MediaView::Todo(todo) => Plan::Card {
+                title: todo.title.clone(),
+                lines: todo
+                    .items
+                    .iter()
+                    .map(|(t, done)| format!("{} {t}", if *done { "☑" } else { "☐" }))
+                    .collect(),
+                photo: None,
+            },
+            // `lng_message_unsupported`: plain text in the bubble.
+            MediaView::Unsupported => return None,
+        })
+    }
+
+    /// The bubble width the media wants (`maxWidth`), its paddings included.
+    pub(super) fn media_max_width(&self, plan: &Plan, item: &MessageItem, window: &Window) -> f32 {
+        let pads = lg(PAD[0]) + lg(PAD[2]);
+        match plan {
+            Plan::Photo(photo) => {
+                let (w, h) = photo_desired(photo.dimensions());
+                w.max(lg(PHOTO_BUBBLE_MIN_WIDTH))
+                    .max(h.min(lg(MAX_MEDIA_SIZE)))
+                    .min(lg(MAX_MEDIA_SIZE))
+                    .max(lg(PHOTO_BUBBLE_MIN_WIDTH))
+            }
+            Plan::Video(doc) => {
+                let (w, _) = video_size(doc);
+                w.max(lg(PHOTO_BUBBLE_MIN_WIDTH))
+            }
+            Plan::Album(_) => lg(MAX_MEDIA_SIZE),
+            Plan::Round(_) | Plan::Sticker { .. } | Plan::Large(_) => 0.,
+            Plan::File(doc) => {
+                let layout = file_layout(doc);
+                let left = lg(layout.padding[0]) + lg(layout.thumb) + lg(layout.thumb_skip);
+                let status = text_width(window, &file_status(doc), FONT, FontWeight::NORMAL);
+                let mut w = lg(FILE_MIN_WIDTH).max(left + status + lg(layout.padding[2]));
+                if doc.kind == DocKind::Voice {
+                    w = w.max(
+                        WAVE_SAMPLES as f32 * (lg(WAVE_BAR) + lg(WAVE_SKIP))
+                            + lg(layout.padding[0])
+                            + lg(layout.padding[2])
+                            + lg(layout.thumb)
+                            + lg(layout.thumb_skip),
+                    );
+                } else {
+                    let name = text_width(window, &file_name(doc), FONT, FontWeight::SEMIBOLD);
+                    w = w.max(left + name + lg(layout.padding[2]));
+                }
+                w.min(lg(super::MSG_MAX_WIDTH))
+            }
+            Plan::Poll(poll) => {
+                let mut w = lg(FILE_MIN_WIDTH);
+                w = w.max(pads + text_width(window, &poll.question, FONT, FontWeight::SEMIBOLD));
+                for a in &poll.answers {
+                    w = w.max(
+                        pads + lg(POLL_ANSWER_PADDING[0])
+                            + text_width(window, &a.text, FONT, FontWeight::NORMAL)
+                            + lg(POLL_ANSWER_PADDING[2]),
+                    );
+                }
+                w.min(lg(super::MSG_MAX_WIDTH))
+            }
+            Plan::WebPage(page) => {
+                let texts = [
+                    (&page.site_name, FontWeight::SEMIBOLD),
+                    (&page.title, FontWeight::SEMIBOLD),
+                    (&page.description, FontWeight::NORMAL),
+                ];
+                let mut w = 0f32;
+                for (t, weight) in texts {
+                    w = w.max(text_width(window, t, FONT, weight));
+                }
+                let photo = if !page.large_media && page.photo.is_some() {
+                    lg(PAGE_PHOTO_DELTA) + 3. * scale::font(FONT).height
+                } else {
+                    0.
+                };
+                let media = if page.large_media {
+                    page.photo
+                        .as_ref()
+                        .map_or(0., |p| photo_desired(p.dimensions()).0)
+                } else {
+                    0.
+                };
+                (pads + lg(PAGE_PADDING[0]) + lg(PAGE_PADDING[2]) + w + photo)
+                    .max(media + pads)
+                    .min(lg(super::MSG_MAX_WIDTH))
+            }
+            Plan::Geo(geo) => {
+                let mut w = lg(LOCATION_SIZE.0);
+                for t in [&geo.title, &geo.address] {
+                    w = w.max(pads + text_width(window, t, FONT, FontWeight::SEMIBOLD));
+                }
+                w.min(lg(MAX_MEDIA_SIZE))
+            }
+            Plan::Contact(contact) => {
+                let name = format!("{} {}", contact.first_name, contact.last_name);
+                let lines = text_width(window, name.trim(), FONT, FontWeight::SEMIBOLD)
+                    .max(text_width(window, &contact.phone, FONT, FontWeight::NORMAL));
+                (pads + lg(PAGE_PADDING[0]) * 2. + lg(CONTACT_PHOTO) + lines + lg(PAGE_PADDING[2]))
+                    .max(lg(MSG_MIN_WIDTH))
+                    .min(lg(super::MSG_MAX_WIDTH))
+            }
+            Plan::Card { title, lines, .. } => {
+                let mut w = text_width(window, title, FONT, FontWeight::SEMIBOLD);
+                for l in lines {
+                    w = w.max(text_width(window, l, FONT, FontWeight::NORMAL));
+                }
+                let _ = item;
+                (pads + lg(PAGE_PADDING[0]) + lg(PAGE_PADDING[2]) + w)
+                    .max(lg(MSG_MIN_WIDTH))
+                    .min(lg(super::MSG_MAX_WIDTH))
+            }
+        }
+    }
+
+    /// The media's height at bubble width `w` (`countCurrentSize`); `top` and
+    /// `bottom` say whether it touches the bubble's edges
+    /// (`isBubbleTop` / `isBubbleBottom`).
+    pub(super) fn media_height(
+        &self,
+        plan: &Plan,
+        w: f32,
+        (top, bottom): (bool, bool),
+        caption_w: f32,
+        window: &Window,
+    ) -> f32 {
+        let line_h = scale::font(FONT).height;
+        let pads = lg(PAD[0]) + lg(PAD[2]);
+        match plan {
+            Plan::Photo(photo) => photo_height(photo.dimensions(), w, caption_w),
+            Plan::Video(doc) => {
+                let (vw, vh) = video_size(doc);
+                let (_, h) = media_size((vw, vh), w);
+                adjust_for_less_crop((vw, vh), (w, h.max(lg(MIN_PHOTO_SIZE))))
+            }
+            Plan::Album(parts) => album_layout(parts, w).1,
+            Plan::Round(_) | Plan::Sticker { .. } | Plan::Large(_) => 0.,
+            Plan::File(doc) => {
+                let layout = file_layout(doc);
+                let mut h = lg(layout.padding[1]) + lg(layout.thumb) + lg(layout.padding[3]);
+                if !top {
+                    h -= lg(FILE_TOP_MINUS);
+                }
+                h
+            }
+            Plan::Poll(poll) => poll_height(poll, w - pads, window),
+            Plan::WebPage(page) => self.webpage_layout(page, w, (top, bottom), window).height,
+            Plan::Geo(geo) => {
+                let (mw, mh) = (lg(LOCATION_SIZE.0), lg(LOCATION_SIZE.1));
+                let map_h = (mh * w.min(lg(MAX_MEDIA_SIZE)) / mw).max(lg(MIN_PHOTO_SIZE));
+                let mut h = map_h;
+                if !geo.title.is_empty() || !geo.address.is_empty() {
+                    h += lg(MEDIA_IN_BUBBLE_SKIP);
+                    if !geo.title.is_empty() {
+                        h += line_h;
+                    }
+                    if !geo.address.is_empty() {
+                        h += line_h;
+                    }
+                    if bottom {
+                        h += lg(PAD[3]);
+                    }
+                }
+                h
+            }
+            Plan::Contact(_) => {
+                let box_h = lg(PAGE_PADDING[1]) + lg(CONTACT_PHOTO) + lg(PAGE_PADDING[3]);
+                page_box_padding((top, bottom)).1 + box_h + page_box_padding((top, bottom)).3
+            }
+            Plan::Card { lines, photo, .. } => {
+                let inner = w - pads - lg(PAGE_PADDING[0]) - lg(PAGE_PADDING[2]);
+                let mut h = lg(PAGE_PADDING[1]) + line_h + lg(PAGE_PADDING[3]);
+                for l in lines {
+                    h += wrap(window, l, FONT, FontWeight::NORMAL, inner, 6).len() as f32 * line_h;
+                }
+                if let Some(p) = photo {
+                    h += lg(MEDIA_IN_BUBBLE_SKIP) + photo_height(p.dimensions(), inner, 0.);
+                }
+                page_box_padding((top, bottom)).1 + h + page_box_padding((top, bottom)).3
+            }
+        }
+    }
+
+    /// The size of media drawn without a bubble (`UnwrappedMedia`, a photo or
+    /// a video alone).
+    pub(super) fn bubbleless_size(&self, plan: &Plan, max_w: f32) -> (f32, f32) {
+        match plan {
+            Plan::Photo(photo) => {
+                let (dw, dh) = photo_desired(photo.dimensions());
+                let (w, h) =
+                    photo_media_size((dw, dh), max_w.min(lg(MAX_MEDIA_SIZE)), lg(MAX_MEDIA_SIZE));
+                (w.max(lg(MIN_PHOTO_SIZE)), h.max(lg(MIN_PHOTO_SIZE)))
+            }
+            Plan::Video(doc) => {
+                let (w, h) = media_size(video_size(doc), max_w);
+                (w.max(lg(MIN_PHOTO_SIZE)), h.max(lg(MIN_PHOTO_SIZE)))
+            }
+            Plan::Album(parts) => {
+                let w = max_w.min(lg(MAX_MEDIA_SIZE));
+                (w, album_layout(parts, w).1)
+            }
+            Plan::Geo(_) => {
+                let w = lg(LOCATION_SIZE.0).min(max_w);
+                (w, lg(LOCATION_SIZE.1) * w / lg(LOCATION_SIZE.0))
+            }
+            Plan::Round(_) => {
+                let s = lg(MAX_VIDEO_MESSAGE_SIZE).min(max_w);
+                (s, s)
+            }
+            Plan::Sticker { w, h, .. } => (lg(*w), lg(*h)),
+            Plan::Large(items) => {
+                let single = lg(LARGE_EMOJI) + 2. * lg(LARGE_EMOJI_OUTLINE);
+                let skip = lg(LARGE_EMOJI_SKIP) - 2. * lg(LARGE_EMOJI_OUTLINE);
+                let n = items.len() as f32;
+                (n * single + (n - 1.) * skip, single)
+            }
+            _ => (max_w, 0.),
+        }
+    }
+
+    /// The media drawn `w` x `h` (`draw`), its corners rounded by `corners`
+    /// (where it touches the bubble's).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_media(
+        &self,
+        plan: &Plan,
+        key: (PeerKey, i32),
+        (w, h): (f32, f32),
+        corners: Corners<Pixels>,
+        (out, top, bottom): (bool, bool, bool),
+        window: &Window,
+    ) -> AnyElement {
+        match plan {
+            Plan::Photo(photo) => self.render_photo(photo, (w, h), corners),
+            Plan::Video(doc) => self.render_video(doc, (w, h), corners, window),
+            Plan::Album(parts) => self.render_album(parts, (w, h), corners, window),
+            Plan::Round(doc) => self.render_round(doc, w, window),
+            Plan::Sticker { id, emoji, .. } => self.render_sticker(*id, *emoji, key, (w, h)),
+            Plan::Large(items) => self.render_large_emoji(items, (w, h), out),
+            Plan::File(doc) => self.render_file(doc, (w, h), (out, top), window),
+            Plan::Poll(poll) => self.render_poll(poll, (w, h), out, window),
+            Plan::WebPage(page) => {
+                self.render_webpage(page, (w, h), (out, top, bottom), corners, window)
+            }
+            Plan::Geo(geo) => self.render_geo(geo, (w, h), corners, (top, bottom), window),
+            Plan::Contact(contact) => {
+                self.render_contact(contact, (w, h), (out, top, bottom), window)
+            }
+            Plan::Card {
+                title,
+                lines,
+                photo,
+            } => self.render_card(
+                title,
+                lines,
+                photo.as_ref(),
+                (w, h),
+                (out, top, bottom),
+                window,
+            ),
+        }
+    }
+
+    /// A picture of `loc` cropped into the element (`Images::Prepare` with
+    /// `PrepareWithBlurredBackground`): the inline thumbnail blurred until it
+    /// loads; when too much would be cut, fitted over its blurred self.
+    fn picture_canvas(
+        &self,
+        loc: Option<FileLoc>,
+        stripped: Option<(String, Vec<u8>)>,
+        fill: Color,
+        corners: Corners<Pixels>,
+        small_blur: bool,
+    ) -> AnyElement {
+        let picture = loc.as_ref().and_then(|l| self.media_picture(l));
+        let blurred = match (&picture, &stripped) {
+            (Some((image, (w, h))), _) if small_blur && *w < 240 && *h < 240 => {
+                self.blurred_picture(&loc.as_ref().unwrap().key(), BlurSource::Picture(image))
+            }
+            (_, Some((key, bytes))) => self.blurred_picture(key, BlurSource::Inline(bytes)),
+            _ => None,
+        };
+        let sharp = picture.filter(|(_, (w, h))| !(small_blur && *w < 240 && *h < 240));
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                window.paint_quad(gpui::fill(bounds, c(fill)).corner_radii(corners));
+                if let Some(blur) = &blurred {
+                    let size = blur.size(0);
+                    let (bw, bh) = (size.width.0 as f32, size.height.0 as f32);
+                    paint_cover(window, bounds, corners, blur.clone(), (bw, bh));
+                }
+                if let Some((image, (iw, ih))) = &sharp {
+                    let (iw, ih) = (*iw as f32, *ih as f32);
+                    let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                    // `DecideFrameResize`: cropped while 8/9 of it stays.
+                    let scale = (w / iw).max(h / ih);
+                    let visible = ((w / scale) / iw).min((h / scale) / ih);
+                    if visible >= 8. / 9. || blurred.is_none() {
+                        paint_cover(window, bounds, corners, image.clone(), (iw, ih));
+                    } else {
+                        let fit = (w / iw).min(h / ih);
+                        let (fw, fh) = (iw * fit, ih * fit);
+                        let inner = Bounds::new(
+                            point(
+                                bounds.origin.x + gpui::px((w - fw) / 2.),
+                                bounds.origin.y + gpui::px((h - fh) / 2.),
+                            ),
+                            gpui::size(gpui::px(fw), gpui::px(fh)),
+                        );
+                        paint_cover(window, inner, Corners::default(), image.clone(), (iw, ih));
+                    }
+                }
+            },
+        )
+        .size_full()
+        .into_any_element()
+    }
+
+    fn render_photo(
+        &self,
+        photo: &PhotoRef,
+        (w, h): (f32, f32),
+        corners: Corners<Pixels>,
+    ) -> AnyElement {
+        let p = self.palette();
+        let loc = photo
+            .large()
+            .filter(|s| !s.kind.is_empty())
+            .map(|s| photo.file(s));
+        let stripped = photo
+            .stripped
+            .clone()
+            .map(|b| (format!("stripped:photo:{}", photo.id), b));
+        div()
+            .relative()
+            .w(gpui::px(w))
+            .h(gpui::px(h))
+            .child(self.picture_canvas(loc, stripped, p.msg_file_in_bg, corners, false))
+            .into_any_element()
+    }
+
+    fn render_video(
+        &self,
+        doc: &DocRef,
+        (w, h): (f32, f32),
+        corners: Corners<Pixels>,
+        window: &Window,
+    ) -> AnyElement {
+        let p = self.palette();
+        let loc = doc.thumb().map(|t| doc.thumb_file(t));
+        let stripped = doc
+            .stripped
+            .clone()
+            .map(|b| (format!("stripped:doc:{}", doc.id), b));
+        let gif = doc.kind == DocKind::Gif;
+        // The status in the top left corner (`Gif::draw`): the duration and
+        // the size, "GIF" for animations.
+        let status = if gif {
+            "GIF".to_string()
+        } else {
+            format!(
+                "{}, {}",
+                format_duration(doc.duration.round() as i64),
+                format_size(doc.size)
+            )
+        };
+        let thumb = lg(FILE.thumb);
+        div()
+            .relative()
+            .w(gpui::px(w))
+            .h(gpui::px(h))
+            .child(self.picture_canvas(loc, stripped, p.msg_service_bg, corners, true))
+            .child(date_pill(
+                status,
+                (lg(DATE_IMG_DELTA), lg(DATE_IMG_DELTA)),
+                p.msg_date_img_bg,
+                p.msg_date_img_fg,
+                true,
+            ))
+            .when(!gif, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(gpui::px((w - thumb) / 2.))
+                        .top(gpui::px((h - thumb) / 2.))
+                        .size(gpui::px(thumb))
+                        .rounded_full()
+                        .bg(c(p.msg_date_img_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(
+                            Icon::HistoryFilePlay,
+                            p.history_file_thumb_icon_fg,
+                            window,
+                        )),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// `GroupedMedia` in a grid: each part cropped into its cell, only the
+    /// outer corners rounded.
+    fn render_album(
+        &self,
+        parts: &[Arc<MediaView>],
+        (w, h): (f32, f32),
+        corners: Corners<Pixels>,
+        window: &Window,
+    ) -> AnyElement {
+        let (cells, _) = album_layout(parts, w);
+        let mut root = div().relative().w(gpui::px(w)).h(gpui::px(h));
+        for (part, (x, y, cw, ch, sides)) in parts.iter().zip(cells) {
+            let cell_corners = Corners {
+                top_left: if sides.top && sides.left {
+                    corners.top_left
+                } else {
+                    gpui::px(0.)
+                },
+                top_right: if sides.top && sides.right {
+                    corners.top_right
+                } else {
+                    gpui::px(0.)
+                },
+                bottom_left: if sides.bottom && sides.left {
+                    corners.bottom_left
+                } else {
+                    gpui::px(0.)
+                },
+                bottom_right: if sides.bottom && sides.right {
+                    corners.bottom_right
+                } else {
+                    gpui::px(0.)
+                },
+            };
+            let element = match part.as_ref() {
+                MediaView::Photo { photo, spoiler } => {
+                    let shown = if *spoiler {
+                        hidden_photo(photo)
+                    } else {
+                        photo.clone()
+                    };
+                    self.render_photo(&shown, (cw, ch), cell_corners)
+                }
+                MediaView::Document { doc, spoiler } => {
+                    let shown = DocRef {
+                        thumbs: if *spoiler {
+                            Vec::new()
+                        } else {
+                            doc.thumbs.clone()
+                        },
+                        ..doc.clone()
+                    };
+                    self.render_video(&shown, (cw, ch), cell_corners, window)
+                }
+                _ => div().into_any_element(),
+            };
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(gpui::px(x))
+                    .top(gpui::px(y))
+                    .child(element),
+            );
+        }
+        root.into_any_element()
+    }
+
+    /// A round video message: its thumbnail in a circle, the duration under
+    /// it on the service color.
+    fn render_round(&self, doc: &DocRef, side: f32, _window: &Window) -> AnyElement {
+        let p = self.palette();
+        let loc = doc.thumb().map(|t| doc.thumb_file(t));
+        let stripped = doc
+            .stripped
+            .clone()
+            .map(|b| (format!("stripped:doc:{}", doc.id), b));
+        let corners = Corners::all(gpui::px(side / 2.));
+        div()
+            .relative()
+            .size(gpui::px(side))
+            .child(self.picture_canvas(loc, stripped, p.msg_service_bg, corners, true))
+            .child(
+                date_pill(
+                    format_duration(doc.duration.round() as i64),
+                    (0., 0.),
+                    p.msg_service_bg,
+                    p.msg_service_fg,
+                    true,
+                )
+                .top_auto()
+                .bottom(gpui::px(0.)),
+            )
+            .into_any_element()
+    }
+
+    /// A sticker (`Sticker::draw`): a custom emoji at its size; an animated
+    /// emoji plays once, then stays on its first frame.
+    fn render_sticker(
+        &self,
+        id: i64,
+        emoji: bool,
+        key: (PeerKey, i32),
+        (w, h): (f32, f32),
+    ) -> AnyElement {
+        let started = emoji.then(|| {
+            *self
+                .media_ui
+                .played
+                .borrow_mut()
+                .entry(key)
+                .or_insert_with(Instant::now)
+        });
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let s = scale::get();
+                let side = (w.max(h) * s).round() as u32;
+                let side_l = side as f32 / s;
+                let at = point(
+                    bounds.origin.x + gpui::px((w - side_l) / 2.),
+                    bounds.origin.y + gpui::px((h - side_l) / 2.),
+                );
+                match started {
+                    Some(start) => {
+                        let clip = super::reactions::Clip {
+                            id,
+                            side,
+                            start: Some(start),
+                        };
+                        let target =
+                            Bounds::new(at, gpui::size(gpui::px(side_l), gpui::px(side_l)));
+                        clip.paint(target, window);
+                    }
+                    None => {
+                        crate::custom_emoji::paint(id, at, side, gpui::Hsla::default(), window);
+                    }
+                }
+            },
+        )
+        .w(gpui::px(w))
+        .h(gpui::px(h))
+        .into_any_element()
+    }
+
+    /// `LargeEmoji`: up to three emoji at `largeEmojiSize`.
+    fn render_large_emoji(&self, items: &[Isolated], (w, h): (f32, f32), out: bool) -> AnyElement {
+        let p = self.palette();
+        let text_fg = c(if out {
+            p.history_text_out_fg
+        } else {
+            p.history_text_in_fg
+        });
+        let items = items.to_vec();
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let s = scale::get();
+                let single = lg(LARGE_EMOJI) + 2. * lg(LARGE_EMOJI_OUTLINE);
+                let skip = lg(LARGE_EMOJI_SKIP) - 2. * lg(LARGE_EMOJI_OUTLINE);
+                let side = (lg(LARGE_EMOJI) * s).round() as u32;
+                let mut x = 0.;
+                for item in &items {
+                    let at = point(
+                        bounds.origin.x + gpui::px(x + lg(LARGE_EMOJI_OUTLINE)),
+                        bounds.origin.y + gpui::px(lg(LARGE_EMOJI_OUTLINE)),
+                    );
+                    match item {
+                        Isolated::Emoji(e) => crate::emoji::paint(*e, at, side, window),
+                        Isolated::Custom(id) => {
+                            crate::custom_emoji::paint(*id, at, side, text_fg.into(), window);
+                        }
+                    }
+                    x += single + skip;
+                }
+            },
+        )
+        .w(gpui::px(w))
+        .h(gpui::px(h))
+        .into_any_element()
+    }
+
+    /// `Document::draw`: the round icon (or the thumbnail), the name or the
+    /// waveform, the status.
+    fn render_file(
+        &self,
+        doc: &DocRef,
+        (w, h): (f32, f32),
+        (out, top): (bool, bool),
+        window: &Window,
+    ) -> AnyElement {
+        let p = self.palette();
+        let layout = file_layout(doc);
+        let top_minus = if top { 0. } else { lg(FILE_TOP_MINUS) };
+        let thumb = lg(layout.thumb);
+        let (tx, ty) = (lg(layout.padding[0]), lg(layout.padding[1]) - top_minus);
+        let name_left = tx + thumb + lg(layout.thumb_skip);
+        let name_w = w - name_left - lg(layout.padding[2]);
+        let file_bg = if out {
+            p.msg_file_out_bg
+        } else {
+            p.msg_file_in_bg
+        };
+        let icon_fg = if out {
+            p.history_file_out_icon_fg
+        } else {
+            p.history_file_in_icon_fg
+        };
+        let name_fg = if out {
+            p.history_file_name_out_fg
+        } else {
+            p.history_file_name_in_fg
+        };
+        let status_fg = if out {
+            p.msg_out_date_fg
+        } else {
+            p.msg_in_date_fg
+        };
+        let thumbed = layout.thumb > FILE.thumb;
+        let mut root = div().relative().w(gpui::px(w)).h(gpui::px(h));
+        if thumbed {
+            let loc = doc.thumb().map(|t| doc.thumb_file(t));
+            let corners = Corners::all(gpui::px(lg(THUMB_RADIUS)));
+            let inner = lg(FILE.thumb);
+            root = root
+                .child(
+                    div()
+                        .absolute()
+                        .left(gpui::px(tx))
+                        .top(gpui::px(ty))
+                        .size(gpui::px(thumb))
+                        .child(self.picture_canvas(loc, None, file_bg, corners, false))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(gpui::px((thumb - inner) / 2.))
+                                .top(gpui::px((thumb - inner) / 2.))
+                                .size(gpui::px(inner))
+                                .rounded_full()
+                                .bg(c(p.msg_date_img_bg))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(
+                                    Icon::HistoryFileDownload,
+                                    p.history_file_thumb_icon_fg,
+                                    window,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(gpui::px(name_left))
+                        .top(gpui::px(lg(layout.link_top) - top_minus))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(scale::font(FONT).size)
+                        .text_color(c(if out {
+                            p.msg_file_thumb_link_out_fg
+                        } else {
+                            p.msg_file_thumb_link_in_fg
+                        }))
+                        .child("DOWNLOAD"),
+                );
+        } else {
+            // Voice and music play, files download (`historyFilePlay` /
+            // `historyFileDownload`).
+            let glyph = match doc.kind {
+                DocKind::Voice | DocKind::Audio => Icon::HistoryFilePlay,
+                _ => Icon::HistoryFileDownload,
+            };
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(gpui::px(tx))
+                    .top(gpui::px(ty))
+                    .size(gpui::px(thumb))
+                    .rounded_full()
+                    .bg(c(file_bg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(glyph, icon_fg, window)),
+            );
+        }
+        if doc.kind == DocKind::Voice {
+            let active = if out {
+                p.msg_waveform_out_active
+            } else {
+                p.msg_waveform_in_active
+            };
+            let inactive = if out {
+                p.msg_waveform_out_inactive
+            } else {
+                p.msg_waveform_in_inactive
+            };
+            let waveform = doc.waveform.clone();
+            let wave_w = name_w + lg(WAVE_SKIP);
+            root = root.child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        paint_waveform(window, bounds, &waveform, c(active), c(inactive), 0.);
+                    },
+                )
+                .absolute()
+                .left(gpui::px(name_left))
+                .top(gpui::px(ty))
+                .w(gpui::px(wave_w))
+                .h(gpui::px(lg(WAVE_MAX) + lg(1.))),
+            );
+        } else {
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(gpui::px(name_left))
+                    .top(gpui::px(lg(layout.name_top) - top_minus))
+                    .w(gpui::px(name_w))
+                    .h(scale::font(FONT).line_height())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(scale::font(FONT).size)
+                    .text_color(c(name_fg))
+                    .child(one_line(file_name(doc))),
+            );
+        }
+        root.child(
+            div()
+                .absolute()
+                .left(gpui::px(name_left))
+                .top(gpui::px(lg(layout.status_top) - top_minus))
+                .w(gpui::px(name_w))
+                .h(scale::font(FONT).line_height())
+                .text_size(scale::font(FONT).size)
+                .text_color(c(status_fg))
+                .child(one_line(file_status(doc))),
+        )
+        .into_any_element()
+    }
+
+    /// `Poll::draw`: the question, the kind, the answers (radio buttons, or
+    /// the results with their bars), the votes at the bottom.
+    fn render_poll(
+        &self,
+        poll: &PollView,
+        (w, h): (f32, f32),
+        out: bool,
+        window: &Window,
+    ) -> AnyElement {
+        let p = self.palette();
+        let pads = lg(PAD[0]) + lg(PAD[2]);
+        let inner = w - pads;
+        let left = lg(PAD[0]);
+        let line_h = scale::font(FONT).height;
+        let text_fg = if out {
+            p.history_text_out_fg
+        } else {
+            p.history_text_in_fg
+        };
+        let date_fg = if out {
+            p.msg_out_date_fg
+        } else {
+            p.msg_in_date_fg
+        };
+        let file_bg = if out {
+            p.msg_file_out_bg
+        } else {
+            p.msg_file_in_bg
+        };
+        let link_fg = if out {
+            p.msg_file_thumb_link_out_fg
+        } else {
+            p.msg_file_thumb_link_in_fg
+        };
+        let mut root = div()
+            .relative()
+            .w(gpui::px(w))
+            .h(gpui::px(h))
+            .text_size(scale::font(FONT).size);
+        let mut y = lg(POLL_QUESTION_TOP);
+        for line in wrap(
+            window,
+            &poll.question,
+            FONT,
+            FontWeight::SEMIBOLD,
+            inner,
+            20,
+        ) {
+            root = root.child(text_line(
+                line,
+                (left, y),
+                inner,
+                text_fg,
+                FontWeight::SEMIBOLD,
+            ));
+            y += line_h;
+        }
+        y += lg(POLL_SUBTITLE_SKIP);
+        let subtitle = if poll.closed {
+            "Final results"
+        } else if poll.quiz {
+            if poll.public {
+                "Quiz"
+            } else {
+                "Anonymous Quiz"
+            }
+        } else if poll.public {
+            "Poll"
+        } else {
+            "Anonymous Poll"
+        };
+        root = root.child(text_line(
+            subtitle.into(),
+            (left, y),
+            inner,
+            date_fg,
+            FontWeight::NORMAL,
+        ));
+        y += line_h + lg(POLL_ANSWERS_SKIP);
+        let show_votes = poll.voted || poll.closed;
+        let max_votes = poll
+            .answers
+            .iter()
+            .map(|a| a.voters)
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let total = poll.total_voters.max(1);
+        let text_w = inner - lg(POLL_ANSWER_PADDING[0]) - lg(POLL_ANSWER_PADDING[2]);
+        for answer in &poll.answers {
+            let lines = wrap(window, &answer.text, FONT, FontWeight::NORMAL, text_w, 20);
+            let text_top = y + lg(POLL_ANSWER_PADDING[1]);
+            let aleft = left + lg(POLL_ANSWER_PADDING[0]);
+            for (k, line) in lines.iter().enumerate() {
+                root = root.child(text_line(
+                    line.clone(),
+                    (aleft, text_top + k as f32 * line_h),
+                    text_w,
+                    text_fg,
+                    FontWeight::NORMAL,
+                ));
+            }
+            let text_h = lines.len() as f32 * line_h;
+            if show_votes {
+                // `paintPercent` and `paintFilling`.
+                let percent = (answer.voters as f32 * 100. / total as f32).round() as i32;
+                let label = format!("{percent}%");
+                let pw = text_width(window, &label, FONT, FontWeight::SEMIBOLD);
+                root = root.child(text_line(
+                    label,
+                    (aleft - pw - lg(POLL_PERCENT_SKIP), text_top),
+                    pw + 2.,
+                    text_fg,
+                    FontWeight::SEMIBOLD,
+                ));
+                let max = text_w - lg(POLL_FILLING_RIGHT);
+                let filling = answer.voters as f32 / max_votes as f32;
+                let size = lg(POLL_FILLING_HEIGHT) + (max - lg(POLL_FILLING_HEIGHT)) * filling;
+                let ftop = text_top + text_h.max(line_h) + lg(POLL_FILLING_TOP);
+                let mut bar_bg = c(file_bg);
+                bar_bg.a *= POLL_FILLING_BG_OPACITY;
+                root = root
+                    .child(
+                        div()
+                            .absolute()
+                            .left(gpui::px(aleft))
+                            .top(gpui::px(ftop))
+                            .w(gpui::px(max))
+                            .h(gpui::px(lg(POLL_FILLING_HEIGHT)))
+                            .rounded(gpui::px(lg(POLL_FILLING_RADIUS)))
+                            .bg(bar_bg),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(gpui::px(aleft))
+                            .top(gpui::px(ftop))
+                            .w(gpui::px(size))
+                            .h(gpui::px(lg(POLL_FILLING_HEIGHT)))
+                            .rounded(gpui::px(lg(POLL_FILLING_RADIUS)))
+                            .bg(c(file_bg)),
+                    );
+                if answer.chosen || answer.correct {
+                    let wrong = answer.chosen && poll.quiz && !answer.correct;
+                    let icon_kind = if wrong {
+                        Icon::PollChoiceWrong
+                    } else {
+                        Icon::PollChoiceRight
+                    };
+                    let side = lg(12.);
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(gpui::px(aleft - lg(POLL_PERCENT_SKIP) - side))
+                            .top(gpui::px(ftop - (side - lg(POLL_FILLING_HEIGHT)) / 2.))
+                            .size(gpui::px(side))
+                            .rounded_full()
+                            .bg(c(if wrong { p.box_text_fg_error } else { file_bg }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(icon_kind, p.active_button_fg, window)),
+                    );
+                }
+            } else {
+                // `paintRadio`: an empty circle (a rounded square with many
+                // answers allowed).
+                let radio = lg(POLL_RADIO);
+                let mut ring = c(date_fg);
+                ring.a *= 0.7;
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(gpui::px(left))
+                        .top(gpui::px(text_top))
+                        .size(gpui::px(radio))
+                        .border(gpui::px(lg(POLL_RADIO_THICKNESS)))
+                        .border_color(ring)
+                        .when(poll.multiple, |d| d.rounded(gpui::px(lg(3.))))
+                        .when(!poll.multiple, |d| d.rounded_full()),
+                );
+            }
+            y += answer_height(text_h, show_votes, line_h);
+        }
+        // The footer (`Poll::Footer`): the votes, or "Vote" / "View Votes".
+        y += lg(POLL_TOTAL_VOTES_SKIP);
+        let votes_text = poll_votes_text(poll);
+        let link = !show_votes && poll.multiple || (show_votes && poll.public);
+        let footer = if link {
+            if show_votes {
+                format!("View Votes ({})", poll.total_voters)
+            } else {
+                "Vote".into()
+            }
+        } else {
+            votes_text
+        };
+        let fy = y + lg(POLL_BOTTOM_BUTTON_SKIP) + lg(POLL_BOTTOM_BUTTON_TOP)
+            - lg(POLL_BOTTOM_BUTTON_SKIP);
+        root = root.child(
+            div()
+                .absolute()
+                .left(gpui::px(left))
+                .top(gpui::px(fy + lg(PAD[3])))
+                .w(gpui::px(inner))
+                .h(gpui::px(line_h))
+                .text_color(c(if link { link_fg } else { date_fg }))
+                .when(link, |d| d.font_weight(FontWeight::SEMIBOLD))
+                .child(one_line(footer).centered()),
+        );
+        root.into_any_element()
+    }
+
+    /// `WebPage` sizes: the box (inside the bubble's padding), its lines and
+    /// the photo.
+    fn webpage_layout(
+        &self,
+        page: &tdr_data::media::WebPageView,
+        w: f32,
+        edges: (bool, bool),
+        window: &Window,
+    ) -> PageLayout {
+        let (pl, pt, pr, pb) = page_box_padding(edges);
+        let line_h = scale::font(FONT).height;
+        let box_w = w - pl - pr;
+        let inner = box_w - lg(PAGE_PADDING[0]) - lg(PAGE_PADDING[2]);
+        let small_photo = (!page.large_media && page.photo.is_some()).then(|| {
+            let lines = 3.;
+            (lines * line_h).min(lg(80.))
+        });
+        let text_w = inner - small_photo.map_or(0., |s| s + lg(PAGE_PHOTO_DELTA));
+        let title = if page.title.is_empty() {
+            &page.author
+        } else {
+            &page.title
+        };
+        let site = (!page.site_name.is_empty()).then(|| page.site_name.clone());
+        let title_lines = if title.is_empty() {
+            Vec::new()
+        } else {
+            wrap(window, title, FONT, FontWeight::SEMIBOLD, text_w, 2)
+        };
+        let desc_max = 3 + usize::from(site.is_none()) + usize::from(title_lines.is_empty());
+        let desc_lines = if page.description.is_empty() {
+            Vec::new()
+        } else {
+            wrap(
+                window,
+                &page.description,
+                FONT,
+                FontWeight::NORMAL,
+                text_w,
+                desc_max,
+            )
+        };
+        let text_h =
+            (site.is_some() as u8 as f32 + (title_lines.len() + desc_lines.len()) as f32) * line_h;
+        let mut box_h =
+            lg(PAGE_PADDING[1]) + text_h.max(small_photo.unwrap_or(0.)) + lg(PAGE_PADDING[3]);
+        let large = page.large_media.then(|| {
+            let photo = page
+                .photo
+                .as_ref()
+                .map(|p| p.dimensions())
+                .or_else(|| page.document.as_ref().map(|d| (d.w.max(1), d.h.max(1))));
+            photo.map(|dims| {
+                let h = photo_height(dims, inner, 0.);
+                (inner, h)
+            })
+        });
+        if let Some(Some((_, h))) = large {
+            box_h += lg(MEDIA_IN_BUBBLE_SKIP) + h;
+        }
+        PageLayout {
+            height: pt + box_h + pb,
+            box_w,
+            site,
+            title_lines,
+            desc_lines,
+            small_photo,
+            large: large.flatten(),
+        }
+    }
+
+    fn render_webpage(
+        &self,
+        page: &tdr_data::media::WebPageView,
+        (w, h): (f32, f32),
+        (out, top, bottom): (bool, bool, bool),
+        _corners: Corners<Pixels>,
+        window: &Window,
+    ) -> AnyElement {
+        let p = self.palette();
+        let layout = self.webpage_layout(page, w, (top, bottom), window);
+        let (pl, pt, _, pb) = page_box_padding((top, bottom));
+        let line_h = scale::font(FONT).height;
+        let (bar, site_fg) = if out {
+            (p.msg_out_reply_bar_color, p.msg_out_service_fg)
+        } else {
+            (p.msg_in_reply_bar_color, p.msg_in_service_fg)
+        };
+        let text_fg = if out {
+            p.history_text_out_fg
+        } else {
+            p.history_text_in_fg
+        };
+        let box_h = h - pt - pb;
+        let inner_left = lg(PAGE_PADDING[0]);
+        let inner_w = layout.box_w - lg(PAGE_PADDING[0]) - lg(PAGE_PADDING[2]);
+        let mut boxed = div()
+            .absolute()
+            .left(gpui::px(pl))
+            .top(gpui::px(pt))
+            .w(gpui::px(layout.box_w))
+            .h(gpui::px(box_h))
+            .text_size(scale::font(FONT).size)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        crate::rich_text::paint_quote_box(bounds, bar, false, window);
+                    },
+                )
+                .absolute()
+                .size_full(),
+            );
+        let text_w = inner_w - layout.small_photo.map_or(0., |s| s + lg(PAGE_PHOTO_DELTA));
+        let mut y = lg(PAGE_PADDING[1]);
+        if let Some(site) = &layout.site {
+            boxed = boxed.child(text_line(
+                site.clone(),
+                (inner_left, y),
+                text_w,
+                site_fg,
+                FontWeight::SEMIBOLD,
+            ));
+            y += line_h;
+        }
+        for line in &layout.title_lines {
+            boxed = boxed.child(text_line(
+                line.clone(),
+                (inner_left, y),
+                text_w,
+                text_fg,
+                FontWeight::SEMIBOLD,
+            ));
+            y += line_h;
+        }
+        for line in &layout.desc_lines {
+            boxed = boxed.child(text_line(
+                line.clone(),
+                (inner_left, y),
+                text_w,
+                text_fg,
+                FontWeight::NORMAL,
+            ));
+            y += line_h;
+        }
+        if let (Some(side), Some(photo)) = (layout.small_photo, page.photo.as_ref()) {
+            let loc = photo
+                .sizes
+                .iter()
+                .filter(|s| s.w >= 80)
+                .min_by_key(|s| s.w)
+                .or_else(|| photo.large())
+                .map(|s| photo.file(s));
+            boxed = boxed.child(
+                div()
+                    .absolute()
+                    .left(gpui::px(inner_left + inner_w - side))
+                    .top(gpui::px(lg(PAGE_PADDING[1])))
+                    .size(gpui::px(side))
+                    .child(self.picture_canvas(
+                        loc,
+                        None,
+                        p.msg_file_in_bg,
+                        Corners::all(gpui::px(lg(THUMB_RADIUS))),
+                        false,
+                    )),
+            );
+        }
+        if let Some((mw, mh)) = layout.large {
+            let top = y.max(lg(PAGE_PADDING[1])) + lg(MEDIA_IN_BUBBLE_SKIP);
+            let corners = Corners::all(gpui::px(lg(THUMB_RADIUS)));
+            let element = match (&page.photo, &page.document) {
+                (Some(photo), _) => self.render_photo(photo, (mw, mh), corners),
+                (None, Some(doc)) => self.render_video(doc, (mw, mh), corners, window),
+                _ => div().into_any_element(),
+            };
+            boxed = boxed.child(
+                div()
+                    .absolute()
+                    .left(gpui::px(inner_left))
+                    .top(gpui::px(top))
+                    .child(element),
+            );
+            if let Some(seconds) = page.duration.filter(|_| page.kind == "video") {
+                let _ = seconds;
+            }
+        }
+        div()
+            .relative()
+            .w(gpui::px(w))
+            .h(gpui::px(h))
+            .child(boxed)
+            .into_any_element()
+    }
+
+    /// `Location::draw`: the map with the pin, the venue's title and address
+    /// under it.
+    fn render_geo(
+        &self,
+        geo: &tdr_data::media::GeoView,
+        (w, h): (f32, f32),
+        corners: Corners<Pixels>,
+        (_top, bottom): (bool, bool),
+        window: &Window,
+    ) -> AnyElement {
+        let p = self.palette();
+        let line_h = scale::font(FONT).height;
+        let with_text = !geo.title.is_empty() || !geo.address.is_empty();
+        let text_h = if with_text {
+            lg(MEDIA_IN_BUBBLE_SKIP)
+                + line_h * (!geo.title.is_empty() as u8 + !geo.address.is_empty() as u8) as f32
+                + if bottom { lg(PAD[3]) } else { 0. }
+        } else {
+            0.
+        };
+        let map_h = h - text_h;
+        let map_corners = if with_text {
+            Corners {
+                bottom_left: gpui::px(0.),
+                bottom_right: gpui::px(0.),
+                ..corners
+            }
+        } else {
+            corners
+        };
+        let pin = crate::icons::icon_width(Icon::MapPoint, window);
+        let mut root = div()
+            .relative()
+            .w(gpui::px(w))
+            .h(gpui::px(h))
+            .text_size(scale::font(FONT).size)
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .w(gpui::px(w))
+                    .h(gpui::px(map_h))
+                    .child(self.picture_canvas(
+                        Some(geo.map()),
+                        None,
+                        p.msg_service_bg,
+                        map_corners,
+                        false,
+                    ))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(gpui::px((w - pin) / 2.))
+                            .top(gpui::px(map_h / 2. - lg(42.)))
+                            .child(icon(Icon::MapPoint, p.map_point_drop, window))
+                            .child(div().absolute().left_0().top_0().child(icon(
+                                Icon::MapPointInner,
+                                p.map_point_dot,
+                                window,
+                            ))),
+                    ),
+            );
+        let mut y = map_h + lg(MEDIA_IN_BUBBLE_SKIP);
+        let inner = w - lg(PAD[0]) - lg(PAD[2]);
+        if !geo.title.is_empty() {
+            root = root.child(text_line(
+                geo.title.clone(),
+                (lg(PAD[0]), y),
+                inner,
+                p.history_text_in_fg,
+                FontWeight::SEMIBOLD,
+            ));
+            y += line_h;
+        }
+        if !geo.address.is_empty() {
+            root = root.child(text_line(
+                geo.address.clone(),
+                (lg(PAD[0]), y),
+                inner,
+                p.msg_in_date_fg,
+                FontWeight::NORMAL,
+            ));
+        }
+        root.into_any_element()
+    }
+
+    /// `Contact::draw`: a box with the userpic, the name and the phone.
+    fn render_contact(
+        &self,
+        contact: &tdr_data::media::ContactView,
+        (w, h): (f32, f32),
+        (out, top, bottom): (bool, bool, bool),
+        _window: &Window,
+    ) -> AnyElement {
+        let p = self.palette();
+        let (pl, pt, pr, pb) = page_box_padding((top, bottom));
+        let line_h = scale::font(FONT).height;
+        let name = format!("{} {}", contact.first_name, contact.last_name)
+            .trim()
+            .to_string();
+        let color = if contact.user_id != 0 {
+            crate::bridge::color_index(contact.user_id)
+        } else {
+            0
+        };
+        let (bar, name_fg) = if out {
+            (p.msg_out_reply_bar_color, p.msg_out_service_fg)
+        } else {
+            let c = super::name_color(p, color);
+            (c, c)
+        };
+        let text_fg = if out {
+            p.history_text_out_fg
+        } else {
+            p.history_text_in_fg
+        };
+        let box_w = w - pl - pr;
+        let photo = lg(CONTACT_PHOTO);
+        let line_left = lg(PAGE_PADDING[0]) + photo + lg(PAGE_PADDING[0]);
+        let line_w = box_w - line_left - lg(PAGE_PADDING[2]);
+        let initials = name
+            .split_whitespace()
+            .filter_map(|w| w.chars().next())
+            .take(2)
+            .collect::<String>()
+            .to_uppercase();
+        let top_y = lg(PAGE_PADDING[1]);
+        let text_top = top_y + (photo - 2. * line_h) / 2.;
+        div()
+            .relative()
+            .w(gpui::px(w))
+            .h(gpui::px(h))
+            .text_size(scale::font(FONT).size)
+            .child(
+                div()
+                    .absolute()
+                    .left(gpui::px(pl))
+                    .top(gpui::px(pt))
+                    .w(gpui::px(box_w))
+                    .h(gpui::px(h - pt - pb))
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                crate::rich_text::paint_quote_box(bounds, bar, false, window);
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(gpui::px(lg(PAGE_PADDING[0])))
+                            .top(gpui::px(top_y))
+                            .child(self.userpic(
+                                CONTACT_PHOTO,
+                                (contact.user_id != 0).then(|| PeerKey::user(contact.user_id)),
+                                None,
+                                &initials,
+                                color,
+                                false,
+                            )),
+                    )
+                    .child(text_line(
+                        name,
+                        (line_left, text_top),
+                        line_w,
+                        name_fg,
+                        FontWeight::SEMIBOLD,
+                    ))
+                    .child(text_line(
+                        contact.phone.clone(),
+                        (line_left, text_top + line_h),
+                        line_w,
+                        text_fg,
+                        FontWeight::NORMAL,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// Media this client draws as a simple card: a title and lines in a box.
+    fn render_card(
+        &self,
+        title: &str,
+        lines: &[String],
+        photo: Option<&PhotoRef>,
+        (w, h): (f32, f32),
+        (out, top, bottom): (bool, bool, bool),
+        window: &Window,
+    ) -> AnyElement {
+        let p = self.palette();
+        let (pl, pt, pr, pb) = page_box_padding((top, bottom));
+        let line_h = scale::font(FONT).height;
+        let (bar, title_fg) = if out {
+            (p.msg_out_reply_bar_color, p.msg_out_service_fg)
+        } else {
+            (p.msg_in_reply_bar_color, p.msg_in_service_fg)
+        };
+        let text_fg = if out {
+            p.history_text_out_fg
+        } else {
+            p.history_text_in_fg
+        };
+        let box_w = w - pl - pr;
+        let inner = box_w - lg(PAGE_PADDING[0]) - lg(PAGE_PADDING[2]);
+        let left = lg(PAGE_PADDING[0]);
+        let mut y = lg(PAGE_PADDING[1]);
+        let mut boxed = div()
+            .absolute()
+            .left(gpui::px(pl))
+            .top(gpui::px(pt))
+            .w(gpui::px(box_w))
+            .h(gpui::px(h - pt - pb))
+            .text_size(scale::font(FONT).size)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        crate::rich_text::paint_quote_box(bounds, bar, false, window);
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(text_line(
+                title.to_string(),
+                (left, y),
+                inner,
+                title_fg,
+                FontWeight::SEMIBOLD,
+            ));
+        y += line_h;
+        for l in lines {
+            for line in wrap(window, l, FONT, FontWeight::NORMAL, inner, 6) {
+                boxed = boxed.child(text_line(
+                    line,
+                    (left, y),
+                    inner,
+                    text_fg,
+                    FontWeight::NORMAL,
+                ));
+                y += line_h;
+            }
+        }
+        if let Some(photo) = photo {
+            let (pw, ph) = (inner, photo_height(photo.dimensions(), inner, 0.));
+            boxed = boxed.child(
+                div()
+                    .absolute()
+                    .left(gpui::px(left))
+                    .top(gpui::px(y + lg(MEDIA_IN_BUBBLE_SKIP)))
+                    .child(self.render_photo(
+                        photo,
+                        (pw, ph),
+                        Corners::all(gpui::px(lg(THUMB_RADIUS))),
+                    )),
+            );
+        }
+        div()
+            .relative()
+            .w(gpui::px(w))
+            .h(gpui::px(h))
+            .child(boxed)
+            .into_any_element()
+    }
+}
+
+/// The time over media (`Message::drawInfo`): views, the time, the checks on
+/// a rounded pill, `inset` from the media's bottom right corner.
+pub(super) fn render_info_pill(
+    info: &InfoLine,
+    kind: InfoOver,
+    p: &tdr_theme::Palette,
+    window: &Window,
+) -> gpui::Div {
+    let (bg, fg) = match kind {
+        InfoOver::Image => (p.msg_date_img_bg, p.msg_date_img_fg),
+        InfoOver::Background => (p.msg_service_bg, p.msg_service_fg),
+    };
+    let font = scale::font(DATE_FONT);
+    let (px_, py) = (lg(DATE_IMG_PADDING.0), lg(DATE_IMG_PADDING.1));
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .px(gpui::px(px_))
+        .py(gpui::px(py))
+        .rounded(gpui::px(lg(6.)))
+        .bg(c(bg))
+        .text_size(font.size)
+        .line_height(font.line_height())
+        .text_color(c(fg))
+        .whitespace_nowrap()
+        .children(info.views.clone().map(|v| {
+            div()
+                .flex()
+                .items_center()
+                .pr(gpui::px(lg(8.)))
+                .child(icon(Icon::HistoryViews, fg, window))
+                .child(v)
+        }))
+        .child(info.time.clone())
+        .children(info.read.map(|read| {
+            div().pl(gpui::px(lg(4.))).child(icon(
+                if read {
+                    Icon::HistoryReceived
+                } else {
+                    Icon::HistorySent
+                },
+                fg,
+                window,
+            ))
+        }))
+}
+
+/// A one-line label at (`x`, `y`) `w` wide.
+fn text_line(
+    text: String,
+    (x, y): (f32, f32),
+    w: f32,
+    color: Color,
+    weight: FontWeight,
+) -> AnyElement {
+    div()
+        .absolute()
+        .left(gpui::px(x))
+        .top(gpui::px(y))
+        .w(gpui::px(w.max(1.)))
+        .h(scale::font(FONT).line_height())
+        .font_weight(weight)
+        .text_color(c(color))
+        .child(one_line(text))
+        .into_any_element()
+}
+
+/// A dark pill with a status text at (`x`, `y`) from the top left
+/// (`Gif::drawCornerStatus` / the round video's duration).
+fn date_pill(text: String, (x, y): (f32, f32), bg: Color, fg: Color, _small: bool) -> gpui::Div {
+    let font = scale::font(DATE_FONT);
+    div()
+        .absolute()
+        .left(gpui::px(x))
+        .top(gpui::px(y))
+        .px(gpui::px(lg(DATE_IMG_PADDING.0)))
+        .py(gpui::px(lg(DATE_IMG_PADDING.1)))
+        .rounded(gpui::px(lg(6.)))
+        .bg(c(bg))
+        .text_size(font.size)
+        .line_height(font.line_height())
+        .text_color(c(fg))
+        .whitespace_nowrap()
+        .child(text)
+}
+
+struct PageLayout {
+    height: f32,
+    box_w: f32,
+    site: Option<String>,
+    title_lines: Vec<String>,
+    desc_lines: Vec<String>,
+    small_photo: Option<f32>,
+    large: Option<(f32, f32)>,
+}
+
+/// `WebPage::inBubblePadding`: the bubble's padding around the box where the
+/// box touches its edges, room for the time under it at the bottom.
+fn page_box_padding((top, bottom): (bool, bool)) -> (f32, f32, f32, f32) {
+    let date = scale::font(DATE_FONT).height;
+    (
+        lg(PAD[0]),
+        if top { lg(PAD[0]) } else { 0. },
+        lg(PAD[2]),
+        if bottom { lg(PAD[0]) + date } else { 0. },
+    )
+}
+
+enum BlurSource<'a> {
+    Inline(&'a [u8]),
+    Picture(&'a Arc<RenderImage>),
+}
+
+/// `Images::Blur` of a small picture (an inline thumbnail is a JPEG: RGBA,
+/// swapped to BGRA; a decoded picture already is BGRA).
+fn blur_rgba(small: image::RgbaImage, swap: bool) -> Arc<RenderImage> {
+    let (w, h) = small.dimensions();
+    let up = image::imageops::resize(
+        &small,
+        (w * 3).max(1),
+        (h * 3).max(1),
+        image::imageops::FilterType::Triangle,
+    );
+    let mut blurred = image::imageops::blur(&up, 4.);
+    if swap {
+        for px in blurred.pixels_mut() {
+            px.0.swap(0, 2);
+        }
+    }
+    Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+        blurred
+    )]))
+}
+
+/// Paints `image` (`iw` x `ih` device pixels) cropped to fill `bounds`.
+fn paint_cover(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    corners: Corners<Pixels>,
+    image: Arc<RenderImage>,
+    (iw, ih): (f32, f32),
+) {
+    let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    if w <= 0. || h <= 0. || iw <= 0. || ih <= 0. {
+        return;
+    }
+    let scale = (w / iw).max(h / ih);
+    let (sw, sh) = (w / scale, h / scale);
+    // One texel in from the edges: linear filtering never reaches the atlas
+    // neighbours.
+    let inset = 1.;
+    let sx = ((iw - sw) / 2.).max(inset);
+    let sy = ((ih - sh) / 2.).max(inset);
+    let source = Bounds::new(
+        point(
+            DevicePixels(sx.round() as i32),
+            DevicePixels(sy.round() as i32),
+        ),
+        gpui::size(
+            DevicePixels((sw.min(iw - 2. * inset)).round().max(1.) as i32),
+            DevicePixels((sh.min(ih - 2. * inset)).round().max(1.) as i32),
+        ),
+    );
+    let _ = window.paint_image_cropped(bounds, corners, image, 0, source);
+}
+
+/// `PaintWaveform`: the bars of a voice message, played part `progress`.
+fn paint_waveform(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    waveform: &[u8],
+    active: gpui::Rgba,
+    inactive: gpui::Rgba,
+    progress: f32,
+) {
+    let width = f32::from(bounds.size.width);
+    let bar = lg(WAVE_BAR);
+    let step = bar + lg(WAVE_SKIP);
+    let samples = if waveform.is_empty() {
+        WAVE_SAMPLES
+    } else {
+        waveform.len()
+    };
+    let count = ((width / step).floor() as usize).min(samples).max(1);
+    let max_value = waveform.iter().copied().max().unwrap_or(0) as f32 + 1.;
+    let delta = lg(WAVE_MAX) - lg(WAVE_MIN);
+    let active_w = width * progress;
+    for k in 0..count {
+        // Each bar takes the peak of its share of the samples.
+        let from = k * samples / count;
+        let to = ((k + 1) * samples / count).max(from + 1);
+        let value = waveform
+            .get(from..to.min(waveform.len()))
+            .and_then(|s| s.iter().max())
+            .copied()
+            .unwrap_or(0) as f32;
+        let bar_value = (value * delta + max_value / 2.) / max_value;
+        let bar_h = lg(WAVE_MIN) + bar_value;
+        let left = k as f32 * step;
+        let top = lg(1.) + (lg(WAVE_MAX) - bar_value) / 2.;
+        let color = if left < active_w { active } else { inactive };
+        window.paint_quad(gpui::fill(
+            Bounds::new(
+                point(
+                    bounds.origin.x + gpui::px(left),
+                    bounds.origin.y + gpui::px(top),
+                ),
+                gpui::size(gpui::px(bar), gpui::px(bar_h)),
+            ),
+            color,
+        ));
+    }
+}
+
+/// `DownscaledSize`: within `max_w` x `max_h`, aspect kept.
+fn downscale((w, h): (f32, f32), max_w: f32, max_h: f32) -> (f32, f32) {
+    if w <= 0. || h <= 0. {
+        return (max_w, max_h);
+    }
+    let k = (max_w / w).min(max_h / h).min(1.);
+    ((w * k).round().max(1.), (h * k).round().max(1.))
+}
+
+/// `CountDesiredMediaSize`: the photo's size in the chat's pixels within
+/// `maxMediaSize`.
+fn photo_desired((w, h): (i32, i32)) -> (f32, f32) {
+    let (w, h) = (w as f32, h as f32);
+    downscale((w, h), lg(MAX_MEDIA_SIZE), lg(MAX_MEDIA_SIZE))
+}
+
+/// `CountMediaSize`: at most `width` wide.
+fn media_size((w, h): (f32, f32), width: f32) -> (f32, f32) {
+    if w <= width {
+        (w, h)
+    } else {
+        (width, (h * width / w).max(1.))
+    }
+}
+
+/// `CountPhotoMediaSize`.
+fn photo_media_size(desired: (f32, f32), width: f32, max_width: f32) -> (f32, f32) {
+    let (w, h) = media_size(desired, width.min(max_width));
+    if h <= width {
+        (w, h)
+    } else {
+        ((w * width / h).max(1.), width)
+    }
+}
+
+/// `Photo::countCurrentSize` in a bubble `w` wide (the caption may widen it).
+fn photo_height(dims: (i32, i32), w: f32, _caption_w: f32) -> f32 {
+    let desired = photo_desired(dims);
+    let (_, h) = photo_media_size(desired, w, lg(MAX_MEDIA_SIZE));
+    adjust_for_less_crop(desired, (w, h.max(lg(MIN_PHOTO_SIZE))))
+}
+
+/// `adjustHeightForLessCrop`: taller rather than cropped when the bubble is
+/// wider than the picture (`FrameResizeMayExpand`: up to 4/3).
+fn adjust_for_less_crop((dw, dh): (f32, f32), (w, h): (f32, f32)) -> f32 {
+    if dw <= 0. || dh <= 0. {
+        return h;
+    }
+    let natural = w * dh / dw;
+    if natural > h && natural <= h * 4. / 3. {
+        natural.max(h)
+    } else {
+        h
+    }
+}
+
+/// `Gif::countThumbSize`: within `maxMediaSize` (videos) or `maxGifSize`.
+fn video_size(doc: &DocRef) -> (f32, f32) {
+    let (w, h) = if doc.w > 0 && doc.h > 0 {
+        (doc.w as f32, doc.h as f32)
+    } else if let Some(t) = doc.thumb() {
+        (t.w as f32, t.h as f32)
+    } else {
+        (1., 1.)
+    };
+    let max = if doc.kind == DocKind::Gif {
+        lg(MAX_GIF_SIZE)
+    } else {
+        lg(MAX_MEDIA_SIZE)
+    };
+    downscale((lg(w), lg(h)), max, max)
+}
+
+/// A part's place in an album: x, y, width, height and its outer sides.
+type Cell4 = (f32, f32, f32, f32, Sides);
+
+/// The sides of an album's part that are the album's edges.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Sides {
+    top: bool,
+    bottom: bool,
+    left: bool,
+    right: bool,
+}
+
+/// `Ui::LayoutMediaGroup` at `historyGroupWidthMax`, scaled to `width`
+/// (`GroupedMedia::countCurrentSize`): each part's place and sides, and the
+/// album's height.
+fn album_layout(parts: &[Arc<MediaView>], width: f32) -> (Vec<Cell4>, f32) {
+    let sizes: Vec<(f32, f32)> = parts
+        .iter()
+        .map(|p| match p.as_ref() {
+            MediaView::Photo { photo, .. } => {
+                let (w, h) = photo.dimensions();
+                (w as f32, h as f32)
+            }
+            MediaView::Document { doc, .. } => video_size(doc),
+            _ => (1., 1.),
+        })
+        .collect();
+    let max = lg(MAX_MEDIA_SIZE);
+    let layout = layout_media_group(&sizes, max, lg(GROUP_WIDTH_MIN), lg(GROUP_SKIP));
+    let factor = width / max;
+    let spacing_initial = lg(GROUP_SKIP);
+    let spacing = (spacing_initial * factor).round();
+    let mut out = Vec::with_capacity(layout.len());
+    let mut height = 0f32;
+    for (x, y, w, h, sides) in layout {
+        let right = x + w + if sides.right { 0. } else { spacing_initial };
+        let bottom = y + h + if sides.bottom { 0. } else { spacing_initial };
+        let left = (x * factor).round();
+        let top = (y * factor).round();
+        let cw = (right * factor).round() - left - if sides.right { 0. } else { spacing };
+        let ch = (bottom * factor).round() - top - if sides.bottom { 0. } else { spacing };
+        height = height.max(top + ch);
+        out.push((left, top, cw, ch, sides));
+    }
+    (out, height)
+}
+
+/// `Ui::LayoutMediaGroup` (`Layouter` and `ComplexLayouter`).
+fn layout_media_group(
+    sizes: &[(f32, f32)],
+    max_width: f32,
+    min_width: f32,
+    spacing: f32,
+) -> Vec<Cell4> {
+    let count = sizes.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let ratios: Vec<f32> = sizes.iter().map(|(w, h)| w / h.max(1.)).collect();
+    let proportions: String = ratios
+        .iter()
+        .map(|r| {
+            if *r > 1.2 {
+                'w'
+            } else if *r < 0.8 {
+                'n'
+            } else {
+                'q'
+            }
+        })
+        .collect();
+    let average = ratios.iter().sum::<f32>() / count as f32;
+    let max_height = max_width;
+    let max_size_ratio = max_width / max_height;
+    let all = Sides {
+        top: true,
+        bottom: true,
+        left: true,
+        right: true,
+    };
+    let sides = |t: bool, b: bool, l: bool, r: bool| Sides {
+        top: t,
+        bottom: b,
+        left: l,
+        right: r,
+    };
+    let round = |v: f32| v.round();
+    if count == 1 {
+        let w = max_width;
+        return vec![(0., 0., w, (sizes[0].1 * w / sizes[0].0).round(), all)];
+    }
+    if count >= 5 || ratios.iter().any(|r| *r > 2.) {
+        return complex_layout(&ratios, average, max_width, min_width, spacing);
+    }
+    if count == 2 {
+        if proportions == "ww" && average > 1.4 * max_size_ratio && ratios[1] - ratios[0] < 0.2 {
+            let w = max_width;
+            let h = round(
+                (w / ratios[0])
+                    .min(w / ratios[1])
+                    .min((max_height - spacing) / 2.),
+            );
+            return vec![
+                (0., 0., w, h, sides(true, false, true, true)),
+                (0., h + spacing, w, h, sides(false, true, true, true)),
+            ];
+        } else if proportions == "ww" || proportions == "qq" {
+            let w = ((max_width - spacing) / 2.).floor();
+            let h = round((w / ratios[0]).min(w / ratios[1]).min(max_height));
+            return vec![
+                (0., 0., w, h, sides(true, true, true, false)),
+                (w + spacing, 0., w, h, sides(true, true, false, true)),
+            ];
+        }
+        let minimal = round(min_width * 1.5);
+        let second = round(
+            (0.4 * (max_width - spacing))
+                .max((max_width - spacing) / ratios[0] / (1. / ratios[0] + 1. / ratios[1])),
+        )
+        .min(max_width - spacing - minimal);
+        let first = max_width - second - spacing;
+        let h = max_height.min(round((first / ratios[0]).min(second / ratios[1])));
+        return vec![
+            (0., 0., first, h, sides(true, true, true, false)),
+            (
+                first + spacing,
+                0.,
+                second,
+                h,
+                sides(true, true, false, true),
+            ),
+        ];
+    }
+    if count == 3 {
+        if proportions.starts_with('n') {
+            let first_h = max_height;
+            let third_h = round(
+                ((max_height - spacing) / 2.)
+                    .min(ratios[1] * (max_width - spacing) / (ratios[2] + ratios[1])),
+            );
+            let second_h = first_h - third_h - spacing;
+            let right_w = min_width.max(round(
+                ((max_width - spacing) / 2.).min((third_h * ratios[2]).min(second_h * ratios[1])),
+            ));
+            let left_w = round(first_h * ratios[0]).min(max_width - spacing - right_w);
+            return vec![
+                (0., 0., left_w, first_h, sides(true, true, true, false)),
+                (
+                    left_w + spacing,
+                    0.,
+                    right_w,
+                    second_h,
+                    sides(true, false, false, true),
+                ),
+                (
+                    left_w + spacing,
+                    second_h + spacing,
+                    right_w,
+                    third_h,
+                    sides(false, true, false, true),
+                ),
+            ];
+        }
+        let first_w = max_width;
+        let first_h = round((first_w / ratios[0]).min((max_height - spacing) * 0.66));
+        let second_w = ((max_width - spacing) / 2.).floor();
+        let second_h = (max_height - first_h - spacing)
+            .min(round((second_w / ratios[1]).min(second_w / ratios[2])));
+        let third_w = first_w - second_w - spacing;
+        return vec![
+            (0., 0., first_w, first_h, sides(true, false, true, true)),
+            (
+                0.,
+                first_h + spacing,
+                second_w,
+                second_h,
+                sides(false, true, true, false),
+            ),
+            (
+                second_w + spacing,
+                first_h + spacing,
+                third_w,
+                second_h,
+                sides(false, true, false, true),
+            ),
+        ];
+    }
+    // Four.
+    if proportions.starts_with('w') {
+        let w = max_width;
+        let h0 = round((w / ratios[0]).min((max_height - spacing) * 0.66));
+        let h = round((max_width - 2. * spacing) / (ratios[1] + ratios[2] + ratios[3]));
+        let w0 = min_width.max(round(((max_width - 2. * spacing) * 0.4).min(h * ratios[1])));
+        let w2 = round(
+            min_width
+                .max((max_width - 2. * spacing) * 0.33)
+                .max(h * ratios[3]),
+        );
+        let w1 = w - w0 - w2 - 2. * spacing;
+        let h1 = (max_height - h0 - spacing).min(h);
+        return vec![
+            (0., 0., w, h0, sides(true, false, true, true)),
+            (0., h0 + spacing, w0, h1, sides(false, true, true, false)),
+            (
+                w0 + spacing,
+                h0 + spacing,
+                w1,
+                h1,
+                sides(false, true, false, false),
+            ),
+            (
+                w0 + spacing + w1 + spacing,
+                h0 + spacing,
+                w2,
+                h1,
+                sides(false, true, false, true),
+            ),
+        ];
+    }
+    let h = max_height;
+    let w0 = round((h * ratios[0]).min((max_width - spacing) * 0.6));
+    let w = round((max_height - 2. * spacing) / (1. / ratios[1] + 1. / ratios[2] + 1. / ratios[3]));
+    let h0 = round(w / ratios[1]);
+    let h1 = round(w / ratios[2]);
+    let h2 = h - h0 - h1 - 2. * spacing;
+    let w1 = min_width.max((max_width - w0 - spacing).min(w));
+    vec![
+        (0., 0., w0, h, sides(true, true, true, false)),
+        (w0 + spacing, 0., w1, h0, sides(true, false, false, true)),
+        (
+            w0 + spacing,
+            h0 + spacing,
+            w1,
+            h1,
+            sides(false, false, false, true),
+        ),
+        (
+            w0 + spacing,
+            h0 + h1 + 2. * spacing,
+            w1,
+            h2,
+            sides(false, true, false, true),
+        ),
+    ]
+}
+
+/// `ComplexLayouter`: rows of up to three (or four) parts, the attempt
+/// whose height is closest to `maxWidth * 4 / 3`.
+fn complex_layout(
+    ratios: &[f32],
+    average: f32,
+    max_width: f32,
+    min_width: f32,
+    spacing: f32,
+) -> Vec<Cell4> {
+    let ratios: Vec<f32> = ratios
+        .iter()
+        .map(|r| {
+            if average > 1.1 {
+                r.clamp(1., 2.75)
+            } else {
+                r.clamp(0.6667, 1.)
+            }
+        })
+        .collect();
+    let count = ratios.len();
+    let max_height = max_width * 4. / 3.;
+    let multi_height = |offset: usize, n: usize| {
+        let sum: f32 = ratios[offset..offset + n].iter().sum();
+        (max_width - (n as f32 - 1.) * spacing) / sum
+    };
+    let mut attempts: Vec<(Vec<usize>, Vec<f32>)> = Vec::new();
+    let mut push = |counts: Vec<usize>| {
+        let mut heights = Vec::new();
+        let mut offset = 0;
+        for &n in &counts {
+            heights.push(multi_height(offset, n));
+            offset += n;
+        }
+        attempts.push((counts, heights));
+    };
+    for first in 1..count {
+        let second = count - first;
+        if first > 3 || second > 3 {
+            continue;
+        }
+        push(vec![first, second]);
+    }
+    for first in 1..count.saturating_sub(1) {
+        for second in 1..count - first {
+            let third = count - first - second;
+            if third == 0 || first > 3 || second > (if average < 0.85 { 4 } else { 3 }) || third > 3
+            {
+                continue;
+            }
+            push(vec![first, second, third]);
+        }
+    }
+    for first in 1..count.saturating_sub(1) {
+        for second in 1..count - first {
+            for third in 1..(count - first - second).max(1) {
+                if first + second + third >= count {
+                    continue;
+                }
+                let fourth = count - first - second - third;
+                if first > 3 || second > 3 || third > 3 || fourth > 3 {
+                    continue;
+                }
+                push(vec![first, second, third, fourth]);
+            }
+        }
+    }
+    let mut best: Option<(&Vec<usize>, &Vec<f32>)> = None;
+    let mut best_diff = 0.;
+    for (counts, heights) in &attempts {
+        let lines = counts.len();
+        let total: f32 = heights.iter().sum::<f32>() + spacing * (lines as f32 - 1.);
+        let min_line = heights.iter().copied().fold(f32::MAX, f32::min);
+        let bad1 = if min_line < min_width { 1.5 } else { 1. };
+        let bad2 = if (1..lines).any(|l| counts[l - 1] > counts[l]) {
+            1.5
+        } else {
+            1.
+        };
+        let diff = (total - max_height).abs() * bad1 * bad2;
+        if best.is_none() || diff < best_diff {
+            best = Some((counts, heights));
+            best_diff = diff;
+        }
+    }
+    let Some((counts, heights)) = best else {
+        return Vec::new();
+    };
+    let rows = counts.len();
+    let mut out = Vec::with_capacity(count);
+    let mut index = 0;
+    let mut y = 0f32;
+    for (row, &cols) in counts.iter().enumerate() {
+        let line_h = heights[row];
+        let h = line_h.round();
+        let mut x = 0f32;
+        for col in 0..cols {
+            let sides = Sides {
+                top: row == 0,
+                bottom: row == rows - 1,
+                left: col == 0,
+                right: col == cols - 1,
+            };
+            let w = if col == cols - 1 {
+                max_width - x
+            } else {
+                (ratios[index] * line_h).round()
+            };
+            out.push((x, y, w, h, sides));
+            x += w + spacing;
+            index += 1;
+        }
+        y += h + spacing;
+    }
+    out
+}
+
+/// `msgFileThumbLayout` for files with a thumbnail (not music or voice).
+fn file_layout(doc: &DocRef) -> &'static FileLayout {
+    if doc.thumb().is_some() && matches!(doc.kind, DocKind::File) {
+        &FILE_THUMB
+    } else {
+        &FILE
+    }
+}
+
+/// The file's name line: music shows "Performer – Title".
+fn file_name(doc: &DocRef) -> String {
+    if doc.kind == DocKind::Audio && (!doc.title.is_empty() || !doc.performer.is_empty()) {
+        match (doc.performer.is_empty(), doc.title.is_empty()) {
+            (false, false) => format!("{} – {}", doc.performer, doc.title),
+            (true, false) => doc.title.clone(),
+            _ => doc.performer.clone(),
+        }
+    } else if doc.name.is_empty() {
+        "Unknown file".into()
+    } else {
+        doc.name.clone()
+    }
+}
+
+/// `File::setStatusSize` before downloading: music "duration, size", voice
+/// its duration (voice is downloaded at once in tdesktop), files their size.
+fn file_status(doc: &DocRef) -> String {
+    let duration = doc.duration.round() as i64;
+    match doc.kind {
+        DocKind::Voice => format_duration(duration),
+        DocKind::Audio => format!("{}, {}", format_duration(duration), format_size(doc.size)),
+        _ => format_size(doc.size),
+    }
+}
+
+/// The height of an answer row (`countAnswerGeometry` without media).
+fn answer_height(text_h: f32, show_votes: bool, line_h: f32) -> f32 {
+    let filling = if show_votes {
+        text_h.max(line_h) + lg(POLL_FILLING_TOP) + lg(POLL_FILLING_HEIGHT)
+    } else {
+        0.
+    };
+    lg(POLL_ANSWER_PADDING[1]) + text_h.max(filling) + lg(POLL_ANSWER_PADDING[3])
+}
+
+/// `Poll::countCurrentSize`: the header, the answers, the footer.
+fn poll_height(poll: &PollView, inner: f32, window: &Window) -> f32 {
+    let line_h = scale::font(FONT).height;
+    let question = wrap(
+        window,
+        &poll.question,
+        FONT,
+        FontWeight::SEMIBOLD,
+        inner,
+        20,
+    )
+    .len() as f32;
+    let mut h = lg(POLL_QUESTION_TOP)
+        + question * line_h
+        + lg(POLL_SUBTITLE_SKIP)
+        + line_h
+        + lg(POLL_ANSWERS_SKIP);
+    let show_votes = poll.voted || poll.closed;
+    let text_w = inner - lg(POLL_ANSWER_PADDING[0]) - lg(POLL_ANSWER_PADDING[2]);
+    for a in &poll.answers {
+        let lines = wrap(window, &a.text, FONT, FontWeight::NORMAL, text_w, 20).len() as f32;
+        h += answer_height(lines * line_h, show_votes, line_h);
+    }
+    // `Footer::computeLayout`: the votes line, room for the time under it.
+    h + lg(POLL_TOTAL_VOTES_SKIP) + lg(POLL_BOTTOM_BUTTON_SKIP) + line_h + line_h + lg(PAD[3])
+}
+
+/// `lng_polls_votes_count` / `lng_polls_answers_count`.
+fn poll_votes_text(poll: &PollView) -> String {
+    let n = poll.total_voters;
+    let (none, one, many) = if poll.quiz {
+        ("No answers", "answer", "answers")
+    } else {
+        ("No votes", "vote", "votes")
+    };
+    match n {
+        0 => none.into(),
+        1 => format!("1 {one}"),
+        n => format!("{} {many}", crate::present::count_short(n)),
+    }
+}
+
+/// `Ui::FillAmountAndCurrency`, roughly: "12.50 USD".
+fn format_amount(amount: i64, currency: &str) -> String {
+    format!("{}.{:02} {currency}", amount / 100, (amount % 100).abs())
+}

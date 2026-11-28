@@ -3176,6 +3176,70 @@ impl Window {
         Ok(())
     }
 
+    // tdr patch: a part of an image (`source`, device pixels of the image)
+    // stretched over `bounds`, rounded by `corner_radii`: a cover crop with
+    // round corners, as tdesktop's `Images::Prepare` makes.
+    /// Paints the `source` part of an image into `bounds`.
+    pub fn paint_image_cropped(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        source: Bounds<DevicePixels>,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+
+        let scale_factor = self.scale_factor();
+        let bounds = bounds.scale(scale_factor);
+        let params = RenderImageParams {
+            image_id: data.id,
+            frame_index,
+        };
+
+        let mut tile = self
+            .sprite_atlas
+            .get_or_insert_with(&params.into(), &mut || {
+                Ok(Some((
+                    data.size(frame_index),
+                    Cow::Borrowed(
+                        data.as_bytes(frame_index)
+                            .expect("It's the caller's job to pass a valid frame index"),
+                    ),
+                )))
+            })?
+            .expect("Callback above only returns Some");
+        let full = tile.bounds.size;
+        let x = source.origin.x.0.clamp(0, full.width.0.max(1) - 1);
+        let y = source.origin.y.0.clamp(0, full.height.0.max(1) - 1);
+        let w = source.size.width.0.clamp(1, full.width.0 - x);
+        let h = source.size.height.0.clamp(1, full.height.0 - y);
+        tile.bounds = Bounds {
+            origin: point(
+                tile.bounds.origin.x + DevicePixels(x),
+                tile.bounds.origin.y + DevicePixels(y),
+            ),
+            size: size(DevicePixels(w), DevicePixels(h)),
+        };
+        let content_mask = self.content_mask().scale(scale_factor);
+        let corner_radii = corner_radii.scale(scale_factor);
+        let opacity = self.element_opacity();
+
+        self.next_frame.scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            grayscale: false,
+            bounds: bounds
+                .map_origin(|origin| origin.floor())
+                .map_size(|size| size.ceil()),
+            content_mask,
+            corner_radii,
+            tile,
+            opacity,
+        });
+        Ok(())
+    }
+
     /// Paint a surface into the scene for the next frame at the current z-index.
     ///
     /// This method should only be called as part of the paint phase of element drawing.

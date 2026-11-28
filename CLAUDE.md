@@ -241,4 +241,16 @@
   their select animation). Tags: `ReactionsUi.tags/my_tags`, tag pills drawn from
   `icons::tag_shape_images`, the about text over the strip (`strip_about`). Demo: the
   channel allows five reactions, Saved Messages (`--open=3`) has tags.
+- Media in messages: `tdr_data::media` parses `MediaView` (photos with sizes, documents
+  with kinds, link previews, polls, places, contacts, ...) and downloads `FileLoc`s
+  (photo sizes, thumbnails, maps via `upload.getWebFile`); the bridge sets
+  `MessageItem.media_view`/`grouped_id`, pictures go through the file thread
+  (`Command::LoadMedia` -> `Update::MediaImage`, decoded to at most 1024 px). The UI is
+  `ui/media.rs` (`Plan` per tdesktop view, `album_of` + `layout_media_group` for albums,
+  `isolated_emoji` for large emoji, the animated emoji set `LoadAnimatedEmoji`);
+  `render_bubble` places it (bubble-less media, `info_over` pills). Stickers are custom
+  emoji (documents registered in the bridge's `KNOWN_DOCS`). Pictures are cropped with
+  GPUI patch 5 `paint_image_cropped`. Never use negative margins inside list rows: GPUI
+  mismeasures the row (shift with `relative().top/left` instead). Demo: Daniel's chat
+  (`--open=7`) has every kind.
 

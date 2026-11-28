@@ -41,6 +41,7 @@ mod emoji_set_box;
 mod emoji_suggest_box;
 mod layers;
 mod main_menu;
+mod media;
 mod menus;
 mod message_text;
 mod reactions;
@@ -753,6 +754,7 @@ pub struct MainView {
     reactions_ui: reactions::ReactionsUi,
     reaction_fx: reactions::ReactionFx,
     corner_ui: corner_reaction::CornerUi,
+    media_ui: media::MediaUi,
     /// Emoji suggestions over the message field (shared with it).
     emoji_suggest: std::rc::Rc<std::cell::RefCell<crate::emoji_suggest::Suggest>>,
     /// Custom emoji need Premium in the open chat (the field's paste reads it).
@@ -1051,6 +1053,7 @@ impl MainView {
             reactions_ui: Default::default(),
             reaction_fx: Default::default(),
             corner_ui: Default::default(),
+            media_ui: Default::default(),
             emoji_set_removing: None,
             columns: Columns::default(),
             columns_path: None,
@@ -2005,6 +2008,17 @@ impl MainView {
                 my_tags,
             } => {
                 self.reactions_came(list, top, recent, (tags, my_tags));
+                cx.notify();
+            }
+            Update::MediaImage { key, image, size } => {
+                self.media_picture_came(key, Some((image, size)));
+                cx.notify();
+            }
+            Update::MediaFailed(key) => {
+                self.media_picture_came(key, None);
+            }
+            Update::AnimatedEmoji(list) => {
+                self.animated_emoji_came(list);
                 cx.notify();
             }
             Update::SavedTags(tags) => {
@@ -3492,6 +3506,19 @@ impl MainView {
             .messages
             .get(i + 1)
             .is_some_and(|n| Self::attached(pane, item, n));
+        // Albums (`GroupedMedia`): the album's last message draws it, the
+        // others nothing.
+        let Some(group) = media::album_of(pane.messages, i) else {
+            return div().into_any_element();
+        };
+        let plan = self.media_plan(item, &group);
+        // The caption: an album's text is on one of its messages.
+        let text_item = group
+            .iter()
+            .rev()
+            .find(|m| !m.text.is_empty())
+            .copied()
+            .unwrap_or(item);
 
         let (bg, fg, date_fg) = if item.out {
             (p.msg_out_bg, p.history_text_out_fg, p.msg_out_date_fg)
@@ -3519,13 +3546,43 @@ impl MainView {
             .as_ref()
             .filter(|_| !prev_attached && !comments_root);
         // Media is not drawn yet: its caption stands in ("Photo", "Voice message").
-        let media = item.media.as_ref();
-        let text = if item.text.is_empty() {
+        // Media not drawn yet: its caption stands in ("Photo", "Voice message").
+        let media = item.media.as_ref().filter(|_| plan.is_none());
+        // A text of only emoji is drawn large instead (`LargeEmoji`).
+        let hides_text = matches!(
+            plan,
+            Some(media::Plan::Large(_)) | Some(media::Plan::Sticker { emoji: true, .. })
+        );
+        let unsupported = matches!(
+            item.media_view.as_deref(),
+            Some(tdr_data::media::MediaView::Unsupported)
+        );
+        let text = if hides_text {
+            String::new()
+        } else if unsupported {
+            media::UNSUPPORTED.to_string()
+        } else if text_item.text.is_empty() {
             media.cloned().unwrap_or_default()
         } else {
-            item.text.clone()
+            text_item.text.clone()
         };
         let media_line = media.filter(|_| !item.text.is_empty());
+        // `drawBubble`: stickers and the like never have one; a photo or a
+        // video only with something else to show (`needsBubble`).
+        let shown_reply = item
+            .reply
+            .as_ref()
+            .filter(|r| pane.thread_root != Some(r.msg_id));
+        let bubbleless = plan.as_ref().is_some_and(|p| {
+            p.unwrapped()
+                || (p.bubble_optional()
+                    && text.is_empty()
+                    && sender.is_none()
+                    && item.forwarded.is_none()
+                    && shown_reply.is_none()
+                    && post.is_none_or(|p| p.comments.is_none())
+                    && !comments_root)
+        });
         let time_text = if item.edited {
             format!("edited {}", item.time)
         } else {
@@ -3577,10 +3634,13 @@ impl MainView {
         let skip_w = lg(MSG_DATE_SPACE) + info_w - lg(MSG_DATE_DELTA_X);
         let skip_h = date_font.height - lg(MSG_DATE_DELTA_Y);
         // The text (`rich_text`): its natural width has the skip block at its end.
-        let text_key = (pane.peer.unwrap_or(PeerKey::user(0)), item.id);
-        let caption_only = item.text.is_empty();
-        let entities: &[crate::rich_text::TextEntity] =
-            if caption_only { &[] } else { &item.entities };
+        let text_key = (pane.peer.unwrap_or(PeerKey::user(0)), text_item.id);
+        let caption_only = text_item.text.is_empty() || hides_text;
+        let entities: &[crate::rich_text::TextEntity] = if caption_only {
+            &[]
+        } else {
+            &text_item.entities
+        };
         let measured = self.rich_measured(text_key, &text, entities, window);
         // `refreshInfoSkipBlock`: with reactions the text has no skip block,
         // the reactions take it.
@@ -3594,7 +3654,9 @@ impl MainView {
         let reactions_fx: &[reactions::PillFx] = shown_reactions
             .as_ref()
             .map_or(&[], |(_, fx)| fx.as_slice());
-        let text_skip = if reactions.is_some() {
+        // A link preview under the text takes the time after itself.
+        let media_below_text = !bubbleless && plan.as_ref().is_some_and(|p| !p.above_text());
+        let text_skip = if reactions.is_some() || text.is_empty() || media_below_text {
             (0., 0.)
         } else {
             (skip_w, skip_h)
@@ -3642,6 +3704,10 @@ impl MainView {
         } else {
             0.
         };
+        // The media's width counts as the text's (it spans the whole bubble).
+        let media_inner = plan.as_ref().filter(|_| !bubbleless).map_or(0., |p| {
+            self.media_max_width(p, text_item, window) - 2. * pad_x
+        });
         // Whole device pixels; the text is laid out at this width.
         let inner = (text_w
             .max(reactions_w)
@@ -3650,13 +3716,24 @@ impl MainView {
             .max(forwarded_w)
             .max(comments_w)
             .max(reply_w)
+            .max(media_inner)
             .max(if comments_root { max_text } else { 0. })
             .min(max_text)
             * scale::get())
         .ceil()
             / scale::get();
+        // Without a bubble the media has its own size (`UnwrappedMedia`).
+        let bubbleless_size = plan
+            .as_ref()
+            .filter(|_| bubbleless)
+            .map(|p| self.bubbleless_size(p, chat_width - lg(reserved)));
+        let inner = bubbleless_size.map_or(inner, |(w, _)| w);
         let text_layout = self.rich_layout(text_key, &measured, inner, text_skip);
-        let text_h = text_layout.height;
+        let text_h = if text.is_empty() {
+            0.
+        } else {
+            text_layout.height
+        };
         let reactions_layout = reactions.map(|r| {
             (
                 r,
@@ -3694,6 +3771,138 @@ impl MainView {
             p.msg_in_shadow
         };
 
+        // The media (`Message::draw`'s `paintMedia`): the bubble's whole width,
+        // its corners where it touches the bubble's edges, `mediaInBubbleSkip`
+        // from what is around it.
+        let info_line = media::InfoLine {
+            views: views.clone(),
+            time: time_text.clone(),
+            read: item.read,
+        };
+        let media_key = (pane.peer.unwrap_or(PeerKey::user(0)), item.id);
+        let mut info_over: Option<media::InfoOver> = None;
+        let mut media_h = 0.;
+        let mut media_sticker_w = 0.;
+        let mut media_above: Option<AnyElement> = None;
+        let mut media_below: Option<AnyElement> = None;
+        if let Some(plan) = &plan {
+            if let Some((w, h)) = bubbleless_size {
+                let unwrapped = plan.unwrapped();
+                let corners = gpui::Corners {
+                    top_left: tl,
+                    top_right: tr,
+                    bottom_left: if next_attached { bl } else { small },
+                    bottom_right: if next_attached { br } else { small },
+                };
+                let corners = if unwrapped {
+                    gpui::Corners::default()
+                } else {
+                    corners
+                };
+                media_h = h;
+                media_sticker_w = w;
+                info_over = Some(if unwrapped {
+                    media::InfoOver::Background
+                } else {
+                    media::InfoOver::Image
+                });
+                media_above = Some(self.render_media(
+                    plan,
+                    media_key,
+                    (w, h),
+                    corners,
+                    (item.out, true, true),
+                    window,
+                ));
+            } else {
+                let above = plan.above_text();
+                let has_text = !text.is_empty();
+                let something_above = sender.is_some()
+                    || forwarded.is_some()
+                    || reply.is_some()
+                    || (!above && has_text);
+                let something_below =
+                    reactions.is_some() || comments.is_some() || (above && has_text);
+                let (top, bottom) = (!something_above, !something_below);
+                let w = inner + 2. * pad_x;
+                let h = self.media_height(plan, w, (top, bottom), inner, window);
+                media_h = h;
+                let zero = gpui::px(0.);
+                let corners = gpui::Corners {
+                    top_left: if top { tl } else { zero },
+                    top_right: if top { tr } else { zero },
+                    bottom_left: if bottom { bl } else { zero },
+                    bottom_right: if bottom { br } else { zero },
+                };
+                if bottom && plan.info_over() {
+                    info_over = Some(media::InfoOver::Image);
+                }
+                let skip = lg(media::MEDIA_IN_BUBBLE_SKIP);
+                // Over the bubble's padding where it touches its edges: laid
+                // out shorter, drawn shifted (GPUI's layout mismeasures
+                // negative margins in the list's rows).
+                let cut_top = if top { pad_y } else { 0. };
+                let cut_bottom = if bottom { pad_y } else { 0. };
+                let element = div()
+                    .relative()
+                    .flex_none()
+                    .left(gpui::px(-pad_x))
+                    .w(gpui::px(w))
+                    .h(gpui::px((h - cut_top - cut_bottom).max(0.)))
+                    .mt(gpui::px(if top { 0. } else { skip }))
+                    .mb(gpui::px(if !bottom && above && has_text {
+                        skip
+                    } else {
+                        0.
+                    }))
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(gpui::px(-cut_top))
+                            .w(gpui::px(w))
+                            .h(gpui::px(h))
+                            .child(self.render_media(
+                                plan,
+                                media_key,
+                                (w, h),
+                                corners,
+                                (item.out, top, bottom),
+                                window,
+                            )),
+                    )
+                    .into_any_element();
+                if above {
+                    media_above = Some(element);
+                } else {
+                    media_below = Some(element);
+                }
+            }
+        }
+        let info_pill = info_over.map(|kind| {
+            let pill = media::render_info_pill(&info_line, kind, p, window).absolute();
+            match kind {
+                // Over the picture: above the reactions under it when there is
+                // no bubble.
+                media::InfoOver::Image => {
+                    pill.right(gpui::px(lg(media::DATE_IMG_DELTA)))
+                        .bottom(gpui::px(
+                            lg(media::DATE_IMG_DELTA) + if bubbleless { reactions_h } else { 0. },
+                        ))
+                }
+                // `UnwrappedMedia::calculateFullRight`: beside the sticker.
+                media::InfoOver::Background => {
+                    let pill = pill.bottom(gpui::px(reactions_h));
+                    if right_side {
+                        pill.right(gpui::px(0.))
+                    } else {
+                        pill.left(gpui::px(
+                            media_sticker_w - 2. * lg(media::DATE_IMG_PADDING.0),
+                        ))
+                    }
+                }
+            }
+        });
         // The info sits in the bubble's corner: `msgPadding - msgDateDelta` from its
         // right and bottom edges; the checks at `historySendStatePosition` from the
         // info's right end and the date line's bottom.
@@ -3767,11 +3976,13 @@ impl MainView {
                 },
             )
         };
+        let unwrapped = plan.as_ref().is_some_and(|p| p.unwrapped());
+        let bubble_w = bubbleless_size.map_or(inner + 2. * pad_x, |(w, _)| w);
         let bubble = div()
             .relative()
             .flex_none()
             // `msgShadow` under the bubble and its rounded corners.
-            .when(!crate::profile::off("shadows"), |d| {
+            .when(!crate::profile::off("shadows") && !unwrapped, |d| {
                 d.shadow(vec![gpui::BoxShadow {
                     color: c(shadow).into(),
                     offset: point(gpui::px(0.), px(MSG_SHADOW)),
@@ -3779,14 +3990,22 @@ impl MainView {
                     spread_radius: gpui::px(0.),
                 }])
             })
-            .w(gpui::px(inner + 2. * pad_x))
-            .px(gpui::px(pad_x))
-            .py(gpui::px(pad_y))
+            .w(gpui::px(bubble_w))
+            .when(!bubbleless, |d| {
+                d.px(gpui::px(pad_x)).py(gpui::px(pad_y)).bg(c(bg))
+            })
             .rounded_tl(tl)
             .rounded_tr(tr)
-            .rounded_bl(bl)
-            .rounded_br(br)
-            .bg(c(bg))
+            .rounded_bl(if bubbleless && !next_attached {
+                small
+            } else {
+                bl
+            })
+            .rounded_br(if bubbleless && !next_attached {
+                small
+            } else {
+                br
+            })
             .text_color(c(fg))
             .flex()
             .flex_col()
@@ -3837,7 +4056,9 @@ impl MainView {
                     .text_color(c(date_fg))
                     .child(one_line(m.clone()))
             }))
-            .child(text_view)
+            .children(media_above)
+            .when(!text.is_empty(), |d| d.child(text_view))
+            .children(media_below)
             .children(reactions_layout.as_ref().map(|(r, layout)| {
                 div()
                     .w(gpui::px(inner))
@@ -3853,7 +4074,8 @@ impl MainView {
                         view,
                     ))
             }))
-            .child(info)
+            .when(info_over.is_none(), |d| d.child(info))
+            .children(info_pill)
             .when(comments_h > 0., |d| d.pb(gpui::px(pad_y + comments_h)))
             .children(comments.map(|text| {
                 let discussion = post.and_then(|p| p.discussion);
@@ -3872,7 +4094,7 @@ impl MainView {
             }));
         // The tail (`bubble_tail`) hangs outside the square corner; the shadow line
         // continues under it (`PaintBubbleGeneric`).
-        let tail = (!next_attached).then(|| {
+        let tail = (!next_attached && !bubbleless).then(|| {
             let (tail_w, tail_h) = (lg(TAIL_SIZE.0), lg(TAIL_SIZE.1));
             let fill = c(bg);
             div()
@@ -3896,7 +4118,8 @@ impl MainView {
                 .child(div().w_full().h(px(MSG_SHADOW)).bg(c(shadow)))
         });
         // The bubble's height, for the button beside it.
-        let bubble_h = 2. * pad_y
+        let bubble_h = if bubbleless { 0. } else { 2. * pad_y }
+            + media_h
             + comments_h
             + reply_h
             + text_h
@@ -4878,6 +5101,7 @@ impl MainView {
         self.trim_userpics(window);
         self.trim_text_cache();
         crate::vector::begin_frame(window);
+        self.flush_media(window);
         self.update_emoji_suggest(window, cx);
         self.update_emoji_preview(window);
         // Custom emoji painted in the last frame and not known yet.

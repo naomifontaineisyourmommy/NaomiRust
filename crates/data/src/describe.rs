@@ -422,7 +422,7 @@ impl Forward {
     }
 }
 
-fn parse<T: Deserializable>(raw: &Option<(i32, Vec<u8>)>) -> Option<T> {
+pub(crate) fn parse<T: Deserializable>(raw: &Option<(i32, Vec<u8>)>) -> Option<T> {
     let (layer, bytes) = raw.as_ref()?;
     (*layer == tdr_tl::LAYER)
         .then(|| T::from_bytes(&tdr_tl::Bytes::copy_from_slice(bytes)).ok())
