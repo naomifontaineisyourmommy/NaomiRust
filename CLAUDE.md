@@ -50,7 +50,7 @@
 - Drafts: `tdr_data::drafts` is a pure state machine ported from tdesktop, with one
   intended difference (an empty cloud draft never wipes the local one), see
   `docs/ARCHITECTURE.md`.
-- Give the user the path of the built exe (`target/release/unofficial-telegram-desktop-rust.exe`)
+- Give the user the path of the built exe (`target/release/naomirust-desktop.exe`)
   after each build: they test it directly instead of rebuilding.
 - Never put `track_focus` on an ancestor of the title bar: focusable elements
   prevent_default mouse downs and GPUI then skips the native caption buttons.
@@ -262,12 +262,25 @@
 - Video playback: `video.rs` (`Player`: a decoding thread a few frames ahead, the
   window repaints when the next frame is due, replaced frames leave the atlas in
   `drop_replaced`), `tdr_webm::Reader` (MP4/H.264 via Media Foundation's source
-  reader; test clip `crates/webm/tests/data/test.mp4`, also played by every demo
-  video). Bytes come through `Command::LoadVideo` -> `Update::VideoBytes`;
-  `MediaUi::video_frame` starts players for what autoplays.
+  reader, `open_source` reads a `tdr_webm::Source` through our own `IStream`;
+  test clip `crates/webm/tests/data/test.mp4`, also played by every demo video).
+  Videos and round videos stream (`stream::StreamFile`: 512 KB parts, the part a
+  read waits for first; `Command::StreamVideo` -> `Update::VideoStream`, the
+  download is `bridge::spawn_stream_download`); GIFs download whole first.
+  `MediaUi::video_frame` starts players for what autoplays. Demo: Daniel's video
+  streams for 7 s, its GIF downloads for 7 s.
 - Media time pills follow `needInfoDisplay` (hover via `MediaUi.hovered`, set by
   the message row's `on_hover`). Custom-emoji-only texts are `Plan::CustomEmoji`.
   Text bubbles shrink to `rich_text::Layout::real_width` (`narrowed`).
 - Chat list previews: `bridge::last_line_of` (`toPreview`), `PreviewImage` minis
   drawn by `MainView::preview_mini`; `render_last_line` draws every row's line.
 - About box: `ui/kira.rs` (picture and draggable apple); demo `--about` opens it.
+- The product is "NaomiRust Desktop" (`APP_NAME`, exe `naomirust-desktop`); icons in
+  `assets/icons` are made from `app-icon.png` (the author's logo), the tray icon is
+  the tdesktop plane in the apple's red (`tray.rs`).
+- The day background is drawn once for the display's size and pinned to the
+  window's top left (`MainView::day_background`): resizing never stretches it.
+- The message list keeps its top message by id across updates (`update_list`);
+  an album is drawn at its last message with its first message's info.
+- About's apple (`ui/kira.rs`): cut by an alpha flood fill, held by its stem's tip
+  (`STEM_TIP`), a pendulum while held; turned images cached per degree.

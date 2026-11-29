@@ -34,6 +34,9 @@ pub struct OneLine {
     colored_color: Option<tdr_theme::Color>,
     /// Byte ranges drawn as custom emoji.
     custom: Vec<(std::ops::Range<usize>, i64)>,
+    /// Byte ranges in italic, underlined, struck through or monospace
+    /// (`bridge::PREVIEW_*` flags).
+    formats: Vec<(std::ops::Range<usize>, u8)>,
 }
 
 /// One line of `text` in the current text style, as wide as its parent, cut with "…".
@@ -49,6 +52,7 @@ pub fn one_line(text: impl Into<SharedString>) -> OneLine {
         colored: Vec::new(),
         colored_color: None,
         custom: Vec::new(),
+        formats: Vec::new(),
     }
 }
 
@@ -80,6 +84,12 @@ impl OneLine {
     /// Draws these byte ranges as custom emoji (over their fallback emoji).
     pub fn custom_emoji(mut self, ranges: Vec<(std::ops::Range<usize>, i64)>) -> Self {
         self.custom = ranges;
+        self
+    }
+
+    /// Draws these byte ranges with their formatting (`bridge::PREVIEW_*`).
+    pub fn formatted(mut self, ranges: Vec<(std::ops::Range<usize>, u8)>) -> Self {
+        self.formats = ranges;
         self
     }
 
@@ -193,6 +203,15 @@ impl Element for OneLine {
             .filter(|r| text.is_char_boundary(r.start) && text.is_char_boundary(r.end))
             .cloned()
             .collect();
+        let formats: Vec<(std::ops::Range<usize>, u8)> = self
+            .formats
+            .iter()
+            .filter(|(r, _)| r.start < r.end && r.end <= text.len())
+            .filter(|(r, _)| text.is_char_boundary(r.start) && text.is_char_boundary(r.end))
+            .cloned()
+            .collect();
+        let mono = (!formats.is_empty()).then(|| crate::rich_text::mono_family(window));
+        let line_width = (font_size / 14.).max(px(1.)).round();
         let colored_color = self
             .colored_color
             .map(|m| -> gpui::Hsla { gpui::rgba(m.rgba()).into() });
@@ -209,7 +228,12 @@ impl Element for OneLine {
         // text of a cut line, its "…" after it in the plain style).
         let shape = |window: &mut Window, text: SharedString, limit: usize| {
             let mut cuts = vec![0, text.len(), limit.min(text.len())];
-            for r in spoilers.iter().chain(&marked).chain(&colored) {
+            for r in spoilers
+                .iter()
+                .chain(&marked)
+                .chain(&colored)
+                .chain(formats.iter().map(|(r, _)| r))
+            {
                 cuts.push(r.start.min(limit));
                 cuts.push(r.end.min(limit));
             }
@@ -234,11 +258,37 @@ impl Element for OneLine {
                         run.color = color;
                     }
                 }
+                let flags = formats
+                    .iter()
+                    .filter(|(r, _)| a < limit && r.start <= a && b <= r.end)
+                    .fold(0, |all, (_, f)| all | f);
+                if flags & crate::bridge::PREVIEW_CODE != 0
+                    && let Some(mono) = &mono
+                {
+                    run.font = gpui::font(mono.clone());
+                } else if flags & crate::bridge::PREVIEW_ITALIC != 0 {
+                    run.font.style = gpui::FontStyle::Italic;
+                }
+                if flags & crate::bridge::PREVIEW_UNDERLINE != 0 {
+                    run.underline = Some(gpui::UnderlineStyle {
+                        thickness: line_width,
+                        color: None,
+                        wavy: false,
+                    });
+                }
+                if flags & crate::bridge::PREVIEW_STRIKE != 0 {
+                    run.strikethrough = Some(gpui::StrikethroughStyle {
+                        thickness: line_width,
+                        color: None,
+                    });
+                }
                 if a < limit && spoilers.iter().any(|r| r.start <= a && b <= r.end) {
                     run.color.a = 0.;
                 }
                 runs.push(run);
             }
+            // Runs in another font need another color (`layout_line`).
+            crate::rich_text::separate_fonts(&mut runs);
             if runs.is_empty() {
                 runs.push(style.to_run(text.len()));
             }

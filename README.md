@@ -1,4 +1,4 @@
-# Unofficial Telegram Desktop Rust
+# NaomiRust Desktop
 
 Неофициальный клиент Telegram для Windows, macOS и Linux, переписанный на Rust
 с упором на максимальную производительность: GPU-рендеринг всего интерфейса,

@@ -1,14 +1,14 @@
 [package]
 name = "tdr-app"
 version = "0.1.0"
-description = "Unofficial Telegram Desktop Rust — the desktop application"
+description = "NaomiRust Desktop — the desktop application"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
 [[bin]]
-name = "unofficial-telegram-desktop-rust"
+name = "naomirust-desktop"
 path = "src/main.rs"
 
 [dependencies]

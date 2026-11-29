@@ -2,8 +2,8 @@
 //! the window closes to the tray, a click on the icon shows or hides it, the right
 //! button opens the app's own menu (`tray_menu`).
 //!
-//! The icon is tdesktop's monochrome tray plane (`tray_monochrome.svg`) painted in our
-//! brand orange. It is drawn at `SM_CXSMICON`, like tdesktop's.
+//! The icon is tdesktop's monochrome tray plane (`tray_monochrome.svg`) painted in the
+//! red of the app icon's apple. It is drawn at `SM_CXSMICON`, like tdesktop's.
 //!
 //! Plain Win32: a message-only window receives the icon's callbacks on the UI thread
 //! (GPUI's message loop dispatches them) and forwards them to the app over a channel.
@@ -57,9 +57,9 @@ const ICON_ID: u32 = 1;
 
 /// tdesktop's `Telegram/Resources/icons/tray_monochrome.svg` (vendored).
 const TRAY_SVG: &str = include_str!("../../../assets/tdesktop-icons/tray_monochrome.svg");
-/// The brand orange of the app icon (top and bottom of its gradient).
-const ORANGE_TOP: &str = "#EA6A29";
-const ORANGE_BOTTOM: &str = "#DC5F23";
+/// The red of the app icon's apple (top and bottom of its gradient).
+const APPLE_TOP: &str = "#EE2A1E";
+const APPLE_BOTTOM: &str = "#C8110C";
 
 thread_local! {
     static EVENTS: RefCell<Option<UnboundedSender<TrayEvent>>> = const { RefCell::new(None) };
@@ -98,7 +98,7 @@ impl Tray {
             let class = WNDCLASSW {
                 lpfnWndProc: Some(window_proc),
                 hInstance: instance.into(),
-                lpszClassName: w!("UnofficialTelegramDesktopRustTray"),
+                lpszClassName: w!("NaomiRustDesktopTray"),
                 ..Default::default()
             };
             RegisterClassW(&class);
@@ -284,8 +284,8 @@ fn render_icon(size: u32) -> Option<Vec<u8>> {
         "<g ",
         &format!(
             "<defs><linearGradient id=\"brand\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">\
-             <stop offset=\"0\" stop-color=\"{ORANGE_TOP}\"/>\
-             <stop offset=\"1\" stop-color=\"{ORANGE_BOTTOM}\"/></linearGradient></defs><g "
+             <stop offset=\"0\" stop-color=\"{APPLE_TOP}\"/>\
+             <stop offset=\"1\" stop-color=\"{APPLE_BOTTOM}\"/></linearGradient></defs><g "
         ),
         1,
     );
@@ -349,12 +349,12 @@ unsafe fn create_icon(rgba: &[u8], size: u32) -> Option<HICON> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn icon_renders_in_orange() {
+    fn icon_renders_in_apple_red() {
         let rgba = super::render_icon(32).expect("svg renders");
         assert_eq!(rgba.len(), 32 * 32 * 4);
         let opaque: Vec<_> = rgba.chunks(4).filter(|p| p[3] == 255).collect();
         assert!(opaque.len() > 100, "the plane covers part of the icon");
-        // Orange: red high, blue low.
-        assert!(opaque.iter().all(|p| p[0] > 200 && p[2] < 60));
+        // Apple red: red high, green and blue low.
+        assert!(opaque.iter().all(|p| p[0] > 190 && p[1] < 60 && p[2] < 40));
     }
 }

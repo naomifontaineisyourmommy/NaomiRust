@@ -30,9 +30,7 @@ fn pipe_name(data_dir: &Path) -> HSTRING {
     let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
         (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
     });
-    HSTRING::from(format!(
-        r"\\.\pipe\unofficial-telegram-desktop-rust-{hash:016x}"
-    ))
+    HSTRING::from(format!(r"\\.\pipe\naomirust-desktop-{hash:016x}"))
 }
 
 /// Becomes the running copy (and calls `show` whenever another start asks for the

@@ -537,7 +537,7 @@ fn floor_boundary(text: &str, mut i: usize) -> usize {
 }
 
 /// The monospace family tdesktop picks on Windows (`ManualMonospaceFont`).
-fn mono_family(window: &Window) -> SharedString {
+pub fn mono_family(window: &Window) -> SharedString {
     static FAMILY: std::sync::OnceLock<SharedString> = std::sync::OnceLock::new();
     FAMILY
         .get_or_init(|| {

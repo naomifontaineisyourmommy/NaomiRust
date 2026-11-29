@@ -240,7 +240,7 @@ pub fn open(
         // Not `Transparent`: on Windows that adds a tinted backdrop (a light box around
         // the menu). The frame is cleared to transparent anyway (DirectComposition).
         window_background: WindowBackgroundAppearance::Opaque,
-        app_id: Some("unofficial-telegram-desktop-rust".into()),
+        app_id: Some("naomirust-desktop".into()),
         ..Default::default()
     };
     let opened = cx.open_window(options, |window, cx| {

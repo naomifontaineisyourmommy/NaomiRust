@@ -2,7 +2,7 @@
 
 | Путь | Источник | Лицензия |
 |---|---|---|
-| `icons/` | Иконка проекта (автор — владелец репозитория); `.ico` и PNG разных размеров получены из `app-icon.png` | как у проекта |
+| `icons/` | Логотип проекта (автор — владелец репозитория), `app-icon.png`; `.ico` и PNG разных размеров получены из него | как у проекта |
 | `theme/colors.palette` | `desktop-app/lib_ui`, `ui/colors.palette` (коммит, закреплённый в tdesktop) | GPLv3 (tdesktop) |
 | `theme/night.tdesktop-theme` | tdesktop, `Telegram/Resources/night.tdesktop-theme` | GPLv3 (tdesktop) |
 | `tdesktop-icons/*.png` | tdesktop, `Telegram/Resources/icons/` (имя файла: путь с `/` → `__`); серые маски в трёх масштабах, цвет подставляется из палитры при отрисовке | GPLv3 (tdesktop) |

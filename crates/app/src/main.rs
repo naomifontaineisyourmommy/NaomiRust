@@ -1,4 +1,4 @@
-//! Unofficial Telegram Desktop Rust — the desktop application.
+//! NaomiRust Desktop — the desktop application.
 //!
 //! The window (GPUI) runs on the main thread; network and cache live on the data thread
 //! (`bridge`). The account is the one logged in with the console client (`tdr login`):
@@ -35,6 +35,7 @@ mod rich_text;
 mod root;
 mod scale;
 mod spoiler;
+mod stream;
 mod text_input;
 mod toast;
 #[cfg(windows)]
@@ -56,7 +57,7 @@ use gpui::{
 };
 use tdr_api::Config;
 
-pub const APP_NAME: &str = "Unofficial Telegram Desktop Rust";
+pub const APP_NAME: &str = "NaomiRust Desktop";
 /// The project's repository (`repository` in the workspace's Cargo.toml). Every link
 /// to it in the app is made from this (`ui::layers::repo_url`).
 pub const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
@@ -304,7 +305,7 @@ fn main() {
                         appears_transparent: true,
                         traffic_light_position: None,
                     }),
-                    app_id: Some("unofficial-telegram-desktop-rust".into()),
+                    app_id: Some("naomirust-desktop".into()),
                     ..Default::default()
                 },
                 |window, cx| {

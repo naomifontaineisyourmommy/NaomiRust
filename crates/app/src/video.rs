@@ -3,7 +3,9 @@
 //! allows: up to 50 MB by default).
 //!
 //! A player decodes on a thread of its own (`tdr_webm::Reader`: Media
-//! Foundation) a few frames ahead, already scaled to about the size shown.
+//! Foundation) a few frames ahead, already scaled to about the size shown,
+//! reading its file while it downloads (`stream`): when it reaches bytes not
+//! there yet, its clock waits and the window shows the radial.
 //! The window takes the frame due by its clock when it paints and asks to be
 //! painted again when the next one is due (`repaint::at`), never every vsync.
 //! The clock stands still while the window is inactive (`repaint::paused`), as
@@ -52,6 +54,29 @@ struct Shared {
     space: Condvar,
     stop: AtomicBool,
     failed: AtomicBool,
+    /// The decoder waits for the download.
+    waiting: AtomicBool,
+}
+
+/// The player's reads of its file (stopped with the player).
+struct Reading {
+    file: Arc<crate::stream::StreamFile>,
+    shared: Arc<Shared>,
+}
+
+impl tdr_webm::Source for Reading {
+    fn size(&self) -> u64 {
+        self.file.size() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Option<usize> {
+        self.file.read(
+            offset as usize,
+            buf,
+            &self.shared.stop,
+            &self.shared.waiting,
+        )
+    }
 }
 
 /// One video playing.
@@ -66,14 +91,18 @@ pub struct Player {
 }
 
 impl Player {
-    /// Starts decoding `bytes` at most `max_side` device pixels on the longer side.
-    pub fn start(bytes: Arc<Vec<u8>>, max_side: u32) -> Player {
+    /// Starts decoding `file` at most `max_side` device pixels on the longer side.
+    pub fn start(file: Arc<crate::stream::StreamFile>, max_side: u32) -> Player {
         let shared = Arc::new(Shared::default());
         let duration_ms = Arc::new(Mutex::new(0));
         let (thread_shared, thread_duration) = (shared.clone(), duration_ms.clone());
+        let reading = Arc::new(Reading {
+            file,
+            shared: shared.clone(),
+        });
         let spawned = std::thread::Builder::new()
             .name("video".into())
-            .spawn(move || decode(&bytes, max_side, &thread_shared, &thread_duration));
+            .spawn(move || decode(reading, max_side, &thread_shared, &thread_duration));
         if spawned.is_err() {
             shared.failed.store(true, Ordering::Relaxed);
         }
@@ -95,14 +124,16 @@ impl Player {
     /// the first one is decoded.
     pub fn frame(&mut self) -> Option<(Arc<RenderImage>, (u32, u32))> {
         let now = Instant::now();
+        let mut queue = self.shared.queue.lock().unwrap();
+        // Waiting for the next frame (the download, the decoder) stops the clock.
         if !crate::repaint::paused()
+            && !queue.is_empty()
             && let Some(moved) = self.moved
         {
             let step = now.duration_since(moved).as_millis() as u64;
             self.clock += step.min(MAX_STEP_MS);
         }
         self.moved = Some(now);
-        let mut queue = self.shared.queue.lock().unwrap();
         let mut took = false;
         while let Some(front) = queue.front() {
             // The first frame shows at once; later ones when they are due.
@@ -134,6 +165,12 @@ impl Player {
         self.current.clone()
     }
 
+    /// It waits for bytes not downloaded yet, nothing left to show (the
+    /// radial shows).
+    pub fn buffering(&self) -> bool {
+        self.shared.waiting.load(Ordering::Relaxed) && self.shared.queue.lock().unwrap().is_empty()
+    }
+
     /// Milliseconds left until the loop's end (`Gif::drawCornerStatus`).
     pub fn left_ms(&self) -> Option<u64> {
         let duration = *self.duration_ms.lock().unwrap();
@@ -156,8 +193,8 @@ impl Drop for Player {
 }
 
 #[cfg(windows)]
-fn decode(bytes: &[u8], max_side: u32, shared: &Shared, duration: &Mutex<u64>) {
-    let mut reader = match tdr_webm::Reader::open(bytes, max_side) {
+fn decode(reading: Arc<Reading>, max_side: u32, shared: &Shared, duration: &Mutex<u64>) {
+    let mut reader = match tdr_webm::Reader::open_source(reading, max_side) {
         Ok(reader) => reader,
         Err(e) => {
             tracing::debug!("video: {e}");
@@ -213,9 +250,12 @@ fn decode(bytes: &[u8], max_side: u32, shared: &Shared, duration: &Mutex<u64>) {
                     return;
                 }
             }
+            // (Stopped while it waited for the download: nothing to tell.)
             Err(e) => {
-                tracing::debug!("video: {e}");
-                shared.failed.store(true, Ordering::Relaxed);
+                if !shared.stop.load(Ordering::Relaxed) {
+                    tracing::debug!("video: {e}");
+                    shared.failed.store(true, Ordering::Relaxed);
+                }
                 return;
             }
         }
@@ -223,6 +263,6 @@ fn decode(bytes: &[u8], max_side: u32, shared: &Shared, duration: &Mutex<u64>) {
 }
 
 #[cfg(not(windows))]
-fn decode(_: &[u8], _: u32, shared: &Shared, _: &Mutex<u64>) {
+fn decode(_: Arc<Reading>, _: u32, shared: &Shared, _: &Mutex<u64>) {
     shared.failed.store(true, Ordering::Relaxed);
 }

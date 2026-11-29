@@ -1923,10 +1923,11 @@ impl MainView {
         }
     }
 
-    /// The day wallpaper, made for the whole area below the title bar right of the chat
-    /// list (as tdesktop fills the main section) and shown from `top` down. It is drawn
-    /// for the exact pixel size in the background; meanwhile the last one, or the bare
-    /// gradient, is stretched over the area.
+    /// The day wallpaper, shown in the chat area from `top` down. Our own difference
+    /// from tdesktop, which draws it for the chat area's exact size and stretches the
+    /// old one while it resizes: it is drawn once for the whole screen (the window's
+    /// display) and pinned to the window's top left, so resizing the window or the
+    /// chat list only shows more or less of it, never stretches or moves it.
     fn day_background(
         &mut self,
         top: f32,
@@ -1936,13 +1937,26 @@ impl MainView {
         if self.dark {
             return None;
         }
-        let width = self.chat_width(window);
-        let height = f32::from(window.viewport_size().height) - TITLE_HEIGHT;
+        let viewport = window.viewport_size();
+        let screen = window
+            .display(cx)
+            .map(|d| d.bounds().size)
+            .unwrap_or(viewport);
+        let width = f32::from(screen.width).max(f32::from(viewport.width));
+        let height = f32::from(screen.height).max(f32::from(viewport.height)) - TITLE_HEIGHT;
         let scale = window.scale_factor();
         let size = (
-            (width * scale).round().max(1.) as u32,
-            (height * scale).round().max(1.) as u32,
+            (width * scale).ceil().max(1.) as u32,
+            (height * scale).ceil().max(1.) as u32,
         );
+        // Device pixels one to one.
+        let (width, height) = (size.0 as f32 / scale, size.1 as f32 / scale);
+        let left = self.filters_width()
+            + if self.one_column() {
+                0.
+            } else {
+                self.dialogs_width(window)
+            };
         if self.day_background.as_ref().is_none_or(|(s, _)| *s != size) && !self.day_background_busy
         {
             self.day_background_busy = true;
@@ -1965,7 +1979,7 @@ impl MainView {
         let element = match &self.day_background {
             Some((_, image)) => img(image.clone())
                 .absolute()
-                .left_0()
+                .left(px(-left))
                 .top(px(-top))
                 .w(px(width))
                 .h(px(height))
@@ -1973,7 +1987,7 @@ impl MainView {
                 .into_any_element(),
             None => div()
                 .absolute()
-                .left_0()
+                .left(px(-left))
                 .top(px(-top))
                 .w(px(width))
                 .h(px(height))
@@ -2045,8 +2059,8 @@ impl MainView {
                 self.media_progress_came(key, loaded);
                 cx.notify();
             }
-            Update::VideoBytes { key, bytes } => {
-                self.video_bytes_came(key, bytes);
+            Update::VideoStream { key, file } => {
+                self.video_stream_came(key, file);
                 cx.notify();
             }
             Update::DocumentState { key, loaded } => {
@@ -2297,6 +2311,38 @@ impl MainView {
         if let Some(peer) = self.selected {
             self.diff_reactions(peer, &old, &new);
         }
+        // Scrolled up, the message at the top stays where it is, whatever comes
+        // or goes around it (re-measuring it would put its top at the top, a
+        // window of history dropping its oldest message would shift the rest).
+        let top = self.messages_state.logical_scroll_top();
+        let anchor = old.get(top.item_ix).map(|m| (m.id, top.offset_in_item));
+        self.splice_list(old, new);
+        if let Some((id, offset_in_item)) = anchor
+            && let Some(ix) = self.messages.iter().position(|m| m.id == id)
+        {
+            self.messages_state.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item,
+            });
+        }
+    }
+
+    fn splice_list(&mut self, mut old: Vec<MessageItem>, new: Vec<MessageItem>) {
+        // The newest messages shown, a new one came: the oldest went away.
+        if let Some(dropped) = new
+            .first()
+            .and_then(|first| old.iter().position(|m| m.id == first.id))
+            .filter(|&d| d > 0)
+            && new.len() >= old.len() - dropped
+            && new.iter().zip(&old[dropped..]).all(|(a, b)| a.id == b.id)
+        {
+            self.messages_state.splice(0..dropped, 0);
+            old.drain(..dropped);
+            if !old.is_empty() {
+                // The new first message gets its date and its own header.
+                self.messages_state.splice(0..1, 1);
+            }
+        }
         let same_block = old.first().and_then(|first| {
             let k = new.iter().position(|m| m.id == first.id)?;
             let matches = new.len() >= k + old.len()
@@ -2338,6 +2384,7 @@ impl MainView {
                 let len = new.len();
                 self.messages = new;
                 self.messages_state.reset(len);
+                // (`update_list` moves it to the same message when it is still there.)
                 if !at_bottom && len > 0 {
                     self.messages_state.scroll_to(ListOffset {
                         item_ix: top.item_ix.min(len - 1),
@@ -3499,6 +3546,15 @@ impl MainView {
         view: &WeakEntity<Self>,
     ) -> AnyElement {
         let p = self.palette();
+        // Albums (`GroupedMedia`): the album's last message draws it, the
+        // others nothing, with the first message's info: tdesktop's album is
+        // its first item's view (`Element::refreshMedia`), and the date, the
+        // views, the comments and the reactions are that message's.
+        let Some(group) = media::album_of(pane.messages, i) else {
+            return div().into_any_element();
+        };
+        let start = i + 1 - group.len();
+        let item: &MessageItem = group.first().copied().unwrap_or(item);
         let chat = pane.peer.and_then(|peer| self.chat_item(peer));
         let is_group = chat.is_some_and(|d| d.is_group());
         let is_saved = chat.is_some_and(|d| d.is_saved);
@@ -3513,16 +3569,11 @@ impl MainView {
         let with_userpic =
             post.is_none() && !comments_root && (wide || ((is_group || is_saved) && !item.out));
 
-        let prev_attached = i > 0 && Self::attached(pane, &pane.messages[i - 1], item);
+        let prev_attached = start > 0 && Self::attached(pane, &pane.messages[start - 1], item);
         let next_attached = pane
             .messages
             .get(i + 1)
             .is_some_and(|n| Self::attached(pane, item, n));
-        // Albums (`GroupedMedia`): the album's last message draws it, the
-        // others nothing.
-        let Some(group) = media::album_of(pane.messages, i) else {
-            return div().into_any_element();
-        };
         let plan = self.media_plan(item, &group);
         // The caption: an album's text is on one of its messages.
         let text_item = group
@@ -4418,10 +4469,11 @@ impl MainView {
         service_fg: tdr_theme::Color,
         window: &Window,
     ) -> gpui::Div {
-        let (full, colored, spoilers, custom) = match &last.accent {
+        let (full, colored, spoilers, custom, formats) = match &last.accent {
             Some(accent) if last.text.is_empty() => (
                 accent.clone(),
                 std::iter::once(0..accent.len()).collect(),
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
             ),
@@ -4438,6 +4490,10 @@ impl MainView {
                         .iter()
                         .map(|(r, id)| (r.start + shift..r.end + shift, *id))
                         .collect(),
+                    last.formats
+                        .iter()
+                        .map(|(r, f)| (r.start + shift..r.end + shift, *f))
+                        .collect(),
                 )
             }
             None => (
@@ -4445,6 +4501,7 @@ impl MainView {
                 Vec::new(),
                 last.spoilers.clone(),
                 last.custom.clone(),
+                last.formats.clone(),
             ),
         };
         let with_images = !last.images.is_empty();
@@ -4485,7 +4542,8 @@ impl MainView {
                     one_line(full)
                         .colored(colored, service_fg)
                         .spoilers(spoilers, text_fg)
-                        .custom_emoji(custom),
+                        .custom_emoji(custom)
+                        .formatted(formats),
                 ),
             )
     }

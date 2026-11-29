@@ -670,6 +670,7 @@ impl MainView {
         });
         self.box_frame_aligned(width, body, vec![close], true)
             .relative()
+            .child(div().h(px(super::kira::BOX_EXTRA_BOTTOM)))
             .children(self.render_kira(window, cx))
             .into_any_element()
     }

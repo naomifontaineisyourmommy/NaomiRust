@@ -2,18 +2,138 @@
 //! system decodes) for playing in the chat: Media Foundation's source reader
 //! over the file's bytes, frames in BGRA scaled down by its video processor
 //! (tdesktop streams them through FFmpeg).
+//!
+//! A video can be read while it downloads ([`Source`]): the reader asks for
+//! bytes at any offset and waits until they come.
 
-use windows::Win32::Foundation::HGLOBAL;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, HGLOBAL, S_FALSE, S_OK, STG_E_ACCESSDENIED};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, PROPVARIANT};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, STREAM_SEEK_SET};
+use windows::Win32::System::Com::{
+    COINIT_MULTITHREADED, CoInitializeEx, ISequentialStream_Impl, IStream, IStream_Impl, LOCKTYPE,
+    STATFLAG, STATSTG, STGC, STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_END,
+    STREAM_SEEK_SET,
+};
 use windows::Win32::System::Variant::VT_I8;
-use windows::core::Interface;
+use windows::core::{Interface, implement};
 
 use crate::Error;
 
 fn err(e: windows::core::Error) -> Error {
     Error::Decode(e.message())
+}
+
+/// A file that may still be downloading.
+pub trait Source: Send + Sync {
+    /// The whole file's length.
+    fn size(&self) -> u64;
+    /// Reads at `offset`, waiting for bytes not there yet; fewer bytes only at
+    /// the end, `None` when the file is gone (the reading stops).
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Option<usize>;
+}
+
+/// A [`Source`] as a COM stream for Media Foundation.
+#[implement(IStream)]
+struct SourceStream {
+    source: Arc<dyn Source>,
+    position: AtomicU64,
+}
+
+impl ISequentialStream_Impl for SourceStream_Impl {
+    fn Read(
+        &self,
+        pv: *mut core::ffi::c_void,
+        cb: u32,
+        pcbread: *mut u32,
+    ) -> windows::core::HRESULT {
+        let at = self.position.load(Ordering::Relaxed);
+        let buf = unsafe { std::slice::from_raw_parts_mut(pv.cast::<u8>(), cb as usize) };
+        let mut done = 0;
+        while done < buf.len() {
+            match self.source.read_at(at + done as u64, &mut buf[done..]) {
+                Some(0) => break,
+                Some(n) => done += n,
+                None => return E_FAIL,
+            }
+        }
+        self.position.store(at + done as u64, Ordering::Relaxed);
+        if !pcbread.is_null() {
+            unsafe { *pcbread = done as u32 };
+        }
+        if done < cb as usize { S_FALSE } else { S_OK }
+    }
+
+    fn Write(&self, _: *const core::ffi::c_void, _: u32, _: *mut u32) -> windows::core::HRESULT {
+        STG_E_ACCESSDENIED
+    }
+}
+
+impl IStream_Impl for SourceStream_Impl {
+    fn Seek(&self, by: i64, origin: STREAM_SEEK, new: *mut u64) -> windows::core::Result<()> {
+        let base = match origin {
+            STREAM_SEEK_SET => 0,
+            STREAM_SEEK_CUR => self.position.load(Ordering::Relaxed) as i64,
+            STREAM_SEEK_END => self.source.size() as i64,
+            _ => return Err(E_FAIL.into()),
+        };
+        let to = (base + by).max(0) as u64;
+        self.position.store(to, Ordering::Relaxed);
+        if !new.is_null() {
+            unsafe { *new = to };
+        }
+        Ok(())
+    }
+
+    fn SetSize(&self, _: u64) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn CopyTo(
+        &self,
+        _: windows::core::Ref<'_, IStream>,
+        _: u64,
+        _: *mut u64,
+        _: *mut u64,
+    ) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Commit(&self, _: &STGC) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn Revert(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn LockRegion(&self, _: u64, _: u64, _: &LOCKTYPE) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn UnlockRegion(&self, _: u64, _: u64, _: u32) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Stat(&self, stat: *mut STATSTG, _: &STATFLAG) -> windows::core::Result<()> {
+        if stat.is_null() {
+            return Err(E_FAIL.into());
+        }
+        unsafe {
+            *stat = STATSTG {
+                r#type: STGTY_STREAM.0 as u32,
+                cbSize: self.source.size(),
+                ..Default::default()
+            };
+        }
+        Ok(())
+    }
+
+    fn Clone(&self) -> windows::core::Result<IStream> {
+        Err(E_NOTIMPL.into())
+    }
 }
 
 /// A decoded picture: BGRA, opaque, `width` x `height`.
@@ -47,14 +167,31 @@ impl Reader {
     pub fn open(bytes: &[u8], max_side: u32) -> Result<Reader, Error> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            crate::mf::startup();
             let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).map_err(err)?;
             stream
                 .Write(bytes.as_ptr().cast(), bytes.len() as u32, None)
                 .ok()
                 .map_err(err)?;
             stream.Seek(0, STREAM_SEEK_SET, None).map_err(err)?;
-            let byte_stream = MFCreateMFByteStreamOnStream(&stream).map_err(err)?;
+            Self::open_stream(&stream, max_side)
+        }
+    }
+
+    /// Opens a video that may still be downloading: reads wait for its bytes.
+    pub fn open_source(source: Arc<dyn Source>, max_side: u32) -> Result<Reader, Error> {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let stream: IStream = SourceStream {
+            source,
+            position: AtomicU64::new(0),
+        }
+        .into();
+        Self::open_stream(&stream, max_side)
+    }
+
+    fn open_stream(stream: &IStream, max_side: u32) -> Result<Reader, Error> {
+        unsafe {
+            crate::mf::startup();
+            let byte_stream = MFCreateMFByteStreamOnStream(stream).map_err(err)?;
             let mut attributes: Option<IMFAttributes> = None;
             MFCreateAttributes(&mut attributes, 2).map_err(err)?;
             let attributes = attributes.ok_or(Error::NoDecoder)?;

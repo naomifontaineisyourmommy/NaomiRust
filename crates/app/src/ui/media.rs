@@ -87,6 +87,8 @@ const FILE_THUMB_GROUPED: FileLayout = FileLayout {
     thumb_skip: 14.,
 };
 /// `historyAudioDownloadSize`, `historyAudioDownloadShift`,
+/// `historyGroupRadialSize`: the play button of a small album part.
+const GROUP_RADIAL_SIZE: f32 = 44.;
 /// `msgFileRadialLine`.
 const AUDIO_DOWNLOAD_SIZE: f32 = 20.;
 const AUDIO_DOWNLOAD_SHIFT: f32 = 28.;
@@ -188,15 +190,32 @@ pub(super) struct MediaUi {
     docs_asked: RefCell<HashSet<String>>,
     docs_wanted: RefCell<Vec<(FileLoc, Origin, bool)>>,
     /// Videos playing (`crate::video`), by their file's key, with when they
-    /// were painted last; videos whose bytes were asked for, and the side they
-    /// are wanted at (device pixels).
+    /// were painted last; their files (maybe still downloading) with when
+    /// they were painted last; videos asked for, and the side they are wanted
+    /// at (device pixels); streams that failed.
     players: RefCell<HashMap<String, (crate::video::Player, Instant)>>,
+    streams: RefCell<HashMap<String, (Arc<crate::stream::StreamFile>, Instant)>>,
     videos_asked: RefCell<HashMap<String, u32>>,
-    videos_wanted: RefCell<Vec<FileLoc>>,
+    videos_wanted: RefCell<Vec<(FileLoc, Origin, usize)>>,
+    videos_failed: RefCell<HashSet<String>>,
 }
 
 /// A video not painted for this long stops (its thread and its frames go).
 const PLAYER_KEEP: Duration = Duration::from_secs(1);
+/// Its file is kept (and keeps downloading) for this long after that.
+const STREAM_KEEP: Duration = Duration::from_secs(20);
+
+/// A video playing by itself, as painted now.
+pub(super) struct Playing {
+    /// Its frame (`None` until the first one is decoded) and the milliseconds
+    /// left of the loop.
+    frame: Option<(Arc<RenderImage>, (u32, u32))>,
+    left: Option<u64>,
+    /// It waits for the download: the radial shows.
+    buffering: bool,
+    /// Bytes downloaded while the file still downloads.
+    loading: Option<usize>,
+}
 
 /// The message a file came in (its file reference is refreshed from it).
 type Origin = Option<(PeerKey, i32)>;
@@ -577,10 +596,13 @@ impl MainView {
             DocKind::Video => tdr_data::auto_download::DocumentKind::Video,
             DocKind::File => tdr_data::auto_download::DocumentKind::File,
         };
-        // Videos, round videos and GIFs that play by themselves
-        // (`ShouldAutoPlay`) are downloaded to play.
-        let autoload = tdr_data::auto_download::document(source, kind, doc.size)
-            || tdr_data::auto_download::autoplay(source, kind, doc.size);
+        // GIFs that play by themselves (`ShouldAutoPlay`) are downloaded to
+        // play; videos and round videos that do are streamed instead.
+        let autoplay = tdr_data::auto_download::autoplay(source, kind, doc.size);
+        let streamed = autoplay && matches!(doc.kind, DocKind::Video | DocKind::Round);
+        let autoload = !streamed
+            && (tdr_data::auto_download::document(source, kind, doc.size)
+                || (autoplay && doc.kind == DocKind::Gif));
         if !self.media_ui.docs.contains_key(&key)
             && self.media_ui.docs_asked.borrow_mut().insert(key.clone())
         {
@@ -597,10 +619,11 @@ impl MainView {
         }
     }
 
-    /// The frame of a video playing by itself (`ShouldAutoPlay`, once its file
-    /// is downloaded) shown `(w, h)` big, and the milliseconds left; `None`
-    /// while it isn't playing (its thumbnail shows).
-    fn video_frame(&self, doc: &DocRef, (w, h): (f32, f32)) -> Option<PlayingFrame> {
+    /// A video playing by itself (`ShouldAutoPlay`) shown `(w, h)` big: a GIF
+    /// once its file is downloaded, a video or a round video while it
+    /// downloads (`Media::Streaming`); `None` while it isn't playing (its
+    /// thumbnail shows).
+    fn video_frame(&self, doc: &DocRef, (w, h): (f32, f32)) -> Option<Playing> {
         let source = self
             .media_ui
             .source
@@ -612,40 +635,78 @@ impl MainView {
             DocKind::Video => tdr_data::auto_download::DocumentKind::Video,
             _ => return None,
         };
-        if !tdr_data::auto_download::autoplay(source, kind, doc.size)
-            || self.document_state(doc) != DocState::Loaded
-        {
+        if !tdr_data::auto_download::autoplay(source, kind, doc.size) {
             return None;
         }
         let key = doc.file().key();
-        let mut players = self.media_ui.players.borrow_mut();
-        if let Some((player, used)) = players.get_mut(&key) {
-            *used = Instant::now();
-            if player.failed() {
+        let loaded = self.document_state(doc) == DocState::Loaded;
+        if doc.kind == DocKind::Gif && !loaded {
+            return None;
+        }
+        // A failed stream is tried again only from the cache (downloaded with
+        // a new file reference).
+        if self.media_ui.videos_failed.borrow().contains(&key) {
+            if !loaded {
                 return None;
             }
-            let left = player.left_ms();
-            return player.frame().map(|(image, size)| (image, size, left));
+            self.media_ui.videos_failed.borrow_mut().remove(&key);
         }
-        let side = (w.max(h) * scale::get()).ceil() as u32;
-        let mut asked = self.media_ui.videos_asked.borrow_mut();
-        if let std::collections::hash_map::Entry::Vacant(e) = asked.entry(key) {
-            e.insert(side.max(2));
-            self.media_ui.videos_wanted.borrow_mut().push(doc.file());
+        let side = ((w.max(h) * scale::get()).ceil() as u32).max(2);
+        let now = Instant::now();
+        let mut streams = self.media_ui.streams.borrow_mut();
+        let mut players = self.media_ui.players.borrow_mut();
+        let Some((file, used)) = streams.get_mut(&key) else {
+            let mut asked = self.media_ui.videos_asked.borrow_mut();
+            if let std::collections::hash_map::Entry::Vacant(e) = asked.entry(key) {
+                e.insert(side);
+                self.media_ui.videos_wanted.borrow_mut().push((
+                    doc.file(),
+                    self.media_ui.origin.get(),
+                    doc.size.max(0) as usize,
+                ));
+            }
+            return None;
+        };
+        *used = now;
+        if file.failed() {
+            drop(players.remove(&key));
+            streams.remove(&key);
+            self.media_ui.videos_failed.borrow_mut().insert(key);
+            return None;
         }
-        None
+        let file = file.clone();
+        let (player, used) = players
+            .entry(key)
+            .or_insert_with(|| (crate::video::Player::start(file.clone(), side), now));
+        *used = now;
+        if player.failed() {
+            return None;
+        }
+        let left = player.left_ms();
+        let frame = player.frame();
+        Some(Playing {
+            buffering: frame.is_none() || player.buffering(),
+            frame,
+            left,
+            loading: (!file.is_complete()).then(|| file.loaded()),
+        })
     }
 
-    /// A video's bytes came: it starts playing.
-    pub(super) fn video_bytes_came(&mut self, key: String, bytes: Arc<Vec<u8>>) {
-        let Some(side) = self.media_ui.videos_asked.borrow_mut().remove(&key) else {
-            return;
-        };
-        let player = crate::video::Player::start(bytes, side);
-        self.media_ui
-            .players
+    /// A video's file came (maybe still downloading): it starts playing.
+    pub(super) fn video_stream_came(&mut self, key: String, file: Arc<crate::stream::StreamFile>) {
+        if self
+            .media_ui
+            .videos_asked
             .borrow_mut()
-            .insert(key, (player, Instant::now()));
+            .remove(&key)
+            .is_none()
+        {
+            return;
+        }
+        self.media_ui
+            .streams
+            .borrow_mut()
+            .insert(key, (file, Instant::now()));
     }
 
     /// A document's state came.
@@ -689,9 +750,17 @@ impl MainView {
         for (loc, origin) in self.media_ui.wanted.borrow_mut().drain(..) {
             let _ = self.commands.send(Command::LoadMedia(loc, origin));
         }
-        for loc in self.media_ui.videos_wanted.borrow_mut().drain(..) {
-            let _ = self.commands.send(Command::LoadVideo(loc));
+        for (loc, origin, size) in self.media_ui.videos_wanted.borrow_mut().drain(..) {
+            let _ = self
+                .commands
+                .send(Command::StreamVideo { loc, origin, size });
         }
+        // Files of videos not painted for a while are let go (their downloads
+        // stop).
+        self.media_ui
+            .streams
+            .borrow_mut()
+            .retain(|_, (_, used)| used.elapsed() <= STREAM_KEEP);
         // Videos not painted lately stop.
         let mut players = self.media_ui.players.borrow_mut();
         let stale: Vec<String> = players
@@ -1183,7 +1252,7 @@ impl MainView {
             }));
         match plan {
             Plan::Photo(photo) => self.render_photo(photo, (w, h), corners, window),
-            Plan::Video(doc) => self.render_video(doc, (w, h), corners, window),
+            Plan::Video(doc) => self.render_video(doc, (w, h), corners, false, window),
             Plan::Album(parts, ids) => {
                 self.render_album(parts, (key.0, ids), (w, h), corners, window)
             }
@@ -1333,6 +1402,7 @@ impl MainView {
         doc: &DocRef,
         (w, h): (f32, f32),
         corners: Corners<Pixels>,
+        small: bool,
         window: &Window,
     ) -> AnyElement {
         let p = self.palette();
@@ -1342,43 +1412,82 @@ impl MainView {
             .clone()
             .map(|b| (format!("stripped:doc:{}", doc.id), b));
         let gif = doc.kind == DocKind::Gif;
+        let size = doc.size.max(0) as usize;
+        // Playing by itself: its frame instead of the thumbnail, the time
+        // left instead of the duration, no play button (`Gif::draw` with an
+        // active autoplay); while it streams, how much came instead of the
+        // size, and the radial while it waits for the download.
+        let playing = if small {
+            None
+        } else {
+            self.video_frame(doc, (w, h))
+        };
         // The status in the top left corner (`Gif::draw`): the duration and
         // the size, "GIF" for animations.
         let status = if gif {
             "GIF".to_string()
         } else {
-            format!(
-                "{}, {}",
-                format_duration(doc.duration.round() as i64),
-                format_size(doc.size)
-            )
+            let time = match &playing {
+                Some(Playing {
+                    frame: Some(_),
+                    left: Some(left),
+                    ..
+                }) => format_duration((*left / 1000) as i64),
+                _ => format_duration(doc.duration.round() as i64),
+            };
+            match &playing {
+                Some(Playing {
+                    loading: Some(loaded),
+                    ..
+                }) => format!("{time}, {}", format_download(*loaded, size)),
+                Some(_) => time,
+                None => format!("{time}, {}", format_size(doc.size)),
+            }
         };
         let thumb = lg(FILE.thumb);
-        // Playing by itself: its frame instead of the thumbnail, the time
-        // left instead of the duration, no play button (`Gif::draw` with an
-        // active autoplay).
-        let playing = self.video_frame(doc, (w, h));
-        let status = match &playing {
-            Some((_, _, Some(left))) if !gif => format_duration((*left / 1000) as i64),
-            _ => status,
-        };
-        let picture = match &playing {
-            Some((image, size, _)) => frame_canvas(image.clone(), *size, corners),
+        let picture = match playing.as_ref().and_then(|p| p.frame.as_ref()) {
+            Some((image, frame_size)) => frame_canvas(image.clone(), *frame_size, corners),
             None => self.picture_canvas(loc, stripped, p.msg_service_bg, corners, true),
         };
+        // A GIF on its way: the radial and how much came, as photos.
+        let overlay = match (&playing, self.document_state(doc)) {
+            (Some(playing), _) if playing.buffering => Some(
+                div()
+                    .absolute()
+                    .left(gpui::px((w - thumb) / 2.))
+                    .top(gpui::px((h - thumb) / 2.))
+                    .child(radial_circle(
+                        thumb,
+                        playing.loading.unwrap_or(size),
+                        size,
+                        (p.msg_date_img_bg, p.history_file_thumb_icon_fg),
+                        window,
+                    ))
+                    .into_any_element(),
+            ),
+            (None, DocState::Loading(loaded)) if gif => {
+                Some(loading_overlay((w, h), loaded, size, p, window))
+            }
+            _ => None,
+        };
         let gif = gif || playing.is_some();
+        // `historyGroupRadialSize` in a small part.
+        let thumb = if small { lg(GROUP_RADIAL_SIZE) } else { thumb };
         div()
             .relative()
             .w(gpui::px(w))
             .h(gpui::px(h))
             .child(picture)
-            .child(date_pill(
-                status,
-                (lg(DATE_IMG_DELTA), lg(DATE_IMG_DELTA)),
-                p.msg_date_img_bg,
-                p.msg_date_img_fg,
-                true,
-            ))
+            .children(overlay)
+            .when(!small, |d| {
+                d.child(date_pill(
+                    status,
+                    (lg(DATE_IMG_DELTA), lg(DATE_IMG_DELTA)),
+                    p.msg_date_img_bg,
+                    p.msg_date_img_fg,
+                    true,
+                ))
+            })
             .when(!gif, |d| {
                 d.child(
                     div()
@@ -1455,7 +1564,10 @@ impl MainView {
                         },
                         ..doc.clone()
                     };
-                    self.render_video(&shown, (cw, ch), cell_corners, window)
+                    // A part not as wide as the album is small (`_smallGroupPart`):
+                    // no autoplay, no status, a smaller play button.
+                    let small = !(sides.left && sides.right);
+                    self.render_video(&shown, (cw, ch), cell_corners, small, window)
                 }
                 _ => div().into_any_element(),
             };
@@ -1472,7 +1584,7 @@ impl MainView {
 
     /// A round video message: its thumbnail in a circle, the duration under
     /// it on the service color.
-    fn render_round(&self, doc: &DocRef, side: f32, _window: &Window) -> AnyElement {
+    fn render_round(&self, doc: &DocRef, side: f32, window: &Window) -> AnyElement {
         let p = self.palette();
         let loc = doc.thumb().map(|t| doc.thumb_file(t));
         let stripped = doc
@@ -1482,17 +1594,37 @@ impl MainView {
         let corners = Corners::all(gpui::px(side / 2.));
         let playing = self.video_frame(doc, (side, side));
         let shown = match &playing {
-            Some((_, _, Some(left))) => (*left / 1000) as i64,
+            Some(Playing {
+                frame: Some(_),
+                left: Some(left),
+                ..
+            }) => (*left / 1000) as i64,
             _ => doc.duration.round() as i64,
         };
-        let picture = match &playing {
-            Some((image, size, _)) => frame_canvas(image.clone(), *size, corners),
+        let picture = match playing.as_ref().and_then(|p| p.frame.as_ref()) {
+            Some((image, size)) => frame_canvas(image.clone(), *size, corners),
             None => self.picture_canvas(loc, stripped, p.msg_service_bg, corners, true),
         };
+        let thumb = lg(FILE.thumb);
+        let size = doc.size.max(0) as usize;
+        let radial = playing.as_ref().filter(|p| p.buffering).map(|playing| {
+            div()
+                .absolute()
+                .left(gpui::px((side - thumb) / 2.))
+                .top(gpui::px((side - thumb) / 2.))
+                .child(radial_circle(
+                    thumb,
+                    playing.loading.unwrap_or(size),
+                    size,
+                    (p.msg_date_img_bg, p.history_file_thumb_icon_fg),
+                    window,
+                ))
+        });
         div()
             .relative()
             .size(gpui::px(side))
             .child(picture)
+            .children(radial)
             .child(
                 date_pill(
                     format_duration(shown),
@@ -2400,7 +2532,7 @@ impl MainView {
             let corners = Corners::all(gpui::px(lg(THUMB_RADIUS)));
             let element = match (&page.photo, &page.document) {
                 (Some(photo), _) => self.render_photo(photo, (mw, mh), corners, window),
-                (None, Some(doc)) => self.render_video(doc, (mw, mh), corners, window),
+                (None, Some(doc)) => self.render_video(doc, (mw, mh), corners, false, window),
                 _ => div().into_any_element(),
             };
             boxed = boxed.child(
@@ -2874,9 +3006,6 @@ fn page_box_padding((top, bottom): (bool, bool)) -> (f32, f32, f32, f32) {
         if bottom { lg(PAD[0]) + date } else { 0. },
     )
 }
-
-/// A playing video's frame, its size and the milliseconds left.
-type PlayingFrame = (Arc<RenderImage>, (u32, u32), Option<u64>);
 
 /// A playing video's frame, cropped to cover the media's place.
 fn frame_canvas(

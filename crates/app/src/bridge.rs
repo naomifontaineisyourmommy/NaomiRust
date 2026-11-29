@@ -90,8 +90,19 @@ pub enum Command {
         origin: Option<(PeerKey, i32)>,
         autoload: bool,
     },
-    /// A downloaded video to play: its bytes (`Update::VideoBytes`).
-    LoadVideo(tdr_data::media::FileLoc),
+    /// A video to play while it downloads (`Update::VideoStream`): from the
+    /// file cache, or streamed from the server.
+    StreamVideo {
+        loc: tdr_data::media::FileLoc,
+        origin: Option<(PeerKey, i32)>,
+        size: usize,
+    },
+    /// Not in the file cache (the file thread looked): stream it.
+    FetchStream {
+        loc: tdr_data::media::FileLoc,
+        origin: Option<(PeerKey, i32)>,
+        size: usize,
+    },
     /// Not in the file cache (the file thread looked): download it.
     FetchMedia(tdr_data::media::FileLoc, Option<(PeerKey, i32)>),
     /// A download failed with an expired file reference
@@ -215,10 +226,10 @@ pub enum Update {
         key: String,
         loaded: bool,
     },
-    /// A video's file, to play (`Command::LoadVideo`).
-    VideoBytes {
+    /// A video's file to play, maybe still downloading (`Command::StreamVideo`).
+    VideoStream {
         key: String,
-        bytes: Arc<Vec<u8>>,
+        file: Arc<crate::stream::StreamFile>,
     },
     /// How much of a media picture or document came, bytes.
     MediaProgress {
@@ -707,7 +718,16 @@ pub struct LastLine {
     pub spoilers: Vec<std::ops::Range<usize>>,
     /// Byte ranges of `text` drawn as custom emoji.
     pub custom: Vec<(std::ops::Range<usize>, i64)>,
+    /// Byte ranges of `text` with their formatting (`PREVIEW_*` flags).
+    pub formats: Vec<(std::ops::Range<usize>, u8)>,
 }
+
+/// The formatting a chat list's preview keeps (`DialogsPreviewText`: italic,
+/// underline, strikethrough and code; code blocks become code, bold goes).
+pub const PREVIEW_ITALIC: u8 = 1;
+pub const PREVIEW_UNDERLINE: u8 = 2;
+pub const PREVIEW_STRIKE: u8 = 4;
+pub const PREVIEW_CODE: u8 = 8;
 
 /// A mini picture of a message's media in the chat list (`ItemPreviewImage`,
 /// `dialogsMiniPreview`): a photo's small size or a document's thumbnail,
@@ -816,11 +836,13 @@ fn album_counts(views: &[tdr_data::media::MediaView]) -> String {
     }
 }
 
-/// A one-line preview text with its spoilers and custom emoji (byte ranges).
+/// A one-line preview text with its spoilers, custom emoji and formatting
+/// (byte ranges).
 type PreviewText = (
     String,
     Vec<std::ops::Range<usize>>,
     Vec<(std::ops::Range<usize>, i64)>,
+    Vec<(std::ops::Range<usize>, u8)>,
 );
 
 /// `DialogsPreviewText`: a message's whole text on one line (line breaks as
@@ -849,7 +871,21 @@ fn preview_text(m: &MessageRow, info: &describe::MessageInfo) -> PreviewText {
         })
         .filter_map(|(r, id)| shift(r).map(|r| (r, id)))
         .collect();
-    (text, spoilers, custom)
+    let formats = info
+        .entities
+        .iter()
+        .filter_map(|e| {
+            let flag = match e.kind {
+                describe::EntityKind::Italic => PREVIEW_ITALIC,
+                describe::EntityKind::Underline => PREVIEW_UNDERLINE,
+                describe::EntityKind::Strike => PREVIEW_STRIKE,
+                describe::EntityKind::Code | describe::EntityKind::Pre { .. } => PREVIEW_CODE,
+                _ => return None,
+            };
+            e.byte_range(&full).and_then(shift).map(|r| (r, flag))
+        })
+        .collect();
+    (text, spoilers, custom, formats)
 }
 
 /// `HistoryItem::toPreview` without the sender: a service text; an album's
@@ -866,7 +902,7 @@ fn last_line_of(store: &Storage, m: &MessageRow, is_channel: bool) -> LastLine {
         };
     }
     let origin = (m.peer, m.id);
-    let (text, spoilers, custom) = preview_text(m, &info);
+    let (text, spoilers, custom, formats) = preview_text(m, &info);
     let view = tdr_data::media::of_message(&m.raw);
     // An album: its messages before this one with the same group.
     if let (Some(group), Some(view)) = (info.grouped_id, &view) {
@@ -896,15 +932,16 @@ fn last_line_of(store: &Storage, m: &MessageRow, is_channel: bool) -> LastLine {
                     let info = describe::message_info(row);
                     preview_text(row, &info)
                 })
-                .filter(|(t, _, _)| !t.is_empty())
+                .filter(|(t, ..)| !t.is_empty())
                 .collect();
             let views: Vec<_> = items.into_iter().map(|(_, v)| v).collect();
             return match captions.as_slice() {
-                [(text, spoilers, custom)] => LastLine {
+                [(text, spoilers, custom, formats)] => LastLine {
                     images,
                     text: text.clone(),
                     spoilers: spoilers.clone(),
                     custom: custom.clone(),
+                    formats: formats.clone(),
                     ..Default::default()
                 },
                 _ => LastLine {
@@ -938,6 +975,7 @@ fn last_line_of(store: &Storage, m: &MessageRow, is_channel: bool) -> LastLine {
                     text,
                     spoilers,
                     custom,
+                    formats,
                     ..Default::default()
                 }
             }
@@ -952,6 +990,7 @@ fn last_line_of(store: &Storage, m: &MessageRow, is_channel: bool) -> LastLine {
             text,
             spoilers,
             custom,
+            formats,
             ..Default::default()
         },
         (Some(label), None) => LastLine {
@@ -959,12 +998,14 @@ fn last_line_of(store: &Storage, m: &MessageRow, is_channel: bool) -> LastLine {
             text,
             spoilers,
             custom,
+            formats,
             ..Default::default()
         },
         (None, None) => LastLine {
             text,
             spoilers,
             custom,
+            formats,
             ..Default::default()
         },
     }
@@ -1087,6 +1128,62 @@ fn spawn_media_download(
                     }
                 }
             }
+        }
+    });
+}
+
+/// Streams a video (`Media::Streaming::Loader`): part by part, the part its
+/// player waits for first; stored in the file cache once complete. It stops
+/// when nobody holds the file anymore (the window let it go).
+fn spawn_stream_download(
+    client: &Client,
+    loc: tdr_data::media::FileLoc,
+    origin: Option<(PeerKey, i32)>,
+    file: Arc<crate::stream::StreamFile>,
+    (done, tx, refresh): (
+        &std::sync::mpsc::Sender<PicJob>,
+        &mpsc::UnboundedSender<Update>,
+        &mpsc::UnboundedSender<Command>,
+    ),
+) {
+    let (client, done, tx, refresh) = (client.clone(), done.clone(), tx.clone(), refresh.clone());
+    tokio::spawn(async move {
+        let key = loc.key();
+        while let Some(part) = file.next_part() {
+            if Arc::strong_count(&file) == 1 {
+                file.stop(false);
+                return;
+            }
+            let offset = crate::stream::StreamFile::part_offset(part);
+            match tdr_data::media::download_part(&client, &loc, offset).await {
+                Ok(bytes) if !bytes.is_empty() => file.put(part, &bytes),
+                result => {
+                    file.stop(true);
+                    match result {
+                        Err(e) => {
+                            tracing::debug!("video stream: {e}");
+                            if let Some(origin) =
+                                origin.filter(|_| tdr_data::media::is_file_reference_error(&e))
+                            {
+                                // Downloaded whole with the new reference, then
+                                // played from the cache.
+                                let _ = refresh.send(Command::RefreshFileReference {
+                                    loc: Some(loc),
+                                    doc: None,
+                                    origin,
+                                });
+                                return;
+                            }
+                        }
+                        Ok(_) => tracing::debug!("video stream: an empty part"),
+                    }
+                    let _ = tx.send(Update::MediaFailed(key));
+                    return;
+                }
+            }
+        }
+        if let Some(bytes) = file.bytes() {
+            let _ = done.send(PicJob::MediaDownloaded { loc, bytes });
         }
     });
 }
@@ -2140,8 +2237,12 @@ enum PicJob {
     },
     /// The UI wants this media picture.
     WantMedia(tdr_data::media::FileLoc, Option<(PeerKey, i32)>),
-    /// The UI wants a downloaded video's bytes.
-    WantVideo(tdr_data::media::FileLoc),
+    /// The UI wants a video to play: from the cache, else streamed.
+    WantStream {
+        loc: tdr_data::media::FileLoc,
+        origin: Option<(PeerKey, i32)>,
+        size: usize,
+    },
     /// A media picture was downloaded: store it and show it.
     MediaDownloaded {
         loc: tdr_data::media::FileLoc,
@@ -2323,13 +2424,18 @@ fn spawn_userpics(
                             send_media_image(&tx, key, &bytes);
                         }
                     }
-                    PicJob::WantVideo(loc) => {
+                    PicJob::WantStream { loc, origin, size } => {
                         let key = loc.key();
-                        if let Ok(Some(bytes)) = files.get(&key) {
-                            let _ = tx.send(Update::VideoBytes {
-                                key,
-                                bytes: Arc::new(bytes),
-                            });
+                        match files.get(&key) {
+                            Ok(Some(bytes)) => {
+                                let _ = tx.send(Update::VideoStream {
+                                    key,
+                                    file: crate::stream::StreamFile::complete(bytes),
+                                });
+                            }
+                            _ => {
+                                let _ = misses_cmd.send(Command::FetchStream { loc, origin, size });
+                            }
                         }
                     }
                     PicJob::WantDocument {
@@ -2441,8 +2547,8 @@ pub fn start(
                         Command::LoadMedia(loc, origin) => {
                             let _ = pics_tx.send(PicJob::WantMedia(loc, origin));
                         }
-                        Command::LoadVideo(loc) => {
-                            let _ = pics_tx.send(PicJob::WantVideo(loc));
+                        Command::StreamVideo { loc, origin, size } => {
+                            let _ = pics_tx.send(PicJob::WantStream { loc, origin, size });
                         }
                         Command::LoadDocument {
                             loc,
@@ -3128,6 +3234,8 @@ async fn run(
     let emoji_downloads = Arc::new(tokio::sync::Semaphore::new(8));
     let media_downloads = Arc::new(tokio::sync::Semaphore::new(4));
     let mut media_loading: HashSet<String> = HashSet::new();
+    // Videos streaming now (one download per file, shared by its players).
+    let mut streams: HashMap<String, std::sync::Weak<crate::stream::StreamFile>> = HashMap::new();
     // Documents known without `getCustomEmojiDocuments` (the reactions'
     // animations, stickers): downloaded like custom emoji when one is painted.
     let known_docs: &'static std::sync::Mutex<HashMap<i64, tdr_data::tdr_tl::enums::Document>> =
@@ -3381,7 +3489,7 @@ async fn run(
                     Command::LoadCustomEmoji(_) => {}
                     Command::LoadMedia(..)
                     | Command::LoadDocument { .. }
-                    | Command::LoadVideo(_) => {}
+                    | Command::StreamVideo { .. } => {}
                     Command::LoadReactions => {
                         let client = client.clone();
                         let tx = tx.clone();
@@ -3587,6 +3695,28 @@ async fn run(
                                 }
                             });
                         }
+                    }
+                    Command::FetchStream { loc, origin, size } => {
+                        let key = loc.key();
+                        streams.retain(|_, file| {
+                            file.upgrade().is_some_and(|f| !f.stopped())
+                        });
+                        let file = match streams.get(&key).and_then(|f| f.upgrade()) {
+                            Some(file) => file,
+                            None => {
+                                let file = crate::stream::StreamFile::new(size);
+                                streams.insert(key.clone(), Arc::downgrade(&file));
+                                spawn_stream_download(
+                                    &client,
+                                    loc,
+                                    origin,
+                                    file.clone(),
+                                    (&pics, &tx, &self_tx),
+                                );
+                                file
+                            }
+                        };
+                        let _ = tx.send(Update::VideoStream { key, file });
                     }
                     Command::FetchMedia(loc, origin) => {
                         let key = loc.key();
@@ -4898,7 +5028,15 @@ pub fn start_demo(
         (
             "Rust Developers",
             ChatKind::Group,
-            line(Some("Bob"), None, "the new borrow checker is great"),
+            // Formatting kept in the preview (`DialogsPreviewText`).
+            LastLine {
+                formats: vec![
+                    (4..7, PREVIEW_ITALIC),
+                    (8..22, PREVIEW_CODE),
+                    (26..31, PREVIEW_UNDERLINE | PREVIEW_STRIKE),
+                ],
+                ..line(Some("Bob"), None, "the new borrow checker is great")
+            },
             14,
             false,
             true,
@@ -5587,6 +5725,7 @@ pub fn start_demo(
                 | Command::LoadUserpic { .. }
                 | Command::FetchCustomEmoji(_)
                 | Command::FetchMedia(..)
+                | Command::FetchStream { .. }
                 | Command::RefreshFileReference { .. }
                 | Command::RefreshEmojiKeywords { .. }
                 | Command::ToggleEmojiSet { .. } => {}
@@ -5788,20 +5927,50 @@ pub fn start_demo(
                             .send(demo_custom_emoji(id).unwrap_or(Update::CustomEmojiFailed(id)));
                     }
                 }
-                // Every demo video plays the test pattern of `tdr-webm`'s tests.
-                Command::LoadVideo(loc) => {
-                    let _ = up_tx.send(Update::VideoBytes {
+                // Every demo video plays the test pattern of `tdr-webm`'s tests;
+                // Daniel's video "streams" for seven seconds first (the radial).
+                Command::StreamVideo { loc, .. } => {
+                    let bytes = include_bytes!("../../webm/tests/data/test.mp4").to_vec();
+                    let slow = matches!(loc, tdr_data::media::FileLoc::Demo { id: 520, .. });
+                    // (The radial repaints the window meanwhile.)
+                    let file = if slow {
+                        let file = crate::stream::StreamFile::new(bytes.len());
+                        let later = file.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_secs(7));
+                            later.put(0, &bytes);
+                        });
+                        file
+                    } else {
+                        crate::stream::StreamFile::complete(bytes)
+                    };
+                    let _ = up_tx.send(Update::VideoStream {
                         key: loc.key(),
-                        bytes: Arc::new(include_bytes!("../../webm/tests/data/test.mp4").to_vec()),
+                        file,
                     });
                 }
                 // The demo's even files are downloaded, and so are those the
                 // rules download by themselves.
                 Command::LoadDocument { loc, autoload, .. } => {
                     let key = loc.key();
-                    let loaded = autoload
-                        || matches!(loc, tdr_data::media::FileLoc::Demo { id, .. } if id % 2 == 0);
-                    let _ = up_tx.send(Update::DocumentState { key, loaded });
+                    let odd =
+                        matches!(loc, tdr_data::media::FileLoc::Demo { id, .. } if id % 2 == 1);
+                    if autoload && odd {
+                        // An odd file the rules download: on its way for seven
+                        // seconds (the radial and the progress).
+                        let _ = up_tx.send(Update::MediaProgress {
+                            key: key.clone(),
+                            loaded: 600 * 1024,
+                        });
+                        let tx = up_tx.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_secs(7));
+                            let _ = tx.send(Update::DocumentState { key, loaded: true });
+                        });
+                    } else {
+                        let loaded = autoload || !odd;
+                        let _ = up_tx.send(Update::DocumentState { key, loaded });
+                    }
                 }
                 Command::LoadMedia(loc, _) => {
                     let key = loc.key();

@@ -796,14 +796,51 @@ pub async fn download(client: &Client, loc: &FileLoc) -> Result<Vec<u8>> {
     download_with_progress(client, loc, &mut |_| {}).await
 }
 
+/// `upload.getFile`'s part: the limit must divide 1 MiB and offsets be its
+/// multiples.
+pub const DOWNLOAD_PART: usize = 512 * 1024;
+
+/// One part of a file (`DOWNLOAD_PART` bytes at `offset`, fewer at its end):
+/// streamed videos ask for the parts they read first.
+pub async fn download_part(client: &Client, loc: &FileLoc, offset: usize) -> Result<Vec<u8>> {
+    let (location, dc_id) = match loc {
+        FileLoc::Document {
+            id,
+            access_hash,
+            file_reference,
+            dc_id,
+        } => (
+            types::InputDocumentFileLocation {
+                id: *id,
+                access_hash: *access_hash,
+                file_reference: tdr_tl::Bytes::copy_from_slice(file_reference),
+                thumb_size: String::new(),
+            }
+            .into(),
+            *dc_id,
+        ),
+        _ => return Err(Error::Unsupported("a part of a non-document")),
+    };
+    let request = functions::upload::GetFile {
+        precise: false,
+        cdn_supported: false,
+        location,
+        offset: offset as i64,
+        limit: DOWNLOAD_PART as i32,
+    };
+    match client.invoke_in(dc_id, &request).await? {
+        enums::upload::File::File(part) => Ok(part.bytes.to_vec()),
+        _ => Err(Error::Unsupported("CDN file")),
+    }
+}
+
 /// Downloads a whole file, telling `progress` the bytes received so far.
 pub async fn download_with_progress(
     client: &Client,
     loc: &FileLoc,
     progress: &mut (dyn FnMut(usize) + Send),
 ) -> Result<Vec<u8>> {
-    // upload.getFile: the limit must divide 1 MiB and offsets be its multiples.
-    const PART: i32 = 512 * 1024;
+    const PART: i32 = DOWNLOAD_PART as i32;
     let (location, dc_id): (enums::InputFileLocation, i32) = match loc {
         FileLoc::Photo {
             id,

@@ -204,7 +204,7 @@ fn print_qr(token: &[u8]) -> Result<()> {
     print!("\x1b[2J\x1b[H");
     println!("{image}");
     println!("Scan with Telegram on your phone: Settings → Devices → Link Desktop Device.");
-    println!("Unofficial Telegram Desktop Rust uses the Telegram API.");
+    println!("NaomiRust Desktop uses the Telegram API.");
     Ok(())
 }
 

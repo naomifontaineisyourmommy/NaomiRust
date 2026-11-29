@@ -33,3 +33,58 @@ fn reads_and_loops_mp4() {
         .collect();
     assert!(distinct.len() > 20, "{} colors", distinct.len());
 }
+
+/// A file that comes in parts: reads wait until a thread "downloads" them.
+#[cfg(windows)]
+struct Slow {
+    bytes: Vec<u8>,
+    have: std::sync::Mutex<usize>,
+    came: std::sync::Condvar,
+}
+
+#[cfg(windows)]
+impl tdr_webm::Source for Slow {
+    fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Option<usize> {
+        let offset = offset as usize;
+        if offset >= self.bytes.len() {
+            return Some(0);
+        }
+        let mut have = self.have.lock().unwrap();
+        while *have <= offset {
+            have = self.came.wait(have).unwrap();
+        }
+        let n = buf.len().min(*have - offset);
+        buf[..n].copy_from_slice(&self.bytes[offset..offset + n]);
+        Some(n)
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn reads_mp4_while_it_downloads() {
+    let source = std::sync::Arc::new(Slow {
+        bytes: include_bytes!("data/test.mp4").to_vec(),
+        have: std::sync::Mutex::new(0),
+        came: std::sync::Condvar::new(),
+    });
+    let feeder = source.clone();
+    let thread = std::thread::spawn(move || {
+        while *feeder.have.lock().unwrap() < feeder.bytes.len() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let mut have = feeder.have.lock().unwrap();
+            *have = (*have + 1024).min(feeder.bytes.len());
+            feeder.came.notify_all();
+        }
+    });
+    let mut reader = tdr_webm::Reader::open_source(source, 160).expect("open");
+    let mut frames = 0;
+    while reader.next_frame().expect("frame").is_some() {
+        frames += 1;
+    }
+    thread.join().unwrap();
+    assert!((25..=31).contains(&frames), "{frames} frames");
+}
