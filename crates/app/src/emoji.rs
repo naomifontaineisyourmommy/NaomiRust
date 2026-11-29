@@ -36,6 +36,13 @@ pub fn advance() -> f32 {
     (scale::device(EMOJI_SIZE) + 2. * scale::device(EMOJI_PADDING)) / scale::get()
 }
 
+/// A custom emoji's advance in text (`CustomEmojiManager::create`: the
+/// larger of an emoji's place and the custom emoji's size, so neighbours
+/// touch without a gap or an overlap).
+pub fn custom_advance() -> f32 {
+    advance().max(crate::custom_emoji::size_normal() as f32 / scale::get())
+}
+
 const SPRITE_BYTES: [&[u8]; tdr_emoji::SPRITES] = [
     include_bytes!("../../../assets/emoji/emoji_1.webp"),
     include_bytes!("../../../assets/emoji/emoji_2.webp"),
@@ -377,7 +384,9 @@ pub fn paint_glyph(
             let at = origin_in_line(x, line_top, line_height);
             let side = crate::custom_emoji::size_normal();
             let skip = (size_normal() as f32 - side as f32) / 2. / scale::get();
-            let at = point(at.x + px(skip), at.y + px(skip));
+            // Centered in its own advance: neighbours touch.
+            let left = (custom_advance() - side as f32 / scale::get()) / 2.;
+            let at = point(x + px(left), at.y + px(skip));
             crate::custom_emoji::paint(id, at, side, color, window);
         }
     }
@@ -395,20 +404,22 @@ pub fn shape_text(
     font_size: Pixels,
 ) -> (String, Vec<TextRun>) {
     let end = base + text.len();
-    let inside: Vec<Range<usize>> = emoji
+    let glyphs: Vec<(Range<usize>, bool)> = emoji
         .iter()
         .filter(|(r, _)| r.start >= base && r.end <= end)
-        .map(|(r, _)| r.start - base..r.end - base)
+        .map(|(r, g)| (r.start - base..r.end - base, matches!(g, Glyph::Custom(_))))
         .collect();
-    if inside.is_empty() {
+    if glyphs.is_empty() {
         return (text.to_string(), runs);
     }
+    let inside: Vec<Range<usize>> = glyphs.iter().map(|(r, _)| r.clone()).collect();
     let space = emoji_font::space_char(advance(), f32::from(font_size));
+    let custom_space = emoji_font::space_char(custom_advance(), f32::from(font_size));
     let mut display = String::with_capacity(text.len());
     let mut at = 0;
-    for r in &inside {
+    for (r, custom) in &glyphs {
         display.push_str(&text[at..r.start]);
-        display.push(space);
+        display.push(if *custom { custom_space } else { space });
         for _ in 3..r.len() {
             display.push(emoji_font::FILLER);
         }

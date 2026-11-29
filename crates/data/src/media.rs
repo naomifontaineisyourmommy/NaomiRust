@@ -50,6 +50,16 @@ impl PhotoRef {
             .or_else(|| self.sizes.iter().min_by_key(|s| s.w))
     }
 
+    /// `PhotoSize::Small`: the `s` size (a 100 px box), else the smallest.
+    pub fn small(&self) -> Option<&SizeRef> {
+        self.sizes.iter().find(|s| s.kind == "s").or_else(|| {
+            self.sizes
+                .iter()
+                .filter(|s| s.w > 0)
+                .min_by_key(|s| i64::from(s.w) * i64::from(s.h))
+        })
+    }
+
     pub fn file(&self, size: &SizeRef) -> FileLoc {
         if self.dc_id == 0 {
             return FileLoc::Demo {

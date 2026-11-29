@@ -101,9 +101,11 @@ const WAVE_MIN: f32 = 3.;
 const WAVE_MAX: f32 = 17.;
 const WAVE_SAMPLES: usize = 100;
 /// `largeEmojiSize`, `largeEmojiOutline`, `largeEmojiSkip`.
-const LARGE_EMOJI: f32 = 36.;
-const LARGE_EMOJI_OUTLINE: f32 = 1.;
+pub(super) const LARGE_EMOJI: f32 = 36.;
+pub(super) const LARGE_EMOJI_OUTLINE: f32 = 1.;
 const LARGE_EMOJI_SKIP: f32 = 4.;
+/// `emojiSize`: an emoji in text.
+const EMOJI_SIZE: f32 = 18.;
 /// `historyPollQuestionTop`, `historyPollSubtitleSkip`,
 /// `historyPollAnswersSkip`, `historyPollAnswerPaddingNoMedia`,
 /// `historyPollPercentSkip`, `historyPollFillingHeight/Top/Right/Radius/BgOpacity`,
@@ -129,6 +131,13 @@ const POLL_BOTTOM_BUTTON_TOP: f32 = 4.;
 const PAGE_PADDING: [f32; 4] = [10., 5., 7., 7.];
 const PAGE_PHOTO_DELTA: f32 = 8.;
 const CONTACT_PHOTO: f32 = 46.;
+/// `dialogsMiniPreview`, `dialogsMiniPreviewRadius`, `dialogsMiniPreviewSkip`,
+/// `dialogsMiniPreviewRight`, `dialogsMiniPreviewTop`.
+const MINI_PREVIEW: f32 = 16.;
+const MINI_PREVIEW_RADIUS: f32 = 2.;
+pub(super) const MINI_PREVIEW_SKIP: f32 = 2.;
+pub(super) const MINI_PREVIEW_RIGHT: f32 = 3.;
+pub(super) const MINI_PREVIEW_TOP: f32 = 1.;
 const PAGE_BUTTON_HEIGHT: f32 = 36.;
 /// `kStickerSetLines`: the set's preview is this many lines high.
 const STICKER_SET_LINES: f32 = 3.;
@@ -140,7 +149,7 @@ const THUMB_RADIUS: f32 = 6.;
 const FONT: f32 = 13.;
 /// `msgMinWidth`.
 const MSG_MIN_WIDTH: f32 = 160.;
-const DATE_FONT: f32 = 13.;
+pub(super) const DATE_FONT: f32 = 13.;
 /// Media pictures not drawn for this long leave the GPU and memory.
 const PICTURE_KEEP: Duration = Duration::from_secs(30);
 
@@ -154,6 +163,9 @@ struct Picture {
 /// The pictures of messages' media and what is asked for.
 #[derive(Default)]
 pub(super) struct MediaUi {
+    /// The message whose row the mouse is over (`Element::isUnderCursor`):
+    /// stickers and large emoji show their time then.
+    pub(super) hovered: Option<(PeerKey, i32)>,
     pictures: HashMap<String, Picture>,
     asked: RefCell<HashSet<String>>,
     wanted: RefCell<Vec<(FileLoc, Origin)>>,
@@ -175,7 +187,16 @@ pub(super) struct MediaUi {
     docs: HashMap<String, bool>,
     docs_asked: RefCell<HashSet<String>>,
     docs_wanted: RefCell<Vec<(FileLoc, Origin, bool)>>,
+    /// Videos playing (`crate::video`), by their file's key, with when they
+    /// were painted last; videos whose bytes were asked for, and the side they
+    /// are wanted at (device pixels).
+    players: RefCell<HashMap<String, (crate::video::Player, Instant)>>,
+    videos_asked: RefCell<HashMap<String, u32>>,
+    videos_wanted: RefCell<Vec<FileLoc>>,
 }
+
+/// A video not painted for this long stops (its thread and its frames go).
+const PLAYER_KEEP: Duration = Duration::from_secs(1);
 
 /// The message a file came in (its file reference is refreshed from it).
 type Origin = Option<(PeerKey, i32)>;
@@ -216,7 +237,9 @@ pub(super) enum Isolated {
 pub(super) enum Plan {
     Photo(PhotoRef),
     Video(DocRef),
-    Album(Vec<Arc<MediaView>>),
+    /// The parts and their messages' ids (each part's file reference is
+    /// refreshed from its own message).
+    Album(Vec<Arc<MediaView>>, Vec<i32>),
     Round(DocRef),
     Sticker {
         id: i64,
@@ -225,9 +248,15 @@ pub(super) enum Plan {
         emoji: bool,
     },
     Large(Vec<Isolated>),
+    /// A text of custom emoji only (`HistoryView::CustomEmoji`): lines of
+    /// them, `single` logical pixels each, side by side without gaps.
+    CustomEmoji {
+        lines: Vec<Vec<i64>>,
+        single: f32,
+    },
     File(DocRef),
     /// An album of files or music (`GroupedMedia` in `Mode::Column`).
-    Files(Vec<DocRef>),
+    Files(Vec<DocRef>, Vec<i32>),
     Poll(PollView),
     WebPage(Box<tdr_data::media::WebPageView>),
     Geo(tdr_data::media::GeoView),
@@ -243,13 +272,25 @@ pub(super) enum Plan {
 impl Plan {
     /// Drawn without a bubble at all (`UnwrappedMedia`).
     pub(super) fn unwrapped(&self) -> bool {
-        matches!(self, Plan::Round(_) | Plan::Sticker { .. } | Plan::Large(_))
+        matches!(
+            self,
+            Plan::Round(_) | Plan::Sticker { .. } | Plan::Large(_) | Plan::CustomEmoji { .. }
+        )
+    }
+
+    /// `Content::alwaysShowOutTimestamp`: on the right side the time stays.
+    pub(super) fn always_out_timestamp(&self) -> bool {
+        match self {
+            Plan::Large(_) => true,
+            Plan::CustomEmoji { lines, .. } => lines.len() == 1 && lines[0].len() > 3,
+            _ => false,
+        }
     }
 
     /// May go without a bubble when nothing else is shown (`needsBubble`).
     pub(super) fn bubble_optional(&self) -> bool {
         match self {
-            Plan::Photo(_) | Plan::Video(_) | Plan::Album(_) => true,
+            Plan::Photo(_) | Plan::Video(_) | Plan::Album(..) => true,
             Plan::Geo(g) => g.title.is_empty() && g.address.is_empty(),
             _ => false,
         }
@@ -263,7 +304,7 @@ impl Plan {
     /// At the bubble's bottom the time goes over it (`InfoDisplayType::Image`).
     pub(super) fn info_over(&self) -> bool {
         match self {
-            Plan::Photo(_) | Plan::Video(_) | Plan::Album(_) => true,
+            Plan::Photo(_) | Plan::Video(_) | Plan::Album(..) => true,
             Plan::Geo(g) => g.title.is_empty() && g.address.is_empty(),
             _ => false,
         }
@@ -340,6 +381,75 @@ fn wrap(
     }
     lines.truncate(max.max(1));
     lines
+}
+
+/// `Ui::Text::OnlyCustomEmoji`: a text of custom emoji and line breaks only
+/// (no spaces, links or spoilers), as lines of ids.
+pub(super) fn only_custom_emoji(item: &MessageItem) -> Option<Vec<Vec<i64>>> {
+    let text = item.text.as_str();
+    if text.is_empty() || item.media_view.is_some() || item.service.is_some() {
+        return None;
+    }
+    let mut custom: Vec<(std::ops::Range<usize>, i64)> = Vec::new();
+    for e in &item.entities {
+        match e.kind {
+            crate::rich_text::Kind::CustomEmoji(id) => custom.push((e.range.clone(), id)),
+            _ => return None,
+        }
+    }
+    custom.sort_by_key(|(r, _)| r.start);
+    let mut lines = vec![Vec::new()];
+    let mut at = 0;
+    while at < text.len() {
+        if let Some((range, id)) = custom.iter().find(|(r, _)| r.start == at) {
+            lines.last_mut().unwrap().push(*id);
+            at = range.end.max(at + 1);
+        } else if text[at..].starts_with('\n') {
+            lines.push(Vec::new());
+            at += 1;
+        } else {
+            return None;
+        }
+    }
+    lines.iter().any(|l| !l.is_empty()).then_some(lines)
+}
+
+/// `CustomEmoji::CustomEmoji`: the size of one, by the larger of the lines
+/// count and the longest line: one to three are drawn as stickers (112 px
+/// scaled by 1, 0.7, 0.52), four and five at `SizeTag::Isolated`, six and
+/// seven at `SizeTag::Large`, more at the text's size (`FrameSizeFromTag`:
+/// the emoji size by 1.12).
+fn custom_emoji_single(lines: &[Vec<i64>]) -> f32 {
+    let s = scale::get();
+    let dim = lines
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(1)
+        .max(lines.len());
+    let device = |v: f32| (v * s).round();
+    let adjust = |size: f32| (size * 1.12).round();
+    let px = match dim {
+        1 => device(MAX_ANIMATED_EMOJI_SIZE),
+        2 => (0.7 * device(MAX_ANIMATED_EMOJI_SIZE)).round(),
+        3 => (0.52 * device(MAX_ANIMATED_EMOJI_SIZE)).round(),
+        4 | 5 => adjust(device(LARGE_EMOJI) + 2. * device(LARGE_EMOJI_OUTLINE)),
+        6 | 7 => adjust((24. * s).round()),
+        _ => adjust(device(EMOJI_SIZE)),
+    };
+    px / s
+}
+
+/// `CustomEmoji::countCurrentSize`: the lines wrapped at `max_w`.
+fn custom_emoji_size(lines: &[Vec<i64>], single: f32, max_w: f32) -> (f32, f32) {
+    let per_row = ((max_w / single + 0.001).floor() as usize).max(1);
+    let (mut w, mut h) = (0f32, 0.);
+    for line in lines {
+        let count = line.len();
+        w = w.max(per_row.min(count) as f32 * single);
+        h += count.div_ceil(per_row).max(1) as f32 * single;
+    }
+    (w, h)
 }
 
 /// `Ui::Text::IsolatedEmoji`: a text of one to three emoji and nothing else.
@@ -467,7 +577,10 @@ impl MainView {
             DocKind::Video => tdr_data::auto_download::DocumentKind::Video,
             DocKind::File => tdr_data::auto_download::DocumentKind::File,
         };
-        let autoload = tdr_data::auto_download::document(source, kind, doc.size);
+        // Videos, round videos and GIFs that play by themselves
+        // (`ShouldAutoPlay`) are downloaded to play.
+        let autoload = tdr_data::auto_download::document(source, kind, doc.size)
+            || tdr_data::auto_download::autoplay(source, kind, doc.size);
         if !self.media_ui.docs.contains_key(&key)
             && self.media_ui.docs_asked.borrow_mut().insert(key.clone())
         {
@@ -482,6 +595,57 @@ impl MainView {
         } else {
             DocState::Idle
         }
+    }
+
+    /// The frame of a video playing by itself (`ShouldAutoPlay`, once its file
+    /// is downloaded) shown `(w, h)` big, and the milliseconds left; `None`
+    /// while it isn't playing (its thumbnail shows).
+    fn video_frame(&self, doc: &DocRef, (w, h): (f32, f32)) -> Option<PlayingFrame> {
+        let source = self
+            .media_ui
+            .source
+            .get()
+            .unwrap_or(tdr_data::auto_download::Source::User);
+        let kind = match doc.kind {
+            DocKind::Gif => tdr_data::auto_download::DocumentKind::Gif,
+            DocKind::Round => tdr_data::auto_download::DocumentKind::Round,
+            DocKind::Video => tdr_data::auto_download::DocumentKind::Video,
+            _ => return None,
+        };
+        if !tdr_data::auto_download::autoplay(source, kind, doc.size)
+            || self.document_state(doc) != DocState::Loaded
+        {
+            return None;
+        }
+        let key = doc.file().key();
+        let mut players = self.media_ui.players.borrow_mut();
+        if let Some((player, used)) = players.get_mut(&key) {
+            *used = Instant::now();
+            if player.failed() {
+                return None;
+            }
+            let left = player.left_ms();
+            return player.frame().map(|(image, size)| (image, size, left));
+        }
+        let side = (w.max(h) * scale::get()).ceil() as u32;
+        let mut asked = self.media_ui.videos_asked.borrow_mut();
+        if let std::collections::hash_map::Entry::Vacant(e) = asked.entry(key) {
+            e.insert(side.max(2));
+            self.media_ui.videos_wanted.borrow_mut().push(doc.file());
+        }
+        None
+    }
+
+    /// A video's bytes came: it starts playing.
+    pub(super) fn video_bytes_came(&mut self, key: String, bytes: Arc<Vec<u8>>) {
+        let Some(side) = self.media_ui.videos_asked.borrow_mut().remove(&key) else {
+            return;
+        };
+        let player = crate::video::Player::start(bytes, side);
+        self.media_ui
+            .players
+            .borrow_mut()
+            .insert(key, (player, Instant::now()));
     }
 
     /// A document's state came.
@@ -525,6 +689,22 @@ impl MainView {
         for (loc, origin) in self.media_ui.wanted.borrow_mut().drain(..) {
             let _ = self.commands.send(Command::LoadMedia(loc, origin));
         }
+        for loc in self.media_ui.videos_wanted.borrow_mut().drain(..) {
+            let _ = self.commands.send(Command::LoadVideo(loc));
+        }
+        // Videos not painted lately stop.
+        let mut players = self.media_ui.players.borrow_mut();
+        let stale: Vec<String> = players
+            .iter()
+            .filter(|(_, (_, used))| used.elapsed() > PLAYER_KEEP)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in stale {
+            if let Some((player, _)) = players.remove(&key) {
+                player.stop();
+            }
+        }
+        drop(players);
         for (loc, origin, autoload) in self.media_ui.docs_wanted.borrow_mut().drain(..) {
             let _ = self.commands.send(Command::LoadDocument {
                 loc,
@@ -608,24 +788,28 @@ impl MainView {
     /// emoji drawn large.
     pub(super) fn media_plan(&self, item: &MessageItem, group: &[&MessageItem]) -> Option<Plan> {
         if group.len() > 1 {
-            let parts: Vec<Arc<MediaView>> = group
+            let (parts, ids): (Vec<Arc<MediaView>>, Vec<i32>) = group
                 .iter()
-                .filter_map(|m| m.media_view.clone())
-                .filter(|v| v.is_visual())
-                .collect();
+                .filter_map(|m| m.media_view.clone().map(|v| (v, m.id)))
+                .filter(|(v, _)| v.is_visual())
+                .unzip();
             if parts.len() > 1 {
-                return Some(Plan::Album(parts));
+                return Some(Plan::Album(parts, ids));
             }
-            let docs: Vec<DocRef> = group
+            let (docs, ids): (Vec<DocRef>, Vec<i32>) = group
                 .iter()
                 .filter_map(|m| match m.media_view.as_deref() {
-                    Some(MediaView::Document { doc, .. }) => Some(doc.clone()),
+                    Some(MediaView::Document { doc, .. }) => Some((doc.clone(), m.id)),
                     _ => None,
                 })
-                .collect();
+                .unzip();
             if docs.len() > 1 {
-                return Some(Plan::Files(docs));
+                return Some(Plan::Files(docs, ids));
             }
+        }
+        if let Some(lines) = only_custom_emoji(item) {
+            let single = custom_emoji_single(&lines);
+            return Some(Plan::CustomEmoji { lines, single });
         }
         if let Some(emoji) = isolated_emoji(item) {
             // One emoji with an animation: the animated sticker
@@ -757,9 +941,9 @@ impl MainView {
                 let (w, _) = video_size(doc);
                 w.max(lg(PHOTO_BUBBLE_MIN_WIDTH))
             }
-            Plan::Album(_) => lg(MAX_MEDIA_SIZE),
-            Plan::Round(_) | Plan::Sticker { .. } | Plan::Large(_) => 0.,
-            Plan::Files(docs) => docs
+            Plan::Album(..) => lg(MAX_MEDIA_SIZE),
+            Plan::Round(_) | Plan::Sticker { .. } | Plan::Large(_) | Plan::CustomEmoji { .. } => 0.,
+            Plan::Files(docs, _) => docs
                 .iter()
                 .map(|d| self.media_max_width(&Plan::File(d.clone()), item, window))
                 .fold(0., f32::max),
@@ -868,8 +1052,8 @@ impl MainView {
                 let (_, h) = media_size((vw, vh), w);
                 adjust_for_less_crop((vw, vh), (w, h.max(lg(MIN_PHOTO_SIZE))))
             }
-            Plan::Album(parts) => album_layout(parts, w).1,
-            Plan::Round(_) | Plan::Sticker { .. } | Plan::Large(_) => 0.,
+            Plan::Album(parts, _) => album_layout(parts, w).1,
+            Plan::Round(_) | Plan::Sticker { .. } | Plan::Large(_) | Plan::CustomEmoji { .. } => 0.,
             Plan::File(doc) => {
                 let layout = file_layout(doc);
                 let mut h = lg(layout.padding[1]) + lg(layout.thumb) + lg(layout.padding[3]);
@@ -879,7 +1063,7 @@ impl MainView {
                 h
             }
             // `GroupedMedia::groupedPadding` around the grouped parts.
-            Plan::Files(docs) => {
+            Plan::Files(docs, _) => {
                 let parts: f32 = docs
                     .iter()
                     .map(|d| {
@@ -952,7 +1136,7 @@ impl MainView {
                 let (w, h) = media_size(video_size(doc), max_w);
                 (w.max(lg(MIN_PHOTO_SIZE)), h.max(lg(MIN_PHOTO_SIZE)))
             }
-            Plan::Album(parts) => {
+            Plan::Album(parts, _) => {
                 let w = max_w.min(lg(MAX_MEDIA_SIZE));
                 (w, album_layout(parts, w).1)
             }
@@ -965,6 +1149,7 @@ impl MainView {
                 (s, s)
             }
             Plan::Sticker { w, h, .. } => (lg(*w), lg(*h)),
+            Plan::CustomEmoji { lines, single } => custom_emoji_size(lines, *single, max_w),
             Plan::Large(items) => {
                 let single = lg(LARGE_EMOJI) + 2. * lg(LARGE_EMOJI_OUTLINE);
                 let skip = lg(LARGE_EMOJI_SKIP) - 2. * lg(LARGE_EMOJI_OUTLINE);
@@ -999,12 +1184,19 @@ impl MainView {
         match plan {
             Plan::Photo(photo) => self.render_photo(photo, (w, h), corners, window),
             Plan::Video(doc) => self.render_video(doc, (w, h), corners, window),
-            Plan::Album(parts) => self.render_album(parts, (w, h), corners, window),
+            Plan::Album(parts, ids) => {
+                self.render_album(parts, (key.0, ids), (w, h), corners, window)
+            }
             Plan::Round(doc) => self.render_round(doc, w, window),
             Plan::Sticker { id, emoji, .. } => self.render_sticker(*id, *emoji, key, (w, h)),
             Plan::Large(items) => self.render_large_emoji(items, (w, h), out),
+            Plan::CustomEmoji { lines, single } => {
+                self.render_custom_emoji(lines, *single, (w, h), out)
+            }
             Plan::File(doc) => self.render_file(doc, (w, h), (out, top, false), window),
-            Plan::Files(docs) => self.render_files(docs, (w, h), (out, top), window),
+            Plan::Files(docs, ids) => {
+                self.render_files(docs, (key.0, ids), (w, h), (out, top), window)
+            }
             Plan::Poll(poll) => self.render_poll(poll, (w, h), out, window),
             Plan::WebPage(page) => {
                 self.render_webpage(page, (w, h), (out, top, bottom), corners, window)
@@ -1162,11 +1354,24 @@ impl MainView {
             )
         };
         let thumb = lg(FILE.thumb);
+        // Playing by itself: its frame instead of the thumbnail, the time
+        // left instead of the duration, no play button (`Gif::draw` with an
+        // active autoplay).
+        let playing = self.video_frame(doc, (w, h));
+        let status = match &playing {
+            Some((_, _, Some(left))) if !gif => format_duration((*left / 1000) as i64),
+            _ => status,
+        };
+        let picture = match &playing {
+            Some((image, size, _)) => frame_canvas(image.clone(), *size, corners),
+            None => self.picture_canvas(loc, stripped, p.msg_service_bg, corners, true),
+        };
+        let gif = gif || playing.is_some();
         div()
             .relative()
             .w(gpui::px(w))
             .h(gpui::px(h))
-            .child(self.picture_canvas(loc, stripped, p.msg_service_bg, corners, true))
+            .child(picture)
             .child(date_pill(
                 status,
                 (lg(DATE_IMG_DELTA), lg(DATE_IMG_DELTA)),
@@ -1201,13 +1406,15 @@ impl MainView {
     fn render_album(
         &self,
         parts: &[Arc<MediaView>],
+        (peer, ids): (PeerKey, &[i32]),
         (w, h): (f32, f32),
         corners: Corners<Pixels>,
         window: &Window,
     ) -> AnyElement {
         let (cells, _) = album_layout(parts, w);
         let mut root = div().relative().w(gpui::px(w)).h(gpui::px(h));
-        for (part, (x, y, cw, ch, sides)) in parts.iter().zip(cells) {
+        for ((part, (x, y, cw, ch, sides)), id) in parts.iter().zip(cells).zip(ids) {
+            self.media_ui.origin.set(Some((peer, *id)));
             let cell_corners = Corners {
                 top_left: if sides.top && sides.left {
                     corners.top_left
@@ -1273,13 +1480,22 @@ impl MainView {
             .clone()
             .map(|b| (format!("stripped:doc:{}", doc.id), b));
         let corners = Corners::all(gpui::px(side / 2.));
+        let playing = self.video_frame(doc, (side, side));
+        let shown = match &playing {
+            Some((_, _, Some(left))) => (*left / 1000) as i64,
+            _ => doc.duration.round() as i64,
+        };
+        let picture = match &playing {
+            Some((image, size, _)) => frame_canvas(image.clone(), *size, corners),
+            None => self.picture_canvas(loc, stripped, p.msg_service_bg, corners, true),
+        };
         div()
             .relative()
             .size(gpui::px(side))
-            .child(self.picture_canvas(loc, stripped, p.msg_service_bg, corners, true))
+            .child(picture)
             .child(
                 date_pill(
-                    format_duration(doc.duration.round() as i64),
+                    format_duration(shown),
                     (0., 0.),
                     p.msg_service_bg,
                     p.msg_service_fg,
@@ -1338,6 +1554,122 @@ impl MainView {
         .w(gpui::px(w))
         .h(gpui::px(h))
         .into_any_element()
+    }
+
+    /// `CustomEmoji::draw`: the lines, wrapped at the width, `single` apart.
+    fn render_custom_emoji(
+        &self,
+        lines: &[Vec<i64>],
+        single: f32,
+        (w, h): (f32, f32),
+        out: bool,
+    ) -> AnyElement {
+        let p = self.palette();
+        let text_fg = c(if out {
+            p.history_text_out_fg
+        } else {
+            p.history_text_in_fg
+        });
+        let lines = lines.to_vec();
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let s = scale::get();
+                let side = (single * s).round() as u32;
+                let per_row = ((w / single + 0.001).floor() as usize).max(1);
+                let mut y = 0.;
+                for line in &lines {
+                    for row in line.chunks(per_row) {
+                        let mut x = 0.;
+                        for id in row {
+                            let at =
+                                point(bounds.origin.x + gpui::px(x), bounds.origin.y + gpui::px(y));
+                            crate::custom_emoji::paint(*id, at, side, text_fg.into(), window);
+                            x += single;
+                        }
+                        y += single;
+                    }
+                    if line.is_empty() {
+                        y += single;
+                    }
+                }
+            },
+        )
+        .w(gpui::px(w))
+        .h(gpui::px(h))
+        .into_any_element()
+    }
+
+    /// A mini picture before a chat list's last line (`MessageView::paint`,
+    /// `PreparePreviewImage`): the picture cropped to a square, rounded by
+    /// `dialogsMiniPreviewRadius` (round for video messages), its blurred
+    /// inline preview until it loads (and under a spoiler), a play icon over
+    /// videos.
+    pub(super) fn preview_mini(
+        &self,
+        image: &crate::bridge::PreviewImage,
+        window: &Window,
+    ) -> AnyElement {
+        let p = self.palette();
+        self.media_ui.origin.set(Some(image.origin));
+        let side = lg(MINI_PREVIEW);
+        let picture = if image.spoiler {
+            None
+        } else {
+            image.loc.as_ref().and_then(|l| self.media_picture(l))
+        };
+        let blurred = match (&picture, &image.stripped) {
+            (None, Some((key, bytes))) => self.blurred_picture(key, BlurSource::Inline(bytes)),
+            _ => None,
+        };
+        let shown = picture.or_else(|| {
+            blurred.map(|b| {
+                let size = b.size(0);
+                (b, (size.width.0 as u32, size.height.0 as u32))
+            })
+        });
+        let corners = Corners::all(gpui::px(if image.round {
+            side / 2.
+        } else {
+            lg(MINI_PREVIEW_RADIUS)
+        }));
+        let fill = p.msg_file_in_bg;
+        div()
+            .relative()
+            .flex_none()
+            .size(gpui::px(side))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| match &shown {
+                        // `PreparePreviewImage`: too long pictures are not shown.
+                        Some((image, (w, h))) if w * 20 >= *h && h * 20 >= *w => {
+                            paint_cover(
+                                window,
+                                bounds,
+                                corners,
+                                image.clone(),
+                                (*w as f32, *h as f32),
+                            );
+                        }
+                        Some(_) => {}
+                        None => {
+                            window.paint_quad(gpui::fill(bounds, c(fill)).corner_radii(corners));
+                        }
+                    },
+                )
+                .size_full(),
+            )
+            .children(image.play.then(|| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(Icon::DialogsMiniPlay, p.video_play_icon_fg, window))
+            }))
+            .into_any_element()
     }
 
     /// `LargeEmoji`: up to three emoji at `largeEmojiSize`.
@@ -1618,6 +1950,7 @@ impl MainView {
     fn render_files(
         &self,
         docs: &[DocRef],
+        (peer, ids): (PeerKey, &[i32]),
         (w, h): (f32, f32),
         (out, top): (bool, bool),
         window: &Window,
@@ -1626,7 +1959,8 @@ impl MainView {
             - lg(FILE_GROUPED.padding[1])
             - if top { 0. } else { lg(FILE_TOP_MINUS) };
         let mut root = div().relative().w(gpui::px(w)).h(gpui::px(h));
-        for doc in docs {
+        for (doc, id) in docs.iter().zip(ids) {
+            self.media_ui.origin.set(Some((peer, *id)));
             let l = grouped_layout(doc);
             let part_h = lg(l.padding[1]) + lg(l.thumb) + lg(l.padding[3]);
             root = root.child(
@@ -2539,6 +2873,25 @@ fn page_box_padding((top, bottom): (bool, bool)) -> (f32, f32, f32, f32) {
         lg(PAD[2]),
         if bottom { lg(PAD[0]) + date } else { 0. },
     )
+}
+
+/// A playing video's frame, its size and the milliseconds left.
+type PlayingFrame = (Arc<RenderImage>, (u32, u32), Option<u64>);
+
+/// A playing video's frame, cropped to cover the media's place.
+fn frame_canvas(
+    image: Arc<RenderImage>,
+    (w, h): (u32, u32),
+    corners: Corners<Pixels>,
+) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            paint_cover(window, bounds, corners, image.clone(), (w as f32, h as f32));
+        },
+    )
+    .size_full()
+    .into_any_element()
 }
 
 enum BlurSource<'a> {

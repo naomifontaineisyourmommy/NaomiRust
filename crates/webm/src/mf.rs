@@ -213,13 +213,18 @@ impl Drop for Decoder {
     }
 }
 
+/// Media Foundation started once for the process.
+pub(crate) fn startup() {
+    STARTUP.call_once(|| unsafe {
+        let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+    });
+}
+
 pub fn decode(video: &Video, max_frames: usize) -> Result<Decoded, Error> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        STARTUP.call_once(|| {
-            let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
-        });
     }
+    startup();
     let (w, h) = (video.width.max(1), video.height.max(1));
     let mut color = Decoder::new(w, h)?;
     let with_alpha = video.blocks.iter().any(|b| b.alpha.is_some());

@@ -6,6 +6,11 @@
 #[cfg(windows)]
 mod mf;
 mod mkv;
+#[cfg(windows)]
+mod mp4;
+
+#[cfg(windows)]
+pub use mp4::{Reader, VideoFrame};
 
 pub use mkv::{Block, Video, demux};
 

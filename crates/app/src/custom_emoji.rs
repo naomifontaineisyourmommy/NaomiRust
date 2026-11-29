@@ -100,7 +100,7 @@ const FILES_BUDGET: usize = 2 << 20;
 const INSTANCE_KEEP: Duration = Duration::from_secs(10);
 /// The disk cache: the blob format's version (a new renderer or format makes
 /// a new cache) and its size (segments of 32 MB: 256 MB, started anew when full).
-const STORE_VERSION: u64 = 1;
+const STORE_VERSION: u64 = 2;
 const STORE_SEGMENTS: u32 = 8;
 const BLOB_MAGIC: u32 = 0x4543_4454;
 /// Workers stop rendering an emoji that was not painted for this long.
@@ -647,10 +647,32 @@ fn decode_frames(
     alpha_only: bool,
 ) -> Option<Vec<(Vec<u8>, u32)>> {
     let convert = |img: image::RgbaImage| -> Vec<u8> {
+        // Fitted keeping its aspect and centered (`Sticker::paintAnimationFrame`
+        // centers a sticker's frame in its rect): a wide sticker is not
+        // stretched to the square.
         let img = if img.width() == side && img.height() == side {
             img
         } else {
-            image::imageops::resize(&img, side, side, image::imageops::FilterType::Triangle)
+            let (w, h) = (img.width().max(1), img.height().max(1));
+            let k = (side as f32 / w as f32).min(side as f32 / h as f32);
+            let (fw, fh) = (
+                ((w as f32 * k).round() as u32).clamp(1, side),
+                ((h as f32 * k).round() as u32).clamp(1, side),
+            );
+            let fitted =
+                image::imageops::resize(&img, fw, fh, image::imageops::FilterType::Triangle);
+            if fw == side && fh == side {
+                fitted
+            } else {
+                let mut square = image::RgbaImage::new(side, side);
+                image::imageops::overlay(
+                    &mut square,
+                    &fitted,
+                    i64::from((side - fw) / 2),
+                    i64::from((side - fh) / 2),
+                );
+                square
+            }
         };
         if alpha_only {
             img.pixels().map(|p| p.0[3]).collect()

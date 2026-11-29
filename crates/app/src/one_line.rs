@@ -28,6 +28,10 @@ pub struct OneLine {
     /// `Colorized`: the archive row's unread chats).
     marked: Vec<std::ops::Range<usize>>,
     marked_color: Option<tdr_theme::Color>,
+    /// Byte ranges in another color (`EntityType::Colorized`: a chat list's
+    /// media kind before its caption).
+    colored: Vec<std::ops::Range<usize>>,
+    colored_color: Option<tdr_theme::Color>,
     /// Byte ranges drawn as custom emoji.
     custom: Vec<(std::ops::Range<usize>, i64)>,
 }
@@ -42,6 +46,8 @@ pub fn one_line(text: impl Into<SharedString>) -> OneLine {
         spoiler_color: None,
         marked: Vec::new(),
         marked_color: None,
+        colored: Vec::new(),
+        colored_color: None,
         custom: Vec::new(),
     }
 }
@@ -74,6 +80,13 @@ impl OneLine {
     /// Draws these byte ranges as custom emoji (over their fallback emoji).
     pub fn custom_emoji(mut self, ranges: Vec<(std::ops::Range<usize>, i64)>) -> Self {
         self.custom = ranges;
+        self
+    }
+
+    /// Draws these byte ranges in `color`.
+    pub fn colored(mut self, ranges: Vec<std::ops::Range<usize>>, color: tdr_theme::Color) -> Self {
+        self.colored = ranges;
+        self.colored_color = Some(color);
         self
     }
 
@@ -173,6 +186,16 @@ impl Element for OneLine {
             .filter(|r| text.is_char_boundary(r.start) && text.is_char_boundary(r.end))
             .cloned()
             .collect();
+        let colored: Vec<std::ops::Range<usize>> = self
+            .colored
+            .iter()
+            .filter(|r| r.start < r.end && r.end <= text.len())
+            .filter(|r| text.is_char_boundary(r.start) && text.is_char_boundary(r.end))
+            .cloned()
+            .collect();
+        let colored_color = self
+            .colored_color
+            .map(|m| -> gpui::Hsla { gpui::rgba(m.rgba()).into() });
         // A marked run in another font needs another color too (`layout_line` keeps
         // the previous run's font otherwise, see `rich_text::separate_fonts`).
         let marked_color = self.marked_color.map(|m| {
@@ -186,7 +209,7 @@ impl Element for OneLine {
         // text of a cut line, its "…" after it in the plain style).
         let shape = |window: &mut Window, text: SharedString, limit: usize| {
             let mut cuts = vec![0, text.len(), limit.min(text.len())];
-            for r in spoilers.iter().chain(&marked) {
+            for r in spoilers.iter().chain(&marked).chain(&colored) {
                 cuts.push(r.start.min(limit));
                 cuts.push(r.end.min(limit));
             }
@@ -199,6 +222,12 @@ impl Element for OneLine {
                     continue;
                 }
                 let mut run = style.to_run(b - a);
+                if a < limit
+                    && let Some(color) = colored_color
+                    && colored.iter().any(|r| r.start <= a && b <= r.end)
+                {
+                    run.color = color;
+                }
                 if a < limit && marked.iter().any(|r| r.start <= a && b <= r.end) {
                     run.font.weight = gpui::FontWeight::SEMIBOLD;
                     if let Some(color) = marked_color {

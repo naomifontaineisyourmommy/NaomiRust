@@ -109,6 +109,8 @@ pub(super) struct Layers {
     /// Where the Settings rows start in the window (for their ripples), and their width.
     pub settings_left: std::cell::Cell<f32>,
     pub settings_width: std::cell::Cell<f32>,
+    /// The apple of the About box's picture (`kira`).
+    pub apple: std::cell::RefCell<super::kira::Apple>,
 }
 
 impl Layers {
@@ -201,6 +203,9 @@ impl Layers {
     }
 
     pub fn show_layer(&mut self, layer: LayerBox) {
+        if layer == LayerBox::About {
+            *self.apple.borrow_mut() = Default::default();
+        }
         self.start(Action::ShowLayer(layer));
     }
 
@@ -516,18 +521,37 @@ impl MainView {
         body: gpui::Div,
         buttons: Vec<gpui::Stateful<gpui::Div>>,
     ) -> gpui::Stateful<gpui::Div> {
+        self.box_frame_aligned(width, body, buttons, false)
+    }
+
+    /// [`Self::box_frame`] with the buttons at the left when `left` (About:
+    /// the picture takes the right).
+    pub(super) fn box_frame_aligned(
+        &self,
+        width: f32,
+        body: gpui::Div,
+        buttons: Vec<gpui::Stateful<gpui::Div>>,
+        left: bool,
+    ) -> gpui::Stateful<gpui::Div> {
         let p = self.palette();
         let [bl, bt, br, bb] = BUTTON_PADDING;
-        let mut row = div()
+        let row = div()
             .flex_none()
             .flex()
-            .flex_row_reverse()
             .pt(px(bt))
             .pb(px(bb))
-            .pr(px(br))
             .h(px(bt + BUTTON_HEIGHT + bb));
+        let mut row = if left {
+            row.flex_row().pl(px(br))
+        } else {
+            row.flex_row_reverse().pr(px(br))
+        };
         for (i, b) in buttons.into_iter().enumerate() {
-            row = row.child(if i > 0 { b.mr(px(bl)) } else { b });
+            row = row.child(match (i > 0, left) {
+                (true, true) => b.ml(px(bl)),
+                (true, false) => b.mr(px(bl)),
+                _ => b,
+            });
         }
         div()
             .id("layer-box")
@@ -547,8 +571,9 @@ impl MainView {
     /// `AboutBox`, about this client.
     fn render_about(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette();
-        let width = ABOUT_WIDTH;
-        let text_w = lg(width) - 2. * lg(ROW_PADDING);
+        // Wider than `aboutWidth` for the picture, the text as wide as there.
+        let width = super::kira::BOX_WIDTH;
+        let text_w = lg(ABOUT_WIDTH) - 2. * lg(ROW_PADDING);
         let title_font = scale::font(TITLE_FONT);
         let label = |this: &Self, id, parts, cx: &mut Context<Self>| {
             div()
@@ -643,7 +668,10 @@ impl MainView {
         let close = self.box_button("about-close", "Close", false, window, cx, |this, _, _| {
             this.layers.hide_layer();
         });
-        self.box_frame(width, body, vec![close]).into_any_element()
+        self.box_frame_aligned(width, body, vec![close], true)
+            .relative()
+            .children(self.render_kira(window, cx))
+            .into_any_element()
     }
 
     /// `Window::Controller::showLogoutConfirmation`: a `ConfirmBox`.

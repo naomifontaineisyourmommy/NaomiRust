@@ -173,6 +173,8 @@ pub enum Icon {
     ReactionsRoundBig,
     ReactionsExpandPanel,
     HistoryFilePlay,
+    /// `dialogsMiniPlay`: over a video's mini picture in the chat list.
+    DialogsMiniPlay,
     HistoryFileDocument,
     HistoryFileImage,
     HistoryFileCancel,
@@ -346,6 +348,7 @@ impl Icon {
             Icon::ReactionsRoundBig => Source::Png(icon_bytes!("chat__reactions_round_big")),
             Icon::ReactionsExpandPanel => Source::Png(icon_bytes!("chat__reactions_expand_panel")),
             Icon::HistoryFilePlay => Source::Png(icon_bytes!("history_file_play")),
+            Icon::DialogsMiniPlay => Source::Png(icon_bytes!("dialogs__dialogs_mini_play")),
             Icon::HistoryFileDocument => Source::Png(icon_bytes!("history_file_document")),
             Icon::HistoryFileImage => Source::Png(icon_bytes!("history_file_image")),
             Icon::HistoryFileCancel => Source::Png(icon_bytes!("history_file_cancel")),

@@ -259,3 +259,15 @@
   `Update::MediaProgress`). A `FILE_REFERENCE_*` error refetches the message
   (`Command::RefreshFileReference`, `Sync::fetch_messages`) and retries once.
   `tdr probe media` downloads Saved Messages' pictures (kinds, sizes, errors only).
+- Video playback: `video.rs` (`Player`: a decoding thread a few frames ahead, the
+  window repaints when the next frame is due, replaced frames leave the atlas in
+  `drop_replaced`), `tdr_webm::Reader` (MP4/H.264 via Media Foundation's source
+  reader; test clip `crates/webm/tests/data/test.mp4`, also played by every demo
+  video). Bytes come through `Command::LoadVideo` -> `Update::VideoBytes`;
+  `MediaUi::video_frame` starts players for what autoplays.
+- Media time pills follow `needInfoDisplay` (hover via `MediaUi.hovered`, set by
+  the message row's `on_hover`). Custom-emoji-only texts are `Plan::CustomEmoji`.
+  Text bubbles shrink to `rich_text::Layout::real_width` (`narrowed`).
+- Chat list previews: `bridge::last_line_of` (`toPreview`), `PreviewImage` minis
+  drawn by `MainView::preview_mini`; `render_last_line` draws every row's line.
+- About box: `ui/kira.rs` (picture and draggable apple); demo `--about` opens it.

@@ -901,9 +901,29 @@ impl Measured {
         if !skip_inline {
             y += skip_h;
         }
+        // `String::countSize`: the widest line, the skip block counted where
+        // it goes; quotes take their box.
+        let mut real_width: f32 = 0.;
+        for l in &lines {
+            real_width = real_width.max(match l.quote {
+                Some(_) => boxes
+                    .iter()
+                    .map(|b| f32::from(b.bounds.size.width))
+                    .fold(0., f32::max),
+                None => l.x + l.width,
+            });
+        }
+        if let Some(last) = lines.last() {
+            real_width = real_width.max(if skip_inline {
+                last.x + last.width + skip_w
+            } else {
+                skip_w
+            });
+        }
         Layout {
             measured: self.clone(),
             width,
+            real_width: real_width.min(width),
             height: y,
             lines,
             boxes,
@@ -954,6 +974,7 @@ fn wrap(text: &str, shaped: &ShapedParagraph, avail: f32) -> Vec<Range<usize>> {
     out
 }
 
+#[derive(Clone)]
 pub struct Line {
     paragraph: usize,
     /// Bytes of `Rich::text`, trailing spaces left out.
@@ -975,6 +996,8 @@ pub struct QuoteBox {
 pub struct Layout {
     measured: Rc<Measured>,
     pub width: f32,
+    /// The widest line with the skip block (`textRealWidth`).
+    pub real_width: f32,
     pub height: f32,
     pub lines: Vec<Line>,
     boxes: Vec<QuoteBox>,
@@ -982,6 +1005,31 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// The same lines at a narrower `width` that still holds them all (the
+    /// bubble shrunk to `real_width`); `None` with quotes, whose boxes span
+    /// the width.
+    pub fn narrowed(&self, width: f32) -> Option<Layout> {
+        if !self.boxes.is_empty() || width < self.real_width {
+            return None;
+        }
+        Some(Layout {
+            measured: self.measured.clone(),
+            width,
+            real_width: self.real_width,
+            height: self.height,
+            lines: self
+                .lines
+                .iter()
+                .map(|l| Line {
+                    avail: width,
+                    ..l.clone()
+                })
+                .collect(),
+            boxes: Vec::new(),
+            line_height: self.line_height,
+        })
+    }
+
     /// Hidden text: one rectangle per line and selection state, relative to the
     /// text's top left (`pushSpoilerRange`, `fillRectsFromRanges`).
     pub fn spoiler_rects(

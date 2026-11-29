@@ -90,6 +90,8 @@ pub enum Command {
         origin: Option<(PeerKey, i32)>,
         autoload: bool,
     },
+    /// A downloaded video to play: its bytes (`Update::VideoBytes`).
+    LoadVideo(tdr_data::media::FileLoc),
     /// Not in the file cache (the file thread looked): download it.
     FetchMedia(tdr_data::media::FileLoc, Option<(PeerKey, i32)>),
     /// A download failed with an expired file reference
@@ -212,6 +214,11 @@ pub enum Update {
     DocumentState {
         key: String,
         loaded: bool,
+    },
+    /// A video's file, to play (`Command::LoadVideo`).
+    VideoBytes {
+        key: String,
+        bytes: Arc<Vec<u8>>,
     },
     /// How much of a media picture or document came, bytes.
     MediaProgress {
@@ -686,11 +693,13 @@ fn list_time(d: &DialogView) -> i32 {
         .max(d.draft.as_ref().map_or(0, |(_, date)| *date))
 }
 
-/// The second line of a chat-list row: "Sender: " and a media caption or service text
-/// in the accent color, then the text.
+/// The second line of a chat-list row (`Dialogs::Ui::MessageView`): "Sender: ",
+/// up to three mini pictures of the media, then the media's kind or a service
+/// text in the accent color and the text (a caption) after it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LastLine {
     pub prefix: Option<String>,
+    pub images: Vec<PreviewImage>,
     pub accent: Option<String>,
     pub text: String,
     /// Byte ranges of `text` under spoilers: its spoiler entities, and the login code
@@ -700,20 +709,265 @@ pub struct LastLine {
     pub custom: Vec<(std::ops::Range<usize>, i64)>,
 }
 
-/// The custom emoji entities of a message within its first line `text`.
-fn custom_in_line(
-    info: &describe::MessageInfo,
-    full: &str,
-    text: &str,
-) -> Vec<(std::ops::Range<usize>, i64)> {
-    info.entities
+/// A mini picture of a message's media in the chat list (`ItemPreviewImage`,
+/// `dialogsMiniPreview`): a photo's small size or a document's thumbnail,
+/// round for video messages, with a play icon on videos.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreviewImage {
+    pub loc: Option<tdr_data::media::FileLoc>,
+    /// The inline blurred preview while the picture loads: its cache key and bytes.
+    pub stripped: Option<(String, Vec<u8>)>,
+    /// The message it is in (an expired file reference is refreshed from it).
+    pub origin: (PeerKey, i32),
+    pub play: bool,
+    pub round: bool,
+    pub spoiler: bool,
+}
+
+/// `kMaxPreviewImages`.
+const MAX_PREVIEW_IMAGES: usize = 3;
+
+/// `toPreview`'s images: a photo, a video's or a file's thumbnail (not of
+/// stickers and audio), a link preview's photo or video.
+fn preview_images(view: &tdr_data::media::MediaView, origin: (PeerKey, i32)) -> Vec<PreviewImage> {
+    use tdr_data::media::{DocKind, MediaView as V};
+    let photo = |photo: &tdr_data::media::PhotoRef, spoiler: bool| PreviewImage {
+        loc: photo.small().map(|s| photo.file(s)),
+        stripped: photo
+            .stripped
+            .clone()
+            .map(|b| (format!("stripped:photo:{}", photo.id), b)),
+        origin,
+        play: false,
+        round: false,
+        spoiler,
+    };
+    let doc = |doc: &tdr_data::media::DocRef, spoiler: bool| {
+        let thumb = doc.thumb()?;
+        Some(PreviewImage {
+            loc: Some(doc.thumb_file(thumb)),
+            stripped: doc
+                .stripped
+                .clone()
+                .map(|b| (format!("stripped:doc:{}", doc.id), b)),
+            origin,
+            play: matches!(doc.kind, DocKind::Video | DocKind::Round),
+            round: doc.kind == DocKind::Round,
+            spoiler,
+        })
+    };
+    match view {
+        V::Photo { photo: p, spoiler } => vec![photo(p, *spoiler)],
+        V::Document { doc: d, spoiler }
+            if !matches!(d.kind, DocKind::Sticker | DocKind::Audio | DocKind::Voice) =>
+        {
+            doc(d, *spoiler).into_iter().collect()
+        }
+        V::WebPage(page) if matches!(page.kind.as_str(), "photo" | "video" | "document") => {
+            match (&page.photo, &page.document) {
+                (Some(p), _) => vec![photo(p, false)],
+                (None, Some(d)) if matches!(d.kind, DocKind::Gif | DocKind::Video) => {
+                    doc(d, false).into_iter().collect()
+                }
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `ComputeAlbumCountsString`: "3 photos", "2 videos", "4 media", ...
+fn album_counts(views: &[tdr_data::media::MediaView]) -> String {
+    use tdr_data::media::{DocKind, MediaView as V};
+    let (mut photos, mut videos, mut audios, mut files) = (0, 0, 0, 0);
+    for v in views {
+        match v {
+            V::Photo { .. } => photos += 1,
+            V::Document { doc, .. } => match doc.kind {
+                DocKind::Video => videos += 1,
+                DocKind::Audio => audios += 1,
+                _ => files += 1,
+            },
+            _ => {}
+        }
+    }
+    let many =
+        |n: usize, one: &str, other: &str| format!("{n} {}", if n == 1 { one } else { other });
+    if photos > 0 && videos > 0 {
+        format!("{} media", photos + videos)
+    } else if photos > 1 {
+        many(photos, "photo", "photos")
+    } else if photos == 1 {
+        "Photo".into()
+    } else if videos > 1 {
+        many(videos, "video", "videos")
+    } else if videos == 1 {
+        "Video".into()
+    } else if audios > 1 {
+        many(audios, "audio", "audio")
+    } else if audios == 1 {
+        "Audio".into()
+    } else if files > 1 {
+        many(files, "file", "files")
+    } else if files == 1 {
+        "File".into()
+    } else {
+        "Album".into()
+    }
+}
+
+/// A one-line preview text with its spoilers and custom emoji (byte ranges).
+type PreviewText = (
+    String,
+    Vec<std::ops::Range<usize>>,
+    Vec<(std::ops::Range<usize>, i64)>,
+);
+
+/// `DialogsPreviewText`: a message's whole text on one line (line breaks as
+/// spaces, trimmed), with its spoilers and custom emoji moved along.
+fn preview_text(m: &MessageRow, info: &describe::MessageInfo) -> PreviewText {
+    let full = row_text(m);
+    let lead = full.len() - full.trim_start().len();
+    let text = full.trim().replace(['\n', '\r'], " ");
+    let shift = |r: std::ops::Range<usize>| {
+        let (a, b) = (r.start.max(lead) - lead, r.end.max(lead) - lead);
+        (a < b && b <= text.len()).then_some(a..b)
+    };
+    let spoilers = info
+        .entities
+        .iter()
+        .filter(|e| e.kind == describe::EntityKind::Spoiler)
+        .filter_map(|e| e.byte_range(&full))
+        .filter_map(shift)
+        .collect();
+    let custom = info
+        .entities
         .iter()
         .filter_map(|e| match e.kind {
-            describe::EntityKind::CustomEmoji(id) => e.byte_range(full).map(|r| (r, id)),
+            describe::EntityKind::CustomEmoji(id) => e.byte_range(&full).map(|r| (r, id)),
             _ => None,
         })
-        .filter(|(r, _)| r.end <= text.len())
-        .collect()
+        .filter_map(|(r, id)| shift(r).map(|r| (r, id)))
+        .collect();
+    (text, spoilers, custom)
+}
+
+/// `HistoryItem::toPreview` without the sender: a service text; an album's
+/// pictures with its caption or its counts; a media's pictures with its
+/// caption, or its kind in the accent color (with the caption after a comma
+/// when there is no picture: `WithCaptionNotificationText`); a link preview's
+/// picture with the text (or the link); the text.
+fn last_line_of(store: &Storage, m: &MessageRow, is_channel: bool) -> LastLine {
+    let (media, service, info) = message_content(store, m, is_channel);
+    if let Some(s) = service {
+        return LastLine {
+            accent: Some(s),
+            ..Default::default()
+        };
+    }
+    let origin = (m.peer, m.id);
+    let (text, spoilers, custom) = preview_text(m, &info);
+    let view = tdr_data::media::of_message(&m.raw);
+    // An album: its messages before this one with the same group.
+    if let (Some(group), Some(view)) = (info.grouped_id, &view) {
+        let mut items = vec![(m.clone(), view.clone())];
+        for id in (m.id - 10..m.id).rev() {
+            let Some(row) = store.message(m.peer, id).ok().flatten() else {
+                continue;
+            };
+            if describe::message_info(&row).grouped_id != Some(group) {
+                continue;
+            }
+            if let Some(v) = tdr_data::media::of_message(&row.raw) {
+                items.push((row, v));
+            }
+        }
+        if items.len() > 1 {
+            items.reverse();
+            let mut images = Vec::new();
+            for (row, v) in &items {
+                if images.len() < MAX_PREVIEW_IMAGES {
+                    images.extend(preview_images(v, (row.peer, row.id)).into_iter().take(1));
+                }
+            }
+            let captions: Vec<_> = items
+                .iter()
+                .map(|(row, _)| {
+                    let info = describe::message_info(row);
+                    preview_text(row, &info)
+                })
+                .filter(|(t, _, _)| !t.is_empty())
+                .collect();
+            let views: Vec<_> = items.into_iter().map(|(_, v)| v).collect();
+            return match captions.as_slice() {
+                [(text, spoilers, custom)] => LastLine {
+                    images,
+                    text: text.clone(),
+                    spoilers: spoilers.clone(),
+                    custom: custom.clone(),
+                    ..Default::default()
+                },
+                _ => LastLine {
+                    images,
+                    accent: Some(album_counts(&views)),
+                    ..Default::default()
+                },
+            };
+        }
+    }
+    let images = view
+        .as_ref()
+        .map(|v| preview_images(v, origin))
+        .unwrap_or_default();
+    let page_url = match &view {
+        Some(tdr_data::media::MediaView::WebPage(page)) => Some(page.url.clone()),
+        _ => None,
+    };
+    match (media, page_url) {
+        // `MediaWebPage::toPreview`: the text, or the link.
+        (_, Some(url)) => {
+            if text.is_empty() {
+                LastLine {
+                    images,
+                    accent: Some(url),
+                    ..Default::default()
+                }
+            } else {
+                LastLine {
+                    images,
+                    text,
+                    spoilers,
+                    custom,
+                    ..Default::default()
+                }
+            }
+        }
+        (Some(label), None) if text.is_empty() => LastLine {
+            images,
+            accent: Some(label),
+            ..Default::default()
+        },
+        (Some(_), None) if !images.is_empty() => LastLine {
+            images,
+            text,
+            spoilers,
+            custom,
+            ..Default::default()
+        },
+        (Some(label), None) => LastLine {
+            accent: Some(format!("{label},")),
+            text,
+            spoilers,
+            custom,
+            ..Default::default()
+        },
+        (None, None) => LastLine {
+            text,
+            spoilers,
+            custom,
+            ..Default::default()
+        },
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1241,32 +1495,25 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
     };
     let is_channel = kind == ChatKind::Channel;
     let last = d.top.as_ref().map(|m| {
-        let (media, service, info) = message_content(store, m, is_channel);
-        let full = row_text(m);
-        let text = full.lines().next().unwrap_or("").to_string();
-        let mut spoilers: Vec<std::ops::Range<usize>> = info
-            .entities
-            .iter()
-            .filter(|e| e.kind == describe::EntityKind::Spoiler)
-            .filter_map(|e| e.byte_range(&full))
-            .filter(|r| r.start < text.len())
-            .map(|r| r.start..r.end.min(text.len()))
-            .collect();
+        let info = describe::message_info(m);
+        let mut line = last_line_of(store, m, is_channel);
         // `HistoryItem::toPreview` with `spoilerLoginCode`: a login code from
         // "Telegram" is hidden, unless an entity runs into it.
+        let full = row_text(m);
         if peer == PeerKey::user(tdr_data::SERVICE_NOTIFICATIONS_ID)
             && !m.out
-            && let Some(code) = describe::login_code(&text, LOGIN_CODE_MIN)
+            && line.accent.is_none()
+            && let Some(code) = describe::login_code(&line.text, LOGIN_CODE_MIN)
             && !info
                 .entities
                 .iter()
                 .filter_map(|e| e.byte_range(&full))
                 .any(|r| r.start < code.start && r.end > code.start)
         {
-            spoilers.push(code);
-            spoilers.sort_by_key(|r| r.start);
+            line.spoilers.push(code);
+            line.spoilers.sort_by_key(|r| r.start);
         }
-        let prefix = (kind == ChatKind::Group && service.is_none())
+        line.prefix = (kind == ChatKind::Group && info.service.is_none())
             .then(|| {
                 if m.out {
                     Some("You".to_string())
@@ -1275,29 +1522,7 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
                 }
             })
             .flatten();
-        match (service, media) {
-            (Some(s), _) => LastLine {
-                prefix: None,
-                accent: Some(s),
-                text: String::new(),
-                spoilers: Vec::new(),
-                custom: Vec::new(),
-            },
-            (None, Some(label)) if text.is_empty() => LastLine {
-                prefix,
-                accent: Some(label),
-                text: String::new(),
-                spoilers: Vec::new(),
-                custom: Vec::new(),
-            },
-            _ => LastLine {
-                prefix,
-                accent: None,
-                custom: custom_in_line(&info, &full, &text),
-                text,
-                spoilers,
-            },
-        }
+        line
     });
     let last_read = d
         .top
@@ -1915,6 +2140,8 @@ enum PicJob {
     },
     /// The UI wants this media picture.
     WantMedia(tdr_data::media::FileLoc, Option<(PeerKey, i32)>),
+    /// The UI wants a downloaded video's bytes.
+    WantVideo(tdr_data::media::FileLoc),
     /// A media picture was downloaded: store it and show it.
     MediaDownloaded {
         loc: tdr_data::media::FileLoc,
@@ -2096,6 +2323,15 @@ fn spawn_userpics(
                             send_media_image(&tx, key, &bytes);
                         }
                     }
+                    PicJob::WantVideo(loc) => {
+                        let key = loc.key();
+                        if let Ok(Some(bytes)) = files.get(&key) {
+                            let _ = tx.send(Update::VideoBytes {
+                                key,
+                                bytes: Arc::new(bytes),
+                            });
+                        }
+                    }
                     PicJob::WantDocument {
                         loc,
                         origin,
@@ -2204,6 +2440,9 @@ pub fn start(
                         }
                         Command::LoadMedia(loc, origin) => {
                             let _ = pics_tx.send(PicJob::WantMedia(loc, origin));
+                        }
+                        Command::LoadVideo(loc) => {
+                            let _ = pics_tx.send(PicJob::WantVideo(loc));
                         }
                         Command::LoadDocument {
                             loc,
@@ -2486,7 +2725,23 @@ fn archive_info(store: &Storage) -> anyhow::Result<Option<ArchiveInfo>> {
         .max(list.len());
     let unread_of = |d: &DialogView| d.dialog.unread_count > 0 || d.dialog.unread_mark;
     let unread = list.iter().filter(|d| unread_of(d)).count() as u32;
-    list.sort_by_key(|d| std::cmp::Reverse(list_time(d)));
+    // `Folder::reorderLastHistories`: the list's first chats (its pinned ones,
+    // then by time with drafts) until eight unpinned were seen, ordered by
+    // their last message's date.
+    list.sort_by_key(|d| (!d.dialog.pinned, std::cmp::Reverse(list_time(d))));
+    let mut unpinned = 0;
+    let mut checked = 0;
+    for d in &list {
+        checked += 1;
+        if !d.dialog.pinned {
+            unpinned += 1;
+            if unpinned >= ARCHIVE_NAMES {
+                break;
+            }
+        }
+    }
+    list.truncate(checked);
+    list.sort_by_key(|d| std::cmp::Reverse(d.top.as_ref().map_or(0, |m| m.date)));
     let last = &list[..list.len().min(ARCHIVE_NAMES)];
     let throw_away = last.len() > 1 && count == last.len() + 1;
     let shown = &last[..last.len() - usize::from(throw_away)];
@@ -2601,10 +2856,10 @@ fn topic_items(
         .map(|t| {
             let top = store.message(peer, t.top_message).ok().flatten();
             let last = top.as_ref().map_or_else(LastLine::default, |m| {
-                let (media, service, info) = message_content(store, m, false);
-                let full = row_text(m);
-                let text = full.lines().next().unwrap_or("").to_string();
-                let prefix = (service.is_none())
+                let mut line = last_line_of(store, m, false);
+                line.prefix = describe::message_info(m)
+                    .service
+                    .is_none()
                     .then(|| {
                         if m.out {
                             Some("You".to_string())
@@ -2613,29 +2868,7 @@ fn topic_items(
                         }
                     })
                     .flatten();
-                match (service, media) {
-                    (Some(s), _) => LastLine {
-                        prefix: None,
-                        accent: Some(s),
-                        text: String::new(),
-                        spoilers: Vec::new(),
-                        custom: Vec::new(),
-                    },
-                    (None, Some(label)) if text.is_empty() => LastLine {
-                        prefix,
-                        accent: Some(label),
-                        text: String::new(),
-                        spoilers: Vec::new(),
-                        custom: Vec::new(),
-                    },
-                    _ => LastLine {
-                        prefix,
-                        accent: None,
-                        custom: custom_in_line(&info, &full, &text),
-                        text,
-                        spoilers: Vec::new(),
-                    },
-                }
+                line
             });
             TopicItem {
                 id: t.id,
@@ -3146,7 +3379,9 @@ async fn run(
                         Err(e) => error!("read: {e}"),
                     },
                     Command::LoadCustomEmoji(_) => {}
-                    Command::LoadMedia(..) | Command::LoadDocument { .. } => {}
+                    Command::LoadMedia(..)
+                    | Command::LoadDocument { .. }
+                    | Command::LoadVideo(_) => {}
                     Command::LoadReactions => {
                         let client = client.clone();
                         let tx = tx.clone();
@@ -4268,6 +4503,9 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
     push(true, "❤", None, None);
     push(false, "😀😎", None, None);
     push(true, "👍👍👍", None, None);
+    // Custom emoji only (`\u{1}` marks them): two, then five in two lines.
+    push(false, "\u{1}👋🎂", None, None);
+    push(true, "\u{1}👋🎂👋\n🎂👋", None, None);
     push(
         false,
         "",
@@ -4522,6 +4760,24 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
         .enumerate()
         .map(|(i, (out, text, view, group))| {
             let date = start + i as i32 * 60;
+            // Every character of a `\u{1}` text is a custom emoji.
+            let (text, entities) = match text.strip_prefix('\u{1}') {
+                Some(rest) => {
+                    let entities = rest
+                        .char_indices()
+                        .filter(|(_, ch)| *ch != '\n')
+                        .enumerate()
+                        .map(|(k, (at, ch))| TextEntity {
+                            range: at..at + ch.len_utf8(),
+                            kind: TextKind::CustomEmoji(
+                                DEMO_CUSTOM_EMOJI[k % DEMO_CUSTOM_EMOJI.len()].0,
+                            ),
+                        })
+                        .collect();
+                    (rest.to_string(), entities)
+                }
+                None => (text, Vec::new()),
+            };
             MessageItem {
                 id: 3000 + i as i32,
                 out,
@@ -4536,7 +4792,7 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
                 author: demo_author(out),
                 forwarded: None,
                 original: None,
-                entities: Vec::new(),
+                entities,
                 forward_date: None,
                 edit_date: None,
                 post: None,
@@ -4616,8 +4872,16 @@ pub fn start_demo(
         prefix: prefix.map(Into::into),
         accent: accent.map(Into::into),
         text: text.into(),
-        spoilers: Vec::new(),
-        custom: Vec::new(),
+        ..Default::default()
+    };
+    // The demo's mini pictures (`ItemPreviewImage`).
+    let mini = |id: i64, play: bool, round: bool| PreviewImage {
+        loc: Some(tdr_data::media::FileLoc::Demo { id, w: 320, h: 240 }),
+        stripped: None,
+        origin: (PeerKey::user(0), 0),
+        play,
+        round,
+        spoiler: false,
     };
     // name, kind, last line, unread, muted, pinned, our last message read
     let rows = [
@@ -4644,7 +4908,10 @@ pub fn start_demo(
         (
             "Saved Messages",
             ChatKind::User,
-            line(None, Some("Photo"), ""),
+            LastLine {
+                images: vec![mini(901, false, false)],
+                ..line(None, Some("Photo"), "")
+            },
             0,
             false,
             true,
@@ -4654,7 +4921,14 @@ pub fn start_demo(
         (
             "Telegram Tips",
             ChatKind::Channel,
-            line(None, None, "Pin your important chats"),
+            LastLine {
+                images: vec![
+                    mini(902, false, false),
+                    mini(903, true, false),
+                    mini(904, false, false),
+                ],
+                ..line(None, None, "Pin your important chats")
+            },
             554,
             true,
             false,
@@ -4684,7 +4958,10 @@ pub fn start_demo(
         (
             "Daniel",
             ChatKind::User,
-            line(None, None, "ok"),
+            LastLine {
+                images: vec![mini(905, true, true)],
+                ..line(None, Some("Video message"), "")
+            },
             0,
             false,
             false,
@@ -5510,6 +5787,13 @@ pub fn start_demo(
                         let _ = up_tx
                             .send(demo_custom_emoji(id).unwrap_or(Update::CustomEmojiFailed(id)));
                     }
+                }
+                // Every demo video plays the test pattern of `tdr-webm`'s tests.
+                Command::LoadVideo(loc) => {
+                    let _ = up_tx.send(Update::VideoBytes {
+                        key: loc.key(),
+                        bytes: Arc::new(include_bytes!("../../webm/tests/data/test.mp4").to_vec()),
+                    });
                 }
                 // The demo's even files are downloaded, and so are those the
                 // rules download by themselves.

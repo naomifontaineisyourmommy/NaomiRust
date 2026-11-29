@@ -2926,3 +2926,18 @@ sha256 = "2923d142c892b4571912cffe53d0371833b446850fd2baf107447f61ed1b87df"
 path = "assets/tdesktop-icons/history_file_image@3x.png"
 upstream = "Telegram/Resources/icons/history_file_image@3x.png"
 sha256 = "1aaa1b2689e4acd3db86b3eb645124f494b07d4e6fdf643fda346c440ff45be0"
+
+[[vendored]]
+path = "assets/tdesktop-icons/dialogs__dialogs_mini_play.png"
+upstream = "Telegram/Resources/icons/dialogs/dialogs_mini_play.png"
+sha256 = "5375c09621979714011e11a96c67ec3e739c7fcbdebd9052bcb7bc3fad9e103f"
+
+[[vendored]]
+path = "assets/tdesktop-icons/dialogs__dialogs_mini_play@2x.png"
+upstream = "Telegram/Resources/icons/dialogs/dialogs_mini_play@2x.png"
+sha256 = "34501dae34ff0e36ec6d7a541eb958c48d482f101c4d15717d103c99d66796aa"
+
+[[vendored]]
+path = "assets/tdesktop-icons/dialogs__dialogs_mini_play@3x.png"
+upstream = "Telegram/Resources/icons/dialogs/dialogs_mini_play@3x.png"
+sha256 = "46beedcefa8d1771fa1d1e6b1c027560f2b5cb694923847b946c1397c4103af3"

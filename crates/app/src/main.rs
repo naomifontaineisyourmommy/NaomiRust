@@ -44,6 +44,7 @@ mod tray_menu;
 mod ui;
 mod vector;
 mod vector_thumb;
+mod video;
 mod wallpaper;
 
 use std::borrow::Cow;

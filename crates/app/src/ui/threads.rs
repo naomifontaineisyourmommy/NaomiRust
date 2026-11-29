@@ -457,27 +457,7 @@ impl MainView {
             } else {
                 0.
             };
-        let last = &topic.last;
-        let last_line = div()
-            .flex()
-            .children(last.prefix.as_ref().map(|name| {
-                div()
-                    .flex_none()
-                    .text_color(c(service_fg))
-                    .child(format!("{name}:\u{a0}"))
-            }))
-            .child(match &last.accent {
-                Some(accent) => div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .text_color(c(service_fg))
-                    .child(one_line(accent.clone())),
-                None => div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .text_color(c(text_fg))
-                    .child(one_line(last.text.clone())),
-            });
+        let last_line = self.render_last_line(&topic.last, text_fg, service_fg, window);
         let item = topic.clone();
         div()
             .id(SharedString::from(format!("topic-{}", topic.id)))

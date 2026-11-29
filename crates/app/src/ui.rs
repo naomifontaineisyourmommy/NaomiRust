@@ -39,6 +39,7 @@ mod emoji_panel;
 mod emoji_preview;
 mod emoji_set_box;
 mod emoji_suggest_box;
+mod kira;
 mod layers;
 mod main_menu;
 mod media;
@@ -123,6 +124,8 @@ const TO_DOWN_RIGHT: f32 = 12.;
 const TO_DOWN_BOTTOM: f32 = 10.;
 const TO_DOWN_ICON_TOP: f32 = 10.;
 const TO_DOWN_SHOWN_AFTER: f32 = 480.;
+/// `historyToDownBadgeSize`.
+const TO_DOWN_BADGE_SIZE: f32 = 22.;
 /// The chat list's "scroll to top" button sits this far above the list's bottom
 /// (`connectingMargin.top`).
 const TO_UP_BOTTOM: f32 = 2.;
@@ -524,6 +527,9 @@ struct ScrollAnim {
     to: f32,
     start: Instant,
     ease_out: bool,
+    /// Bound for the list's end: the end moves while rows get measured (their
+    /// heights were estimates), so the animation follows it and sticks there.
+    to_end: bool,
 }
 
 /// The column edge being dragged: where it started.
@@ -1033,6 +1039,12 @@ impl MainView {
             .find(|f| fonts.iter().any(|n| n == f))
             .unwrap_or("Segoe MDL2 Assets");
 
+        let mut layers = layers::Layers::default();
+        // `--demo --about`: the About box at once (screenshots).
+        if accounts.read(cx).is_demo() && std::env::args().any(|a| a == "--about") {
+            layers.show_layer(layers::LayerBox::About);
+        }
+
         Self {
             dark,
             dialogs: Vec::new(),
@@ -1096,7 +1108,7 @@ impl MainView {
             input_text: String::new(),
             draft_generation: 0,
             draft_dirty_since: None,
-            layers: Default::default(),
+            layers,
             country_box: None,
             window_w: 0.,
             folder_lists: HashMap::new(),
@@ -1612,7 +1624,8 @@ impl MainView {
     }
 
     fn dragging(&self) -> bool {
-        self.column_drag.is_some()
+        self.layers.apple.borrow().dragged()
+            || self.column_drag.is_some()
             || self.pin_drag.is_some()
             || self.history_bar.drag.is_some()
             || self.dialogs_bar.drag.is_some()
@@ -1631,6 +1644,7 @@ impl MainView {
         if self.pin_drag.is_some() {
             self.update_pin_drag(f32::from(e.position.y), cx);
         }
+        self.apple_moved(e.position, cx);
         if let Some(drag) = &self.column_drag {
             let width = drag.start_width + f32::from(e.position.x - drag.start_mouse_x);
             // The width the column is shown in: without the folders (`MainWidget`).
@@ -1646,6 +1660,7 @@ impl MainView {
 
     fn drag_ended(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.row_press = None;
+        self.apple_released(cx);
         self.finish_pin_drag(cx);
         if self.column_drag.take().is_some() {
             let body = f32::from(window.viewport_size().width) - self.filters_width();
@@ -1778,6 +1793,7 @@ impl MainView {
     /// `slideDuration` (a longer way jumps first).
     fn start_scroll_anim(&mut self, area: Area, to: f32) {
         let (viewport, max, offset) = self.scroll_metrics(area);
+        let to_end = to >= max;
         let to = to.clamp(0., max.max(0.));
         let mut from = offset;
         let mut ease_out = false;
@@ -1797,6 +1813,7 @@ impl MainView {
             to,
             start: Instant::now(),
             ease_out,
+            to_end,
         });
     }
 
@@ -1809,8 +1826,13 @@ impl MainView {
         } else {
             sine_in_out(t)
         };
-        let (area, to) = (a.area, a.to);
-        self.set_scroll(area, a.from + (a.to - a.from) * eased);
+        let (area, to_end) = (a.area, a.to_end);
+        let to = if to_end {
+            self.scroll_metrics(area).1.max(a.to)
+        } else {
+            a.to
+        };
+        self.set_scroll(area, a.from + (to - a.from) * eased);
         self.bar_mut(area).last_scroll = Some(Instant::now());
         if t < 1. {
             window.request_animation_frame();
@@ -1819,7 +1841,7 @@ impl MainView {
         self.scroll_anim = None;
         if area == Area::History {
             let (_, max, _) = self.scroll_metrics(area);
-            if to >= max - 1. && !self.messages.is_empty() {
+            if (to_end || to >= max - 1.) && !self.messages.is_empty() {
                 self.stick_to_bottom = true;
                 self.messages_state
                     .scroll_to_reveal_item(self.messages.len() - 1);
@@ -2021,6 +2043,10 @@ impl MainView {
             }
             Update::MediaProgress { key, loaded } => {
                 self.media_progress_came(key, loaded);
+                cx.notify();
+            }
+            Update::VideoBytes { key, bytes } => {
+                self.video_bytes_came(key, bytes);
                 cx.notify();
             }
             Update::DocumentState { key, loaded } => {
@@ -3273,31 +3299,7 @@ impl MainView {
                         .text_color(c(text_fg))
                         .child(one_line(d)),
                 ),
-            None => {
-                let last = &item.last;
-                let rest = match &last.accent {
-                    Some(accent) => div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_color(c(service_fg))
-                        .child(one_line(accent.clone())),
-                    None => div().flex_1().min_w(px(0.)).text_color(c(text_fg)).child(
-                        one_line(last.text.clone())
-                            .spoilers(last.spoilers.clone(), text_fg)
-                            .custom_emoji(last.custom.clone()),
-                    ),
-                };
-                div()
-                    .flex()
-                    .children(last.prefix.as_ref().map(|name| {
-                        // A short first name: plain text (one_line needs a sized parent).
-                        div()
-                            .flex_none()
-                            .text_color(c(service_fg))
-                            .child(format!("{name}:\u{a0}"))
-                    }))
-                    .child(rest)
-            }
+            None => self.render_last_line(&item.last, text_fg, service_fg, window),
         };
         let pin_fg = if active {
             p.dialogs_unread_bg_muted_active
@@ -3561,7 +3563,9 @@ impl MainView {
         // A text of only emoji is drawn large instead (`LargeEmoji`).
         let hides_text = matches!(
             plan,
-            Some(media::Plan::Large(_)) | Some(media::Plan::Sticker { emoji: true, .. })
+            Some(media::Plan::Large(_))
+                | Some(media::Plan::CustomEmoji { .. })
+                | Some(media::Plan::Sticker { emoji: true, .. })
         );
         let unsupported = matches!(
             item.media_view.as_deref(),
@@ -3733,12 +3737,43 @@ impl MainView {
         .ceil()
             / scale::get();
         // Without a bubble the media has its own size (`UnwrappedMedia`).
-        let bubbleless_size = plan
-            .as_ref()
-            .filter(|_| bubbleless)
-            .map(|p| self.bubbleless_size(p, chat_width - lg(reserved)));
+        let bubbleless_size = plan.as_ref().filter(|_| bubbleless).map(|p| {
+            let (w, h) = self.bubbleless_size(p, chat_width - lg(reserved));
+            // `UnwrappedMedia::countCurrentSize`: on the right side the
+            // time goes under small content.
+            if right_side && p.unwrapped() {
+                let info_h = 2. * lg(media::DATE_IMG_PADDING.1)
+                    + f32::from(scale::font(media::DATE_FONT).line_height());
+                let minimal = (lg(media::LARGE_EMOJI) + 2. * lg(media::LARGE_EMOJI_OUTLINE)).min(h);
+                (w, h.max(minimal + lg(media::DATE_IMG_DELTA) + info_h))
+            } else {
+                (w, h)
+            }
+        });
         let inner = bubbleless_size.map_or(inner, |(w, _)| w);
         let text_layout = self.rich_layout(text_key, &measured, inner, text_skip);
+        // `Message::resizeContentGetHeight`: a wrapped text without media
+        // shrinks its bubble to its widest line, not under what else is in
+        // the bubble (`_nonTextMaxWidth`).
+        let (inner, text_layout) = {
+            let non_text = reactions_w
+                .max(name_w)
+                .max(media_w)
+                .max(forwarded_w)
+                .max(comments_w)
+                .max(reply_w)
+                .max(if comments_root { max_text } else { 0. });
+            let shrunk = ((text_layout.real_width.max(non_text) * scale::get()).ceil()
+                / scale::get())
+            .min(inner);
+            match (plan.is_none() && !text.is_empty() && shrunk < inner)
+                .then(|| text_layout.narrowed(shrunk))
+                .flatten()
+            {
+                Some(narrowed) => (shrunk, std::rc::Rc::new(narrowed)),
+                None => (inner, text_layout),
+            }
+        };
         let text_h = if text.is_empty() {
             0.
         } else {
@@ -3889,7 +3924,26 @@ impl MainView {
                 }
             }
         }
-        let info_pill = info_over.map(|kind| {
+        // `needInfoDisplay` (`Photo`, `Gif`, `UnwrappedMedia`): the time over
+        // media at the bubble's bottom and beside stickers shows under the
+        // mouse or on the last own message; beside unwrapped media also with
+        // a button beside it or, on the right, for some contents; a round
+        // video always shows it.
+        let last_self =
+            item.out && !is_saved && !self.newer_available && i + 1 == pane.messages.len();
+        let show_pill = self.media_ui.hovered == Some(media_key)
+            || last_self
+            || match &plan {
+                Some(media::Plan::Round(_)) => true,
+                Some(plan) if info_over == Some(media::InfoOver::Background) => {
+                    original.is_some()
+                        || post.is_some()
+                        || (right_side && plan.always_out_timestamp())
+                }
+                _ => false,
+            };
+        let hover_row = pane.live && info_over.is_some();
+        let info_pill = info_over.filter(|_| show_pill).map(|kind| {
             let pill = media::render_info_pill(&info_line, kind, p, window).absolute();
             match kind {
                 // Over the picture: above the reactions under it when there is
@@ -4312,7 +4366,8 @@ impl MainView {
                     ))
                 })
         });
-        div()
+        let row_view = view.clone();
+        let row = div()
             .relative()
             .w_full()
             .flex()
@@ -4328,8 +4383,111 @@ impl MainView {
                     .max_w(gpui::px(service_column(chat_width)))
             })
             .children(avatar_slot)
-            .child(bubble)
+            .child(bubble);
+        if !hover_row {
+            return row.into_any_element();
+        }
+        div()
+            .id(SharedString::from(format!(
+                "row-{}-{}",
+                media_key.0.id, media_key.1
+            )))
+            .w_full()
+            .on_hover(move |over, _, cx| {
+                let _ = row_view.update(cx, |this, cx| {
+                    let hovered = &mut this.media_ui.hovered;
+                    if *over {
+                        *hovered = Some(media_key);
+                    } else if *hovered == Some(media_key) {
+                        *hovered = None;
+                    }
+                    cx.notify();
+                });
+            })
+            .child(row)
             .into_any_element()
+    }
+
+    /// A chat list row's last message (`MessageView::paint`): the sender, the
+    /// media's mini pictures, then the media kind (or a service text) in the
+    /// accent color and the text, cut on one line.
+    pub(super) fn render_last_line(
+        &self,
+        last: &crate::bridge::LastLine,
+        text_fg: tdr_theme::Color,
+        service_fg: tdr_theme::Color,
+        window: &Window,
+    ) -> gpui::Div {
+        let (full, colored, spoilers, custom) = match &last.accent {
+            Some(accent) if last.text.is_empty() => (
+                accent.clone(),
+                std::iter::once(0..accent.len()).collect(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            Some(accent) => {
+                let shift = accent.len() + 1;
+                (
+                    format!("{accent} {}", last.text),
+                    std::iter::once(0..accent.len()).collect(),
+                    last.spoilers
+                        .iter()
+                        .map(|r| r.start + shift..r.end + shift)
+                        .collect(),
+                    last.custom
+                        .iter()
+                        .map(|(r, id)| (r.start + shift..r.end + shift, *id))
+                        .collect(),
+                )
+            }
+            None => (
+                last.text.clone(),
+                Vec::new(),
+                last.spoilers.clone(),
+                last.custom.clone(),
+            ),
+        };
+        let with_images = !last.images.is_empty();
+        let images = with_images.then(|| {
+            div()
+                .flex_none()
+                .flex()
+                .gap(px(media::MINI_PREVIEW_SKIP))
+                .pt(px(media::MINI_PREVIEW_TOP))
+                // After the sender `dialogsMiniPreviewSkip + Right`, after the
+                // pictures `Skip + Right`.
+                .when(last.prefix.is_some(), |d| {
+                    d.ml(px(media::MINI_PREVIEW_SKIP + media::MINI_PREVIEW_RIGHT))
+                })
+                .mr(px(media::MINI_PREVIEW_SKIP + media::MINI_PREVIEW_RIGHT))
+                .children(
+                    last.images
+                        .iter()
+                        .map(|image| self.preview_mini(image, window)),
+                )
+        });
+        div()
+            .flex()
+            .children(last.prefix.as_ref().map(|name| {
+                // A short first name: plain text (one_line needs a sized parent).
+                div()
+                    .flex_none()
+                    .text_color(c(service_fg))
+                    .child(if with_images {
+                        format!("{name}:")
+                    } else {
+                        format!("{name}:\u{a0}")
+                    })
+            }))
+            .children(images)
+            .child(
+                div().flex_1().min_w(px(0.)).text_color(c(text_fg)).child(
+                    one_line(full)
+                        .colored(colored, service_fg)
+                        .spoilers(spoilers, text_fg)
+                        .custom_emoji(custom),
+                ),
+            )
     }
 
     /// The replied message over the text (`Reply::paint`): a tinted box in the
@@ -5108,6 +5266,7 @@ impl MainView {
         crate::emoji::begin_frame(window);
         crate::spoiler::begin_frame(window);
         self.trim_userpics(window);
+        crate::video::drop_replaced(window);
         self.trim_text_cache();
         crate::vector::begin_frame(window);
         self.flush_media(window);
@@ -5460,7 +5619,45 @@ impl MainView {
                 let down_shown = self.to_down_shown.value();
                 let to_down = (down_shown > 0.).then(|| {
                     let slide = (lg(TO_DOWN_HEIGHT) + lg(TO_DOWN_BOTTOM)) * down_shown;
+                    // `JumpDownButton`: the chat's unread counter over the
+                    // button (`chatListBadgesState().unreadCounter`), none in
+                    // forums.
+                    let unread = self
+                        .selected
+                        .and_then(|peer| self.chat_item(peer))
+                        .filter(|d| !d.rights.forum)
+                        .map_or(0, |d| d.unread);
+                    let badge = (unread > 0).then(|| {
+                        let count = unread.to_string();
+                        // `ComputeUnreadBadgeText` with four digits.
+                        let text = if count.len() > 5 {
+                            format!("..{}", &count[count.len() - 4..])
+                        } else {
+                            count
+                        };
+                        let font = scale::font(FONT_SIZE);
+                        let w = (text_width(window, &text, FONT_SIZE, FontWeight::SEMIBOLD).ceil()
+                            + 2. * lg(UNREAD_PADDING))
+                        .max(lg(TO_DOWN_BADGE_SIZE));
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(gpui::px(((lg(TO_DOWN_WIDTH) - w) / 2.).floor()))
+                            .w(gpui::px(w))
+                            .h(px(TO_DOWN_BADGE_SIZE))
+                            .rounded(px(TO_DOWN_BADGE_SIZE / 2.))
+                            .bg(c(p.dialogs_unread_bg))
+                            .text_color(c(p.dialogs_unread_fg))
+                            .text_size(font.size)
+                            .line_height(font.line_height())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(text)
+                    });
                     self.render_jump_button("history-to-down", Icon::DownArrow, 0., window, cx)
+                        .children(badge)
                         .bottom(gpui::px(slide - lg(TO_DOWN_HEIGHT)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             // From a window around an older message: the newest ones.
