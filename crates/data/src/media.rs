@@ -144,6 +144,23 @@ impl DocRef {
         }
     }
 
+    /// The whole file (`FileLoc::Document`).
+    pub fn file(&self) -> FileLoc {
+        if self.dc_id == 0 {
+            return FileLoc::Demo {
+                id: self.id,
+                w: 0,
+                h: 0,
+            };
+        }
+        FileLoc::Document {
+            id: self.id,
+            access_hash: self.access_hash,
+            file_reference: self.file_reference.clone(),
+            dc_id: self.dc_id,
+        }
+    }
+
     /// The file's extension, lower case (`DocumentFileNameForSave`'s).
     pub fn extension(&self) -> String {
         self.name
@@ -172,6 +189,12 @@ pub struct WebPageView {
     /// The photo is shown large under the text (`!computeDefaultSmallMedia`).
     pub large_media: bool,
     pub duration: Option<i32>,
+    /// It has an Instant View (`cached_page`).
+    pub iv: bool,
+    /// A sticker or emoji set's link: its first stickers (shown 2 x 2) and
+    /// whether it is an emoji set.
+    pub set_stickers: Vec<enums::Document>,
+    pub emoji_set: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -511,7 +534,21 @@ pub fn media_view(media: &enums::MessageMedia) -> Option<MediaView> {
             } else {
                 !small_default && (photo.is_some() || document.is_some())
             };
+            let set = page
+                .attributes
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .find_map(|a| match a {
+                    enums::WebPageAttribute::StickerSet(s) => Some(s),
+                    _ => None,
+                });
             MediaView::WebPage(WebPageView {
+                iv: page.cached_page.is_some(),
+                set_stickers: set
+                    .map(|s| s.stickers.iter().take(4).cloned().collect())
+                    .unwrap_or_default(),
+                emoji_set: set.is_some_and(|s| s.emojis),
                 url: page.url.clone(),
                 kind,
                 site_name: page.site_name.clone().unwrap_or_default(),
@@ -668,6 +705,13 @@ pub enum FileLoc {
         dc_id: i32,
         size: String,
     },
+    /// A whole document (auto-downloaded small files).
+    Document {
+        id: i64,
+        access_hash: i64,
+        file_reference: Vec<u8>,
+        dc_id: i32,
+    },
     /// `inputWebFileGeoPointLocation` (coordinates as `f64` bits).
     Map {
         lat: u64,
@@ -688,6 +732,7 @@ impl FileLoc {
         match self {
             FileLoc::Photo { id, size, .. } => format!("photo:{id}:{size}"),
             FileLoc::DocumentThumb { id, size, .. } => format!("thumb:{id}:{size}"),
+            FileLoc::Document { id, .. } => format!("doc:{id}"),
             FileLoc::Map {
                 lat, long, w, h, ..
             } => format!("map:{lat:x}:{long:x}:{w}x{h}"),
@@ -707,8 +752,46 @@ async fn webfile_dc(client: &Client) -> Result<i32> {
     Ok(config.webfile_dc_id)
 }
 
+/// Every picture a media has (to find a location again after its file
+/// reference was refreshed).
+pub fn locations(view: &MediaView) -> Vec<FileLoc> {
+    let photo = |p: &PhotoRef| p.sizes.iter().map(|s| p.file(s)).collect::<Vec<_>>();
+    let doc = |d: &DocRef| {
+        let mut out: Vec<_> = d.thumbs.iter().map(|t| d.thumb_file(t)).collect();
+        out.push(d.file());
+        out
+    };
+    match view {
+        MediaView::Photo { photo: p, .. } => photo(p),
+        MediaView::Document { doc: d, .. } => doc(d),
+        MediaView::WebPage(w) => {
+            let mut out = w.photo.as_ref().map(photo).unwrap_or_default();
+            out.extend(w.document.as_ref().map(doc).unwrap_or_default());
+            out
+        }
+        MediaView::Game { photo: Some(p), .. } => photo(p),
+        MediaView::Geo(g) => vec![g.map()],
+        _ => Vec::new(),
+    }
+}
+
+/// `FILE_REFERENCE_EXPIRED` and the like: the file is there, its reference
+/// in the cached message is too old (`refreshFileReference` asks again).
+pub fn is_file_reference_error(error: &Error) -> bool {
+    error.to_string().contains("FILE_REFERENCE")
+}
+
 /// Downloads a whole file.
 pub async fn download(client: &Client, loc: &FileLoc) -> Result<Vec<u8>> {
+    download_with_progress(client, loc, &mut |_| {}).await
+}
+
+/// Downloads a whole file, telling `progress` the bytes received so far.
+pub async fn download_with_progress(
+    client: &Client,
+    loc: &FileLoc,
+    progress: &mut (dyn FnMut(usize) + Send),
+) -> Result<Vec<u8>> {
     // upload.getFile: the limit must divide 1 MiB and offsets be its multiples.
     const PART: i32 = 512 * 1024;
     let (location, dc_id): (enums::InputFileLocation, i32) = match loc {
@@ -724,6 +807,21 @@ pub async fn download(client: &Client, loc: &FileLoc) -> Result<Vec<u8>> {
                 access_hash: *access_hash,
                 file_reference: tdr_tl::Bytes::copy_from_slice(file_reference),
                 thumb_size: size.clone(),
+            }
+            .into(),
+            *dc_id,
+        ),
+        FileLoc::Document {
+            id,
+            access_hash,
+            file_reference,
+            dc_id,
+        } => (
+            types::InputDocumentFileLocation {
+                id: *id,
+                access_hash: *access_hash,
+                file_reference: tdr_tl::Bytes::copy_from_slice(file_reference),
+                thumb_size: String::new(),
             }
             .into(),
             *dc_id,
@@ -778,6 +876,7 @@ pub async fn download(client: &Client, loc: &FileLoc) -> Result<Vec<u8>> {
                 let enums::upload::WebFile::WebFile(part) = client.invoke_in(dc, &request).await?;
                 let done = part.bytes.len() < PART as usize;
                 data.extend_from_slice(&part.bytes);
+                progress(data.len());
                 if done {
                     return Ok(data);
                 }
@@ -799,6 +898,7 @@ pub async fn download(client: &Client, loc: &FileLoc) -> Result<Vec<u8>> {
         };
         let done = part.bytes.len() < PART as usize;
         data.extend_from_slice(&part.bytes);
+        progress(data.len());
         if done {
             return Ok(data);
         }

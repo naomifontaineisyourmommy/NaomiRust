@@ -128,6 +128,16 @@ impl FileCache {
         })
     }
 
+    /// Whether a file is stored under `key` (without reading it).
+    pub fn contains(&self, key: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM files WHERE key = ?1")?
+            .query_row([key], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
     /// Returns the file and marks it as used.
     pub fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
         let row: Option<(i64, Option<Vec<u8>>)> = self

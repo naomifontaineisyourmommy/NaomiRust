@@ -253,4 +253,9 @@
   GPUI patch 5 `paint_image_cropped`. Never use negative margins inside list rows: GPUI
   mismeasures the row (shift with `relative().top/left` instead). Demo: Daniel's chat
   (`--open=7`) has every kind.
-
+- Downloads: `tdr_data::auto_download` holds tdesktop's default `AutoDownload` rules
+  (what loads by itself, autoplay limits). Documents are asked about with
+  `Command::LoadDocument` (answer `Update::DocumentState`; bytes come as
+  `Update::MediaProgress`). A `FILE_REFERENCE_*` error refetches the message
+  (`Command::RefreshFileReference`, `Sync::fetch_messages`) and retries once.
+  `tdr probe media` downloads Saved Messages' pictures (kinds, sizes, errors only).

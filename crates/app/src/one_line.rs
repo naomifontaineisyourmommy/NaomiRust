@@ -19,6 +19,8 @@ const ELLIPSIS: &str = "…";
 pub struct OneLine {
     text: SharedString,
     centered: bool,
+    /// Cut in the middle, its end kept (`elisionMiddle`: file names).
+    middle: bool,
     /// Byte ranges hidden under spoiler particles, in this color.
     spoilers: Vec<std::ops::Range<usize>>,
     spoiler_color: Option<tdr_theme::Color>,
@@ -35,6 +37,7 @@ pub fn one_line(text: impl Into<SharedString>) -> OneLine {
     OneLine {
         text: text.into(),
         centered: false,
+        middle: false,
         spoilers: Vec::new(),
         spoiler_color: None,
         marked: Vec::new(),
@@ -44,6 +47,12 @@ pub fn one_line(text: impl Into<SharedString>) -> OneLine {
 }
 
 impl OneLine {
+    /// Cut in the middle with "…", the end kept (`elisionMiddle`).
+    pub fn middle(mut self) -> Self {
+        self.middle = true;
+        self
+    }
+
     /// Centered in its width (`style::al_top` labels).
     pub fn centered(mut self) -> Self {
         self.centered = true;
@@ -247,6 +256,37 @@ impl Element for OneLine {
                 line: full,
                 line_height,
                 spoilers,
+                emoji,
+            };
+        }
+        if self.middle {
+            // The longest start and end that fit around the ellipsis.
+            let chars: Vec<(usize, char)> = text.char_indices().collect();
+            let make = |n: usize| -> String {
+                let left = n.div_ceil(2);
+                let right = n - left;
+                let head = &text[..chars.get(left).map_or(text.len(), |c| c.0)];
+                let tail = &text[chars.get(chars.len() - right).map_or(text.len(), |c| c.0)..];
+                format!("{head}{ELLIPSIS}{tail}")
+            };
+            let (mut lo, mut hi) = (0usize, chars.len());
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                let candidate = make(mid);
+                let len = candidate.len();
+                if shape(window, candidate.into(), len).0.width <= width {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            let cut_text = make(lo);
+            let len = cut_text.len();
+            let (line, emoji) = shape(window, cut_text.into(), len);
+            return Prepaint {
+                line,
+                line_height,
+                spoilers: Vec::new(),
                 emoji,
             };
         }

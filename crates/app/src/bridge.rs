@@ -80,10 +80,26 @@ pub enum Command {
     LoadEmojiGroups,
     /// The server's reactions (`messages.getAvailableReactions`), once.
     LoadReactions,
-    /// A picture of a message's media (a photo size, a thumbnail, a map).
-    LoadMedia(tdr_data::media::FileLoc),
+    /// A picture of a message's media (a photo size, a thumbnail, a map), and
+    /// the message it is in (its file reference may need refreshing).
+    LoadMedia(tdr_data::media::FileLoc, Option<(PeerKey, i32)>),
+    /// Whether a document is in the file cache; downloaded when `autoload`
+    /// (`Data::AutoDownload`).
+    LoadDocument {
+        loc: tdr_data::media::FileLoc,
+        origin: Option<(PeerKey, i32)>,
+        autoload: bool,
+    },
     /// Not in the file cache (the file thread looked): download it.
-    FetchMedia(tdr_data::media::FileLoc),
+    FetchMedia(tdr_data::media::FileLoc, Option<(PeerKey, i32)>),
+    /// A download failed with an expired file reference
+    /// (`ApiWrap::refreshFileReference`): the message is asked for again and
+    /// the picture (or the sticker `doc`) downloaded with the new reference.
+    RefreshFileReference {
+        loc: Option<tdr_data::media::FileLoc>,
+        doc: Option<i64>,
+        origin: (PeerKey, i32),
+    },
     /// The animated emoji shown for messages of one emoji
     /// (`inputStickerSetAnimatedEmoji`), once.
     LoadAnimatedEmoji,
@@ -192,6 +208,16 @@ pub enum Update {
         size: (u32, u32),
     },
     MediaFailed(String),
+    /// A document is in the file cache (or not).
+    DocumentState {
+        key: String,
+        loaded: bool,
+    },
+    /// How much of a media picture or document came, bytes.
+    MediaProgress {
+        key: String,
+        loaded: usize,
+    },
     /// The animated emoji for messages of one emoji: each emoji's document.
     AnimatedEmoji(Vec<(String, tdr_data::emoji_sets::EmojiDocument)>),
     /// A language's emoji keywords since its kept version; `remote`: the
@@ -758,6 +784,58 @@ pub struct ReactionButton {
 static KNOWN_DOCS: std::sync::LazyLock<
     std::sync::Mutex<HashMap<i64, tdr_data::tdr_tl::enums::Document>>,
 > = std::sync::LazyLock::new(Default::default);
+
+/// The message each sticker came in (its file reference is refreshed from it).
+static KNOWN_ORIGINS: std::sync::LazyLock<std::sync::Mutex<HashMap<i64, (PeerKey, i32)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Downloads a media picture (its progress to the window); an expired file
+/// reference asks for the message again (`origin`).
+fn spawn_media_download(
+    client: &Client,
+    loc: tdr_data::media::FileLoc,
+    origin: Option<(PeerKey, i32)>,
+    (done, tx, refresh): (
+        &std::sync::mpsc::Sender<PicJob>,
+        &mpsc::UnboundedSender<Update>,
+        &mpsc::UnboundedSender<Command>,
+    ),
+    downloads: Arc<tokio::sync::Semaphore>,
+) {
+    let (client, done, tx, refresh) = (client.clone(), done.clone(), tx.clone(), refresh.clone());
+    tokio::spawn(async move {
+        let _permit = downloads.acquire().await;
+        let key = loc.key();
+        let progress_tx = tx.clone();
+        let progress_key = key.clone();
+        let mut progress = move |loaded: usize| {
+            let _ = progress_tx.send(Update::MediaProgress {
+                key: progress_key.clone(),
+                loaded,
+            });
+        };
+        match tdr_data::media::download_with_progress(&client, &loc, &mut progress).await {
+            Ok(bytes) => {
+                let _ = done.send(PicJob::MediaDownloaded { loc, bytes });
+            }
+            Err(e) => {
+                tracing::debug!("media file: {e}");
+                match origin.filter(|_| tdr_data::media::is_file_reference_error(&e)) {
+                    Some(origin) => {
+                        let _ = refresh.send(Command::RefreshFileReference {
+                            loc: Some(loc),
+                            doc: None,
+                            origin,
+                        });
+                    }
+                    None => {
+                        let _ = tx.send(Update::MediaFailed(key));
+                    }
+                }
+            }
+        }
+    });
+}
 
 fn know_document(doc: &tdr_data::tdr_tl::enums::Document) {
     if let tdr_data::tdr_tl::enums::Document::Document(d) = doc {
@@ -1487,11 +1565,26 @@ fn message_items(store: &Storage, peer: PeerKey, messages: &[MessageRow]) -> Vec
                 ),
                 media,
                 media_view: tdr_data::media::of_message(&m.raw).map(|v| {
-                    if let tdr_data::media::MediaView::Document { doc, .. } = &v
-                        && let Some(raw) = &doc.raw
-                    {
-                        // Stickers are downloaded like custom emoji.
+                    // Stickers (and a set link's) are downloaded like custom
+                    // emoji.
+                    let know = |raw: &tdr_data::tdr_tl::enums::Document| {
                         know_document(raw);
+                        if let tdr_data::tdr_tl::enums::Document::Document(d) = raw {
+                            KNOWN_ORIGINS.lock().unwrap().insert(d.id, (peer, m.id));
+                        }
+                    };
+                    match &v {
+                        tdr_data::media::MediaView::Document { doc, .. } => {
+                            if let Some(raw) = &doc.raw {
+                                know(raw);
+                            }
+                        }
+                        tdr_data::media::MediaView::WebPage(w) => {
+                            for raw in &w.set_stickers {
+                                know(raw);
+                            }
+                        }
+                        _ => {}
                     }
                     Arc::new(v)
                 }),
@@ -1814,8 +1907,14 @@ async fn load_emoji_sets(
 
 /// Work for the userpic thread.
 enum PicJob {
+    /// The UI wants to know whether this document is downloaded.
+    WantDocument {
+        loc: tdr_data::media::FileLoc,
+        origin: Option<(PeerKey, i32)>,
+        autoload: bool,
+    },
     /// The UI wants this media picture.
-    WantMedia(tdr_data::media::FileLoc),
+    WantMedia(tdr_data::media::FileLoc, Option<(PeerKey, i32)>),
     /// A media picture was downloaded: store it and show it.
     MediaDownloaded {
         loc: tdr_data::media::FileLoc,
@@ -1977,12 +2076,12 @@ fn spawn_userpics(
                             });
                         }
                     },
-                    PicJob::WantMedia(loc) => {
+                    PicJob::WantMedia(loc, origin) => {
                         let key = loc.key();
                         match files.get(&key) {
                             Ok(Some(bytes)) => send_media_image(&tx, key, &bytes),
                             _ => {
-                                let _ = misses_cmd.send(Command::FetchMedia(loc));
+                                let _ = misses_cmd.send(Command::FetchMedia(loc, origin));
                             }
                         }
                     }
@@ -1991,7 +2090,25 @@ fn spawn_userpics(
                         if let Err(e) = files.put(&key, &bytes) {
                             error!("file cache: {e}");
                         }
-                        send_media_image(&tx, key, &bytes);
+                        if matches!(loc, tdr_data::media::FileLoc::Document { .. }) {
+                            let _ = tx.send(Update::DocumentState { key, loaded: true });
+                        } else {
+                            send_media_image(&tx, key, &bytes);
+                        }
+                    }
+                    PicJob::WantDocument {
+                        loc,
+                        origin,
+                        autoload,
+                    } => {
+                        let key = loc.key();
+                        if files.contains(&key).unwrap_or(false) {
+                            let _ = tx.send(Update::DocumentState { key, loaded: true });
+                        } else if autoload {
+                            let _ = misses_cmd.send(Command::FetchMedia(loc, origin));
+                        } else {
+                            let _ = tx.send(Update::DocumentState { key, loaded: false });
+                        }
                     }
                     PicJob::WantEmoji(ids) => {
                         let mut misses = Vec::new();
@@ -2062,6 +2179,7 @@ pub fn start(
     let (up_tx, up_rx) = mpsc::unbounded_channel();
     let (pics_tx, pics_rx) = std::sync::mpsc::channel::<PicJob>();
     spawn_userpics(paths.files.clone(), pics_rx, data_tx.clone(), up_tx.clone());
+    let self_tx = data_tx.clone();
     // Userpic requests go to the userpic thread, everything else to the data thread.
     {
         let pics_tx = pics_tx.clone();
@@ -2084,8 +2202,19 @@ pub fn start(
                         Command::LoadCustomEmoji(ids) => {
                             let _ = pics_tx.send(PicJob::WantEmoji(ids));
                         }
-                        Command::LoadMedia(loc) => {
-                            let _ = pics_tx.send(PicJob::WantMedia(loc));
+                        Command::LoadMedia(loc, origin) => {
+                            let _ = pics_tx.send(PicJob::WantMedia(loc, origin));
+                        }
+                        Command::LoadDocument {
+                            loc,
+                            origin,
+                            autoload,
+                        } => {
+                            let _ = pics_tx.send(PicJob::WantDocument {
+                                loc,
+                                origin,
+                                autoload,
+                            });
                         }
                         cmd => {
                             if data_tx.send(cmd).is_err() {
@@ -2106,7 +2235,8 @@ pub fn start(
                 .build()
                 .expect("tokio runtime");
             rt.block_on(async move {
-                if let Err(e) = run(config, paths, cmd_rx, up_tx.clone(), pics_tx).await {
+                if let Err(e) = run(config, paths, (cmd_rx, self_tx), up_tx.clone(), pics_tx).await
+                {
                     error!("data thread: {e:#}");
                     let _ = up_tx.send(Update::Fatal(format!("{e:#}")));
                 }
@@ -2659,7 +2789,10 @@ const SAVE_CLOUD_DRAFT_DELAY: Duration = Duration::from_millis(1000);
 async fn run(
     config: Config,
     paths: Paths,
-    mut commands: mpsc::UnboundedReceiver<Command>,
+    (mut commands, self_tx): (
+        mpsc::UnboundedReceiver<Command>,
+        mpsc::UnboundedSender<Command>,
+    ),
     tx: mpsc::UnboundedSender<Update>,
     pics: std::sync::mpsc::Sender<PicJob>,
 ) -> anyhow::Result<()> {
@@ -3013,7 +3146,7 @@ async fn run(
                         Err(e) => error!("read: {e}"),
                     },
                     Command::LoadCustomEmoji(_) => {}
-                    Command::LoadMedia(_) => {}
+                    Command::LoadMedia(..) | Command::LoadDocument { .. } => {}
                     Command::LoadReactions => {
                         let client = client.clone();
                         let tx = tx.clone();
@@ -3160,6 +3293,7 @@ async fn run(
                             let done = pics.clone();
                             let downloads = emoji_downloads.clone();
                             let tx = tx.clone();
+                            let refresh = self_tx.clone();
                             tokio::spawn(async move {
                                 let mut docs = known;
                                 if !ids.is_empty() {
@@ -3183,6 +3317,7 @@ async fn run(
                                     let done = done.clone();
                                     let downloads = downloads.clone();
                                     let tx = tx.clone();
+                                    let refresh = refresh.clone();
                                     tasks.push(tokio::spawn(async move {
                                         let _permit = downloads.acquire().await;
                                         match tdr_data::emoji_sets::download_document(&client, &doc).await {
@@ -3191,7 +3326,23 @@ async fn run(
                                             }
                                             Err(e) => {
                                                 tracing::debug!("custom emoji file: {e}");
-                                                let _ = tx.send(Update::CustomEmojiFailed(doc.id));
+                                                // A sticker of a message: its reference
+                                                // is refreshed once.
+                                                let origin = tdr_data::media::is_file_reference_error(&e)
+                                                    .then(|| KNOWN_ORIGINS.lock().unwrap().get(&doc.id).copied())
+                                                    .flatten();
+                                                match origin {
+                                                    Some(origin) => {
+                                                        let _ = refresh.send(Command::RefreshFileReference {
+                                                            loc: None,
+                                                            doc: Some(doc.id),
+                                                            origin,
+                                                        });
+                                                    }
+                                                    None => {
+                                                        let _ = tx.send(Update::CustomEmojiFailed(doc.id));
+                                                    }
+                                                }
                                             }
                                         }
                                     }));
@@ -3202,25 +3353,74 @@ async fn run(
                             });
                         }
                     }
-                    Command::FetchMedia(loc) => {
+                    Command::FetchMedia(loc, origin) => {
                         let key = loc.key();
                         if media_loading.insert(key.clone()) {
-                            let client = client.clone();
-                            let done = pics.clone();
-                            let downloads = media_downloads.clone();
-                            let tx = tx.clone();
-                            tokio::spawn(async move {
-                                let _permit = downloads.acquire().await;
-                                match tdr_data::media::download(&client, &loc).await {
-                                    Ok(bytes) => {
-                                        let _ = done.send(PicJob::MediaDownloaded { loc, bytes });
-                                    }
-                                    Err(e) => {
-                                        tracing::debug!("media file: {e}");
-                                        let _ = tx.send(Update::MediaFailed(key));
-                                    }
-                                }
+                            spawn_media_download(
+                                &client,
+                                loc,
+                                origin,
+                                (&pics, &tx, &self_tx),
+                                media_downloads.clone(),
+                            );
+                        }
+                    }
+                    Command::RefreshFileReference { loc, doc, origin } => {
+                        let (peer, msg_id) = origin;
+                        if let Some(loc) = &loc {
+                            media_loading.remove(&loc.key());
+                        }
+                        if let Some(id) = doc {
+                            loading.remove(&id);
+                        }
+                        let fresh = match sync.fetch_messages(peer, &[msg_id]).await {
+                            Ok(_) => sync
+                                .store()
+                                .message(peer, msg_id)
+                                .ok()
+                                .flatten()
+                                .and_then(|row| tdr_data::media::of_message(&row.raw)),
+                            Err(e) => {
+                                tracing::debug!("refresh file reference: {e}");
+                                None
+                            }
+                        };
+                        if let Some(loc) = loc {
+                            let key = loc.key();
+                            let again = fresh.as_ref().and_then(|view| {
+                                tdr_data::media::locations(view)
+                                    .into_iter()
+                                    .find(|l| l.key() == key)
                             });
+                            match again {
+                                Some(again) if media_loading.insert(key.clone()) => {
+                                    // Once: no origin, so no second refresh.
+                                    spawn_media_download(
+                                        &client,
+                                        again,
+                                        None,
+                                        (&pics, &tx, &self_tx),
+                                        media_downloads.clone(),
+                                    );
+                                }
+                                _ => {
+                                    let _ = tx.send(Update::MediaFailed(key));
+                                }
+                            }
+                        }
+                        if let Some(id) = doc {
+                            if let Some(tdr_data::media::MediaView::Document { doc: d, .. }) = &fresh
+                                && let Some(raw) = &d.raw
+                            {
+                                know_document(raw);
+                                KNOWN_ORIGINS.lock().unwrap().remove(&id);
+                                let _ = self_tx.send(Command::FetchCustomEmoji(vec![id]));
+                            } else {
+                                let _ = tx.send(Update::CustomEmojiFailed(id));
+                            }
+                        }
+                        if open == Some(peer) {
+                            send_history(sync.store(), peer, &shown, None, &tx)?;
                         }
                     }
                     Command::LoadAnimatedEmoji => {
@@ -4089,7 +4289,7 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
             doc: DocRef {
                 name: "sunset.png".into(),
                 mime: "image/png".into(),
-                size: 4_812_000,
+                size: 12_812_000,
                 thumbs: vec![size("m", 320, 213)],
                 ..doc(531, DocKind::File)
             },
@@ -4189,6 +4389,9 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
             document: None,
             large_media: true,
             duration: None,
+            iv: true,
+            set_stickers: Vec::new(),
+            emoji_set: false,
         })),
         None,
     );
@@ -4206,6 +4409,9 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
             document: None,
             large_media: false,
             duration: None,
+            iv: false,
+            set_stickers: Vec::new(),
+            emoji_set: false,
         })),
         None,
     );
@@ -4247,6 +4453,69 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
         None,
     );
     push(false, "", Some(V::Unsupported), None);
+    push(
+        true,
+        "https://t.me/durov",
+        Some(V::WebPage(WebPageView {
+            url: "https://t.me/durov".into(),
+            kind: "telegram_user".into(),
+            site_name: "Telegram".into(),
+            title: "Pavel Durov".into(),
+            description: String::new(),
+            author: String::new(),
+            photo: Some(photo(542, 320, 320)),
+            document: None,
+            large_media: false,
+            duration: None,
+            iv: false,
+            set_stickers: Vec::new(),
+            emoji_set: false,
+        })),
+        None,
+    );
+    for (k, (name, size)) in [("notes.txt", 184), ("report-final.pdf", 9_830_000)]
+        .into_iter()
+        .enumerate()
+    {
+        push(
+            true,
+            if k == 1 {
+                "Two files in one message"
+            } else {
+                ""
+            },
+            Some(V::Document {
+                doc: DocRef {
+                    name: name.into(),
+                    size,
+                    mime: "text/plain".into(),
+                    ..doc(550 + k as i64, DocKind::File)
+                },
+                spoiler: false,
+            }),
+            Some(79),
+        );
+    }
+    for (k, title) in ["First track", "Second track", "Third track"]
+        .into_iter()
+        .enumerate()
+    {
+        push(
+            false,
+            "",
+            Some(V::Document {
+                doc: DocRef {
+                    name: format!("{title} (demo mix) with a very long file name.mp3"),
+                    duration: 99. + k as f64 * 10.,
+                    size: 3_900_000,
+                    mime: "audio/mpeg".into(),
+                    ..doc(560 + k as i64, DocKind::Audio)
+                },
+                spoiler: false,
+            }),
+            Some(80),
+        );
+    }
     let count = entries.len() as i32;
     entries
         .into_iter()
@@ -5040,7 +5309,8 @@ pub fn start_demo(
                 | Command::Read { .. }
                 | Command::LoadUserpic { .. }
                 | Command::FetchCustomEmoji(_)
-                | Command::FetchMedia(_)
+                | Command::FetchMedia(..)
+                | Command::RefreshFileReference { .. }
                 | Command::RefreshEmojiKeywords { .. }
                 | Command::ToggleEmojiSet { .. } => {}
                 Command::LoadEmojiSet(set) => {
@@ -5241,7 +5511,15 @@ pub fn start_demo(
                             .send(demo_custom_emoji(id).unwrap_or(Update::CustomEmojiFailed(id)));
                     }
                 }
-                Command::LoadMedia(loc) => {
+                // The demo's even files are downloaded, and so are those the
+                // rules download by themselves.
+                Command::LoadDocument { loc, autoload, .. } => {
+                    let key = loc.key();
+                    let loaded = autoload
+                        || matches!(loc, tdr_data::media::FileLoc::Demo { id, .. } if id % 2 == 0);
+                    let _ = up_tx.send(Update::DocumentState { key, loaded });
+                }
+                Command::LoadMedia(loc, _) => {
                     let key = loc.key();
                     match loc {
                         tdr_data::media::FileLoc::Demo { id, w, h } => {

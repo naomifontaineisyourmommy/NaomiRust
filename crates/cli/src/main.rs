@@ -124,6 +124,7 @@ async fn main() -> Result<()> {
         ["probe", "emoji-speed"] => probe_emoji_speed().await,
         ["probe", "saved-emoji", dir] => probe_saved_emoji(dir).await,
         ["probe", "login"] => probe_login().await,
+        ["probe", "media"] => probe_media().await,
         ["logout"] => logout().await,
         ["selftest", "reconnect"] => selftest_reconnect().await,
         ["selftest", "unknown-key"] => selftest_unknown_key().await,
@@ -1131,6 +1132,47 @@ async fn probe_saved_emoji(dir: &str) -> Result<()> {
         );
         for (k, n) in features {
             println!("    {k}: {n}");
+        }
+    }
+    Ok(())
+}
+
+/// Downloads the pictures of the media in Saved Messages' cached history and
+/// prints each media's kind and the result (sizes or error codes only).
+async fn probe_media() -> Result<()> {
+    use tdr_data::media::{MediaView as V, of_message};
+    let client = logged_in()?;
+    let store = open_cache()?;
+    let self_id = store.meta_i64("self_id")?.unwrap_or(0);
+    let peer = tdr_data::tdr_storage::PeerKey::user(self_id);
+    let history = store.history(peer, 200)?;
+    let mut done = 0;
+    for m in &history.messages {
+        let Some(view) = of_message(&m.raw) else {
+            continue;
+        };
+        let (kind, loc) = match &view {
+            V::Photo { photo, .. } => ("photo", photo.large().map(|s| photo.file(s))),
+            V::Document { doc, .. } => ("document", doc.thumb().map(|t| doc.thumb_file(t))),
+            V::WebPage(w) => (
+                "webpage",
+                w.photo.as_ref().and_then(|p| p.large().map(|s| p.file(s))),
+            ),
+            _ => continue,
+        };
+        let Some(loc) = loc else {
+            println!("#{} {kind}: no picture", m.id);
+            continue;
+        };
+        match tdr_data::media::download(&client, &loc).await {
+            Ok(bytes) => {
+                println!("#{} {kind}: {} bytes", m.id, bytes.len());
+            }
+            Err(e) => println!("#{} {kind}: error {e}", m.id),
+        }
+        done += 1;
+        if done >= 25 {
+            break;
         }
     }
     Ok(())

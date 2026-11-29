@@ -6,6 +6,7 @@
 //! live updates. Every batch is written in one transaction together with the update
 //! state it leads to, so after a crash the cache and the state always agree.
 
+pub mod auto_download;
 pub mod convert;
 pub mod countries;
 mod countries_fallback;

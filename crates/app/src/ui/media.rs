@@ -69,6 +69,28 @@ const FILE_THUMB: FileLayout = FileLayout {
     thumb: 72.,
     thumb_skip: 14.,
 };
+/// `msgFileLayoutGrouped`, `msgFileThumbLayoutGrouped`.
+const FILE_GROUPED: FileLayout = FileLayout {
+    padding: [12., 5., 10., 5.],
+    name_top: 9.,
+    status_top: 31.,
+    link_top: 0.,
+    thumb: 44.,
+    thumb_skip: 11.,
+};
+const FILE_THUMB_GROUPED: FileLayout = FileLayout {
+    padding: [6., 3., 10., 3.],
+    name_top: 8.,
+    status_top: 28.,
+    link_top: 52.,
+    thumb: 72.,
+    thumb_skip: 14.,
+};
+/// `historyAudioDownloadSize`, `historyAudioDownloadShift`,
+/// `msgFileRadialLine`.
+const AUDIO_DOWNLOAD_SIZE: f32 = 20.;
+const AUDIO_DOWNLOAD_SHIFT: f32 = 28.;
+const RADIAL_LINE: f32 = 3.;
 const FILE_MIN_WIDTH: f32 = 268.;
 const FILE_TOP_MINUS: f32 = 6.;
 /// `msgWaveformBar`, `msgWaveformSkip`, `msgWaveformMin`, `msgWaveformMax`,
@@ -107,6 +129,9 @@ const POLL_BOTTOM_BUTTON_TOP: f32 = 4.;
 const PAGE_PADDING: [f32; 4] = [10., 5., 7., 7.];
 const PAGE_PHOTO_DELTA: f32 = 8.;
 const CONTACT_PHOTO: f32 = 46.;
+const PAGE_BUTTON_HEIGHT: f32 = 36.;
+/// `kStickerSetLines`: the set's preview is this many lines high.
+const STICKER_SET_LINES: f32 = 3.;
 const LOCATION_SIZE: (f32, f32) = (320., 240.);
 /// The bubble's padding (`msgPadding`).
 const PAD: [f32; 4] = [11., 8., 11., 8.];
@@ -131,7 +156,7 @@ struct Picture {
 pub(super) struct MediaUi {
     pictures: HashMap<String, Picture>,
     asked: RefCell<HashSet<String>>,
-    wanted: RefCell<Vec<FileLoc>>,
+    wanted: RefCell<Vec<(FileLoc, Origin)>>,
     failed: HashSet<String>,
     /// Blurred previews (`thumbnailInline`, small thumbnails), by key.
     blurred: RefCell<HashMap<String, Option<Arc<RenderImage>>>>,
@@ -140,6 +165,27 @@ pub(super) struct MediaUi {
     animated_asked: Cell<bool>,
     /// When a message's animated emoji started (it plays once).
     played: RefCell<HashMap<(PeerKey, i32), Instant>>,
+    /// The message whose media draws now (an expired file reference is
+    /// refreshed from it) and its chat's kind for the auto-download rules.
+    origin: Cell<Option<(PeerKey, i32)>>,
+    source: Cell<Option<tdr_data::auto_download::Source>>,
+    /// Bytes received of pictures and documents being downloaded.
+    progress: HashMap<String, usize>,
+    /// Documents known to be downloaded (or not), and those asked about.
+    docs: HashMap<String, bool>,
+    docs_asked: RefCell<HashSet<String>>,
+    docs_wanted: RefCell<Vec<(FileLoc, Origin, bool)>>,
+}
+
+/// The message a file came in (its file reference is refreshed from it).
+type Origin = Option<(PeerKey, i32)>;
+
+/// A document's download state as drawn (`dataLoaded`, `loading`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DocState {
+    Idle,
+    Loading(usize),
+    Loaded,
 }
 
 /// Where the time goes over a picture (`InfoDisplayType`): on a dark pill
@@ -180,6 +226,8 @@ pub(super) enum Plan {
     },
     Large(Vec<Isolated>),
     File(DocRef),
+    /// An album of files or music (`GroupedMedia` in `Mode::Column`).
+    Files(Vec<DocRef>),
     Poll(PollView),
     WebPage(Box<tdr_data::media::WebPageView>),
     Geo(tdr_data::media::GeoView),
@@ -252,7 +300,7 @@ pub(super) fn format_duration(seconds: i64) -> String {
     if h > 0 {
         format!("{h}:{m:02}:{s:02}")
     } else {
-        format!("{m}:{s:02}")
+        format!("{m:02}:{s:02}")
     }
 }
 
@@ -333,11 +381,20 @@ pub(super) fn isolated_emoji(item: &MessageItem) -> Option<Vec<Isolated>> {
 /// one last; `None` for the album's other messages (the last one draws it).
 pub(super) fn album_of(messages: &[MessageItem], i: usize) -> Option<Vec<&MessageItem>> {
     let item = &messages[i];
-    let visual = |m: &MessageItem| m.media_view.as_ref().is_some_and(|v| v.is_visual());
-    let Some(group) = item.grouped_id.filter(|_| visual(item)) else {
+    // Photos and videos make a grid, files and music a column.
+    let kind = |m: &MessageItem| match m.media_view.as_deref() {
+        Some(v) if v.is_visual() => Some(true),
+        Some(MediaView::Document { doc, .. })
+            if matches!(doc.kind, DocKind::File | DocKind::Audio) =>
+        {
+            Some(false)
+        }
+        _ => None,
+    };
+    let Some((group, mine)) = item.grouped_id.zip(kind(item)) else {
         return Some(vec![item]);
     };
-    let same = |m: &MessageItem| m.grouped_id == Some(group) && visual(m);
+    let same = |m: &MessageItem| m.grouped_id == Some(group) && kind(m) == Some(mine);
     if messages.get(i + 1).is_some_and(same) {
         return None;
     }
@@ -360,9 +417,78 @@ impl MainView {
             return Some((p.image.clone(), p.size));
         }
         if !self.media_ui.failed.contains(&key) && self.media_ui.asked.borrow_mut().insert(key) {
-            self.media_ui.wanted.borrow_mut().push(loc.clone());
+            self.media_ui
+                .wanted
+                .borrow_mut()
+                .push((loc.clone(), self.media_ui.origin.get()));
         }
         None
+    }
+
+    /// Bytes of a file being downloaded now.
+    fn media_progress(&self, loc: &FileLoc) -> Option<usize> {
+        let key = loc.key();
+        (self.media_ui.asked.borrow().contains(&key)
+            || self.media_ui.docs_asked.borrow().contains(&key))
+        .then(|| self.media_ui.progress.get(&key).copied().unwrap_or(0))
+        .filter(|_| !self.media_ui.failed.contains(&key))
+    }
+
+    /// A picture or a document is coming: `loaded` bytes so far.
+    pub(super) fn media_progress_came(&mut self, key: String, loaded: usize) {
+        self.media_ui.progress.insert(key, loaded);
+    }
+
+    /// Whether a document is in the file cache (`Document::dataLoaded`); one
+    /// the rules auto-download is asked for at once.
+    fn document_state(&self, doc: &DocRef) -> DocState {
+        let loc = doc.file();
+        let key = loc.key();
+        if self.media_ui.docs.get(&key) == Some(&true) {
+            return DocState::Loaded;
+        }
+        if let Some(&bytes) = self.media_ui.progress.get(&key) {
+            return DocState::Loading(bytes);
+        }
+        if self.media_ui.failed.contains(&key) {
+            return DocState::Idle;
+        }
+        let source = self
+            .media_ui
+            .source
+            .get()
+            .unwrap_or(tdr_data::auto_download::Source::User);
+        let kind = match doc.kind {
+            DocKind::Sticker => tdr_data::auto_download::DocumentKind::Sticker,
+            DocKind::Gif => tdr_data::auto_download::DocumentKind::Gif,
+            DocKind::Voice => tdr_data::auto_download::DocumentKind::Voice,
+            DocKind::Round => tdr_data::auto_download::DocumentKind::Round,
+            DocKind::Audio => tdr_data::auto_download::DocumentKind::Music,
+            DocKind::Video => tdr_data::auto_download::DocumentKind::Video,
+            DocKind::File => tdr_data::auto_download::DocumentKind::File,
+        };
+        let autoload = tdr_data::auto_download::document(source, kind, doc.size);
+        if !self.media_ui.docs.contains_key(&key)
+            && self.media_ui.docs_asked.borrow_mut().insert(key.clone())
+        {
+            self.media_ui.docs_wanted.borrow_mut().push((
+                loc,
+                self.media_ui.origin.get(),
+                autoload,
+            ));
+        }
+        if autoload && !self.media_ui.docs.contains_key(&key) {
+            DocState::Loading(0)
+        } else {
+            DocState::Idle
+        }
+    }
+
+    /// A document's state came.
+    pub(super) fn document_state_came(&mut self, key: String, loaded: bool) {
+        self.media_ui.docs_asked.borrow_mut().remove(&key);
+        self.media_ui.progress.remove(&key);
+        self.media_ui.docs.insert(key, loaded);
     }
 
     /// A picture came (or failed).
@@ -372,6 +498,10 @@ impl MainView {
         image: Option<(Arc<RenderImage>, (u32, u32))>,
     ) {
         self.media_ui.asked.borrow_mut().remove(&key);
+        self.media_ui.progress.remove(&key);
+        if image.is_none() {
+            self.media_ui.docs_asked.borrow_mut().remove(&key);
+        }
         match image {
             Some((image, size)) => {
                 self.media_ui.pictures.insert(
@@ -392,8 +522,15 @@ impl MainView {
     /// Sends what was asked for during the last frame and drops what was not
     /// drawn for a while.
     pub(super) fn flush_media(&mut self, window: &mut Window) {
-        for loc in self.media_ui.wanted.borrow_mut().drain(..) {
-            let _ = self.commands.send(Command::LoadMedia(loc));
+        for (loc, origin) in self.media_ui.wanted.borrow_mut().drain(..) {
+            let _ = self.commands.send(Command::LoadMedia(loc, origin));
+        }
+        for (loc, origin, autoload) in self.media_ui.docs_wanted.borrow_mut().drain(..) {
+            let _ = self.commands.send(Command::LoadDocument {
+                loc,
+                origin,
+                autoload,
+            });
         }
         if self.media_ui.blurred.borrow().len() > 300 {
             self.media_ui.blurred.borrow_mut().clear();
@@ -478,6 +615,16 @@ impl MainView {
                 .collect();
             if parts.len() > 1 {
                 return Some(Plan::Album(parts));
+            }
+            let docs: Vec<DocRef> = group
+                .iter()
+                .filter_map(|m| match m.media_view.as_deref() {
+                    Some(MediaView::Document { doc, .. }) => Some(doc.clone()),
+                    _ => None,
+                })
+                .collect();
+            if docs.len() > 1 {
+                return Some(Plan::Files(docs));
             }
         }
         if let Some(emoji) = isolated_emoji(item) {
@@ -612,6 +759,10 @@ impl MainView {
             }
             Plan::Album(_) => lg(MAX_MEDIA_SIZE),
             Plan::Round(_) | Plan::Sticker { .. } | Plan::Large(_) => 0.,
+            Plan::Files(docs) => docs
+                .iter()
+                .map(|d| self.media_max_width(&Plan::File(d.clone()), item, window))
+                .fold(0., f32::max),
             Plan::File(doc) => {
                 let layout = file_layout(doc);
                 let left = lg(layout.padding[0]) + lg(layout.thumb) + lg(layout.thumb_skip);
@@ -727,6 +878,21 @@ impl MainView {
                 }
                 h
             }
+            // `GroupedMedia::groupedPadding` around the grouped parts.
+            Plan::Files(docs) => {
+                let parts: f32 = docs
+                    .iter()
+                    .map(|d| {
+                        let l = grouped_layout(d);
+                        lg(l.padding[1]) + lg(l.thumb) + lg(l.padding[3])
+                    })
+                    .sum();
+                let top_pad = lg(FILE.padding[1])
+                    - lg(FILE_GROUPED.padding[1])
+                    - if top { 0. } else { lg(FILE_TOP_MINUS) };
+                let bottom_pad = lg(FILE.padding[3]) - lg(FILE_GROUPED.padding[3]);
+                top_pad + parts + bottom_pad
+            }
             Plan::Poll(poll) => poll_height(poll, w - pads, window),
             Plan::WebPage(page) => self.webpage_layout(page, w, (top, bottom), window).height,
             Plan::Geo(geo) => {
@@ -747,8 +913,15 @@ impl MainView {
                 }
                 h
             }
-            Plan::Contact(_) => {
-                let box_h = lg(PAGE_PADDING[1]) + lg(CONTACT_PHOTO) + lg(PAGE_PADDING[3]);
+            Plan::Contact(contact) => {
+                let box_h = lg(PAGE_PADDING[1])
+                    + lg(CONTACT_PHOTO)
+                    + lg(PAGE_PADDING[3])
+                    + if contact.user_id != 0 {
+                        lg(PAGE_BUTTON_HEIGHT)
+                    } else {
+                        0.
+                    };
                 page_box_padding((top, bottom)).1 + box_h + page_box_padding((top, bottom)).3
             }
             Plan::Card { lines, photo, .. } => {
@@ -814,14 +987,24 @@ impl MainView {
         (out, top, bottom): (bool, bool, bool),
         window: &Window,
     ) -> AnyElement {
+        use tdr_data::auto_download::Source;
+        self.media_ui.origin.set(Some(key));
+        self.media_ui
+            .source
+            .set(Some(match self.chat_item(key.0).map(|c| c.kind) {
+                Some(tdr_data::describe::PeerKind::Channel) => Source::Channel,
+                Some(tdr_data::describe::PeerKind::Group) => Source::Group,
+                _ => Source::User,
+            }));
         match plan {
-            Plan::Photo(photo) => self.render_photo(photo, (w, h), corners),
+            Plan::Photo(photo) => self.render_photo(photo, (w, h), corners, window),
             Plan::Video(doc) => self.render_video(doc, (w, h), corners, window),
             Plan::Album(parts) => self.render_album(parts, (w, h), corners, window),
             Plan::Round(doc) => self.render_round(doc, w, window),
             Plan::Sticker { id, emoji, .. } => self.render_sticker(*id, *emoji, key, (w, h)),
             Plan::Large(items) => self.render_large_emoji(items, (w, h), out),
-            Plan::File(doc) => self.render_file(doc, (w, h), (out, top), window),
+            Plan::File(doc) => self.render_file(doc, (w, h), (out, top, false), window),
+            Plan::Files(docs) => self.render_files(docs, (w, h), (out, top), window),
             Plan::Poll(poll) => self.render_poll(poll, (w, h), out, window),
             Plan::WebPage(page) => {
                 self.render_webpage(page, (w, h), (out, top, bottom), corners, window)
@@ -868,19 +1051,31 @@ impl MainView {
         canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
-                window.paint_quad(gpui::fill(bounds, c(fill)).corner_radii(corners));
-                if let Some(blur) = &blurred {
-                    let size = blur.size(0);
-                    let (bw, bh) = (size.width.0 as f32, size.height.0 as f32);
-                    paint_cover(window, bounds, corners, blur.clone(), (bw, bh));
+                let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                // `DecideFrameResize`: cropped while 8/9 of it stays.
+                let cover = sharp.as_ref().is_some_and(|(_, (iw, ih))| {
+                    let (iw, ih) = (*iw as f32, *ih as f32);
+                    let scale = (w / iw).max(h / ih);
+                    let visible = ((w / scale) / iw).min((h / scale) / ih);
+                    visible >= 8. / 9. || blurred.is_none()
+                });
+                // Under a picture that covers it all nothing is painted: its
+                // antialiased edge would show what is under it as a line.
+                if !cover {
+                    match &blurred {
+                        Some(blur) => {
+                            let size = blur.size(0);
+                            let (bw, bh) = (size.width.0 as f32, size.height.0 as f32);
+                            paint_cover(window, bounds, corners, blur.clone(), (bw, bh));
+                        }
+                        None => {
+                            window.paint_quad(gpui::fill(bounds, c(fill)).corner_radii(corners));
+                        }
+                    }
                 }
                 if let Some((image, (iw, ih))) = &sharp {
                     let (iw, ih) = (*iw as f32, *ih as f32);
-                    let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                    // `DecideFrameResize`: cropped while 8/9 of it stays.
-                    let scale = (w / iw).max(h / ih);
-                    let visible = ((w / scale) / iw).min((h / scale) / ih);
-                    if visible >= 8. / 9. || blurred.is_none() {
+                    if cover {
                         paint_cover(window, bounds, corners, image.clone(), (iw, ih));
                     } else {
                         let fit = (w / iw).min(h / ih);
@@ -906,21 +1101,38 @@ impl MainView {
         photo: &PhotoRef,
         (w, h): (f32, f32),
         corners: Corners<Pixels>,
+        window: &Window,
     ) -> AnyElement {
         let p = self.palette();
-        let loc = photo
-            .large()
-            .filter(|s| !s.kind.is_empty())
-            .map(|s| photo.file(s));
+        let large = photo.large().filter(|s| !s.kind.is_empty());
+        // `AutoDownload::Should`: its large size within the limit.
+        let source = self
+            .media_ui
+            .source
+            .get()
+            .unwrap_or(tdr_data::auto_download::Source::User);
+        let auto = large.is_some_and(|s| tdr_data::auto_download::photo(source, i64::from(s.size)));
+        let loc = large.filter(|_| auto).map(|s| photo.file(s));
         let stripped = photo
             .stripped
             .clone()
             .map(|b| (format!("stripped:photo:{}", photo.id), b));
+        let picture = self.picture_canvas(loc.clone(), stripped, p.msg_file_in_bg, corners, false);
+        // `Photo::draw`: the radial with its cancel cross while it loads, a
+        // download button when it is not loaded by itself.
+        let overlay = match (&loc, large) {
+            (Some(loc), Some(size)) => self
+                .media_progress(loc)
+                .map(|bytes| loading_overlay((w, h), bytes, size.size.max(0) as usize, p, window)),
+            (None, Some(_)) => Some(download_overlay((w, h), p, window)),
+            _ => None,
+        };
         div()
             .relative()
             .w(gpui::px(w))
             .h(gpui::px(h))
-            .child(self.picture_canvas(loc, stripped, p.msg_file_in_bg, corners, false))
+            .child(picture)
+            .children(overlay)
             .into_any_element()
     }
 
@@ -1025,7 +1237,7 @@ impl MainView {
                     } else {
                         photo.clone()
                     };
-                    self.render_photo(&shown, (cw, ch), cell_corners)
+                    self.render_photo(&shown, (cw, ch), cell_corners, window)
                 }
                 MediaView::Document { doc, spoiler } => {
                     let shown = DocRef {
@@ -1171,12 +1383,20 @@ impl MainView {
         &self,
         doc: &DocRef,
         (w, h): (f32, f32),
-        (out, top): (bool, bool),
+        (out, top, grouped): (bool, bool, bool),
         window: &Window,
     ) -> AnyElement {
         let p = self.palette();
-        let layout = file_layout(doc);
-        let top_minus = if top { 0. } else { lg(FILE_TOP_MINUS) };
+        let layout = if grouped {
+            grouped_layout(doc)
+        } else {
+            file_layout(doc)
+        };
+        let top_minus = if top || grouped {
+            0.
+        } else {
+            lg(FILE_TOP_MINUS)
+        };
         let thumb = lg(layout.thumb);
         let (tx, ty) = (lg(layout.padding[0]), lg(layout.padding[1]) - top_minus);
         let name_left = tx + thumb + lg(layout.thumb_skip);
@@ -1201,12 +1421,55 @@ impl MainView {
         } else {
             p.msg_in_date_fg
         };
+        let bubble_bg = if out { p.msg_out_bg } else { p.msg_in_bg };
+        let link_fg = if out {
+            p.msg_file_thumb_link_out_fg
+        } else {
+            p.msg_file_thumb_link_in_fg
+        };
+        // Files may be downloaded (`Data::AutoDownload`); voice messages and
+        // music are streamed, never downloaded first.
+        let state = if doc.kind == DocKind::File {
+            self.document_state(doc)
+        } else {
+            DocState::Idle
+        };
         let thumbed = layout.thumb > FILE.thumb;
         let mut root = div().relative().w(gpui::px(w)).h(gpui::px(h));
         if thumbed {
             let loc = doc.thumb().map(|t| doc.thumb_file(t));
             let corners = Corners::all(gpui::px(lg(THUMB_RADIUS)));
             let inner = lg(FILE.thumb);
+            let overlay = match state {
+                DocState::Loaded => None,
+                DocState::Loading(bytes) => Some(radial_circle(
+                    inner,
+                    bytes,
+                    doc.size.max(0) as usize,
+                    (p.msg_date_img_bg, p.history_file_thumb_icon_fg),
+                    window,
+                )),
+                DocState::Idle => Some(
+                    div()
+                        .size(gpui::px(inner))
+                        .rounded_full()
+                        .bg(c(p.msg_date_img_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(
+                            Icon::HistoryFileDownload,
+                            p.history_file_thumb_icon_fg,
+                            window,
+                        ))
+                        .into_any_element(),
+                ),
+            };
+            let link = match state {
+                DocState::Loaded => "OPEN WITH",
+                DocState::Loading(_) => "CANCEL",
+                DocState::Idle => "DOWNLOAD",
+            };
             root = root
                 .child(
                     div()
@@ -1215,23 +1478,13 @@ impl MainView {
                         .top(gpui::px(ty))
                         .size(gpui::px(thumb))
                         .child(self.picture_canvas(loc, None, file_bg, corners, false))
-                        .child(
+                        .children(overlay.map(|o| {
                             div()
                                 .absolute()
                                 .left(gpui::px((thumb - inner) / 2.))
                                 .top(gpui::px((thumb - inner) / 2.))
-                                .size(gpui::px(inner))
-                                .rounded_full()
-                                .bg(c(p.msg_date_img_bg))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon(
-                                    Icon::HistoryFileDownload,
-                                    p.history_file_thumb_icon_fg,
-                                    window,
-                                )),
-                        ),
+                                .child(o)
+                        })),
                 )
                 .child(
                     div()
@@ -1240,33 +1493,66 @@ impl MainView {
                         .top(gpui::px(lg(layout.link_top) - top_minus))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(scale::font(FONT).size)
-                        .text_color(c(if out {
-                            p.msg_file_thumb_link_out_fg
-                        } else {
-                            p.msg_file_thumb_link_in_fg
-                        }))
-                        .child("DOWNLOAD"),
+                        .text_color(c(link_fg))
+                        .child(link),
                 );
         } else {
-            // Voice and music play, files download (`historyFilePlay` /
-            // `historyFileDownload`).
-            let glyph = match doc.kind {
-                DocKind::Voice | DocKind::Audio => Icon::HistoryFilePlay,
-                _ => Icon::HistoryFileDownload,
+            let circle: AnyElement = match state {
+                DocState::Loading(bytes) => radial_circle(
+                    thumb,
+                    bytes,
+                    doc.size.max(0) as usize,
+                    (file_bg, icon_fg),
+                    window,
+                ),
+                _ => {
+                    // `historyFilePlay` for music and voice; a downloaded file
+                    // shows what it is (`historyFileImage`/`Document`).
+                    let glyph = match (doc.kind, state) {
+                        (DocKind::Voice | DocKind::Audio, _) => Icon::HistoryFilePlay,
+                        (_, DocState::Loaded) if doc.is_image() => Icon::HistoryFileImage,
+                        (_, DocState::Loaded) => Icon::HistoryFileDocument,
+                        _ => Icon::HistoryFileDownload,
+                    };
+                    div()
+                        .size(gpui::px(thumb))
+                        .rounded_full()
+                        .bg(c(file_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(glyph, icon_fg, window))
+                        .into_any_element()
+                }
             };
             root = root.child(
                 div()
                     .absolute()
                     .left(gpui::px(tx))
                     .top(gpui::px(ty))
-                    .size(gpui::px(thumb))
-                    .rounded_full()
-                    .bg(c(file_bg))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(glyph, icon_fg, window)),
+                    .child(circle),
             );
+            // `drawCornerDownload`: music streams, its download is a small
+            // button at the corner of the play one.
+            if doc.kind == DocKind::Audio {
+                let size = lg(AUDIO_DOWNLOAD_SIZE);
+                let shift = lg(AUDIO_DOWNLOAD_SHIFT);
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(gpui::px(tx + shift))
+                        .top(gpui::px(ty + shift))
+                        .size(gpui::px(size))
+                        .rounded_full()
+                        .bg(c(file_bg))
+                        .border(gpui::px(lg(1.)))
+                        .border_color(c(bubble_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(Icon::HistoryAudioDownload, icon_fg, window)),
+                );
+            }
         }
         if doc.kind == DocKind::Voice {
             let active = if out {
@@ -1295,6 +1581,7 @@ impl MainView {
                 .h(gpui::px(lg(WAVE_MAX) + lg(1.))),
             );
         } else {
+            // `elisionMiddle`: a long name keeps its end (the extension).
             root = root.child(
                 div()
                     .absolute()
@@ -1305,9 +1592,13 @@ impl MainView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(scale::font(FONT).size)
                     .text_color(c(name_fg))
-                    .child(one_line(file_name(doc))),
+                    .child(one_line(file_name(doc)).middle()),
             );
         }
+        let status = match state {
+            DocState::Loading(bytes) => format_download(bytes, doc.size.max(0) as usize),
+            _ => file_status(doc),
+        };
         root.child(
             div()
                 .absolute()
@@ -1317,9 +1608,37 @@ impl MainView {
                 .h(scale::font(FONT).line_height())
                 .text_size(scale::font(FONT).size)
                 .text_color(c(status_fg))
-                .child(one_line(file_status(doc))),
+                .child(one_line(status)),
         )
         .into_any_element()
+    }
+
+    /// `GroupedMedia` in `Mode::Column`: the files under each other in their
+    /// grouped layouts.
+    fn render_files(
+        &self,
+        docs: &[DocRef],
+        (w, h): (f32, f32),
+        (out, top): (bool, bool),
+        window: &Window,
+    ) -> AnyElement {
+        let mut y = lg(FILE.padding[1])
+            - lg(FILE_GROUPED.padding[1])
+            - if top { 0. } else { lg(FILE_TOP_MINUS) };
+        let mut root = div().relative().w(gpui::px(w)).h(gpui::px(h));
+        for doc in docs {
+            let l = grouped_layout(doc);
+            let part_h = lg(l.padding[1]) + lg(l.thumb) + lg(l.padding[3]);
+            root = root.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(gpui::px(y))
+                    .child(self.render_file(doc, (w, part_h), (out, true, true), window)),
+            );
+            y += part_h;
+        }
+        root.into_any_element()
     }
 
     /// `Poll::draw`: the question, the kind, the answers (radio buttons, or
@@ -1548,10 +1867,11 @@ impl MainView {
         let line_h = scale::font(FONT).height;
         let box_w = w - pl - pr;
         let inner = box_w - lg(PAGE_PADDING[0]) - lg(PAGE_PADDING[2]);
-        let small_photo = (!page.large_media && page.photo.is_some()).then(|| {
-            let lines = 3.;
-            (lines * line_h).min(lg(80.))
-        });
+        let small_photo = if !page.set_stickers.is_empty() {
+            Some(STICKER_SET_LINES * line_h)
+        } else {
+            (!page.large_media && page.photo.is_some()).then(|| (3. * line_h).min(lg(80.)))
+        };
         let text_w = inner - small_photo.map_or(0., |s| s + lg(PAGE_PHOTO_DELTA));
         let title = if page.title.is_empty() {
             &page.author
@@ -1595,7 +1915,12 @@ impl MainView {
         if let Some(Some((_, h))) = large {
             box_h += lg(MEDIA_IN_BUBBLE_SKIP) + h;
         }
+        let button = page_button(page);
+        if button.is_some() {
+            box_h += lg(PAGE_BUTTON_HEIGHT);
+        }
         PageLayout {
+            button,
             height: pt + box_h + pb,
             box_w,
             site,
@@ -1680,7 +2005,40 @@ impl MainView {
             ));
             y += line_h;
         }
-        if let (Some(side), Some(photo)) = (layout.small_photo, page.photo.as_ref()) {
+        if let (Some(side), false) = (layout.small_photo, page.set_stickers.is_empty()) {
+            // A set's first stickers, two by two (`stickerSetData`).
+            let cell = side / 2.;
+            let ids: Vec<i64> = page
+                .set_stickers
+                .iter()
+                .filter_map(|d| match d {
+                    tdr_data::tdr_tl::enums::Document::Document(d) => Some(d.id),
+                    _ => None,
+                })
+                .collect();
+            for (k, id) in ids.into_iter().enumerate() {
+                let (cx, cy) = ((k % 2) as f32 * cell, (k / 2) as f32 * cell);
+                boxed = boxed.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let side = (cell * scale::get()).round() as u32;
+                            crate::custom_emoji::paint(
+                                id,
+                                bounds.origin,
+                                side,
+                                gpui::Hsla::default(),
+                                window,
+                            );
+                        },
+                    )
+                    .absolute()
+                    .left(gpui::px(inner_left + inner_w - side + cx))
+                    .top(gpui::px(lg(PAGE_PADDING[1]) + cy))
+                    .size(gpui::px(cell)),
+                );
+            }
+        } else if let (Some(side), Some(photo)) = (layout.small_photo, page.photo.as_ref()) {
             let loc = photo
                 .sizes
                 .iter()
@@ -1707,7 +2065,7 @@ impl MainView {
             let top = y.max(lg(PAGE_PADDING[1])) + lg(MEDIA_IN_BUBBLE_SKIP);
             let corners = Corners::all(gpui::px(lg(THUMB_RADIUS)));
             let element = match (&page.photo, &page.document) {
-                (Some(photo), _) => self.render_photo(photo, (mw, mh), corners),
+                (Some(photo), _) => self.render_photo(photo, (mw, mh), corners, window),
                 (None, Some(doc)) => self.render_video(doc, (mw, mh), corners, window),
                 _ => div().into_any_element(),
             };
@@ -1718,9 +2076,9 @@ impl MainView {
                     .top(gpui::px(top))
                     .child(element),
             );
-            if let Some(seconds) = page.duration.filter(|_| page.kind == "video") {
-                let _ = seconds;
-            }
+        }
+        if let Some(text) = layout.button {
+            boxed = boxed.child(box_button(text, (layout.box_w, box_h), site_fg));
         }
         div()
             .relative()
@@ -1902,6 +2260,10 @@ impl MainView {
                         name_fg,
                         FontWeight::SEMIBOLD,
                     ))
+                    .children(
+                        (contact.user_id != 0)
+                            .then(|| box_button("MESSAGE", (box_w, h - pt - pb), name_fg)),
+                    )
                     .child(text_line(
                         contact.phone.clone(),
                         (line_left, text_top + line_h),
@@ -1988,6 +2350,7 @@ impl MainView {
                         photo,
                         (pw, ph),
                         Corners::all(gpui::px(lg(THUMB_RADIUS))),
+                        window,
                     )),
             );
         }
@@ -2095,6 +2458,75 @@ struct PageLayout {
     desc_lines: Vec<String>,
     small_photo: Option<f32>,
     large: Option<(f32, f32)>,
+    /// `PageToPhrase`: the button at the box's bottom.
+    button: Option<&'static str>,
+}
+
+/// `HasButton` and `PageToPhrase`: what the button under a link preview says.
+fn page_button(page: &tdr_data::media::WebPageView) -> Option<&'static str> {
+    if page.iv {
+        return Some("INSTANT VIEW");
+    }
+    Some(match page.kind.as_str() {
+        "telegram_message" => "VIEW MESSAGE",
+        "telegram_megagroup" | "telegram_chat" => "VIEW GROUP",
+        "telegram_channel" => "VIEW CHANNEL",
+        "telegram_megagroup_request" | "telegram_chat_request" | "telegram_channel_request" => {
+            "REQUEST TO JOIN"
+        }
+        "telegram_channel_boost" | "telegram_group_boost" => "BOOST",
+        "telegram_giftcode" => "OPEN",
+        "telegram_user" => "SEND MESSAGE",
+        "telegram_voicechat" => "VIDEO CHAT",
+        "telegram_livestream" => "LIVE STREAM",
+        "telegram_call" => "JOIN CALL",
+        "telegram_botapp" => "LAUNCH",
+        "telegram_theme" if page.document.is_some() => "VIEW THEME",
+        "telegram_story" if page.photo.is_some() || page.document.is_some() => "VIEW STORY",
+        "telegram_background" if page.document.is_some() => "VIEW WALLPAPER",
+        "telegram_stickerset" => {
+            if page.emoji_set {
+                "VIEW EMOJI"
+            } else {
+                "VIEW STICKERS"
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// The button at the bottom of a box (`historyPageButtonHeight`): a line
+/// over it, the text in the middle.
+fn box_button(text: &str, (box_w, box_h): (f32, f32), color: Color) -> AnyElement {
+    let height = lg(PAGE_BUTTON_HEIGHT);
+    let mut line = c(color);
+    line.a *= 0.25;
+    div()
+        .absolute()
+        .left_0()
+        .top(gpui::px(box_h - height))
+        .w(gpui::px(box_w))
+        .h(gpui::px(height))
+        .child(
+            div()
+                .absolute()
+                .left(gpui::px(lg(PAGE_PADDING[0])))
+                .right(gpui::px(lg(PAGE_PADDING[2])))
+                .top_0()
+                .h(gpui::px(lg(1.)))
+                .bg(line),
+        )
+        .child(
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c(color))
+                .child(text.to_string()),
+        )
+        .into_any_element()
 }
 
 /// `WebPage::inBubblePadding`: the bubble's padding around the box where the
@@ -2651,6 +3083,14 @@ fn complex_layout(
 }
 
 /// `msgFileThumbLayout` for files with a thumbnail (not music or voice).
+fn grouped_layout(doc: &DocRef) -> &'static FileLayout {
+    if file_layout(doc).thumb > FILE.thumb {
+        &FILE_THUMB_GROUPED
+    } else {
+        &FILE_GROUPED
+    }
+}
+
 fn file_layout(doc: &DocRef) -> &'static FileLayout {
     if doc.thumb().is_some() && matches!(doc.kind, DocKind::File) {
         &FILE_THUMB
@@ -2740,4 +3180,146 @@ fn poll_votes_text(poll: &PollView) -> String {
 /// `Ui::FillAmountAndCurrency`, roughly: "12.50 USD".
 fn format_amount(amount: i64, currency: &str) -> String {
     format!("{}.{:02} {currency}", amount / 100, (amount % 100).abs())
+}
+
+/// `FormatDownloadText`: "1.2 / 4.5 MB".
+fn format_download(ready: usize, total: usize) -> String {
+    let (ready, total) = (ready as i64, total as i64);
+    if total >= 1024 * 1024 {
+        let (r, t) = (ready * 10 / (1024 * 1024), total * 10 / (1024 * 1024));
+        format!("{}.{} / {}.{} MB", r / 10, r % 10, t / 10, t % 10)
+    } else if total >= 1024 {
+        format!("{} / {} KB", ready / 1024, total / 1024)
+    } else {
+        format!("{ready} / {total} B")
+    }
+}
+
+/// A round button `side` wide with the radial of a download (`RadialAnimation`:
+/// the part received, turning slowly) around a cancel cross.
+fn radial_circle(
+    side: f32,
+    ready: usize,
+    total: usize,
+    (bg, fg): (Color, Color),
+    window: &Window,
+) -> AnyElement {
+    let progress = if total > 0 {
+        (ready as f32 / total as f32).clamp(0., 1.)
+    } else {
+        0.
+    };
+    let fg_rgba = c(fg);
+    div()
+        .relative()
+        .size(gpui::px(side))
+        .rounded_full()
+        .bg(c(bg))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon(Icon::HistoryFileCancel, fg, window))
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    crate::repaint::after_ms(33);
+                    let line = lg(RADIAL_LINE);
+                    let r = f32::from(bounds.size.width) / 2. - line - line / 2.;
+                    let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) / 2.;
+                    let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) / 2.;
+                    let turn = (std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis())
+                        % 2000) as f32
+                        / 2000.;
+                    let start = -std::f32::consts::FRAC_PI_2 + turn * std::f32::consts::TAU;
+                    let length = progress.max(0.05) * std::f32::consts::TAU;
+                    let steps = ((length / std::f32::consts::TAU) * 48.).ceil().max(2.) as usize;
+                    let points: Vec<(f32, f32)> = (0..=steps)
+                        .map(|k| {
+                            let a = start + length * k as f32 / steps as f32;
+                            (cx + r * a.cos(), cy + r * a.sin())
+                        })
+                        .collect();
+                    crate::vector::paint_strokes(
+                        &[points.as_slice()],
+                        crate::vector::Stroke::new(line).cap(crate::vector::Cap::Round),
+                        fg_rgba,
+                        window,
+                    );
+                },
+            )
+            .absolute()
+            .left_0()
+            .top_0()
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// Over a picture that loads: the radial in the middle and, under it, how
+/// much came ("1.2 / 4.5 MB").
+fn loading_overlay(
+    (w, h): (f32, f32),
+    ready: usize,
+    total: usize,
+    p: &tdr_theme::Palette,
+    window: &Window,
+) -> AnyElement {
+    let side = lg(FILE.thumb);
+    let circle = radial_circle(
+        side,
+        ready,
+        total,
+        (p.msg_date_img_bg, p.history_file_thumb_icon_fg),
+        window,
+    );
+    let font = scale::font(11.);
+    let text = (total > 0).then(|| {
+        div()
+            .mt(gpui::px(lg(6.)))
+            .px(gpui::px(lg(6.)))
+            .rounded(gpui::px(lg(6.)))
+            .bg(c(p.msg_date_img_bg))
+            .text_size(font.size)
+            .line_height(font.line_height())
+            .text_color(c(p.msg_date_img_fg))
+            .whitespace_nowrap()
+            .child(format_download(ready, total))
+    });
+    div()
+        .absolute()
+        .left_0()
+        .top_0()
+        .w(gpui::px(w))
+        .h(gpui::px(h))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .child(circle)
+        .children(text)
+        .into_any_element()
+}
+
+/// Over a picture not downloaded by itself: the download button.
+fn download_overlay((w, h): (f32, f32), p: &tdr_theme::Palette, window: &Window) -> AnyElement {
+    let side = lg(FILE.thumb);
+    div()
+        .absolute()
+        .left(gpui::px((w - side) / 2.))
+        .top(gpui::px((h - side) / 2.))
+        .size(gpui::px(side))
+        .rounded_full()
+        .bg(c(p.msg_date_img_bg))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon(
+            Icon::HistoryFileDownload,
+            p.history_file_thumb_icon_fg,
+            window,
+        ))
+        .into_any_element()
 }

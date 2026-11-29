@@ -392,6 +392,8 @@ struct ReplyDraft {
 /// `historyReplyPadding`, `historyReplyTop` / `historyReplyBottom`: a reply's box in
 /// a message.
 const REPLY_PADDING: [f32; 4] = [11., 2., 6., 2.];
+/// `msgReplyPadding.left`: the gap between unwrapped media and its info.
+const MSG_REPLY_PADDING_LEFT: f32 = 6.;
 const REPLY_TOP: f32 = 2.;
 const REPLY_BOTTOM: f32 = 2.;
 /// `historyReplyHeight`, `historyReplySkip`, `historyReplyIconPosition`,
@@ -2016,6 +2018,14 @@ impl MainView {
             }
             Update::MediaFailed(key) => {
                 self.media_picture_came(key, None);
+            }
+            Update::MediaProgress { key, loaded } => {
+                self.media_progress_came(key, loaded);
+                cx.notify();
+            }
+            Update::DocumentState { key, loaded } => {
+                self.document_state_came(key, loaded);
+                cx.notify();
             }
             Update::AnimatedEmoji(list) => {
                 self.animated_emoji_came(list);
@@ -3896,9 +3906,8 @@ impl MainView {
                     if right_side {
                         pill.right(gpui::px(0.))
                     } else {
-                        pill.left(gpui::px(
-                            media_sticker_w - 2. * lg(media::DATE_IMG_PADDING.0),
-                        ))
+                        // `msgReplyPadding.left` after the content.
+                        pill.left(gpui::px(media_sticker_w + lg(MSG_REPLY_PADDING_LEFT)))
                     }
                 }
             }
