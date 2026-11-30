@@ -120,6 +120,13 @@ pub struct MessageInfo {
     pub entities: Vec<Entity>,
     /// Its reactions (`message.reactions`).
     pub reactions: Option<Reactions>,
+    /// The caption goes above the media (`invert_media`).
+    pub invert_media: bool,
+    /// A voice or round video message not played yet (`media_unread`).
+    pub media_unread: bool,
+    /// A rich message's text (`rich_message`, flattened by `rich`; its
+    /// entities are `entities`), instead of the empty `message`.
+    pub rich_text: Option<String>,
 }
 
 /// A reaction (`Data::ReactionId`): an emoji, a custom emoji or the paid star.
@@ -436,7 +443,29 @@ pub fn user(row: &PeerRow) -> Option<enums::User> {
 
 pub fn message_info(row: &MessageRow) -> MessageInfo {
     match parse::<enums::Message>(&row.raw) {
-        Some(enums::Message::Message(m)) => MessageInfo {
+        Some(enums::Message::Message(m)) => {
+            let rich = m.rich_message.as_ref().map(crate::rich::flatten);
+            let mut info = message_info_of(&m);
+            if let Some(rich) = rich {
+                if rich.photo.is_some() && info.media.is_none() {
+                    info.media = Some(Media::Photo);
+                }
+                info.entities = rich.entities;
+                info.rich_text = Some(rich.text);
+            }
+            info
+        }
+        Some(enums::Message::Service(m)) => MessageInfo {
+            service: Some(service(&m.action)),
+            ..Default::default()
+        },
+        _ => MessageInfo::default(),
+    }
+}
+
+fn message_info_of(m: &tdr_tl::types::Message) -> MessageInfo {
+    {
+        MessageInfo {
             media: m.media.as_ref().and_then(media),
             service: None,
             edited: m.edit_date.is_some() && !m.edit_hide,
@@ -486,12 +515,10 @@ pub fn message_info(row: &MessageRow) -> MessageInfo {
             }),
             entities: m.entities.as_deref().map(entities).unwrap_or_default(),
             reactions: m.reactions.as_ref().and_then(reactions_of),
-        },
-        Some(enums::Message::Service(m)) => MessageInfo {
-            service: Some(service(&m.action)),
-            ..Default::default()
-        },
-        _ => MessageInfo::default(),
+            invert_media: m.invert_media,
+            media_unread: m.media_unread,
+            rich_text: None,
+        }
     }
 }
 

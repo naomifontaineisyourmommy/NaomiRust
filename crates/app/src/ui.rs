@@ -814,6 +814,8 @@ pub struct MainView {
     /// The day wallpaper for a chat area of this many device pixels.
     day_background: Option<((u32, u32), Arc<RenderImage>)>,
     day_background_busy: bool,
+    /// This view, for handlers made where no `Context` is at hand (media).
+    pub(super) me: gpui::WeakEntity<MainView>,
     /// Opening a chat with unread messages: its `read_inbox_max_id`, until the history
     /// arrives and the view is placed at the first unread message.
     unread_target: Option<i32>,
@@ -1095,6 +1097,7 @@ impl MainView {
             center_on: None,
             day_background: None,
             day_background_busy: false,
+            me: cx.entity().downgrade(),
             text_ui: Default::default(),
             unread_target: None,
             unread_bar: None,
@@ -3561,7 +3564,7 @@ impl MainView {
         let wide = chat_width >= CHAT_WIDE_WIDTH;
         // `isCommentsRootView`: a post's copy over its comments is centered, as
         // wide as a message can be, without a userpic or a name.
-        let comments_root = pane.thread_root == Some(item.id) && item.forwarded.is_some();
+        let comments_root = pane.thread_root == Some(item.id) && item.original.is_some();
         let right_side = item.out && !wide && !comments_root;
         // `hasFromPhoto`: groups, and forwards from others in Saved Messages; posts
         // hide their author (`isPostHidingAuthor`).
@@ -3590,7 +3593,8 @@ impl MainView {
         };
         // The round button beside the bubble takes `msgPhotoSkip` more
         // (`countGeometry`: `contentWidth -= size + (msgPhotoSkip - size)`).
-        let original = item.original;
+        // `displayGoToOriginal`: not inside a thread (`Context::Replies`).
+        let original = item.original.filter(|_| pane.thread_root.is_none());
         let reserved = MSG_SIDE
             + MSG_MARGIN_FAR
             + if with_userpic { MSG_PHOTO_SKIP } else { 0. }
@@ -3666,7 +3670,16 @@ impl MainView {
                 + text_width(window, v, DATE_FONT_SIZE, FontWeight::NORMAL).ceil()
                 + lg(VIEWS_SPACE)
         });
-        let comments = post.and_then(|p| p.comments.clone());
+        // `displayRightActionComments`: media without a bubble (stickers,
+        // round videos) get the round comments button beside them instead of
+        // the bar under them.
+        let unwrapped_plan = plan.as_ref().is_some_and(|p| p.unwrapped());
+        let right_comments = post
+            .filter(|p| unwrapped_plan && p.comments.is_some())
+            .map(|p| p.comments_small.clone());
+        let comments = post
+            .and_then(|p| p.comments.clone())
+            .filter(|_| !unwrapped_plan);
         // The button is as wide as its parts at least (less the bubble's padding).
         let repliers = post.map_or(&[][..], |p| p.repliers.as_slice());
         let comments_w = comments.as_ref().map_or(0., |t| {
@@ -3720,12 +3733,23 @@ impl MainView {
             .as_ref()
             .map_or(&[], |(_, fx)| fx.as_slice());
         // A link preview under the text takes the time after itself.
-        let media_below_text = !bubbleless && plan.as_ref().is_some_and(|p| !p.above_text());
-        let text_skip = if reactions.is_some() || text.is_empty() || media_below_text {
-            (0., 0.)
-        } else {
-            (skip_w, skip_h)
-        };
+        // `Message::_invertMedia`: `invert_media` puts a caption above the
+        // media (and a link preview above its text).
+        let media_on_top = plan
+            .as_ref()
+            .map(|p| p.above_text() != (text_item.invert_media && !text.is_empty()));
+        let media_below_text = !bubbleless && media_on_top == Some(false);
+        // `embedReactionsInBubble`: media with the time over it at the
+        // bubble's bottom has its reactions under the bubble.
+        let reactions_outside = !bubbleless
+            && plan.as_ref().is_some_and(|p| p.info_over())
+            && !(media_on_top == Some(true) && !text.is_empty());
+        let text_skip =
+            if (reactions.is_some() && !reactions_outside) || text.is_empty() || media_below_text {
+                (0., 0.)
+            } else {
+                (skip_w, skip_h)
+            };
         let text_w = measured.natural_width(text_skip.0);
         let reactions_w = reactions.map_or(0., |r| {
             Self::reactions_max_width(r, skip_w, window).min(max_text)
@@ -3773,20 +3797,43 @@ impl MainView {
         let media_inner = plan.as_ref().filter(|_| !bubbleless).map_or(0., |p| {
             self.media_max_width(p, text_item, window) - 2. * pad_x
         });
+        // `performCountOptimalSize`: with media in the bubble the name, the
+        // forward and the reply don't widen it (they are cut); photos,
+        // videos and albums set its width (`enforceBubbleWidth`).
+        let media_in_bubble = plan.as_ref().filter(|_| !bubbleless);
+        let parts_w = if media_in_bubble.is_some() {
+            0.
+        } else {
+            name_w.max(forwarded_w).max(reply_w)
+        };
+        let min_for_media = (info_w
+            + 2. * (lg(media::DATE_IMG_DELTA) + lg(media::DATE_IMG_PADDING.0)))
+        .max(if comments.is_some() {
+            comments_w + 2. * pad_x
+        } else {
+            0.
+        });
+        let caption_w = if text.is_empty() {
+            0.
+        } else {
+            text_w + 2. * pad_x
+        };
+        let enforced = media_in_bubble.and_then(|p| {
+            self.media_bubble_width(p, max_text + 2. * pad_x, caption_w, min_for_media)
+        });
         // Whole device pixels; the text is laid out at this width.
-        let inner = (text_w
-            .max(reactions_w)
-            .max(name_w)
-            .max(media_w)
-            .max(forwarded_w)
-            .max(comments_w)
-            .max(reply_w)
-            .max(media_inner)
-            .max(if comments_root { max_text } else { 0. })
-            .min(max_text)
-            * scale::get())
-        .ceil()
-            / scale::get();
+        let inner = match enforced {
+            Some(w) => w - 2. * pad_x,
+            None => text_w
+                .max(if reactions_outside { 0. } else { reactions_w })
+                .max(parts_w)
+                .max(media_w)
+                .max(comments_w)
+                .max(media_inner)
+                .max(if comments_root { max_text } else { 0. })
+                .min(max_text),
+        };
+        let inner = (inner * scale::get()).ceil() / scale::get();
         // Without a bubble the media has its own size (`UnwrappedMedia`).
         let bubbleless_size = plan.as_ref().filter(|_| bubbleless).map(|p| {
             let (w, h) = self.bubbleless_size(p, chat_width - lg(reserved));
@@ -3808,11 +3855,9 @@ impl MainView {
         // the bubble (`_nonTextMaxWidth`).
         let (inner, text_layout) = {
             let non_text = reactions_w
-                .max(name_w)
+                .max(parts_w)
                 .max(media_w)
-                .max(forwarded_w)
                 .max(comments_w)
-                .max(reply_w)
                 .max(if comments_root { max_text } else { 0. });
             let shrunk = ((text_layout.real_width.max(non_text) * scale::get()).ceil()
                 / scale::get())
@@ -3831,14 +3876,22 @@ impl MainView {
             text_layout.height
         };
         let reactions_layout = reactions.map(|r| {
-            (
-                r,
-                Self::layout_reactions(r, inner, (skip_w, skip_h), window),
-            )
+            let layout = if reactions_outside {
+                Self::layout_reactions(r, inner + 2. * pad_x, (0., 0.), window)
+            } else {
+                Self::layout_reactions(r, inner, (skip_w, skip_h), window)
+            };
+            (r, layout)
         });
         let reactions_h = reactions_layout
             .as_ref()
             .map_or(0., |(_, l)| lg(reactions::MEDIA_IN_BUBBLE_SKIP) + l.height);
+        // Under the bubble: not in it.
+        let (reactions_layout, outside_reactions, reactions_h) = if reactions_outside {
+            (None, reactions_layout, 0.)
+        } else {
+            (reactions_layout, None, reactions_h)
+        };
 
         let small = px(MSG_RADIUS_SMALL);
         let large = px(MSG_RADIUS_LARGE);
@@ -3911,14 +3964,15 @@ impl MainView {
                     window,
                 ));
             } else {
-                let above = plan.above_text();
+                let above = media_on_top.unwrap_or(true);
                 let has_text = !text.is_empty();
                 let something_above = sender.is_some()
                     || forwarded.is_some()
                     || reply.is_some()
                     || (!above && has_text);
-                let something_below =
-                    reactions.is_some() || comments.is_some() || (above && has_text);
+                let something_below = (reactions.is_some() && !reactions_outside)
+                    || comments.is_some()
+                    || (above && has_text);
                 let (top, bottom) = (!something_above, !something_below);
                 let w = inner + 2. * pad_x;
                 let h = self.media_height(plan, w, (top, bottom), inner, window);
@@ -4245,25 +4299,84 @@ impl MainView {
         // its bottom (`historyFastShareBottom` up, centered on short bubbles).
         // `displayFastShare`: channel posts get the round "share" button there
         // (forwarding is not done yet: a stub).
-        let share = (original.is_none() && post.is_some()).then(|| {
+        let right_comments_button = right_comments.map(|small| {
             let size = lg(FAST_SHARE_SIZE);
-            let skip = ((bubble_h - size) / 2.).clamp(0., lg(FAST_SHARE_BOTTOM));
-            let side = gpui::px(-(size + lg(FAST_SHARE_LEFT)));
+            let font = scale::font(FONT_SIZE);
+            let small_w = small.as_ref().map_or(0., |t| {
+                text_width(window, t, FONT_SIZE, FontWeight::SEMIBOLD)
+            });
+            // `rightActionSize`: taller with the count under the icon.
+            let (bw, bh) = if small.is_some() {
+                (
+                    size.max(2. * lg(FAST_SHARE_BOTTOM) + small_w),
+                    size + lg(FAST_SHARE_BOTTOM) + font.height,
+                )
+            } else {
+                (size, size)
+            };
+            let skip = ((bubble_h - bh) / 2.).clamp(0., lg(FAST_SHARE_BOTTOM));
+            let side = gpui::px(-(bw + lg(FAST_SHARE_LEFT)));
+            let discussion = post.and_then(|p| p.discussion);
+            let (channel, post_id, live) = (pane.peer, item.id, pane.live);
+            let view = view.clone();
             div()
-                .id(SharedString::from(format!("fast-share-{}", item.id)))
+                .id(SharedString::from(format!("fast-comments-{}", item.id)))
                 .absolute()
                 .bottom(gpui::px(skip))
                 .when(right_side, |d| d.left(side))
                 .when(!right_side, |d| d.right(side))
-                .size(gpui::px(size))
-                .rounded_full()
+                .w(gpui::px(bw))
+                .h(gpui::px(bh))
+                .rounded(gpui::px(size / 2.))
                 .bg(c(p.msg_service_bg))
                 .flex()
+                .flex_col()
                 .items_center()
-                .justify_center()
                 .cursor_pointer()
-                .child(icon(Icon::FastShare, p.msg_service_fg, window))
+                .child(
+                    div()
+                        .h(gpui::px(size))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(Icon::FastComments, p.msg_service_fg, window)),
+                )
+                .children(small.map(|t| {
+                    div()
+                        .text_size(font.size)
+                        .line_height(font.line_height())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(p.msg_service_fg))
+                        .child(t)
+                }))
+                .on_click(move |_, _, cx| {
+                    if let (true, Some(channel)) = (live, channel) {
+                        let _ = view.update(cx, |this, cx| {
+                            this.open_comments(channel, post_id, discussion, cx);
+                        });
+                    }
+                })
         });
+        let share =
+            (original.is_none() && post.is_some() && right_comments_button.is_none()).then(|| {
+                let size = lg(FAST_SHARE_SIZE);
+                let skip = ((bubble_h - size) / 2.).clamp(0., lg(FAST_SHARE_BOTTOM));
+                let side = gpui::px(-(size + lg(FAST_SHARE_LEFT)));
+                div()
+                    .id(SharedString::from(format!("fast-share-{}", item.id)))
+                    .absolute()
+                    .bottom(gpui::px(skip))
+                    .when(right_side, |d| d.left(side))
+                    .when(!right_side, |d| d.right(side))
+                    .size(gpui::px(size))
+                    .rounded_full()
+                    .bg(c(p.msg_service_bg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .child(icon(Icon::FastShare, p.msg_service_fg, window))
+            });
         let go_to = original.map(|(peer, msg_id)| {
             let size = lg(FAST_SHARE_SIZE);
             let skip = ((bubble_h - size) / 2.).clamp(0., lg(FAST_SHARE_BOTTOM));
@@ -4351,6 +4464,7 @@ impl MainView {
             .children(tail)
             .children(go_to)
             .children(share)
+            .children(right_comments_button)
             .children(code_pill)
             .children(corner)
             .when(live, |d| {
@@ -4399,6 +4513,32 @@ impl MainView {
                     .opacity(opacity)
             });
 
+        // `!embedReactionsInBubble`: the reactions under the bubble, at its
+        // left, `mediaInBubbleSkip` below it.
+        let bubble = match outside_reactions {
+            Some((r, layout)) => div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .when(right_side, |d| d.items_end())
+                .child(bubble)
+                .child(
+                    div()
+                        .w(gpui::px(inner + 2. * pad_x))
+                        .pt(gpui::px(lg(reactions::MEDIA_IN_BUBBLE_SKIP)))
+                        .child(self.render_reactions(
+                            pane.peer,
+                            item.id,
+                            r,
+                            reactions_fx,
+                            &layout,
+                            item.out,
+                            pane.live,
+                            view,
+                        )),
+                ),
+            None => div().flex_none().child(bubble),
+        };
         let avatar_slot = with_userpic.then(|| {
             let author = &item.author;
             div()
@@ -4511,9 +4651,9 @@ impl MainView {
                 .flex()
                 .gap(px(media::MINI_PREVIEW_SKIP))
                 .pt(px(media::MINI_PREVIEW_TOP))
-                // After the sender `dialogsMiniPreviewSkip + Right`, after the
-                // pictures `Skip + Right`.
-                .when(last.prefix.is_some(), |d| {
+                // After the sender `dialogsMiniPreviewSkip + Right` (unless
+                // the forward arrow is there), after the pictures `Skip + Right`.
+                .when(last.prefix.is_some() && !last.forwarded, |d| {
                     d.ml(px(media::MINI_PREVIEW_SKIP + media::MINI_PREVIEW_RIGHT))
                 })
                 .mr(px(media::MINI_PREVIEW_SKIP + media::MINI_PREVIEW_RIGHT))
@@ -4523,20 +4663,60 @@ impl MainView {
                         .map(|image| self.preview_mini(image, window)),
                 )
         });
+        // `dialogsMiniForward`: the arrow, in the link color before a colored
+        // start (`_hasPlainLinkAtBegin`), `skipText` / `skipMedia` after it.
+        let forward = last.forwarded.then(|| {
+            let color = if last.accent.is_some() && !with_images {
+                service_fg
+            } else {
+                text_fg
+            };
+            div()
+                .flex_none()
+                .pt(px(1.))
+                .mr(px(if with_images { 2. } else { 1. }))
+                .child(icon(Icon::MiniForward, color, window))
+        });
+        // `dialogsMiniAudioIcon` / `dialogsMiniFileIcon` before the name
+        // (`IconEmoji` with `margins(0, 1, 3, 0)`), and the unplayed voice
+        // message's dot (`dialogsUnreadMediaDotEmoji`: 6 px, `margins(1, 7, 2, 0)`).
+        let type_icon = last.type_icon.map(|kind| {
+            let kind = match kind {
+                crate::bridge::TypeIcon::Audio => Icon::MiniAudio,
+                crate::bridge::TypeIcon::File => Icon::MiniFile,
+            };
+            div()
+                .flex_none()
+                .pt(px(1.))
+                .mr(px(3.))
+                .child(icon(kind, service_fg, window))
+        });
+        let dot = last.unread_dot.then(|| {
+            div()
+                .flex_none()
+                .ml(px(1.))
+                .mt(px(7.))
+                .mr(px(2.))
+                .size(px(6.))
+                .rounded_full()
+                .bg(c(service_fg))
+        });
         div()
             .flex()
             .children(last.prefix.as_ref().map(|name| {
                 // A short first name: plain text (one_line needs a sized parent).
-                div()
-                    .flex_none()
-                    .text_color(c(service_fg))
-                    .child(if with_images {
+                div().flex_none().text_color(c(service_fg)).child(
+                    if with_images && !last.forwarded {
                         format!("{name}:")
                     } else {
                         format!("{name}:\u{a0}")
-                    })
+                    },
+                )
             }))
+            .children(forward)
             .children(images)
+            .children(type_icon)
+            .children(dot)
             .child(
                 div().flex_1().min_w(px(0.)).text_color(c(text_fg)).child(
                     one_line(full)

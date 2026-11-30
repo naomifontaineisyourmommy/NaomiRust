@@ -970,7 +970,15 @@ include!("media_header.rs");
 /// The media of a cached message (its TL blob).
 pub fn of_message(raw: &Option<(i32, Vec<u8>)>) -> Option<MediaView> {
     match crate::describe::parse::<enums::Message>(raw)? {
-        enums::Message::Message(m) => m.media.as_ref().and_then(media_view),
+        // A rich message's first photo stands for its media.
+        enums::Message::Message(m) => m.media.as_ref().and_then(media_view).or_else(|| {
+            let flat = crate::rich::flatten(m.rich_message.as_ref()?);
+            let photo = photo_ref(flat.photo.as_ref()?)?;
+            Some(MediaView::Photo {
+                photo,
+                spoiler: flat.photo_spoiler,
+            })
+        }),
         _ => None,
     }
 }

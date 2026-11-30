@@ -35,6 +35,9 @@ pub enum Icon {
     HistoryViews,
     /// The comments button of posts (`historyCommentsIn`, `historyCommentsOpenIn`).
     HistoryComments,
+    /// `historyFastCommentsIcon`: the round comments button beside media
+    /// without a bubble.
+    FastComments,
     HistoryCommentsOpen,
     /// The channel's "Direct Messages" button (`historyDirectMessage`).
     MenuChatDiscuss,
@@ -175,6 +178,17 @@ pub enum Icon {
     HistoryFilePlay,
     /// `dialogsMiniPlay`: over a video's mini picture in the chat list.
     DialogsMiniPlay,
+    /// `dialogsMiniForward`, `dialogsMiniAudioIcon`, `dialogsMiniFileIcon`:
+    /// before a forwarded / music / file message's preview.
+    MiniForward,
+    MiniAudio,
+    MiniFile,
+    /// `youtubeIcon`: its background and its arrow.
+    YoutubePlayBg,
+    YoutubePlay,
+    /// `videoIcon`: other video link previews.
+    VideoPlayBg,
+    VideoPlay,
     HistoryFileDocument,
     HistoryFileImage,
     HistoryFileCancel,
@@ -349,6 +363,13 @@ impl Icon {
             Icon::ReactionsExpandPanel => Source::Png(icon_bytes!("chat__reactions_expand_panel")),
             Icon::HistoryFilePlay => Source::Png(icon_bytes!("history_file_play")),
             Icon::DialogsMiniPlay => Source::Png(icon_bytes!("dialogs__dialogs_mini_play")),
+            Icon::MiniForward => Source::Png(icon_bytes!("mini_forward")),
+            Icon::MiniAudio => svg_bytes!("menu__rich__audio", 18, 18),
+            Icon::MiniFile => svg_bytes!("local_storage__documents", 18, 18),
+            Icon::YoutubePlayBg => Source::Png(icon_bytes!("media_youtube_play_bg")),
+            Icon::YoutubePlay => Source::Png(icon_bytes!("media_youtube_play")),
+            Icon::VideoPlayBg => Source::Png(icon_bytes!("media_video_play_bg")),
+            Icon::VideoPlay => Source::Png(icon_bytes!("media_video_play")),
             Icon::HistoryFileDocument => Source::Png(icon_bytes!("history_file_document")),
             Icon::HistoryFileImage => Source::Png(icon_bytes!("history_file_image")),
             Icon::HistoryFileCancel => Source::Png(icon_bytes!("history_file_cancel")),
@@ -396,6 +417,7 @@ impl Icon {
             Icon::HistoryReceived => icon_bytes!("history_received"),
             Icon::GoToOriginal => icon_bytes!("filled_go_to_message"),
             Icon::FastShare => icon_bytes!("fast_share"),
+            Icon::FastComments => icon_bytes!("fast_comments"),
             Icon::HistoryViews => icon_bytes!("history_views"),
             Icon::HistoryComments => icon_bytes!("history_comments"),
             Icon::HistoryCommentsOpen => icon_bytes!("history_comments_open"),

@@ -18,6 +18,7 @@ pub mod filters;
 pub mod login;
 pub mod media;
 pub mod reactions;
+pub mod rich;
 
 use std::time::{Duration, Instant};
 

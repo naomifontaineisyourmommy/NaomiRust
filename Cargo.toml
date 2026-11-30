@@ -27,7 +27,7 @@ exclude = ["vendor"]
 [workspace.package]
 edition = "2024"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/tankionline2005/NaomiRust"
+repository = "https://github.com/naomifontaineisyourmommy/NaomiRust"
 rust-version = "1.90"
 
 [workspace.dependencies]

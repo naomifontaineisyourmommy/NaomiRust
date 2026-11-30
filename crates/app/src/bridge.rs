@@ -720,6 +720,22 @@ pub struct LastLine {
     pub custom: Vec<(std::ops::Range<usize>, i64)>,
     /// Byte ranges of `text` with their formatting (`PREVIEW_*` flags).
     pub formats: Vec<(std::ops::Range<usize>, u8)>,
+    /// `ItemPreview::Icon::ForwardedMessage`: the arrow before it
+    /// (`dialogsMiniForward`).
+    pub forwarded: bool,
+    /// The icon before a file's or a song's name without a picture
+    /// (`dialogsMiniFileIcon`, `dialogsMiniAudioIcon`).
+    pub type_icon: Option<TypeIcon>,
+    /// A voice message not listened to: the dot before it
+    /// (`lng_in_dlg_audio_unread`, `dialogsUnreadMediaDotEmoji`).
+    pub unread_dot: bool,
+}
+
+/// The icon before a file's preview in the chat list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeIcon {
+    File,
+    Audio,
 }
 
 /// The formatting a chat list's preview keeps (`DialogsPreviewText`: italic,
@@ -848,7 +864,7 @@ type PreviewText = (
 /// `DialogsPreviewText`: a message's whole text on one line (line breaks as
 /// spaces, trimmed), with its spoilers and custom emoji moved along.
 fn preview_text(m: &MessageRow, info: &describe::MessageInfo) -> PreviewText {
-    let full = row_text(m);
+    let full = row_text(m, info);
     let lead = full.len() - full.trim_start().len();
     let text = full.trim().replace(['\n', '\r'], " ");
     let shift = |r: std::ops::Range<usize>| {
@@ -901,8 +917,32 @@ fn last_line_of(store: &Storage, m: &MessageRow, is_channel: bool) -> LastLine {
             ..Default::default()
         };
     }
+    let mut line = last_line_content(store, m, media, &info);
+    line.forwarded = info.forward.is_some();
+    // `MediaFile::toPreview`: an icon before a song's or a file's name when
+    // there is no picture, the dot before an unplayed voice message.
+    if let Some(tdr_data::media::MediaView::Document { doc, .. }) =
+        tdr_data::media::of_message(&m.raw).filter(|_| line.images.is_empty())
+    {
+        use tdr_data::media::DocKind;
+        line.type_icon = match doc.kind {
+            DocKind::Audio => Some(TypeIcon::Audio),
+            DocKind::File => Some(TypeIcon::File),
+            _ => None,
+        };
+        line.unread_dot = doc.kind == DocKind::Voice && info.media_unread;
+    }
+    line
+}
+
+fn last_line_content(
+    store: &Storage,
+    m: &MessageRow,
+    media: Option<String>,
+    info: &describe::MessageInfo,
+) -> LastLine {
     let origin = (m.peer, m.id);
-    let (text, spoilers, custom, formats) = preview_text(m, &info);
+    let (text, spoilers, custom, formats) = preview_text(m, info);
     let view = tdr_data::media::of_message(&m.raw);
     // An album: its messages before this one with the same group.
     if let (Some(group), Some(view)) = (info.grouped_id, &view) {
@@ -1033,6 +1073,8 @@ pub struct MessageItem {
     pub forwarded: Option<ForwardLine>,
     /// The "go to original" button's target (`saved_from_peer`, `saved_from_msg_id`).
     pub original: Option<(PeerKey, i32)>,
+    /// The caption goes above the media (`invert_media`).
+    pub invert_media: bool,
     /// Formatting and links of `text`, as byte ranges of it.
     pub entities: Vec<TextEntity>,
     /// When the original of a forward was sent, when it was edited (its menu
@@ -1285,6 +1327,9 @@ pub struct Post {
     pub repliers: Vec<Author>,
     /// The discussion group its comments are in.
     pub discussion: Option<PeerKey>,
+    /// The count under the round comments button beside media without a
+    /// bubble (`repliesSmall`: empty without comments).
+    pub comments_small: Option<String>,
 }
 
 /// A forum topic in its list (`Dialogs::Row` of a `ForumTopic`).
@@ -1568,7 +1613,11 @@ fn syntax_colors(code: &str, language: &str) -> Vec<(std::ops::Range<usize>, u8)
 /// `kMinLoginCode`: codes of "Telegram" are hidden from five characters on.
 const LOGIN_CODE_MIN: usize = 5;
 
-fn row_text(m: &MessageRow) -> String {
+/// A message's text: the stored one, or a rich message's flattened text.
+fn row_text(m: &MessageRow, info: &describe::MessageInfo) -> String {
+    if let Some(rich) = &info.rich_text {
+        return rich.clone();
+    }
     match m.text.as_str() {
         "[media]" | "[service message]" => String::new(),
         t => t.to_string(),
@@ -1594,9 +1643,14 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
     let last = d.top.as_ref().map(|m| {
         let info = describe::message_info(m);
         let mut line = last_line_of(store, m, is_channel);
+        // `showForwardsFromSender`: Saved Messages show whom it came from, the
+        // arrow only for a forward of a forward.
+        if is_saved {
+            line.forwarded = info.forward.as_ref().is_some_and(|f| f.forward_of_forward);
+        }
         // `HistoryItem::toPreview` with `spoilerLoginCode`: a login code from
         // "Telegram" is hidden, unless an entity runs into it.
-        let full = row_text(m);
+        let full = row_text(m, &info);
         if peer == PeerKey::user(tdr_data::SERVICE_NOTIFICATIONS_ID)
             && !m.out
             && line.accent.is_none()
@@ -1810,8 +1864,16 @@ fn message_items(store: &Storage, peer: PeerKey, messages: &[MessageRow]) -> Vec
                 }
             };
             // `displayForwardedFrom`: in Saved Messages only when it was saved from
-            // someone else than its original sender.
+            // someone else than its original sender; never on a channel's post
+            // copied to its discussion group (`discussionPostOriginalSender`).
+            let discussion_post = is_group
+                && fwd.is_some_and(|f| {
+                    f.from
+                        .is_some_and(|k| k.kind == tdr_data::tdr_storage::PeerKind::Channel)
+                        && f.original.is_some_and(|(k, _)| Some(k) == f.from)
+                });
             let forwarded = fwd
+                .filter(|_| !discussion_post)
                 .filter(|f| {
                     !is_saved
                         || (f.forward_of_forward
@@ -1842,7 +1904,7 @@ fn message_items(store: &Storage, peer: PeerKey, messages: &[MessageRow]) -> Vec
             let (text, entities) = if call {
                 (service.clone().unwrap_or_default(), Vec::new())
             } else {
-                message_text(&row_text(m), &info.entities)
+                message_text(&row_text(m, &info), &info.entities)
             };
             MessageItem {
                 id: m.id,
@@ -1868,6 +1930,7 @@ fn message_items(store: &Storage, peer: PeerKey, messages: &[MessageRow]) -> Vec
                         })
                         .collect(),
                     discussion: info.comments_channel.map(PeerKey::channel),
+                    comments_small: info.comments.filter(|&n| n > 0).map(present::count_short),
                 }),
                 reply: info
                     .reply
@@ -1924,6 +1987,7 @@ fn message_items(store: &Storage, peer: PeerKey, messages: &[MessageRow]) -> Vec
                 author,
                 forwarded,
                 original: fwd.and_then(|f| f.original),
+                invert_media: info.invert_media,
             }
         })
         .collect()
@@ -2009,11 +2073,11 @@ fn reply_line(
         .ok()
         .flatten()
         .is_some_and(|p| describe::peer_info(&p).kind == ChatKind::Channel);
-    let (media, service, _) = message_content(store, &row, is_channel);
+    let (media, service, info) = message_content(store, &row, is_channel);
     let text = match quote.clone() {
         Some(q) => q,
         None => {
-            let full = row_text(&row);
+            let full = row_text(&row, &info);
             let first = full.lines().next().unwrap_or("").to_string();
             if first.is_empty() {
                 media.or(service).unwrap_or_default()
@@ -3057,6 +3121,7 @@ fn send_history(
                         author: last.author.clone(),
                         forwarded: None,
                         original: None,
+                        invert_media: false,
                         entities: Vec::new(),
                         forward_date: None,
                         edit_date: None,
@@ -4922,6 +4987,7 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
                 author: demo_author(out),
                 forwarded: None,
                 original: None,
+                invert_media: false,
                 entities,
                 forward_date: None,
                 edit_date: None,
@@ -5425,6 +5491,7 @@ pub fn start_demo(
                     author: demo_author(out),
                     forwarded: None,
                     original: None,
+                    invert_media: false,
                     entities: Vec::new(),
                     forward_date: None,
                     edit_date: None,
@@ -5454,6 +5521,7 @@ pub fn start_demo(
                 author: demo_author(out),
                 forwarded: None,
                 original: None,
+                invert_media: false,
                 entities,
                 forward_date: None,
                 edit_date: None,
@@ -5645,6 +5713,7 @@ pub fn start_demo(
                             author: demo_author(out),
                             forwarded: None,
                             original: None,
+                            invert_media: false,
                             entities: Vec::new(),
                             forward_date: None,
                             edit_date: None,
@@ -6016,6 +6085,7 @@ pub fn start_demo(
                                 author: demo_author(k % 3 == 0),
                                 forwarded: None,
                                 original: None,
+                                invert_media: false,
                                 entities: Vec::new(),
                                 forward_date: None,
                                 edit_date: None,
@@ -6075,6 +6145,7 @@ pub fn start_demo(
                         author: demo_author(true),
                         forwarded: None,
                         original: None,
+                        invert_media: false,
                         entities,
                         forward_date: None,
                         edit_date: None,
@@ -6186,6 +6257,7 @@ pub fn start_demo(
                                 Vec::new()
                             },
                             discussion: Some(PeerKey::user(2)),
+                            comments_small: (k % 3 == 0).then(|| "3".to_string()),
                         });
                     }
                 }

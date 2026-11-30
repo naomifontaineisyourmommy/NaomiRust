@@ -284,3 +284,13 @@
   an album is drawn at its last message with its first message's info.
 - About's apple (`ui/kira.rs`): cut by an alpha flood fill, held by its stem's tip
   (`STEM_TIP`), a pendulum while held; turned images cached per degree.
+- Bubble widths follow `performCountOptimalSize`: with media in a bubble only the
+  text, reactions, comments and the media count; photos, videos and albums set
+  it (`MainView::media_bubble_width`). Reactions of media with the time over it
+  go under the bubble (`reactions_outside`); unwrapped posts with comments get
+  the round button (`right_comments`). `invert_media` puts captions above.
+- Rich messages (`rich_message`) are flattened by `tdr_data::rich` into text,
+  entities and the first photo (`MessageInfo.rich_text`, `media::of_message`).
+- Link previews open their URL on click (`MainView::me` gives media handlers
+  the view). New tdesktop icons: add them to `upstream/upstream.lock.toml`
+  (path, upstream path, sha256) and `assets/tdesktop-icons`.

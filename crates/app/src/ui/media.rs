@@ -14,8 +14,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Bounds, Corners, DevicePixels, FontWeight, IntoElement, ParentElement, Pixels,
-    RenderImage, Styled, Window, canvas, div, point, prelude::FluentBuilder,
+    AnyElement, Bounds, Corners, DevicePixels, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Pixels, RenderImage, StatefulInteractiveElement, Styled, Window, canvas, div,
+    point, prelude::FluentBuilder,
 };
 use tdr_data::media::{DocKind, DocRef, FileLoc, MediaView, PhotoRef, PollView};
 use tdr_data::tdr_storage::PeerKey;
@@ -1010,7 +1011,7 @@ impl MainView {
                 let (w, _) = video_size(doc);
                 w.max(lg(PHOTO_BUBBLE_MIN_WIDTH))
             }
-            Plan::Album(..) => lg(MAX_MEDIA_SIZE),
+            Plan::Album(parts, _) => album_width(parts),
             Plan::Round(_) | Plan::Sticker { .. } | Plan::Large(_) | Plan::CustomEmoji { .. } => 0.,
             Plan::Files(docs, _) => docs
                 .iter()
@@ -1099,6 +1100,63 @@ impl MainView {
                     .min(lg(super::MSG_MAX_WIDTH))
             }
         }
+    }
+
+    /// The bubble's width for media that sets it (`enforceBubbleWidth`:
+    /// photos, videos and GIFs, albums) with `avail` room, a caption
+    /// `caption` wide with its padding (`textualMaxWidth`) and
+    /// `minWidthForMedia`: their `countOptimalSize`, then `countCurrentSize`
+    /// at that or less. `None` for other media.
+    pub(super) fn media_bubble_width(
+        &self,
+        plan: &Plan,
+        avail: f32,
+        caption: f32,
+        min_for_media: f32,
+    ) -> Option<f32> {
+        let max_media = lg(MAX_MEDIA_SIZE);
+        let msg_max = lg(super::MSG_MAX_WIDTH);
+        let bubble_min = lg(PHOTO_BUBBLE_MIN_WIDTH);
+        let caption = caption.min(msg_max);
+        Some(match plan {
+            Plan::Photo(photo) => {
+                let desired = photo_desired(photo.dimensions());
+                let optimal = desired
+                    .0
+                    .max(min_for_media.clamp(bubble_min, max_media))
+                    .max(desired.1)
+                    .max(caption)
+                    .min(msg_max);
+                let new_w = avail.min(optimal);
+                let thumb_max = new_w.min(max_media);
+                let min_w = min_for_media.clamp(thumb_max.min(bubble_min), thumb_max);
+                let (pw, _) = photo_media_size(desired, new_w, optimal);
+                pw.max(min_w).max(caption).min(thumb_max)
+            }
+            Plan::Video(doc) => {
+                let max_size = if doc.kind == DocKind::Gif {
+                    lg(MAX_GIF_SIZE)
+                } else {
+                    max_media
+                };
+                let dims = video_dims(doc);
+                let thumb_opt = msg_max.min(max_size);
+                let (sw, _) = downscale(dims, thumb_opt, max_size);
+                let optimal = sw
+                    .max(min_for_media.clamp(bubble_min, max_media))
+                    .min(thumb_opt)
+                    .max(caption);
+                let new_w = avail.min(optimal);
+                let thumb = new_w.min(max_size);
+                let (sw, _) = downscale(dims, thumb, max_size);
+                sw.max(min_for_media)
+                    .clamp(lg(MIN_PHOTO_SIZE).min(thumb), thumb)
+                    .max(caption)
+                    .min(thumb)
+            }
+            Plan::Album(parts, _) => avail.min(album_width(parts)),
+            _ => return None,
+        })
     }
 
     /// The media's height at bubble width `w` (`countCurrentSize`); `top` and
@@ -1969,6 +2027,39 @@ impl MainView {
                     (file_bg, icon_fg),
                     window,
                 ),
+                // `isSongWithCover`: music with a thumbnail shows it in the
+                // circle (`DrawThumbnailAsSongCover`, darkened by
+                // `songCoverOverlayFg`) with `historyFileThumbPlay` over it.
+                _ if doc.kind == DocKind::Audio && doc.thumb().is_some() => {
+                    let loc = doc.thumb().map(|t| doc.thumb_file(t));
+                    let stripped = doc
+                        .stripped
+                        .clone()
+                        .map(|b| (format!("stripped:doc:{}", doc.id), b));
+                    let round = Corners::all(gpui::px(thumb / 2.));
+                    div()
+                        .relative()
+                        .size(gpui::px(thumb))
+                        .child(self.picture_canvas(loc, stripped, file_bg, round, false))
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .size(gpui::px(thumb))
+                                .rounded_full()
+                                .bg(c(p.song_cover_overlay_fg))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(
+                                    Icon::HistoryFilePlay,
+                                    p.history_file_thumb_icon_fg,
+                                    window,
+                                )),
+                        )
+                        .into_any_element()
+                }
                 _ => {
                     // `historyFilePlay` for music and voice; a downloaded file
                     // shows what it is (`historyFileImage`/`Document`).
@@ -2535,22 +2626,71 @@ impl MainView {
                 (None, Some(doc)) => self.render_video(doc, (mw, mh), corners, false, window),
                 _ => div().into_any_element(),
             };
+            // `WebPage::draw`: a video page's picture gets the play icon,
+            // YouTube's red one (`youtubeIcon`) or `videoIcon`.
+            let play = (page.kind == "video" && page.photo.is_some() && page.document.is_none())
+                .then(|| {
+                    let (bg, arrow, at, bg_color, fg_color) = if page.site_name == "YouTube" {
+                        (
+                            Icon::YoutubePlayBg,
+                            Icon::YoutubePlay,
+                            (24., 12.),
+                            p.youtube_play_icon_bg,
+                            p.youtube_play_icon_fg,
+                        )
+                    } else {
+                        (
+                            Icon::VideoPlayBg,
+                            Icon::VideoPlay,
+                            (12., 12.),
+                            p.video_play_icon_bg,
+                            p.video_play_icon_fg,
+                        )
+                    };
+                    let (iw, ih) = (
+                        crate::icons::icon_width(bg, window),
+                        crate::icons::icon_height(bg, window),
+                    );
+                    div()
+                        .absolute()
+                        .left(gpui::px(((mw - iw) / 2.).round()))
+                        .top(gpui::px(((mh - ih) / 2.).round()))
+                        .child(icon(bg, bg_color, window))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(gpui::px(lg(at.0)))
+                                .top(gpui::px(lg(at.1)))
+                                .child(icon(arrow, fg_color, window)),
+                        )
+                });
             boxed = boxed.child(
                 div()
                     .absolute()
                     .left(gpui::px(inner_left))
                     .top(gpui::px(top))
-                    .child(element),
+                    .child(element)
+                    .children(play),
             );
         }
         if let Some(text) = layout.button {
             boxed = boxed.child(box_button(text, (layout.box_w, box_h), site_fg));
         }
+        // The whole preview opens its link (`WebPage::_openl`): t.me links
+        // and sets here, the rest in the browser.
+        let (url, me) = (page.url.clone(), self.me.clone());
         div()
             .relative()
             .w(gpui::px(w))
             .h(gpui::px(h))
-            .child(boxed)
+            .child(
+                boxed
+                    .id(gpui::SharedString::from(format!("page-{}", page.url)))
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        let _ = me.update(cx, |this, cx| this.open_url(&url, window, cx));
+                    }),
+            )
             .into_any_element()
     }
 
@@ -3185,8 +3325,8 @@ fn adjust_for_less_crop((dw, dh): (f32, f32), (w, h): (f32, f32)) -> f32 {
     }
 }
 
-/// `Gif::countThumbSize`: within `maxMediaSize` (videos) or `maxGifSize`.
-fn video_size(doc: &DocRef) -> (f32, f32) {
+/// `Gif::videoSize`: its dimensions, else its thumbnail's (logical).
+fn video_dims(doc: &DocRef) -> (f32, f32) {
     let (w, h) = if doc.w > 0 && doc.h > 0 {
         (doc.w as f32, doc.h as f32)
     } else if let Some(t) = doc.thumb() {
@@ -3194,12 +3334,18 @@ fn video_size(doc: &DocRef) -> (f32, f32) {
     } else {
         (1., 1.)
     };
+    (lg(w), lg(h))
+}
+
+/// `Gif::countThumbSize`: within `maxMediaSize` (videos) or `maxGifSize`.
+fn video_size(doc: &DocRef) -> (f32, f32) {
+    let (w, h) = video_dims(doc);
     let max = if doc.kind == DocKind::Gif {
         lg(MAX_GIF_SIZE)
     } else {
         lg(MAX_MEDIA_SIZE)
     };
-    downscale((lg(w), lg(h)), max, max)
+    downscale((w, h), max, max)
 }
 
 /// A part's place in an album: x, y, width, height and its outer sides.
@@ -3218,20 +3364,13 @@ pub(super) struct Sides {
 /// (`GroupedMedia::countCurrentSize`): each part's place and sides, and the
 /// album's height.
 fn album_layout(parts: &[Arc<MediaView>], width: f32) -> (Vec<Cell4>, f32) {
-    let sizes: Vec<(f32, f32)> = parts
+    let layout = album_natural(parts);
+    // `GroupedMedia::countCurrentSize`: scaled from its own width.
+    let natural = layout
         .iter()
-        .map(|p| match p.as_ref() {
-            MediaView::Photo { photo, .. } => {
-                let (w, h) = photo.dimensions();
-                (w as f32, h as f32)
-            }
-            MediaView::Document { doc, .. } => video_size(doc),
-            _ => (1., 1.),
-        })
-        .collect();
-    let max = lg(MAX_MEDIA_SIZE);
-    let layout = layout_media_group(&sizes, max, lg(GROUP_WIDTH_MIN), lg(GROUP_SKIP));
-    let factor = width / max;
+        .map(|(x, _, w, _, _)| x + w)
+        .fold(1f32, f32::max);
+    let factor = width / natural;
     let spacing_initial = lg(GROUP_SKIP);
     let spacing = (spacing_initial * factor).round();
     let mut out = Vec::with_capacity(layout.len());
@@ -3247,6 +3386,32 @@ fn album_layout(parts: &[Arc<MediaView>], width: f32) -> (Vec<Cell4>, f32) {
         out.push((left, top, cw, ch, sides));
     }
     (out, height)
+}
+
+/// The album's own width (`GroupedMedia::countOptimalSize`: its layout at
+/// `historyGroupWidthMax`).
+pub(super) fn album_width(parts: &[Arc<MediaView>]) -> f32 {
+    album_natural(parts)
+        .iter()
+        .map(|(x, _, w, _, _)| x + w)
+        .fold(1f32, f32::max)
+}
+
+/// `Ui::LayoutMediaGroup` of the album's parts at `historyGroupWidthMax`.
+fn album_natural(parts: &[Arc<MediaView>]) -> Vec<Cell4> {
+    let sizes: Vec<(f32, f32)> = parts
+        .iter()
+        .map(|p| match p.as_ref() {
+            MediaView::Photo { photo, .. } => {
+                let (w, h) = photo.dimensions();
+                (w as f32, h as f32)
+            }
+            MediaView::Document { doc, .. } => video_size(doc),
+            _ => (1., 1.),
+        })
+        .collect();
+    let max = lg(MAX_MEDIA_SIZE);
+    layout_media_group(&sizes, max, lg(GROUP_WIDTH_MIN), lg(GROUP_SKIP))
 }
 
 /// `Ui::LayoutMediaGroup` (`Layouter` and `ComplexLayouter`).
