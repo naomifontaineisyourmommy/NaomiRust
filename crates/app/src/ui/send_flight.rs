@@ -11,9 +11,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Bounds, IntoElement, ParentElement, Pixels, Point, Styled, WeakEntity, Window,
-    anchored, canvas, deferred, div, point,
+    AnyElement, IntoElement, ParentElement, Pixels, Point, Styled, WeakEntity, Window, anchored,
+    canvas, deferred, div, point,
 };
+
+use tdr_data::tdr_storage::PeerKey;
 
 use super::{MainView, PaneRef, c};
 use crate::scale;
@@ -101,6 +103,115 @@ impl SendFlight {
 }
 
 impl MainView {
+    /// Our message in the history at once, with the clock.
+    pub(super) fn echo_sent(
+        &mut self,
+        peer: PeerKey,
+        text: &str,
+        entities: &[tdr_data::OutEntity],
+        reply: Option<(i32, String, String)>,
+    ) {
+        let author = self
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.out)
+            .map(|m| m.author.clone())
+            .unwrap_or(crate::bridge::Author {
+                key: None,
+                initials: String::new(),
+                color: 0,
+                photo: None,
+            });
+        let reply = reply.map(|(msg_id, name, text)| crate::bridge::ReplyLine {
+            peer,
+            msg_id,
+            color: self
+                .messages
+                .iter()
+                .find(|m| m.id == msg_id)
+                .map(|m| m.author.color),
+            name,
+            text,
+            quote: false,
+            image: None,
+            type_icon: None,
+            multiline: false,
+            peer_icon: None,
+            group: None,
+        });
+        let id = self.next_local_id;
+        self.next_local_id -= 1;
+        let item = crate::bridge::local_echo(id, text, entities, author, reply);
+        self.pending_sends
+            .push((peer, item.clone(), Instant::now()));
+        let mut list = self.messages.clone();
+        list.push(item);
+        self.set_messages(list);
+    }
+
+    /// The history as the data thread sent it, with our messages it does not
+    /// have yet at its end; one that came takes the place of its copy (and
+    /// of its flight).
+    pub(super) fn merge_pending(
+        &mut self,
+        peer: PeerKey,
+        mut list: Vec<crate::bridge::MessageItem>,
+    ) -> Vec<crate::bridge::MessageItem> {
+        if self.pending_sends.is_empty() {
+            return list;
+        }
+        let known: std::collections::HashSet<i32> = self.messages.iter().map(|m| m.id).collect();
+        let mut used = std::collections::HashSet::new();
+        let mut keep = Vec::new();
+        for (p, item, at) in std::mem::take(&mut self.pending_sends) {
+            if p != peer {
+                keep.push((p, item, at));
+                continue;
+            }
+            let real = list
+                .iter()
+                .find(|m| {
+                    m.out
+                        && m.id > 0
+                        && !known.contains(&m.id)
+                        && !used.contains(&m.id)
+                        && m.text == item.text
+                })
+                .map(|m| m.id);
+            match real {
+                Some(real) => {
+                    used.insert(real);
+                    if let Some(f) = &mut self.send_flight
+                        && f.msg_id == Some(item.id)
+                    {
+                        f.msg_id = Some(real);
+                    }
+                    // Its slot keeps growing under the new id.
+                    if let Some(reveal) = &mut self.item_reveal {
+                        for id in &mut reveal.ids {
+                            if *id == item.id {
+                                *id = real;
+                            }
+                        }
+                    }
+                    let mut heights = self.reveal_heights.borrow_mut();
+                    if let Some(h) = heights.remove(&item.id) {
+                        heights.insert(real, h);
+                    }
+                }
+                // Given up after a while (the server's copy came changed).
+                None if at.elapsed() > Duration::from_secs(60) => {}
+                None => {
+                    list.push(item.clone());
+                    keep.push((p, item, at));
+                }
+            }
+        }
+        self.pending_sends = keep;
+        list
+    }
+
     /// The flight's id while the list leaves its message out.
     pub(super) fn flying_id(&self) -> Option<i32> {
         self.send_flight.as_ref().and_then(|f| f.msg_id)
@@ -139,24 +250,23 @@ impl MainView {
         };
         let Some(id) = flight.msg_id else {
             // Not here yet: the text stays where it was typed.
-            return Some(deferred(anchored().position(from).child(source(1.))).into_any_element());
+            return Some(
+                deferred(anchored().position(from).snap_to_window().child(source(1.)))
+                    .into_any_element(),
+            );
         };
         let ix = self.messages.iter().position(|m| m.id == id)?;
         // `globalLiveTopLeft` clamped into the list (`clampedTarget`).
         let viewport = self.messages_state.viewport_bounds();
-        let row = self.messages_state.bounds_for_item(ix).or_else(|| {
-            let above = self.messages_state.bounds_for_item(ix.checked_sub(1)?)?;
-            Some(Bounds::new(
-                point(viewport.left(), above.bottom()),
-                gpui::size(viewport.size.width, gpui::px(0.)),
-            ))
-        })?;
-        let height = f32::from(row.size.height);
-        let lowest = (f32::from(viewport.bottom()) - height - scale::lg(PADDING_BOTTOM))
-            .max(f32::from(viewport.top()));
+        // Its place (`clampedTarget`): the list stays at its end while it
+        // makes room, so the message ends `historyPaddingBottom` over the
+        // list's bottom, its whole height up (measured in its slot).
+        let natural = self.reveal_heights.borrow().get(&id).copied();
+        let height = natural.unwrap_or(0.);
         let target = (
             f32::from(viewport.left()),
-            f32::from(row.top()).clamp(f32::from(viewport.top()), lowest),
+            (f32::from(viewport.bottom()) - height - scale::lg(PADDING_BOTTOM))
+                .max(f32::from(viewport.top())),
         );
         let flight = self.send_flight.as_mut()?;
         let offset = match (flight.text_at.get(), flight.row_at.get()) {
@@ -164,7 +274,7 @@ impl MainView {
             _ => None,
         };
         if flight.residual.is_none() {
-            if let Some((dx, dy)) = offset {
+            if let (Some((dx, dy)), Some(_)) = (offset, natural) {
                 flight.residual = Some((
                     f32::from(from.x) - dx - target.0,
                     f32::from(from.y) - dy - target.1,
@@ -208,7 +318,7 @@ impl MainView {
         let width = f32::from(viewport.size.width);
         Some(
             deferred(
-                anchored().position(at).child(
+                anchored().position(at).snap_to_window().child(
                     div()
                         .relative()
                         .w(gpui::px(width))

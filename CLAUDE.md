@@ -333,8 +333,12 @@
   falls back to the previous cached one (`Writer::fix_deleted_top`) or
   `Applied::lost_tops` reloads the entry.
 - Sending: `ui/send_flight.rs` (the text flies from the field,
-  `MessageSendingTextFlight`); reveals scroll against the new message
-  (`place_reveal`), never from an absolute offset. List placeholders:
+  `MessageSendingTextFlight`), drawn at the window root. Sent text shows at
+  once as a local echo (negative id, `MessageItem.sending` clock,
+  `echo_sent`/`merge_pending`). Reveals keep the list at its end and grow the
+  new messages' slots (`reveal_clip`, `reveal_heights`): never scroll from an
+  absolute offset, and never trust `bounds_for_item` while the list is stuck
+  past its end (it reports items above the top). List placeholders:
   `ui/skeleton.rs` (`list_loading`, `list_appear`). Forum topics are cached in
   `meta` (`tdr_data::cached_topics`, shown by the cache reader's
   `CacheJob::Forum`).

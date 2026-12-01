@@ -233,6 +233,8 @@ pub(super) struct MediaUi {
     videos_failed: RefCell<HashSet<String>>,
     /// The message being drawn is an unplayed voice message (`isUnreadMedia`).
     pub(super) unread: Cell<bool>,
+    /// The message being drawn's time block (`skipBlockWidth`).
+    pub(super) skip_w: Cell<f32>,
     /// Our profile photo's video: asked for, and what came.
     video_userpic_asked: Cell<bool>,
     video_userpic: RefCell<Option<(FileLoc, usize)>>,
@@ -1374,14 +1376,26 @@ impl MainView {
                 } else {
                     (w - pads, line_h)
                 };
+                let mut last_w = None;
                 for (i, l) in lines.iter().enumerate() {
                     if !*boxed && i > 0 {
                         // The status line (`mediaInBubbleSkip` above it).
                         h += lg(MEDIA_IN_BUBBLE_SKIP);
                     }
                     let max = if *boxed { 6 } else { 4096 };
-                    h +=
-                        wrap(window, l, FONT, FontWeight::NORMAL, inner, max).len() as f32 * line_h;
+                    let wrapped = wrap(window, l, FONT, FontWeight::NORMAL, inner, max);
+                    last_w = wrapped
+                        .last()
+                        .map(|t| text_width(window, t, FONT, FontWeight::NORMAL));
+                    h += wrapped.len() as f32 * line_h;
+                }
+                // `assignBottomInfoSkipBlock`: the time on the text's last
+                // line when it fits there.
+                if !*boxed
+                    && bottom
+                    && last_w.is_some_and(|w| w + self.media_ui.skip_w.get() <= inner)
+                {
+                    h -= scale::font(DATE_FONT).height;
                 }
                 if let Some(p) = photo {
                     h += lg(MEDIA_IN_BUBBLE_SKIP) + photo_height(p.dimensions(), inner, 0.);

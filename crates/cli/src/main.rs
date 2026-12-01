@@ -125,6 +125,7 @@ async fn main() -> Result<()> {
         ["probe", "saved-emoji", dir] => probe_saved_emoji(dir).await,
         ["probe", "login"] => probe_login().await,
         ["probe", "media"] => probe_media().await,
+        ["probe", "download-speed"] => probe_download_speed().await,
         ["logout"] => logout().await,
         ["selftest", "reconnect"] => selftest_reconnect().await,
         ["selftest", "unknown-key"] => selftest_unknown_key().await,
@@ -1175,6 +1176,62 @@ async fn probe_media() -> Result<()> {
             break;
         }
     }
+    Ok(())
+}
+
+/// Times the biggest file of Saved Messages' last messages downloaded part
+/// by part and in parallel (sizes and timings only).
+async fn probe_download_speed() -> Result<()> {
+    use tdr_data::media::{DOWNLOAD_PART, MediaView as V, of_message};
+    let client = logged_in()?;
+    let store = open_cache()?;
+    let self_id = store.meta_i64("self_id")?.unwrap_or(0);
+    let peer = tdr_data::tdr_storage::PeerKey::user(self_id);
+    let history = store.history(peer, 500)?;
+    let biggest = history
+        .messages
+        .iter()
+        .filter_map(|m| match of_message(&m.raw)? {
+            V::Document { doc, .. } => Some((m.id, doc.size)),
+            _ => None,
+        })
+        .max_by_key(|(_, size)| *size);
+    let Some((id, _)) = biggest else {
+        println!("no documents");
+        return Ok(());
+    };
+    // A fresh file reference.
+    let mut sync = Sync::new(client.clone(), open_cache()?)?;
+    sync.fetch_messages(peer, &[id]).await?;
+    let row = open_cache()?.message(peer, id)?.context("message")?;
+    let Some(V::Document { doc, .. }) = of_message(&row.raw) else {
+        println!("no document");
+        return Ok(());
+    };
+    let loc = doc.file();
+    let mb = doc.size as f64 / 1048576.;
+    let started = std::time::Instant::now();
+    let mut got = 0;
+    loop {
+        let part = tdr_data::media::download_part(&client, &loc, got).await?;
+        got += part.len();
+        if part.len() < DOWNLOAD_PART {
+            break;
+        }
+    }
+    let one = started.elapsed().as_secs_f64();
+    println!(
+        "{mb:.1} MB one part at a time: {one:.2} s ({:.2} MB/s), {got} bytes",
+        mb / one
+    );
+    let started = std::time::Instant::now();
+    let bytes = tdr_data::media::download(&client, &loc).await?;
+    let many = started.elapsed().as_secs_f64();
+    println!(
+        "{mb:.1} MB in parallel: {many:.2} s ({:.2} MB/s), {} bytes",
+        mb / many,
+        bytes.len()
+    );
     Ok(())
 }
 

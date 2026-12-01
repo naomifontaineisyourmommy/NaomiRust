@@ -187,7 +187,7 @@ impl MainView {
                                     a: 0.5,
                                 })
                         }))
-                        .child(button_label(button, text_w, fg, window))
+                        .child(button_label(button, text_w, fg, 13., window))
                         .children(kind_icon.map(|glyph| {
                             div()
                                 .absolute()
@@ -456,6 +456,7 @@ impl MainView {
                             button,
                             (button_w - 2. * lg(KB_MARGIN)).max(lg(10.)),
                             fg,
+                            15.,
                             window,
                         ))
                         .when(webview, |d| {
@@ -524,6 +525,7 @@ pub(super) fn button_label(
     button: &BotButton,
     width: f32,
     color: tdr_theme::Color,
+    font_size: f32,
     window: &Window,
 ) -> AnyElement {
     if button.action == BotAction::Buy {
@@ -586,10 +588,17 @@ pub(super) fn button_label(
         .children(emoji)
         .when(!text.is_empty(), |d| {
             d.child(
+                // `one_line` takes its parent's width: as wide as the text
+                // (centered with its emoji), cut at the room left.
                 div()
                     .flex()
                     .justify_center()
-                    .max_w(gpui::px(room.max(lg(10.))))
+                    .w(gpui::px(
+                        (super::text_width_emoji(window, &text, font_size, FontWeight::SEMIBOLD)
+                            .ceil()
+                            + 1.)
+                            .min(room.max(lg(10.))),
+                    ))
                     .child(one_line(text).centered()),
             )
         })

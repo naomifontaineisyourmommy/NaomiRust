@@ -265,6 +265,10 @@ pub enum Update {
         peer: PeerKey,
         msg_id: i32,
     },
+    /// A message could not be sent: its local copy goes.
+    SendFailed {
+        peer: PeerKey,
+    },
     /// The first of a chat's messages with reactions we have not seen,
     /// oldest first (`UnreadThings`: the corner button goes to them).
     UnreadReactions {
@@ -1180,6 +1184,8 @@ pub struct MessageItem {
     pub edited: bool,
     /// Outgoing messages: read by the other side (✓✓) or only sent (✓).
     pub read: Option<bool>,
+    /// Ours not on the server yet (the clock, `Flag::Sending`).
+    pub sending: bool,
     pub time: String,
     /// Unix time, for grouping and date dividers.
     pub date: i32,
@@ -1321,11 +1327,47 @@ fn spawn_stream_download(
         &mpsc::UnboundedSender<Command>,
     ),
 ) {
+    // Several downloaders, each on its own part (the one the player waits
+    // for first): the last to finish hands the whole file over.
+    let workers = Arc::new(std::sync::atomic::AtomicUsize::new(STREAM_DOWNLOADERS));
+    for _ in 0..STREAM_DOWNLOADERS {
+        spawn_stream_downloader(
+            client,
+            loc.clone(),
+            origin,
+            file.clone(),
+            workers.clone(),
+            (done, tx, refresh),
+        );
+    }
+}
+
+/// Parts of a streamed video downloaded at once.
+const STREAM_DOWNLOADERS: usize = 4;
+
+fn spawn_stream_downloader(
+    client: &Client,
+    loc: tdr_data::media::FileLoc,
+    origin: Option<(PeerKey, i32)>,
+    file: Arc<crate::stream::StreamFile>,
+    workers: Arc<std::sync::atomic::AtomicUsize>,
+    (done, tx, refresh): (
+        &std::sync::mpsc::Sender<PicJob>,
+        &mpsc::UnboundedSender<Update>,
+        &mpsc::UnboundedSender<Command>,
+    ),
+) {
     let (client, done, tx, refresh) = (client.clone(), done.clone(), tx.clone(), refresh.clone());
     tokio::spawn(async move {
         let key = loc.key();
-        while let Some(part) = file.next_part() {
-            if Arc::strong_count(&file) == 1 {
+        let finish = |file: &Arc<crate::stream::StreamFile>| {
+            workers.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1
+                && !file.failed()
+                && file.is_complete()
+        };
+        while let Some(part) = file.take_part() {
+            // Nobody but the downloaders holds it: the player went away.
+            if Arc::strong_count(&file) <= workers.load(std::sync::atomic::Ordering::Acquire) {
                 file.stop(false);
                 return;
             }
@@ -1333,6 +1375,11 @@ fn spawn_stream_download(
             match tdr_data::media::download_part(&client, &loc, offset).await {
                 Ok(bytes) if !bytes.is_empty() => file.put(part, &bytes),
                 result => {
+                    file.release(part);
+                    if file.stopped() {
+                        workers.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        return;
+                    }
                     file.stop(true);
                     match result {
                         Err(e) => {
@@ -1353,11 +1400,14 @@ fn spawn_stream_download(
                         Ok(_) => tracing::debug!("video stream: an empty part"),
                     }
                     let _ = tx.send(Update::MediaFailed(key));
+                    workers.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                     return;
                 }
             }
         }
-        if let Some(bytes) = file.bytes() {
+        if finish(&file)
+            && let Some(bytes) = file.bytes()
+        {
             let _ = done.send(PicJob::MediaDownloaded { loc, bytes });
         }
     });
@@ -2090,6 +2140,75 @@ fn pinned_what(store: &Storage, peer: PeerKey, id: i32) -> Pinned {
     }
 }
 
+/// A message we send, shown at once (`HistoryItem` with a local id and
+/// `Flag::Sending`) until the server's copy replaces it.
+pub fn local_echo(
+    id: i32,
+    text: &str,
+    entities: &[tdr_data::OutEntity],
+    author: Author,
+    reply: Option<ReplyLine>,
+) -> MessageItem {
+    use describe::EntityKind as E;
+    use tdr_data::OutKind as O;
+    let entities: Vec<describe::Entity> = entities
+        .iter()
+        .map(|e| describe::Entity {
+            offset: e.offset,
+            length: e.length,
+            kind: match &e.kind {
+                O::Bold => E::Bold,
+                O::Italic => E::Italic,
+                O::Underline => E::Underline,
+                O::Strike => E::Strike,
+                O::Code => E::Code,
+                O::Pre(language) => E::Pre {
+                    language: language.clone(),
+                },
+                O::Blockquote => E::Blockquote { collapsed: false },
+                O::Spoiler => E::Spoiler,
+                O::TextUrl(url) => E::TextUrl(url.clone()),
+                O::CustomEmoji(id) => E::CustomEmoji(*id),
+            },
+        })
+        .collect();
+    let date = Local::now().timestamp() as i32;
+    let (text, entities) = message_text(text, &entities);
+    MessageItem {
+        id,
+        out: true,
+        text,
+        media: None,
+        service: None,
+        edited: false,
+        sending: true,
+        read: Some(false),
+        time: present::message_time(date),
+        date,
+        sender: None,
+        author,
+        forwarded: None,
+        original: None,
+        invert_media: false,
+        views_text: None,
+        via: None,
+        badge: None,
+        media_unread: false,
+        call: None,
+        pinned: false,
+        markup: None,
+        entities,
+        forward_date: None,
+        edit_date: None,
+        post: None,
+        reply,
+        thread_root: None,
+        media_view: None,
+        grouped_id: None,
+        reactions: None,
+    }
+}
+
 /// Text of a message row: older cache rows stored placeholders for media and service
 /// messages.
 /// The text a message shows and its entities as byte ranges. A formatted date with
@@ -2649,6 +2768,7 @@ fn message_items(store: &Storage, peer: PeerKey, messages: &[MessageRow]) -> Vec
                 service: service.filter(|_| !call),
                 edited: info.edited,
                 // Saved Messages are never unread: their outgoing ones show ✓✓.
+                sending: false,
                 read: if is_saved {
                     out.then_some(true)
                 } else {
@@ -3988,6 +4108,7 @@ fn send_history(
                         media: None,
                         service: Some("Discussion started".into()),
                         edited: false,
+                        sending: false,
                         read: None,
                         time: last.time.clone(),
                         date: last.date,
@@ -5235,6 +5356,7 @@ async fn run(
                             Err(e) => {
                                 error!("send: {e}");
                                 let _ = tx.send(Update::Toast(format!("Not sent: {e}")));
+                                let _ = tx.send(Update::SendFailed { peer });
                             }
                         }
                     }
@@ -6086,6 +6208,7 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
                 media: None,
                 service: None,
                 edited: false,
+                sending: false,
                 read: out.then_some(i as i32 + 2 < count),
                 time: present::message_time(date),
                 date,
@@ -6135,6 +6258,7 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
                     media: None,
                     service: None,
                     edited: false,
+                    sending: false,
                     read: out.then_some(false),
                     time: present::message_time(date),
                     date,
@@ -6219,6 +6343,7 @@ fn demo_bot_messages(date: i32, id: i32) -> Vec<MessageItem> {
         media: None,
         service: None,
         edited: false,
+        sending: false,
         read: None,
         time: present::message_time(date + k as i32 * 60),
         date: date + k as i32 * 60,
@@ -6736,6 +6861,7 @@ pub fn start_demo(
                     media: media.map(Into::into),
                     service: service.map(Into::into),
                     edited: i == 5,
+                    sending: false,
                     read: out.then_some(i < 6),
                     time: present::message_time(date),
                     date,
@@ -6773,6 +6899,7 @@ pub fn start_demo(
                 media: None,
                 service: None,
                 edited: false,
+                sending: false,
                 read: out.then_some(true),
                 time: present::message_time(date),
                 date,
@@ -6985,6 +7112,7 @@ pub fn start_demo(
                             media: None,
                             service: None,
                             edited: false,
+                            sending: false,
                             read: out.then_some(true),
                             time: present::message_time(date),
                             date,
@@ -7438,6 +7566,7 @@ pub fn start_demo(
                                 media: None,
                                 service: None,
                                 edited: false,
+                                sending: false,
                                 read: (k % 3 == 0).then_some(true),
                                 time: present::message_time(date),
                                 date,
@@ -7471,65 +7600,9 @@ pub fn start_demo(
                 Command::LoadOlder(_) => {}
                 Command::Send { text, entities, .. } => {
                     next_id += 1;
-                    let date = Local::now().timestamp() as i32;
-                    let entities: Vec<describe::Entity> = entities
-                        .iter()
-                        .map(|e| {
-                            use describe::EntityKind as E;
-                            use tdr_data::OutKind as O;
-                            describe::Entity {
-                                offset: e.offset,
-                                length: e.length,
-                                kind: match &e.kind {
-                                    O::Bold => E::Bold,
-                                    O::Italic => E::Italic,
-                                    O::Underline => E::Underline,
-                                    O::Strike => E::Strike,
-                                    O::Code => E::Code,
-                                    O::Pre(language) => E::Pre {
-                                        language: language.clone(),
-                                    },
-                                    O::Blockquote => E::Blockquote { collapsed: false },
-                                    O::Spoiler => E::Spoiler,
-                                    O::TextUrl(url) => E::TextUrl(url.clone()),
-                                    O::CustomEmoji(id) => E::CustomEmoji(*id),
-                                },
-                            }
-                        })
-                        .collect();
-                    let (text, entities) = message_text(&text, &entities);
-                    history.push(MessageItem {
-                        id: next_id,
-                        out: true,
-                        text,
-                        media: None,
-                        service: None,
-                        edited: false,
-                        read: Some(false),
-                        time: present::message_time(date),
-                        date,
-                        sender: None,
-                        author: demo_author(true),
-                        forwarded: None,
-                        original: None,
-                        invert_media: false,
-                        views_text: None,
-                        via: None,
-                        badge: None,
-                        media_unread: false,
-                        call: None,
-                        pinned: false,
-                        markup: None,
-                        entities,
-                        forward_date: None,
-                        edit_date: None,
-                        post: None,
-                        reply: None,
-                        thread_root: None,
-                        media_view: None,
-                        grouped_id: None,
-                        reactions: None,
-                    });
+                    let mut item = local_echo(next_id, &text, &entities, demo_author(true), None);
+                    item.sending = false;
+                    history.push(item);
                 }
             }
             // Replies: two of the first messages answer earlier ones.

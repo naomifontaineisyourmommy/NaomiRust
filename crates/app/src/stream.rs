@@ -24,6 +24,8 @@ pub struct StreamFile {
 struct State {
     data: Vec<u8>,
     have: Vec<bool>,
+    /// Parts a downloader is fetching now.
+    asked: Vec<bool>,
     loaded: usize,
     /// The part a read waits for, and the last part read.
     wanted: Option<usize>,
@@ -45,6 +47,7 @@ impl StreamFile {
             state: Mutex::new(State {
                 data: vec![0; size],
                 have: vec![false; parts],
+                asked: vec![false; parts],
                 loaded: 0,
                 wanted: None,
                 reading: 0,
@@ -65,6 +68,7 @@ impl StreamFile {
             state: Mutex::new(State {
                 data: bytes,
                 have: vec![true; parts],
+                asked: vec![false; parts],
                 loaded: size,
                 wanted: None,
                 reading: 0,
@@ -100,17 +104,30 @@ impl StreamFile {
     }
 
     /// The part to download next: the one a read waits for, then the next
-    /// missing one from where the player reads, then any missing one; `None`
-    /// when everything is here.
-    pub fn next_part(&self) -> Option<usize> {
-        let state = self.state.lock().unwrap();
-        if let Some(part) = state.wanted.filter(|&p| !state.have[p]) {
-            return Some(part);
+    /// missing one from where the player reads, then any missing one, which
+    /// no other downloader is fetching; marked as fetched (`release` gives
+    /// it back). `None` when nothing is left to ask for.
+    pub fn take_part(&self) -> Option<usize> {
+        if self.stopped() {
+            return None;
         }
+        let mut state = self.state.lock().unwrap();
+        let free = |s: &State, p: usize| !s.have[p] && !s.asked[p];
         let n = state.have.len();
-        (state.reading..n)
-            .chain(0..state.reading)
-            .find(|&p| !state.have[p])
+        let part = state.wanted.filter(|&p| free(&state, p)).or_else(|| {
+            (state.reading..n)
+                .chain(0..state.reading)
+                .find(|&p| free(&state, p))
+        })?;
+        state.asked[part] = true;
+        Some(part)
+    }
+
+    /// A part whose download failed is free again.
+    pub fn release(&self, part: usize) {
+        if let Some(asked) = self.state.lock().unwrap().asked.get_mut(part) {
+            *asked = false;
+        }
     }
 
     /// The byte offset of a part.
@@ -212,9 +229,9 @@ mod tests {
     #[test]
     fn parts_in_the_reading_order() {
         let file = StreamFile::new(PART * 3 + 10);
-        assert_eq!(file.next_part(), Some(0));
+        assert_eq!(file.take_part(), Some(0));
         file.put(0, &vec![1; PART]);
-        assert_eq!(file.next_part(), Some(1));
+        assert_eq!(file.take_part(), Some(1));
         // A read near the end waits for its part, which comes next.
         let reader = file.clone();
         let read = std::thread::spawn(move || {
@@ -226,14 +243,15 @@ mod tests {
         while !file.waiting() {
             std::thread::yield_now();
         }
-        assert_eq!(file.next_part(), Some(3));
+        assert_eq!(file.take_part(), Some(3));
         file.put(3, &[7; 10]);
         assert_eq!(read.join().unwrap(), Some((4, [7; 4])));
-        // Then on from where it read.
-        assert_eq!(file.next_part(), Some(1));
+        // Then on from where it read, past the part another downloader
+        // still fetches.
+        assert_eq!(file.take_part(), Some(2));
         file.put(1, &vec![2; PART]);
         file.put(2, &vec![3; PART]);
-        assert_eq!(file.next_part(), None);
+        assert_eq!(file.take_part(), None);
         assert!(file.is_complete());
         assert_eq!(file.bytes().map(|b| b.len()), Some(PART * 3 + 10));
     }

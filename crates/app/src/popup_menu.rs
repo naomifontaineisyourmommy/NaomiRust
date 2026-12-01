@@ -657,7 +657,7 @@ impl PopupMenu {
             top + f32::from(area.size.height),
         );
         let from_right = self.top_right || ax + w > right;
-        let from_bottom = ay + reserve + h > bottom;
+        let from_bottom = ay + h > bottom;
         // A submenu that does not fit on the right goes left of its parent.
         let flipped = match self.parent {
             Some((parent_x, _)) if from_right => parent_x - w,
@@ -665,7 +665,9 @@ impl PopupMenu {
             _ => ax,
         };
         let x = flipped.clamp(left, (right - w).max(left));
-        let y = if from_bottom { ay - h } else { ay + reserve }
+        // `prepareGeometryFor`: the menu's own top at the cursor, the room
+        // kept above it (a reaction strip) over what is above the cursor.
+        let y = if from_bottom { ay - h } else { ay }
             .clamp(top + reserve, (bottom - h).max(top + reserve));
         Geometry {
             x: x.round(),

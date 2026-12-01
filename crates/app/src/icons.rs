@@ -81,6 +81,8 @@ pub enum Icon {
     DialogsReceived,
     /// The same in an outgoing bubble.
     HistorySent,
+    /// `historySendingIcon` (`dialogs/dialogs_sending`): not sent yet.
+    HistorySending,
     HistoryReceived,
     /// In the top right corner of a block quote (`chat/mini_quote`).
     MiniQuote,
@@ -492,6 +494,7 @@ impl Icon {
             Icon::DialogsSent => icon_bytes!("dialogs__dialogs_sent"),
             Icon::DialogsReceived => icon_bytes!("dialogs__dialogs_received"),
             Icon::HistorySent => icon_bytes!("history_sent"),
+            Icon::HistorySending => icon_bytes!("dialogs__dialogs_sending"),
             Icon::HistoryReceived => icon_bytes!("history_received"),
             Icon::GoToOriginal => icon_bytes!("filled_go_to_message"),
             Icon::FastShare => icon_bytes!("fast_share"),

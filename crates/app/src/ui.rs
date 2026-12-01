@@ -855,6 +855,12 @@ pub struct MainView {
     list_wait: Instant,
     /// The sent text flying from the field into its bubble.
     send_flight: Option<send_flight::SendFlight>,
+    /// Natural heights of the messages coming in (measured in their slots).
+    reveal_heights: std::rc::Rc<std::cell::RefCell<HashMap<i32, f32>>>,
+    /// Our messages shown before the server has them (local ids below 0)
+    /// and when they were sent.
+    pending_sends: Vec<(PeerKey, MessageItem, Instant)>,
+    next_local_id: i32,
     /// Set while the flying copy is drawn: where its text goes.
     flight_text_at: std::cell::RefCell<Option<send_flight::TextAt>>,
     /// Whom we may post as per chat, and whom we do (`Main::SendAsPeers`).
@@ -1151,6 +1157,10 @@ impl MainView {
                     });
                     // In a thread every message replies to its root, or under it.
                     let root = this.thread.as_ref().and_then(|t| t.root);
+                    let draft = this
+                        .reply_to
+                        .get(&peer)
+                        .map(|r| (r.msg_id, r.name.clone(), r.text.clone()));
                     let reply_to = match (this.reply_to.remove(&peer), root) {
                         (Some(r), root) => Some(tdr_data::OutReply {
                             msg_id: r.msg_id,
@@ -1162,10 +1172,16 @@ impl MainView {
                         }),
                         (None, None) => None,
                     };
+                    let entities = crate::text_input::out_entities_with(text, tags, languages);
+                    // `HistoryWidget::send`: the message is in the history at
+                    // once (a local id, the clock), the server's copy replaces it.
+                    if this.thread.is_none() && !this.newer_available {
+                        this.echo_sent(peer, text, &entities, draft);
+                    }
                     let _ = this.commands.send(Command::Send {
                         peer,
                         text: text.clone(),
-                        entities: crate::text_input::out_entities_with(text, tags, languages),
+                        entities,
                         reply_to,
                     });
                 }
@@ -1222,6 +1238,9 @@ impl MainView {
             stick_to_bottom: true,
             item_reveal: None,
             send_flight: None,
+            reveal_heights: Default::default(),
+            pending_sends: Vec::new(),
+            next_local_id: -1,
             list_appear: None,
             list_wait: Instant::now(),
             flight_text_at: Default::default(),
@@ -2490,6 +2509,7 @@ impl MainView {
                             self.show_toast("Message doesn't exist.", None);
                         }
                     }
+                    let messages = self.merge_pending(peer, messages);
                     self.set_messages(messages);
                     // A short chat may not fill the view, so no scroll would ever ask for more.
                     if self.messages.len() < 20 {
@@ -2513,6 +2533,20 @@ impl MainView {
             }
             Update::Pinned { peer, list } => self.set_pinned(peer, list),
             Update::OpenUrl(url) => cx.open_url(&url),
+            Update::SendFailed { peer } => {
+                if let Some(at) = self.pending_sends.iter().position(|(p, ..)| *p == peer) {
+                    let (_, item, _) = self.pending_sends.remove(at);
+                    if self.selected == Some(peer) {
+                        let list: Vec<MessageItem> = self
+                            .messages
+                            .iter()
+                            .filter(|m| m.id != item.id)
+                            .cloned()
+                            .collect();
+                        self.set_messages(list);
+                    }
+                }
+            }
             Update::UnreadReactions { peer, ids } => {
                 let seen = &self.reactions_seen;
                 let ids: Vec<i32> = ids
@@ -2637,16 +2671,22 @@ impl MainView {
                 }
                 _ => false,
             };
+            let len = self.messages.len();
             self.item_reveal = Some(ItemReveal {
-                count: appended,
+                ids: self.messages[len - appended..]
+                    .iter()
+                    .map(|m| m.id)
+                    .collect(),
                 start: None,
-                height: 0.,
+                shown: 0.,
                 flight,
             });
-            // Until the new messages are measured (they are laid out below
-            // the view, in the overdraw), the list stays where it was.
-            self.place_reveal(self.messages.len() - appended, 0.);
-            self.mark_read(self.messages.len());
+            self.reveal_heights.borrow_mut().clear();
+            self.messages_state.scroll_to(ListOffset {
+                item_ix: len,
+                offset_in_item: px(0.),
+            });
+            self.mark_read(len);
         }
         if revealing {
         } else if let Some(ix) = reveal {
@@ -2740,68 +2780,56 @@ impl MainView {
         let Some(reveal) = self.item_reveal.as_mut() else {
             return;
         };
-        let len = self.messages.len();
-        if !self.stick_to_bottom || reveal.count > len {
+        if !self.stick_to_bottom {
             self.item_reveal = None;
             return;
         }
         window.request_animation_frame();
-        let first = len - reveal.count;
-        let start = match reveal.start {
-            Some(start) => start,
-            None => {
-                let heights: Option<f32> = (first..len)
-                    .map(|ix| {
-                        self.messages_state
-                            .bounds_for_item(ix)
-                            .map(|b| f32::from(b.size.height))
-                    })
-                    .sum();
-                let Some(height) = heights else {
-                    self.place_reveal(first, 0.);
-                    return;
-                };
-                reveal.height = height;
-                let now = Instant::now();
-                reveal.start = Some(now);
-                now
-            }
+        // The new messages' heights, measured inside their growing slots.
+        let total: Option<f32> = {
+            let heights = self.reveal_heights.borrow();
+            reveal.ids.iter().map(|id| heights.get(id).copied()).sum()
         };
+        if reveal.start.is_none() && total.is_some() {
+            reveal.start = Some(Instant::now());
+        }
         // `revealItemsCallback`: easeOutCirc over `itemRevealDuration`, or
         // the flight's own curve (`MessageSendingReveal`).
-        let (height, flight) = (reveal.height, reveal.flight);
-        let (progress, done) = if flight {
+        let (progress, done) = if reveal.flight {
             match &self.send_flight {
                 Some(f) => (f.reveal_progress().unwrap_or(0.), f.done()),
                 None => (1., true),
             }
         } else {
-            let t = start.elapsed().as_secs_f32() / ITEM_REVEAL.as_secs_f32();
-            (crate::anim::ease_out_circ(t.min(1.)), t >= 1.)
+            match reveal.start {
+                Some(start) => {
+                    let t = start.elapsed().as_secs_f32() / ITEM_REVEAL.as_secs_f32();
+                    (crate::anim::ease_out_circ(t.min(1.)), t >= 1.)
+                }
+                None => (0., false),
+            }
         };
         if done {
             self.item_reveal = None;
-            self.messages_state.scroll_to(ListOffset {
-                item_ix: len,
-                offset_in_item: px(0.),
-            });
+            self.reveal_heights.borrow_mut().clear();
         } else {
-            self.place_reveal(first, height * progress);
+            reveal.shown = total.unwrap_or(0.) * progress;
         }
     }
 
-    /// The list with `shown` pixels of its messages from `first` on in
-    /// view at its bottom: placed against that message (heights far above
-    /// may not be measured, an absolute offset would jump).
-    fn place_reveal(&mut self, first: usize, shown: f32) {
-        let viewport = f32::from(self.messages_state.viewport_bounds().size.height);
-        let items = viewport - scale::lg(HISTORY_PADDING_BOTTOM);
-        self.messages_state.scroll_to(ListOffset {
-            item_ix: first,
-            offset_in_item: px(0.),
-        });
-        self.messages_state
-            .scroll_by(gpui::px(-(items - shown).max(0.)));
+    /// While new messages come in (`_itemsRevealHeight`): how much of message
+    /// `id` the list shows, its height growing from nothing (the list stays
+    /// at its end, so what is above moves up with it).
+    fn reveal_clip(&self, id: i32) -> Option<f32> {
+        let reveal = self.item_reveal.as_ref()?;
+        let at = reveal.ids.iter().position(|i| *i == id)?;
+        let heights = self.reveal_heights.borrow();
+        let before: f32 = reveal.ids[..at]
+            .iter()
+            .map(|i| heights.get(i).copied().unwrap_or(0.))
+            .sum();
+        let own = heights.get(&id).copied().unwrap_or(0.);
+        Some((reveal.shown - before).clamp(0., own))
     }
 
     /// Tells the list exactly what changed: older messages prepended, new ones appended,
@@ -3974,11 +4002,42 @@ impl MainView {
             thread_root: self.thread.as_ref().and_then(|t| t.root),
         };
         let element = self.render_message_in(pane, i, window, view);
+        let Some(id) = self.messages.get(i).map(|m| m.id) else {
+            return element;
+        };
         // The flying copy stands for it (`hasAnimatedMessage`).
-        if self.flying_id().is_some() && self.messages.get(i).map(|m| m.id) == self.flying_id() {
-            return div().opacity(0.).child(element).into_any_element();
+        let element = if self.flying_id() == Some(id) {
+            div().opacity(0.).child(element).into_any_element()
+        } else {
+            element
+        };
+        match self.reveal_clip(id) {
+            Some(clip) => {
+                let heights = self.reveal_heights.clone();
+                div()
+                    .h(gpui::px(clip))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .relative()
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        heights
+                                            .borrow_mut()
+                                            .insert(id, f32::from(bounds.size.height));
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .size_full(),
+                            )
+                            .child(element),
+                    )
+                    .into_any_element()
+            }
+            None => element,
         }
-        element
     }
 
     /// Message `i` of the chat drawn beside the open one during a slide.
@@ -4560,6 +4619,7 @@ impl MainView {
         };
         let media_key = (pane.peer.unwrap_or(PeerKey::user(0)), item.id);
         self.media_ui.unread.set(item.media_unread);
+        self.media_ui.skip_w.set(skip_w);
         let mut info_over: Option<media::InfoOver> = None;
         let mut media_h = 0.;
         let mut media_sticker_w = 0.;
@@ -4765,17 +4825,24 @@ impl MainView {
             })
             .child(time_text)
             .children(item.read.map(|read| {
-                let kind = if read {
-                    Icon::HistoryReceived
+                // historyReceivedIcon / historySentIcon are offset by (2, 4),
+                // the clock of one being sent (`historySendingIcon`) by (5, 5).
+                let (kind, (dx, dy), color) = if item.sending {
+                    (
+                        Icon::HistorySending,
+                        (5., 5.),
+                        p.history_sending_out_icon_fg,
+                    )
+                } else if read {
+                    (Icon::HistoryReceived, (2., 4.), p.history_out_icon_fg)
                 } else {
-                    Icon::HistorySent
+                    (Icon::HistorySent, (2., 4.), p.history_out_icon_fg)
                 };
                 div()
                     .absolute()
-                    // historyReceivedIcon / historySentIcon are offset by (2, 4).
-                    .left(gpui::px(info_w + lg(SEND_STATE_X) + lg(2.)))
-                    .top(gpui::px(date_font.height + lg(SEND_STATE_Y) + lg(4.)))
-                    .child(icon(kind, p.history_out_icon_fg, window))
+                    .left(gpui::px(info_w + lg(SEND_STATE_X) + lg(dx)))
+                    .top(gpui::px(date_font.height + lg(SEND_STATE_Y) + lg(dy)))
+                    .child(icon(kind, color, window))
             }));
         // Captions stand in for media: in the date color when they are the whole text.
         let text_colors = self.text_colors(item, item.text.is_empty() && media.is_some());
@@ -6476,6 +6543,8 @@ impl Render for MainView {
 
 impl MainView {
     fn render_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        // The sent text's flight, over the whole window.
+        let mut flight_el: Option<AnyElement> = None;
         // Every size below is converted for this scale as tdesktop does.
         scale::set(window.scale_factor());
         self.update_quote_color(cx);
@@ -6929,7 +6998,8 @@ impl MainView {
                         .child(service_pill(p, text, w))
                 });
                 let scrollbar = self.render_scrollbar(Area::History, cx);
-                let flight_overlay = {
+                // Over the whole window: it starts over the field.
+                flight_el = {
                     let weak = cx.entity().downgrade();
                     self.render_send_flight(window, &weak)
                 };
@@ -6947,8 +7017,7 @@ impl MainView {
                     .children(floating_date)
                     .children(scrollbar)
                     .children(to_down)
-                    .children(self.render_unread_reactions_button(down_shown, window, cx))
-                    .children(flight_overlay);
+                    .children(self.render_unread_reactions_button(down_shown, window, cx));
                 let chat_h = f32::from(window.viewport_size().height) - lg(TITLE_HEIGHT);
                 let feed = feed.children(self.render_emoji_panel(chat_h, window, cx));
                 let placeholder = self.field_placeholder();
@@ -7207,6 +7276,7 @@ impl MainView {
             }))
             .child(self.render_title_bar(window, cx))
             .child(body)
+            .children(flight_el)
             .children(layers)
             // Over everything painted before (images included).
             .children(
@@ -7318,15 +7388,14 @@ impl MainView {
 /// A slide of new messages in (`Ui::ItemRevealAnimation`): how many at the
 /// end, since when, their height.
 struct ItemReveal {
-    count: usize,
+    /// The messages coming in, oldest first.
+    ids: Vec<i32>,
     start: Option<Instant>,
-    height: f32,
+    /// How much of them is shown.
+    shown: f32,
     /// Ours sent from the field: it follows the flight.
     flight: bool,
 }
-
-/// The list's bottom padding (`historyPaddingBottom`).
-const HISTORY_PADDING_BOTTOM: f32 = 8.;
 
 /// `itemRevealDuration`; more messages at once just appear.
 const ITEM_REVEAL: std::time::Duration = std::time::Duration::from_millis(150);
