@@ -2256,11 +2256,18 @@ impl MainView {
             };
             let waveform = doc.waveform.clone();
             let wave_w = name_w + lg(WAVE_SKIP);
+            // An incoming voice message not listened to yet is drawn as
+            // played through (`progress` 1 with `hasUnreadMediaFlag`).
+            let progress = if !out && self.media_ui.unread.get() {
+                1.
+            } else {
+                0.
+            };
             root = root.child(
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| {
-                        paint_waveform(window, bounds, &waveform, c(active), c(inactive), 0.);
+                        paint_waveform(window, bounds, &waveform, c(active), c(inactive), progress);
                     },
                 )
                 .absolute()

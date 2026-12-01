@@ -317,4 +317,14 @@
   topics (`bridge::FORUM_UNREAD`, `preload_forums`). New messages slide in
   (`MainView::item_reveal`). Demo: Daniel (`--open=7`) has calls, bot buttons
   and a wallpaper; Alice (`--open=1`) has pinned messages.
-
+- Updates the cache patches in place (`patch_message` in `tdr-data`): read
+  contents, views/forwards/comments, pins, reactions. Online status is
+  `bridge::Online` (`Command::WindowActive` from `MainView::render`); an open
+  channel is polled by `Sync::poll_channel`; shown posts go to
+  `Command::ViewMessages`; threads are read with `Command::ReadThread`.
+- Opening a chat shows the cache first through the `cache reader` thread
+  (`Storage::open_reader`, `spawn_cache_reader`): history, pinned
+  (`tdr_data::cached_pinned`) and background (`cached_wallpaper`).
+- The pinned bar follows the message at the list's bottom edge
+  (`MainView::scan_visible` -> `track_pinned`); `show_message` scrolls to a
+  message with the animation (GPUI patch 7 gives bounds above the top).

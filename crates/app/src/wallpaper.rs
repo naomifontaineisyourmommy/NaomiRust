@@ -200,7 +200,7 @@ pub fn day_background(width: u32, height: u32) -> RenderImage {
 /// A chat's own background as it came (`Data::WallPaper`): its colors as
 /// `0xRRGGBB`, the gradient's rotation, the pattern's intensity, and its file
 /// (the pattern's SVG or a picture).
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct ChatWallpaper {
     pub colors: Vec<u32>,
     pub rotation: i32,

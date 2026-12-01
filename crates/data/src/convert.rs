@@ -297,7 +297,7 @@ type ShortExtras = (
 );
 
 #[allow(clippy::too_many_arguments)]
-fn short_to_message(
+pub(crate) fn short_to_message(
     (out, mentioned, media_unread, silent): (bool, bool, bool, bool),
     id: i32,
     from: enums::Peer,

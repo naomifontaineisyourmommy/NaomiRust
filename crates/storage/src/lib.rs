@@ -311,6 +311,18 @@ impl Storage {
         Self::init(Connection::open(path)?)
     }
 
+    /// A second connection to an existing cache, for reads beside the
+    /// writer's (WAL: readers never wait for it): the open chat's messages
+    /// are shown from it at once, while the data thread is busy.
+    pub fn open_reader(path: impl AsRef<Path>) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        Ok(Self { conn })
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }
@@ -813,6 +825,22 @@ impl Writer<'_> {
                 data
             ])?;
         Ok(())
+    }
+
+    /// The chats of the common box (private chats and basic groups share ids)
+    /// with a cached message of this id.
+    pub fn common_message_peers(&self, id: i32) -> Result<Vec<PeerKey>> {
+        let mut stmt = self.tx.prepare_cached(
+            "SELECT kind, peer_id FROM messages WHERE kind IN (0, 1) AND id = ?1",
+        )?;
+        let rows = stmt.query_map([id], |r| Ok(peer_key(r.get(0)?, r.get(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(peer) = row? {
+                out.push(peer);
+            }
+        }
+        Ok(out)
     }
 
     /// Deletes messages of the common box (private chats and basic groups share ids).

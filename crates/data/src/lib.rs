@@ -160,6 +160,11 @@ pub struct Applied {
     /// Local drafts changed by the server (another device): the input field of an
     /// open chat should show the new text (`None`: cleared).
     pub draft_changes: Vec<drafts::Change>,
+    /// Chats whose pinned messages changed (`updatePinnedMessages`).
+    pub pinned_messages: Vec<PeerKey>,
+    /// Our own account went offline on another device (`updateUserStatus`):
+    /// an online client says so again (`Updates::updateOnline`).
+    pub other_offline: bool,
     /// Cloud drafts seen while applying; turned into `draft_changes` by `Sync`.
     cloud_drafts: Vec<(PeerKey, drafts::CloudDraft, bool)>,
 }
@@ -176,6 +181,12 @@ impl Applied {
         self.service_notification |= other.service_notification;
         self.draft_changes.extend(other.draft_changes);
         self.cloud_drafts.extend(other.cloud_drafts);
+        for peer in other.pinned_messages {
+            if !self.pinned_messages.contains(&peer) {
+                self.pinned_messages.push(peer);
+            }
+        }
+        self.other_offline |= other.other_offline;
     }
 }
 
@@ -221,6 +232,9 @@ pub struct Sync {
     store: Storage,
     engine: Engine,
     self_id: i64,
+    /// The last channel difference's `timeout`: when to poll the open
+    /// channel again (`ptsSetWaitingForShortPoll`).
+    channel_timeout: Option<i32>,
     drafts: Drafts,
     /// Drafts that came with the chat list, applied with the next `Applied`.
     dialog_drafts: Vec<(PeerKey, drafts::CloudDraft, bool)>,
@@ -287,6 +301,7 @@ impl Sync {
             store,
             engine,
             self_id,
+            channel_timeout: None,
             drafts,
             dialog_drafts: Vec::new(),
             dialogs_cursor: None,
@@ -1830,9 +1845,17 @@ impl Sync {
             limit: CHANNEL_DIFFERENCE_LIMIT,
         };
         match self.client.invoke(&request).await {
-            Ok(diff) => Ok(self
-                .engine
-                .apply_channel_difference(channel_id, diff, Instant::now())),
+            Ok(diff) => {
+                use enums::updates::ChannelDifference as D;
+                self.channel_timeout = match &diff {
+                    D::Empty(d) => d.timeout,
+                    D::TooLong(d) => d.timeout,
+                    D::ChannelDifference(d) => d.timeout,
+                };
+                Ok(self
+                    .engine
+                    .apply_channel_difference(channel_id, diff, Instant::now()))
+            }
             Err(ApiError::Rpc(e)) if e.code == 400 || e.code == 403 || e.code == 406 => {
                 // CHANNEL_PRIVATE, CHANNEL_INVALID, ...: we cannot follow it any more.
                 warn!(channel_id, "{e}; not tracking this channel");
@@ -1990,14 +2013,98 @@ fn apply_item(
                 })?;
             }
         }
-        Item::Update(u) => apply_update(w, u, applied)?,
+        Item::Update(u) => apply_update(w, u, self_id, applied)?,
     }
     Ok(())
+}
+
+/// Rewrites a cached message's TL blob (the `HistoryItem` setters): `f`
+/// changes it and says whether it did. Returns whether it was stored.
+fn patch_message(
+    w: &tdr_storage::Writer<'_>,
+    peer: PeerKey,
+    id: i32,
+    f: impl FnOnce(&mut enums::Message) -> bool,
+) -> tdr_storage::Result<bool> {
+    let Some(row) = w.message(peer, id)? else {
+        return Ok(false);
+    };
+    let Some((layer, bytes)) = &row.raw else {
+        return Ok(false);
+    };
+    if *layer != tdr_tl::LAYER {
+        return Ok(false);
+    }
+    let Ok(mut message) =
+        <enums::Message as Deserializable>::from_bytes(&tdr_tl::Bytes::copy_from_slice(bytes))
+    else {
+        return Ok(false);
+    };
+    if !f(&mut message) {
+        return Ok(false);
+    }
+    match convert::message_row(&message) {
+        Some(row) => {
+            w.put_message(&row)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// `markMediaAndMentionRead`: a voice or round video played, a mention seen.
+fn clear_media_unread(m: &mut enums::Message) -> bool {
+    let flag = match m {
+        enums::Message::Message(m) => &mut m.media_unread,
+        enums::Message::Service(m) => &mut m.media_unread,
+        enums::Message::Empty(_) => return false,
+    };
+    std::mem::replace(flag, false)
+}
+
+/// A post's views, forwards and comments as the server counts them now
+/// (`changeViewsCount`, `setForwardsCount`, `setReplies`).
+fn set_message_counters(
+    m: &mut enums::Message,
+    views: Option<i32>,
+    forwards: Option<i32>,
+    replies: Option<&enums::MessageReplies>,
+) -> bool {
+    let enums::Message::Message(m) = m else {
+        return false;
+    };
+    let mut changed = false;
+    if views.is_some_and(|v| m.views.is_none_or(|old| v > old)) {
+        m.views = views;
+        changed = true;
+    }
+    if forwards.is_some() && forwards != m.forwards {
+        m.forwards = forwards;
+        changed = true;
+    }
+    if let Some(replies) = replies
+        && m.replies.as_ref() != Some(replies)
+    {
+        m.replies = Some(replies.clone());
+        changed = true;
+    }
+    changed
+}
+
+fn set_pinned_flag(m: &mut enums::Message, pinned: bool) -> bool {
+    match m {
+        enums::Message::Message(m) if m.pinned != pinned => {
+            m.pinned = pinned;
+            true
+        }
+        _ => false,
+    }
 }
 
 fn apply_update(
     w: &tdr_storage::Writer<'_>,
     u: &enums::Update,
+    self_id: i64,
     applied: &mut Applied,
 ) -> tdr_storage::Result<()> {
     use enums::Update as U;
@@ -2028,28 +2135,97 @@ fn apply_update(
         // list keeps which we chose).
         U::MessageReactions(x) => {
             let peer = convert::peer_key(&x.peer);
-            if let Some(row) = w.message(peer, x.msg_id)?
-                && let Some((layer, bytes)) = &row.raw
-                && *layer == tdr_tl::LAYER
-                && let Ok(mut message) = <enums::Message as tdr_tl::Deserializable>::from_bytes(
-                    &tdr_tl::Bytes::copy_from_slice(bytes),
-                )
-            {
-                let changed = match &mut message {
-                    enums::Message::Message(m) => {
-                        m.reactions = Some(describe::reactions(&x.reactions, m.reactions.as_ref()));
-                        true
+            let changed = patch_message(w, peer, x.msg_id, |m| match m {
+                enums::Message::Message(m) => {
+                    m.reactions = Some(describe::reactions(&x.reactions, m.reactions.as_ref()));
+                    true
+                }
+                enums::Message::Service(m) => {
+                    m.reactions = Some(describe::reactions(&x.reactions, m.reactions.as_ref()));
+                    true
+                }
+                enums::Message::Empty(_) => false,
+            })?;
+            if changed {
+                applied.edited += 1;
+            }
+        }
+        // Voices and round videos played, mentions seen (here or elsewhere,
+        // also ours by the other side): their dots go away.
+        U::ReadMessagesContents(x) => {
+            for id in &x.messages {
+                for peer in w.common_message_peers(*id)? {
+                    if patch_message(w, peer, *id, clear_media_unread)? {
+                        applied.edited += 1;
                     }
-                    enums::Message::Service(m) => {
-                        m.reactions = Some(describe::reactions(&x.reactions, m.reactions.as_ref()));
-                        true
-                    }
-                    enums::Message::Empty(_) => false,
-                };
-                if changed && let Some(row) = convert::message_row(&message) {
-                    w.put_message(&row)?;
+                }
+            }
+        }
+        U::ChannelReadMessagesContents(x) => {
+            let peer = PeerKey::channel(x.channel_id);
+            for id in &x.messages {
+                if patch_message(w, peer, *id, clear_media_unread)? {
                     applied.edited += 1;
                 }
+            }
+        }
+        U::ChannelMessageViews(x) => {
+            let peer = PeerKey::channel(x.channel_id);
+            if patch_message(w, peer, x.id, |m| {
+                set_message_counters(m, Some(x.views), None, None)
+            })? {
+                applied.edited += 1;
+            }
+        }
+        U::ChannelMessageForwards(x) => {
+            let peer = PeerKey::channel(x.channel_id);
+            if patch_message(w, peer, x.id, |m| {
+                set_message_counters(m, None, Some(x.forwards), None)
+            })? {
+                applied.edited += 1;
+            }
+        }
+        // `setCommentsInboxReadTill`: the post's comments read this far.
+        U::ReadChannelDiscussionInbox(x) => {
+            let set_read = |m: &mut enums::Message| {
+                let enums::Message::Message(m) = m else {
+                    return false;
+                };
+                match &mut m.replies {
+                    Some(enums::MessageReplies::MessageReplies(r))
+                        if r.read_max_id.is_none_or(|old| old < x.read_max_id) =>
+                    {
+                        r.read_max_id = Some(x.read_max_id);
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if let (Some(channel), Some(post)) = (x.broadcast_id, x.broadcast_post)
+                && patch_message(w, PeerKey::channel(channel), post, set_read)?
+            {
+                applied.edited += 1;
+            }
+        }
+        // `Session::updatePinnedMessages` / `HistoryItem::setIsPinned`.
+        U::PinnedMessages(x) => {
+            let peer = convert::peer_key(&x.peer);
+            for id in &x.messages {
+                patch_message(w, peer, *id, |m| set_pinned_flag(m, x.pinned))?;
+            }
+            applied.edited += 1;
+            if !applied.pinned_messages.contains(&peer) {
+                applied.pinned_messages.push(peer);
+            }
+        }
+        U::PinnedChannelMessages(x) => {
+            let peer = PeerKey::channel(x.channel_id);
+            for id in &x.messages {
+                patch_message(w, peer, *id, |m| set_pinned_flag(m, x.pinned))?;
+            }
+            applied.edited += 1;
+            if !applied.pinned_messages.contains(&peer) {
+                applied.pinned_messages.push(peer);
             }
         }
         U::DeleteMessages(x) => {
@@ -2136,6 +2312,14 @@ fn apply_update(
             if set_user_status(w, x.user_id, &x.status)? {
                 applied.statuses_changed = true;
             }
+            if x.user_id == self_id
+                && matches!(
+                    x.status,
+                    enums::UserStatus::Offline(_) | enums::UserStatus::Empty
+                )
+            {
+                applied.other_offline = true;
+            }
         }
         // Chats moved into the archive or out of it (`Session::processFolderPeers`):
         // a moved chat is no longer pinned there.
@@ -2207,6 +2391,59 @@ fn set_user_status(
         }
         None => Ok(false),
     }
+}
+
+fn pinned_key(peer: PeerKey) -> String {
+    format!("pinned:{}:{}", peer.kind as i64, peer.id)
+}
+
+fn wallpaper_key(peer: PeerKey) -> String {
+    format!("wallpaper:{}:{}", peer.kind as i64, peer.id)
+}
+
+fn wallpaper_file_key(w: &describe::Wallpaper) -> Option<String> {
+    match w.document.as_ref()? {
+        enums::Document::Document(d) => Some(format!("wallpaper-file:{}", d.id)),
+        enums::Document::Empty(_) => None,
+    }
+}
+
+/// The chat's pinned messages as last loaded (oldest first), from the cache:
+/// the bar shows at once when a chat is opened. `None`: never loaded.
+pub fn cached_pinned(store: &Storage, peer: PeerKey) -> Option<Vec<MessageRow>> {
+    let raw = store.meta(&pinned_key(peer)).ok()??;
+    Some(
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .filter_map(|c| store.message(peer, i32::from_le_bytes(*c)).ok().flatten())
+            .collect(),
+    )
+}
+
+/// The chat's own background as last loaded, from the cache: `None` when
+/// unknown (never loaded, or its file is missing), `Some(None)` without one.
+#[allow(clippy::type_complexity)]
+pub fn cached_wallpaper(
+    store: &Storage,
+    peer: PeerKey,
+) -> Option<Option<(describe::Wallpaper, Option<Vec<u8>>)>> {
+    let raw = store.meta(&wallpaper_key(peer)).ok()??;
+    if raw.len() < 4 {
+        return Some(None);
+    }
+    if i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != tdr_tl::LAYER {
+        return None;
+    }
+    let tl = enums::WallPaper::from_bytes(&tdr_tl::Bytes::copy_from_slice(&raw[4..])).ok()?;
+    let Some(wallpaper) = describe::wallpaper(&tl) else {
+        return Some(None);
+    };
+    let file = match wallpaper_file_key(&wallpaper) {
+        Some(key) => Some(store.meta(&key).ok()??),
+        None => None,
+    };
+    Some(Some((wallpaper, file)))
 }
 
 /// See [`Sync::history`].
@@ -2375,12 +2612,13 @@ impl Sync {
     }
 
     /// A chat's own background (`userFull.wallpaper`, `channelFull.wallpaper`)
-    /// and its file's bytes (a pattern unpacked to SVG).
+    /// and its file's bytes (a pattern unpacked to SVG), kept in the cache
+    /// (`cached_wallpaper` shows it at once next time).
     pub async fn chat_wallpaper(
         &mut self,
         peer: PeerKey,
     ) -> Result<Option<(describe::Wallpaper, Option<Vec<u8>>)>> {
-        let wallpaper = match peer.kind {
+        let tl: Option<enums::WallPaper> = match peer.kind {
             PeerKind::User => {
                 let Some(enums::InputPeer::User(u)) = self.input_peer(peer) else {
                     return Ok(None);
@@ -2395,12 +2633,24 @@ impl Sync {
                     })
                     .await?;
                 let enums::UserFull::UserFull(user) = &full.full_user;
-                user.wallpaper.as_ref().and_then(describe::wallpaper)
+                user.wallpaper.clone()
             }
-            PeerKind::Channel => describe::full_wallpaper(&self.store.peer_full(peer)?),
+            PeerKind::Channel => {
+                match describe::parse::<enums::ChatFull>(&self.store.peer_full(peer)?) {
+                    Some(enums::ChatFull::ChannelFull(c)) => c.wallpaper.clone(),
+                    _ => None,
+                }
+            }
             PeerKind::Chat => None,
         };
-        let Some(wallpaper) = wallpaper else {
+        let mut raw = Vec::new();
+        if let Some(tl) = &tl {
+            raw.extend_from_slice(&tdr_tl::LAYER.to_le_bytes());
+            raw.extend_from_slice(&tdr_tl::Serializable::to_bytes(tl));
+        }
+        let key = wallpaper_key(peer);
+        self.store.write(|w| w.set_meta(&key, &raw))?;
+        let Some(wallpaper) = tl.as_ref().and_then(describe::wallpaper) else {
             return Ok(None);
         };
         let file = match wallpaper
@@ -2409,24 +2659,121 @@ impl Sync {
             .and_then(|d| media::doc_ref(d, false, false, false))
         {
             Some(doc) => {
-                let bytes = media::download(&self.client, &doc.file()).await?;
-                Some(if wallpaper.pattern {
-                    let mut svg = Vec::new();
-                    // Not gzipped: the SVG as it is.
-                    match std::io::Read::read_to_end(
-                        &mut flate2::read::GzDecoder::new(bytes.as_slice()),
-                        &mut svg,
-                    ) {
-                        Ok(_) => svg,
-                        Err(_) => bytes,
+                let file_key = wallpaper_file_key(&wallpaper);
+                match file_key
+                    .as_ref()
+                    .and_then(|k| self.store.meta(k).ok().flatten())
+                {
+                    Some(bytes) => Some(bytes),
+                    None => {
+                        let bytes = media::download(&self.client, &doc.file()).await?;
+                        let bytes = if wallpaper.pattern {
+                            let mut svg = Vec::new();
+                            match std::io::Read::read_to_end(
+                                &mut flate2::read::GzDecoder::new(bytes.as_slice()),
+                                &mut svg,
+                            ) {
+                                Ok(_) => svg,
+                                Err(_) => bytes,
+                            }
+                        } else {
+                            bytes
+                        };
+                        if let Some(k) = &file_key {
+                            self.store.write(|w| w.set_meta(k, &bytes))?;
+                        }
+                        Some(bytes)
                     }
-                } else {
-                    bytes
-                })
+                }
             }
             None => None,
         };
         Ok(Some((wallpaper, file)))
+    }
+
+    /// Polls an open channel (`Updates::addActiveChat`: its difference every
+    /// second, or as the server's `timeout` says). Returns when to poll again.
+    pub async fn poll_channel(&mut self, peer: PeerKey) -> Result<(Applied, Duration)> {
+        const WAIT: Duration = Duration::from_secs(1); // kWaitForChannelGetDifference
+        let Some(pts) = (peer.kind == PeerKind::Channel)
+            .then(|| self.engine.channel_pts(peer.id))
+            .flatten()
+        else {
+            return Ok((Applied::default(), WAIT));
+        };
+        self.channel_timeout = None;
+        let applied = self
+            .run(Output {
+                items: vec![],
+                actions: vec![Action::GetChannelDifference {
+                    channel_id: peer.id,
+                    pts,
+                }],
+            })
+            .await?;
+        let wait = self
+            .channel_timeout
+            .filter(|t| *t > 0)
+            .map_or(WAIT, |t| Duration::from_secs(t as u64));
+        Ok((applied, wait))
+    }
+
+    /// `account.updateStatus`: online while a window is active and the user
+    /// not idle (`Updates::updateOnline`), so the server sends us what an
+    /// online client gets (statuses among them).
+    pub async fn update_status(&mut self, offline: bool) -> Result<()> {
+        self.client
+            .invoke(&functions::account::UpdateStatus { offline })
+            .await?;
+        Ok(())
+    }
+
+    /// `ViewsManager::viewsIncrement`: shown posts are counted as viewed, and
+    /// their views, forwards and comments come fresh.
+    pub async fn message_views(&mut self, peer: PeerKey, ids: Vec<i32>) -> Result<Applied> {
+        let access_hash = self.store.access_hash(peer)?;
+        let Some(input) = convert::input_peer(peer, access_hash) else {
+            return Ok(Applied::default());
+        };
+        let enums::messages::MessageViews::MessageViews(answer) = self
+            .client
+            .invoke(&functions::messages::GetMessagesViews {
+                peer: input,
+                id: ids.clone(),
+                increment: true,
+            })
+            .await?;
+        self.store_loaded(&[], &answer.users, &answer.chats)?;
+        let mut applied = Applied::default();
+        self.store.write(|w| {
+            for (id, views) in ids.iter().zip(&answer.views) {
+                let enums::MessageViews::MessageViews(v) = views;
+                if patch_message(w, peer, *id, |m| {
+                    set_message_counters(m, v.views, v.forwards, v.replies.as_ref())
+                })? {
+                    applied.edited += 1;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(applied)
+    }
+
+    /// `RepliesList::sendReadTillRequest`: a thread (comments, a forum topic)
+    /// read up to `max_id`.
+    pub async fn read_discussion(&mut self, peer: PeerKey, root: i32, max_id: i32) -> Result<()> {
+        let access_hash = self.store.access_hash(peer)?;
+        let Some(input) = convert::input_peer(peer, access_hash) else {
+            return Ok(());
+        };
+        self.client
+            .invoke(&functions::messages::ReadDiscussion {
+                peer: input,
+                msg_id: root,
+                read_max_id: max_id,
+            })
+            .await?;
+        Ok(())
     }
 
     /// The chat's pinned messages (`messages.search` with
@@ -2465,6 +2812,9 @@ impl Sync {
         let mut rows: Vec<MessageRow> = messages.iter().filter_map(convert::message_row).collect();
         self.store_loaded(&rows, &users, &chats)?;
         rows.sort_by_key(|m| m.id);
+        let ids: Vec<u8> = rows.iter().flat_map(|m| m.id.to_le_bytes()).collect();
+        let key = pinned_key(peer);
+        self.store.write(|w| w.set_meta(&key, &ids))?;
         Ok(rows)
     }
 
@@ -2785,6 +3135,51 @@ mod tests {
         }))
     }
 
+    /// `updateReadMessagesContents` and `updatePinnedMessages` change the
+    /// cached message (its dot, its menu's "Unpin").
+    #[test]
+    fn read_contents_and_pins_patch_cached_messages() {
+        let mut store = Storage::open_in_memory().unwrap();
+        let user: enums::Peer = types::PeerUser { user_id: 5 }.into();
+        let message = convert::short_to_message(
+            (false, false, true, false),
+            10,
+            user.clone(),
+            user.clone(),
+            100,
+            "voice",
+            (None, None, None, None, None),
+        );
+        let row = convert::message_row(&message).unwrap();
+        let mut applied = Applied::default();
+        store
+            .write(|w| {
+                w.put_message(&row)?;
+                let read: enums::Update = types::UpdateReadMessagesContents {
+                    messages: vec![10],
+                    pts: 1,
+                    pts_count: 1,
+                    date: None,
+                }
+                .into();
+                apply_update(w, &read, 0, &mut applied)?;
+                let pinned: enums::Update = types::UpdatePinnedMessages {
+                    pinned: true,
+                    peer: user.clone(),
+                    messages: vec![10],
+                    pts: 2,
+                    pts_count: 1,
+                }
+                .into();
+                apply_update(w, &pinned, 0, &mut applied)
+            })
+            .unwrap();
+        let info = describe::message_info(&store.message(PeerKey::user(5), 10).unwrap().unwrap());
+        assert!(!info.media_unread);
+        assert!(info.pinned);
+        assert_eq!(applied.pinned_messages, vec![PeerKey::user(5)]);
+    }
+
     #[test]
     fn service_notifications_become_telegram_messages() {
         let mut store = Storage::open_in_memory().unwrap();
@@ -2803,14 +3198,15 @@ mod tests {
                     username: None,
                     raw: None,
                 })?;
-                apply_update(w, &notification(false, "auth123_1", 5000), &mut applied)?;
+                apply_update(w, &notification(false, "auth123_1", 5000), 0, &mut applied)?;
                 // The same one again (difference and live): no duplicate.
-                apply_update(w, &notification(false, "auth123_1", 5000), &mut applied)?;
+                apply_update(w, &notification(false, "auth123_1", 5000), 0, &mut applied)?;
                 // Popups and forced log-outs are not messages.
-                apply_update(w, &notification(true, "x", 5001), &mut applied)?;
+                apply_update(w, &notification(true, "x", 5001), 0, &mut applied)?;
                 apply_update(
                     w,
                     &notification(false, "AUTH_KEY_DROP_DUPLICATE", 5002),
+                    0,
                     &mut applied,
                 )
             })

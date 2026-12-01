@@ -17,7 +17,7 @@ use tdr_data::filters::{self, ChatFilter, ChatTraits, FilterEntry, FilterIcon};
 use tdr_data::tdr_storage::{DialogView, MessageRow, PeerKey, PeerKind, Storage};
 use tdr_data::{Applied, Sync};
 use tokio::sync::mpsc;
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 use crate::present;
 use crate::rich_text::{Kind as TextKind, TextEntity};
@@ -25,6 +25,21 @@ use crate::rich_text::{Kind as TextKind, TextEntity};
 #[derive(Debug, Clone)]
 pub enum Command {
     OpenChat(PeerKey),
+    /// The window showing this account became active or not: online status
+    /// (`Updates::updateOnline`).
+    WindowActive(bool),
+    /// Posts shown on screen (`ViewsManager::scheduleIncrement`).
+    ViewMessages {
+        peer: PeerKey,
+        ids: Vec<i32>,
+    },
+    /// A thread (comments, a forum topic) read up to `max_id`
+    /// (`RepliesList::readTill`).
+    ReadThread {
+        peer: PeerKey,
+        root: i32,
+        max_id: i32,
+    },
     /// An inline button with callback data pressed.
     BotCallback {
         peer: PeerKey,
@@ -233,6 +248,12 @@ pub enum Update {
     },
     /// A URL to open (a bot's callback answer).
     OpenUrl(String),
+    /// A bot answered a button of this message (or failed to): its loading
+    /// ends.
+    BotAnswered {
+        peer: PeerKey,
+        msg_id: i32,
+    },
     /// A chat's pinned messages, oldest first (`HistoryView::PinnedTracker`).
     Pinned {
         peer: PeerKey,
@@ -1548,27 +1569,144 @@ pub struct PinnedItem {
 /// Asks for the chat's own background (and its file) and sends it.
 async fn load_wallpaper(sync: &mut Sync, peer: PeerKey, tx: &mpsc::UnboundedSender<Update>) {
     let wallpaper = match sync.chat_wallpaper(peer).await {
-        Ok(w) => w.map(|(w, file)| {
-            let (pattern, picture) = if w.pattern {
-                (file, None)
-            } else {
-                (None, file)
-            };
-            Arc::new(crate::wallpaper::ChatWallpaper {
-                colors: w.colors,
-                rotation: w.rotation,
-                intensity: w.intensity,
-                pattern,
-                picture,
-                blur: w.blur,
-            })
-        }),
+        Ok(w) => w.map(chat_wallpaper),
         Err(e) => {
             error!("wallpaper: {e}");
             return;
         }
     };
     let _ = tx.send(Update::Wallpaper { peer, wallpaper });
+}
+
+fn chat_wallpaper(
+    (w, file): (describe::Wallpaper, Option<Vec<u8>>),
+) -> Arc<crate::wallpaper::ChatWallpaper> {
+    let (pattern, picture) = if w.pattern {
+        (file, None)
+    } else {
+        (None, file)
+    };
+    Arc::new(crate::wallpaper::ChatWallpaper {
+        colors: w.colors,
+        rotation: w.rotation,
+        intensity: w.intensity,
+        pattern,
+        picture,
+        blur: w.blur,
+    })
+}
+
+/// Shows an opened chat from the cache at once (its messages, pinned bar and
+/// background, as last seen), on its own connection: the data thread may be
+/// busy with the network for a while (the start's sync, the previous chat's
+/// requests). The data thread sends the fresh state after.
+fn spawn_cache_reader(
+    path: PathBuf,
+    tx: mpsc::UnboundedSender<Update>,
+) -> std::sync::mpsc::Sender<PeerKey> {
+    let (job_tx, job_rx) = std::sync::mpsc::channel::<PeerKey>();
+    std::thread::Builder::new()
+        .name("cache reader".into())
+        .spawn(move || {
+            let mut store: Option<Storage> = None;
+            while let Ok(mut peer) = job_rx.recv() {
+                // Only the last of quick clicks.
+                while let Ok(next) = job_rx.try_recv() {
+                    peer = next;
+                }
+                if store.is_none() {
+                    store = Storage::open_reader(&path).ok();
+                }
+                let Some(store) = &store else { continue };
+                let shown = Shown::Latest(open_count(store, peer));
+                if let Err(e) = send_history(store, peer, &shown, None, &tx) {
+                    debug!("cached history: {e}");
+                }
+                if let Some(rows) = tdr_data::cached_pinned(store, peer) {
+                    let list = pinned_items(store, peer, &rows);
+                    let _ = tx.send(Update::Pinned { peer, list });
+                }
+                if let Some(w) = tdr_data::cached_wallpaper(store, peer) {
+                    let _ = tx.send(Update::Wallpaper {
+                        peer,
+                        wallpaper: w.map(chat_wallpaper),
+                    });
+                }
+            }
+        })
+        .expect("spawn cache reader");
+    job_tx
+}
+
+/// How long the user may be away (no input) and still count as online
+/// (`ServerConfig::offlineIdleTimeout`), and how often an online client says
+/// so again (`onlineUpdatePeriod`).
+const OFFLINE_IDLE: Duration = Duration::from_millis(30_000);
+const ONLINE_PERIOD: Duration = Duration::from_millis(120_000);
+
+/// The time since the last keyboard or mouse input anywhere
+/// (`Core::App().lastNonIdleTime()`, `base::Platform::LastUserInputTime`).
+fn idle_time() -> Duration {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::SystemInformation::GetTickCount;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        let mut info = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if GetLastInputInfo(&mut info).as_bool() {
+            return Duration::from_millis(GetTickCount().wrapping_sub(info.dwTime) as u64);
+        }
+    }
+    Duration::ZERO
+}
+
+/// `Updates::updateOnline`'s state.
+struct Online {
+    window_active: bool,
+    /// What the server was told last (`_lastWasOnline`), and when.
+    sent: Option<bool>,
+    set_at: Instant,
+    /// When to look again.
+    check_at: tokio::time::Instant,
+}
+
+impl Online {
+    fn new() -> Self {
+        Self {
+            window_active: false,
+            sent: None,
+            set_at: Instant::now(),
+            check_at: tokio::time::Instant::now(),
+        }
+    }
+
+    /// Sends the status if it changed or is due again; plans the next look.
+    async fn update(&mut self, sync: &mut Sync, other_offline: bool) {
+        let idle = idle_time();
+        let online = self.window_active && idle < OFFLINE_IDLE;
+        let now = Instant::now();
+        let due = self.set_at + ONLINE_PERIOD <= now;
+        if self.sent != Some(online) || (online && (due || other_offline)) {
+            match sync.update_status(!online).await {
+                Ok(()) => {
+                    self.sent = Some(online);
+                    self.set_at = now;
+                }
+                Err(e) => error!("online: {e}"),
+            }
+        }
+        let next = if online {
+            (ONLINE_PERIOD.saturating_sub(self.set_at.elapsed())).min(OFFLINE_IDLE - idle)
+        } else if self.window_active {
+            // Away: back as soon as there is input (`checkIdleFinish`).
+            Duration::from_millis(900)
+        } else {
+            ONLINE_PERIOD
+        };
+        self.check_at = tokio::time::Instant::now() + next.max(Duration::from_millis(100));
+    }
 }
 
 /// Asks for the chat's pinned messages and sends them.
@@ -1580,14 +1718,18 @@ async fn load_pinned(sync: &mut Sync, peer: PeerKey, tx: &mpsc::UnboundedSender<
             return;
         }
     };
-    let store = sync.store();
+    let list = pinned_items(sync.store(), peer, &rows);
+    let _ = tx.send(Update::Pinned { peer, list });
+}
+
+/// The bar's lines for pinned messages (oldest first).
+fn pinned_items(store: &Storage, peer: PeerKey, rows: &[MessageRow]) -> Vec<PinnedItem> {
     let is_channel = store
         .peer(peer)
         .ok()
         .flatten()
         .is_some_and(|p| describe::peer_info(&p).kind == ChatKind::Channel);
-    let list = rows
-        .iter()
+    rows.iter()
         .map(|m| {
             let (media, service, info) = message_content(store, m, is_channel);
             let full = row_text(m, &info);
@@ -1605,8 +1747,7 @@ async fn load_pinned(sync: &mut Sync, peer: PeerKey, tx: &mpsc::UnboundedSender<
                 image,
             }
         })
-        .collect();
-    let _ = tx.send(Update::Pinned { peer, list });
+        .collect()
 }
 
 /// A peer we may post as (`Ui::ChooseSendAsBox`'s rows).
@@ -2665,10 +2806,10 @@ async fn resolve_replies(
     open: Option<PeerKey>,
     shown: &Shown,
     tx: &mpsc::UnboundedSender<Update>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let pending: Vec<(PeerKey, i32)> = std::mem::take(&mut *PENDING_REPLIES.lock().unwrap());
     if pending.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let mut by_peer: HashMap<PeerKey, Vec<i32>> = HashMap::new();
     for (peer, id) in pending {
@@ -2694,7 +2835,7 @@ async fn resolve_replies(
     if let Some(peer) = open {
         send_history(sync.store(), peer, shown, None, tx)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// A hidden sender ("Forwarded from" a name only): initials and a color from the
@@ -3149,6 +3290,7 @@ pub fn start(
     let (up_tx, up_rx) = mpsc::unbounded_channel();
     let (pics_tx, pics_rx) = std::sync::mpsc::channel::<PicJob>();
     spawn_userpics(paths.files.clone(), pics_rx, data_tx.clone(), up_tx.clone());
+    let cache_reader = spawn_cache_reader(paths.cache.clone(), up_tx.clone());
     let self_tx = data_tx.clone();
     // Userpic requests go to the userpic thread, everything else to the data thread.
     {
@@ -3190,6 +3332,9 @@ pub fn start(
                             });
                         }
                         cmd => {
+                            if let Command::OpenChat(peer) = &cmd {
+                                let _ = cache_reader.send(*peer);
+                            }
                             if data_tx.send(cmd).is_err() {
                                 break;
                             }
@@ -3806,7 +3951,8 @@ fn send_history(
 }
 
 fn changed(a: &Applied) -> bool {
-    !a.new_messages.is_empty()
+    !a.pinned_messages.is_empty()
+        || !a.new_messages.is_empty()
         || a.edited > 0
         || a.deleted > 0
         || a.reloaded
@@ -3814,6 +3960,37 @@ fn changed(a: &Applied) -> bool {
         || a.pinned_changed
         || a.statuses_changed
         || !a.draft_changes.is_empty()
+}
+
+/// What changed reaches the screen: the chat list, the open chat, its pinned
+/// bar.
+async fn after_applied(
+    sync: &mut Sync,
+    applied: &Applied,
+    open: Option<PeerKey>,
+    shown: &mut Shown,
+    shown_dialogs: usize,
+    folders: &mut Folders,
+    tx: &mpsc::UnboundedSender<Update>,
+) -> anyhow::Result<()> {
+    if !changed(applied) && !applied.filters_changed {
+        return Ok(());
+    }
+    send_dialogs(sync.store(), shown_dialogs, folders, tx)?;
+    send_draft_changes(applied, tx);
+    if let Some(peer) = open {
+        absorb_into_thread(shown, peer, &applied.new_messages);
+        let touched = applied.new_messages.iter().any(|m| m.peer == peer)
+            || applied.edited + applied.deleted > 0
+            || applied.marks_changed;
+        if touched {
+            send_history(sync.store(), peer, shown, None, tx)?;
+        }
+        if applied.pinned_messages.contains(&peer) {
+            load_pinned(sync, peer, tx).await;
+        }
+    }
+    Ok(())
 }
 
 /// Loads pages of the server's chat list until the `shown` first chats are confirmed
@@ -3973,8 +4150,21 @@ async fn run(
     // place in tdesktop): `ReopenChat` shows it again.
     let mut remembered: HashMap<PeerKey, Shown> = HashMap::new();
     let mut logging_out = false;
+    let mut online = Online::new();
+    // The open channel's next short poll (`Updates::addActiveChat`).
+    let mut poll_at: Option<tokio::time::Instant> = None;
     loop {
-        resolve_replies(&mut sync, open, &shown, &tx).await?;
+        // Replied and pinned messages the previews name ("pinned a voice
+        // message"): the chat list too (`requestDependentMessageItem`).
+        if resolve_replies(&mut sync, open, &shown, &tx).await? {
+            send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
+        }
+        // Polled while open, as tdesktop's active chats.
+        if open.is_none_or(|p| p.kind != PeerKind::Channel) {
+            poll_at = None;
+        } else if poll_at.is_none() {
+            poll_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+        }
         preload_forums(&mut sync, shown_dialogs, &mut folders, &tx).await?;
         tokio::select! {
             cmd = commands.recv() => {
@@ -4137,6 +4327,51 @@ async fn run(
                             send_history(sync.store(), peer, &shown, None, &tx)?;
                         }
                     }
+                    Command::WindowActive(active) => {
+                        online.window_active = active;
+                        online.update(&mut sync, false).await;
+                    }
+                    Command::ViewMessages { peer, ids } => match sync.message_views(peer, ids).await {
+                        Ok(applied) => {
+                            if applied.edited > 0 && open == Some(peer) {
+                                send_history(sync.store(), peer, &shown, None, &tx)?;
+                            }
+                        }
+                        Err(e) => error!("views: {e}"),
+                    },
+                    Command::ReadThread { peer, root, max_id } => {
+                        if let Err(e) = sync.read_discussion(peer, root, max_id).await {
+                            error!("read thread: {e}");
+                        }
+                        // A forum's topics and the chat's own counter.
+                        let forum = sync
+                            .store()
+                            .peer(peer)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|p| describe::peer_info(&p).forum);
+                        if forum {
+                            if let Err(e) = sync.request_dialog_entry(peer).await {
+                                error!("dialog: {e}");
+                            }
+                            match sync.forum_topics(peer, TOPICS_PAGE).await {
+                                Ok(topics) => {
+                                    let dialog_unread = sync
+                                        .store()
+                                        .read_marks(peer)
+                                        .ok()
+                                        .flatten()
+                                        .map_or(0, |m| m.0);
+                                    remember_forum(peer, &topics, dialog_unread);
+                                    let ctx = Context::load(sync.store());
+                                    let topics = topic_items(sync.store(), peer, &topics, &ctx);
+                                    let _ = tx.send(Update::Topics { peer, topics });
+                                }
+                                Err(e) => error!("topics: {e}"),
+                            }
+                            send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
+                        }
+                    }
                     Command::BotCallback { peer, msg_id, data } => {
                         match sync.bot_callback(peer, msg_id, data).await {
                             Ok((message, _alert, url)) => {
@@ -4149,6 +4384,7 @@ async fn run(
                             }
                             Err(e) => error!("bot callback: {e}"),
                         }
+                        let _ = tx.send(Update::BotAnswered { peer, msg_id });
                     }
                     Command::Pin { peer, id, unpin } => {
                         // `PinMessageBox`'s defaults: members are notified, a
@@ -4871,6 +5107,27 @@ async fn run(
                     let _ = pics.send(PicJob::Downloaded { peer, photo_id, bytes });
                 }
             }
+            _ = tokio::time::sleep_until(online.check_at) => {
+                online.update(&mut sync, false).await;
+            }
+            _ = async {
+                match poll_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(peer) = open else { continue };
+                match sync.poll_channel(peer).await {
+                    Ok((applied, wait)) => {
+                        poll_at = Some(tokio::time::Instant::now() + wait);
+                        after_applied(&mut sync, &applied, open, &mut shown, shown_dialogs, &mut folders, &tx).await?;
+                    }
+                    Err(e) => {
+                        debug!("channel poll: {e}");
+                        poll_at = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                    }
+                }
+            }
             _ = async {
                 match cloud_save_at {
                     Some(at) => tokio::time::sleep_until(at).await,
@@ -4891,18 +5148,11 @@ async fn run(
                         Err(e) => error!("folders: {e}"),
                     }
                 }
+                if applied.other_offline {
+                    online.update(&mut sync, true).await;
+                }
                 if changed(&applied) || applied.filters_changed {
-                    send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
-                    send_draft_changes(&applied, &tx);
-                    if let Some(peer) = open {
-                        absorb_into_thread(&mut shown, peer, &applied.new_messages);
-                        let touched = applied.new_messages.iter().any(|m| m.peer == peer)
-                            || applied.edited + applied.deleted > 0
-                            || applied.marks_changed;
-                        if touched {
-                            send_history(sync.store(), peer, &shown, None, &tx)?;
-                        }
-                    }
+                    after_applied(&mut sync, &applied, open, &mut shown, shown_dialogs, &mut folders, &tx).await?;
                     save(&client);
                 }
             }
@@ -6479,8 +6729,14 @@ pub fn start_demo(
                 Command::CloseArchive => continue,
                 Command::Join(_) => continue,
                 Command::SaveSendAs { .. } | Command::Pin { .. } => continue,
-                Command::BotCallback { .. } => {
-                    let _ = up_tx.send(Update::Toast("Callback answer from the bot".into()));
+                Command::BotCallback { peer, msg_id, .. } => {
+                    // A bot thinking for a while: the button's loading shows.
+                    let up_tx = up_tx.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        let _ = up_tx.send(Update::Toast("Callback answer from the bot".into()));
+                        let _ = up_tx.send(Update::BotAnswered { peer, msg_id });
+                    });
                     continue;
                 }
                 Command::OpenForum(peer) => {
@@ -6701,6 +6957,9 @@ pub fn start_demo(
                 | Command::CloseChat
                 | Command::SaveDraft { .. }
                 | Command::Read { .. }
+                | Command::WindowActive(_)
+                | Command::ViewMessages { .. }
+                | Command::ReadThread { .. }
                 | Command::LoadUserpic { .. }
                 | Command::FetchCustomEmoji(_)
                 | Command::FetchMedia(..)

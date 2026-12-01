@@ -4,10 +4,12 @@
 
 use std::sync::Arc;
 
+use std::time::Instant;
+
 use gpui::{
-    AnyElement, ClipboardItem, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, div,
-    prelude::FluentBuilder,
+    AnyElement, Bounds, ClipboardItem, Context, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
+    WeakEntity, Window, canvas, div, prelude::FluentBuilder,
 };
 use tdr_data::describe::{BotAction, BotButton, Markup};
 use tdr_data::tdr_storage::PeerKey;
@@ -87,10 +89,30 @@ impl MainView {
                 };
                 let text_w = (button_w - 2. * lg(INLINE_PADDING)).max(lg(10.));
                 let action = button.action.clone();
+                let id = SharedString::from(format!("bot-kb-{msg_id}-{r}-{b}"));
+                let ripple = self.ripple_layer_rgba(
+                    &id,
+                    button_w,
+                    lg(INLINE_HEIGHT),
+                    c(p.msg_bot_kb_ripple_bg),
+                    false,
+                );
+                let loading = peer
+                    .and_then(|peer| self.bot_loading.get(&(peer, msg_id, r, b)))
+                    .copied();
+                if loading.is_some() {
+                    window.request_animation_frame();
+                }
+                let radii = (RADIUS_SMALL, RADIUS_SMALL, bl, br);
+                let view_down = view.clone();
+                let view_up = view.clone();
                 let view = view.clone();
+                let bounds_map = self.bot_button_bounds.clone();
+                let bounds_set = self.bot_button_bounds.clone();
+                let (down_id, bounds_id) = (id.clone(), id.clone());
                 line = line.child(
                     div()
-                        .id(SharedString::from(format!("bot-kb-{msg_id}-{r}-{b}")))
+                        .id(id.clone())
                         .relative()
                         .flex_none()
                         .w(gpui::px(button_w))
@@ -100,6 +122,7 @@ impl MainView {
                         .rounded_tr(px(RADIUS_SMALL))
                         .rounded_bl(px(bl))
                         .rounded_br(px(br))
+                        .overflow_hidden()
                         .bg(c(p.msg_service_bg))
                         .flex()
                         .items_center()
@@ -109,6 +132,45 @@ impl MainView {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c(p.msg_service_fg))
                         .cursor_pointer()
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    bounds_set.borrow_mut().insert(bounds_id.clone(), bounds);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                        .children(ripple)
+                        .children(loading.map(|start| {
+                            let outer = width;
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    paint_loading(window, bounds, radii, outer, start);
+                                },
+                            )
+                            .absolute()
+                            .size_full()
+                        }))
+                        .children(loading.map(|_| {
+                            // The outline (`kBgOutlineAlpha` of `premiumButtonFg`).
+                            div()
+                                .absolute()
+                                .size_full()
+                                .rounded_tl(px(RADIUS_SMALL))
+                                .rounded_tr(px(RADIUS_SMALL))
+                                .rounded_bl(px(bl))
+                                .rounded_br(px(br))
+                                .border(gpui::px(lg(1.)))
+                                .border_color(gpui::Rgba {
+                                    r: 1.,
+                                    g: 1.,
+                                    b: 1.,
+                                    a: 0.5,
+                                })
+                        }))
                         .child(
                             div()
                                 .flex()
@@ -123,11 +185,35 @@ impl MainView {
                                 .right(px(INLINE_ICON_PADDING))
                                 .child(icon(glyph, p.msg_service_fg, window))
                         }))
+                        .on_mouse_down(MouseButton::Left, move |e, _, cx| {
+                            let origin = bounds_map
+                                .borrow()
+                                .get(&down_id)
+                                .map(|b: &Bounds<Pixels>| b.origin);
+                            let _ = view_down.update(cx, |this, cx| {
+                                let center = origin.map_or((0., 0.), |o| {
+                                    (f32::from(e.position.x - o.x), f32::from(e.position.y - o.y))
+                                });
+                                this.press_button(down_id.clone(), center);
+                                cx.notify();
+                            });
+                        })
+                        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                            let _ = view_up.update(cx, |this, cx| {
+                                this.release_buttons();
+                                cx.notify();
+                            });
+                        })
                         .on_click(move |_, window, cx| {
                             let (true, Some(peer)) = (live, peer) else {
                                 return;
                             };
                             let _ = view.update(cx, |this, cx| {
+                                if matches!(action, BotAction::Callback(_)) {
+                                    this.bot_loading
+                                        .entry((peer, msg_id, r, b))
+                                        .or_insert_with(Instant::now);
+                                }
                                 this.press_bot_button(peer, msg_id, &action, window, cx);
                                 cx.notify();
                             });
@@ -272,16 +358,52 @@ impl MainView {
                 let text = button.text.clone();
                 let msg_id = kb.msg_id;
                 let single_use = kb.single_use;
+                let id = SharedString::from(format!("reply-kb-{r}-{b}"));
+                let ripple =
+                    self.ripple_layer(&id, button_w, lg(KB_HEIGHT), p.bot_kb_down_bg, false);
+                let (down_id, bounds_id) = (id.clone(), id.clone());
+                let bounds_map = self.bot_button_bounds.clone();
+                let bounds_set = self.bot_button_bounds.clone();
                 line = line.child(
                     div()
-                        .id(SharedString::from(format!("reply-kb-{r}-{b}")))
+                        .id(id)
+                        .relative()
                         .flex_none()
                         .mx(gpui::px(margin / 2.))
                         .w(gpui::px(button_w))
                         .h(px(KB_HEIGHT))
                         .rounded(px(RADIUS_SMALL))
+                        .overflow_hidden()
                         .bg(c(p.bot_kb_bg))
-                        .hover(|s| s.bg(c(p.bot_kb_down_bg)))
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    bounds_set.borrow_mut().insert(bounds_id.clone(), bounds);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                        .children(ripple)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                                let origin = bounds_map.borrow().get(&down_id).map(|b| b.origin);
+                                let center = origin.map_or((0., 0.), |o| {
+                                    (f32::from(e.position.x - o.x), f32::from(e.position.y - o.y))
+                                });
+                                this.press_button(down_id.clone(), center);
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.release_buttons();
+                                cx.notify();
+                            }),
+                        )
                         .flex()
                         .items_center()
                         .justify_center()
@@ -330,11 +452,65 @@ impl MainView {
                 .w_full()
                 .max_h(px(KB_MAX_HEIGHT))
                 .overflow_y_scroll()
+                // One area with the field (`drawField` fills both): no line
+                // between them.
                 .bg(c(p.history_compose_area_bg))
-                .border_t_1()
-                .border_color(c(p.shadow_fg))
                 .child(column)
                 .into_any_element(),
         )
+    }
+}
+
+/// `KeyboardStyle::paintButtonLoading`: a glare (`Ui::GlareEffect`, as wide
+/// as the keyboard, its middle half as opaque as `premiumButtonFg`) sweeps
+/// over the button every 1.1 s, inside its rounded shape (drawn in columns
+/// of a device pixel, each cut by the corners).
+fn paint_loading(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    (tl, tr, bl, br): (f32, f32, f32, f32),
+    outer: f32,
+    start: Instant,
+) {
+    const DURATION: f32 = 1.1;
+    const MAX_OPAQUE: f32 = 0.5;
+    let progress = (start.elapsed().as_secs_f32() % DURATION) / DURATION;
+    let scale = window.scale_factor();
+    let (left, top) = (f32::from(bounds.left()), f32::from(bounds.top()));
+    let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let glare_w = outer.max(w);
+    let from = -glare_w + 2. * glare_w * progress;
+    let step = 1. / scale;
+    let inset = |radius: f32, dx: f32| {
+        let r = lg(radius);
+        if dx >= r {
+            0.
+        } else {
+            let d = r - dx;
+            r - (r * r - d * d).max(0.).sqrt()
+        }
+    };
+    let mut x = from.max(0.);
+    let till = (from + glare_w).min(w);
+    while x < till {
+        let t = (x + step / 2. - from) / glare_w;
+        let alpha = MAX_OPAQUE * (1. - (2. * t - 1.).abs());
+        let top_inset = inset(tl, x).max(inset(tr, w - x - step));
+        let bottom_inset = inset(bl, x).max(inset(br, w - x - step));
+        if alpha > 0.004 && h - top_inset - bottom_inset > 0. {
+            window.paint_quad(gpui::fill(
+                Bounds::new(
+                    gpui::point(gpui::px(left + x), gpui::px(top + top_inset)),
+                    gpui::size(gpui::px(step), gpui::px(h - top_inset - bottom_inset)),
+                ),
+                gpui::Rgba {
+                    r: 1.,
+                    g: 1.,
+                    b: 1.,
+                    a: alpha,
+                },
+            ));
+        }
+        x += step;
     }
 }

@@ -601,6 +601,16 @@ impl PinDrag {
     }
 }
 
+/// A chat's own background drawn for a size.
+struct ChatBackgroundImage {
+    peer: PeerKey,
+    size: (u32, u32),
+    image: Arc<RenderImage>,
+}
+
+/// How many chats keep their drawn background (a full-size image each).
+const CHAT_BACKGROUNDS_KEPT: usize = 3;
+
 /// An animated scroll (`_scrollToAnimation`).
 struct ScrollAnim {
     area: Area,
@@ -838,6 +848,8 @@ pub struct MainView {
     /// bar was hidden at.
     pinned: HashMap<PeerKey, pinned_bar::Pinned>,
     pinned_hidden: HashMap<PeerKey, i32>,
+    /// The animated scroll to a message (the pinned bar's click).
+    item_scroll: Option<pinned_bar::ItemScroll>,
     /// The reply keyboard hidden by its button (the keyboard's message).
     bot_keyboard_hidden: HashMap<PeerKey, i32>,
     history_bar: Scrollbar,
@@ -907,7 +919,9 @@ pub struct MainView {
     day_background_busy: bool,
     /// Chats' own backgrounds, and the open one's image at its size.
     chat_wallpapers: HashMap<PeerKey, Option<Arc<crate::wallpaper::ChatWallpaper>>>,
-    chat_wallpaper_image: Option<(PeerKey, (u32, u32), Arc<RenderImage>)>,
+    /// Drawn chat backgrounds (the last few chats): for its size, of its
+    /// wallpaper.
+    chat_wallpaper_images: Vec<ChatBackgroundImage>,
     chat_wallpaper_busy: bool,
     /// This view, for handlers made where no `Context` is at hand (media).
     pub(super) me: gpui::WeakEntity<MainView>,
@@ -918,7 +932,16 @@ pub struct MainView {
     unread_bar: Option<i32>,
     /// The newest message id already reported as read.
     read_till: i32,
+    /// The same in an open thread: (chat, root, message id).
+    thread_read: Option<(PeerKey, i32, i32)>,
     window_active: bool,
+    /// What the data thread was told of the window (online status).
+    sent_active: Option<bool>,
+    /// Posts counted as viewed in this session (`ViewsManager::_incremented`).
+    viewed: HashSet<(PeerKey, i32)>,
+    /// The history's scroll offset at the last frame: a wheel event tells
+    /// its direction against it.
+    scan_offset: f32,
     /// Member counts from full chat info ("906 members").
     members: HashMap<PeerKey, String>,
     /// Userpics by peer: photo id, file, and the decoded image while it is shown.
@@ -991,6 +1014,11 @@ pub struct MainView {
     /// The icon button under the mouse, and press ripples of buttons.
     button_hovered: Option<SharedString>,
     button_ripples: Vec<chrome::ButtonRipple>,
+    /// Inline bot buttons waiting for the bot's answer (chat, message, row,
+    /// column), since when (`ReplyKeyboard`'s `requestId`).
+    bot_loading: HashMap<(PeerKey, i32, usize, usize), Instant>,
+    /// Where bot buttons were laid out: a press's ripple starts at its point.
+    bot_button_bounds: std::rc::Rc<RefCell<HashMap<SharedString, gpui::Bounds<Pixels>>>>,
     /// What the send button shows (send: the field has text) and since when.
     send_switch: (bool, Instant),
     fatal: Option<String>,
@@ -1163,6 +1191,7 @@ impl MainView {
             send_as: HashMap::new(),
             pinned: HashMap::new(),
             pinned_hidden: HashMap::new(),
+            item_scroll: None,
             bot_keyboard_hidden: HashMap::new(),
             history_bar: Scrollbar::default(),
             dialogs_bar: Scrollbar::default(),
@@ -1205,14 +1234,18 @@ impl MainView {
             day_background: None,
             day_background_busy: false,
             chat_wallpapers: HashMap::new(),
-            chat_wallpaper_image: None,
+            chat_wallpaper_images: Vec::new(),
             chat_wallpaper_busy: false,
             me: cx.entity().downgrade(),
             text_ui: Default::default(),
             unread_target: None,
             unread_bar: None,
             read_till: 0,
+            thread_read: None,
             window_active: true,
+            sent_active: None,
+            viewed: HashSet::new(),
+            scan_offset: 0.,
             members: HashMap::new(),
             userpics: HashMap::new(),
             userpic_requests: RefCell::new(HashSet::new()),
@@ -1250,6 +1283,8 @@ impl MainView {
             connection: chrome::Connection::new(),
             button_hovered: None,
             button_ripples: Vec::new(),
+            bot_loading: HashMap::new(),
+            bot_button_bounds: Default::default(),
             send_switch: (false, Instant::now() - Duration::from_secs(1)),
             fatal: None,
             commands,
@@ -1281,6 +1316,12 @@ impl MainView {
             cx.defer(move |cx| {
                 let _ = view.update(cx, |v, cx| {
                     v.stick_to_bottom = at_end_now && !v.newer_available;
+                    let (_, _, offset) = v.scroll_metrics(Area::History);
+                    if offset > v.scan_offset + 0.5
+                        && let Some(state) = v.selected.and_then(|p| v.pinned.get_mut(&p))
+                    {
+                        state.clicked = None;
+                    }
                     v.stop_scroll_anim(Area::History);
                     v.scrolled(Area::History, cx);
                     v.mark_read(visible_end);
@@ -1978,6 +2019,9 @@ impl MainView {
         if self.scroll_anim.as_ref().is_some_and(|a| a.area == area) {
             self.scroll_anim = None;
         }
+        if area == Area::History {
+            self.item_scroll = None;
+        }
     }
 
     /// While dragging: one layer over the whole window takes the mouse (no hover effects
@@ -2045,8 +2089,12 @@ impl MainView {
         }
     }
 
-    /// The open chat's own background (`Data::WallPaper` set for the chat),
-    /// drawn and pinned like the day wallpaper.
+    /// The open chat's own background (`Data::WallPaper` set for the chat):
+    /// drawn for the chat area (its width, the window's height under the
+    /// title) and placed as tdesktop's `SectionWidget::PaintBackground`
+    /// (a picture covering it from its center, a pattern tiled from its top
+    /// and center). Kept per chat for the last few chats; while a new size
+    /// is drawn the old picture is stretched.
     fn chat_background(
         &mut self,
         top: f32,
@@ -2056,28 +2104,18 @@ impl MainView {
         let peer = self.selected?;
         let wallpaper = self.chat_wallpapers.get(&peer)?.clone()?;
         let viewport = window.viewport_size();
-        let screen = window
-            .display(cx)
-            .map(|d| d.bounds().size)
-            .unwrap_or(viewport);
-        let width = f32::from(screen.width).max(f32::from(viewport.width));
-        let height = f32::from(screen.height).max(f32::from(viewport.height)) - TITLE_HEIGHT;
+        let width = self.chat_width(window).max(1.);
+        let height = (f32::from(viewport.height) - TITLE_HEIGHT).max(1.);
         let scale = window.scale_factor();
         let size = (
             (width * scale).ceil().max(1.) as u32,
             (height * scale).ceil().max(1.) as u32,
         );
-        let (width, height) = (size.0 as f32 / scale, size.1 as f32 / scale);
-        let left = self.filters_width()
-            + if self.one_column() {
-                0.
-            } else {
-                self.dialogs_width(window)
-            };
-        let fresh = self
-            .chat_wallpaper_image
-            .as_ref()
-            .is_some_and(|(p, s, _)| *p == peer && *s == size);
+        let found = self
+            .chat_wallpaper_images
+            .iter()
+            .position(|i| i.peer == peer);
+        let fresh = found.is_some_and(|ix| self.chat_wallpaper_images[ix].size == size);
         if !fresh && !self.chat_wallpaper_busy {
             self.chat_wallpaper_busy = true;
             cx.spawn(async move |this, cx| {
@@ -2087,25 +2125,30 @@ impl MainView {
                     .await;
                 let _ = this.update(cx, |view, cx| {
                     view.chat_wallpaper_busy = false;
-                    if let Some((_, _, old)) =
-                        view.chat_wallpaper_image
-                            .replace((peer, size, Arc::new(image)))
-                    {
-                        cx.drop_image(old, None);
+                    let images = &mut view.chat_wallpaper_images;
+                    if let Some(ix) = images.iter().position(|i| i.peer == peer) {
+                        let old = images.remove(ix);
+                        cx.drop_image(old.image, None);
+                    }
+                    images.push(ChatBackgroundImage {
+                        peer,
+                        size,
+                        image: Arc::new(image),
+                    });
+                    while images.len() > CHAT_BACKGROUNDS_KEPT {
+                        let old = images.remove(0);
+                        cx.drop_image(old.image, None);
                     }
                     cx.notify();
                 });
             })
             .detach();
         }
-        let (_, _, image) = self
-            .chat_wallpaper_image
-            .as_ref()
-            .filter(|(p, ..)| *p == peer)?;
+        let image = self.chat_wallpaper_images[found?].image.clone();
         Some(
-            img(image.clone())
+            img(image)
                 .absolute()
-                .left(px(-left))
+                .left_0()
                 .top(px(-top))
                 .w(px(width))
                 .h(px(height))
@@ -2417,14 +2460,31 @@ impl MainView {
             }
             Update::Pinned { peer, list } => self.set_pinned(peer, list),
             Update::OpenUrl(url) => cx.open_url(&url),
+            Update::BotAnswered { peer, msg_id } => {
+                self.bot_loading
+                    .retain(|&(p, m, _, _), _| !(p == peer && m == msg_id));
+            }
             Update::Wallpaper { peer, wallpaper } => {
-                self.chat_wallpapers.insert(peer, wallpaper);
-                if self
-                    .chat_wallpaper_image
-                    .as_ref()
-                    .is_some_and(|(p, ..)| *p == peer)
-                {
-                    self.chat_wallpaper_image = None;
+                // The cache's copy first, the server's after: the same one
+                // keeps its picture.
+                let same =
+                    self.chat_wallpapers
+                        .get(&peer)
+                        .is_some_and(|old| match (old, &wallpaper) {
+                            (Some(a), Some(b)) => a == b,
+                            (None, None) => true,
+                            _ => false,
+                        });
+                if !same {
+                    self.chat_wallpapers.insert(peer, wallpaper);
+                    if let Some(ix) = self
+                        .chat_wallpaper_images
+                        .iter()
+                        .position(|i| i.peer == peer)
+                    {
+                        let old = self.chat_wallpaper_images.remove(ix);
+                        cx.drop_image(old.image, None);
+                    }
                 }
             }
             Update::SendAs { peer, list, chosen } => {
@@ -2501,18 +2561,30 @@ impl MainView {
             .and_then(|id| new.iter().position(|m| m.id == id))
             .map_or(0, |at| new.len() - at - 1);
         self.update_list(new);
-        if reveal.is_none()
+        let revealing = reveal.is_none()
             && self.stick_to_bottom
             && (1..=ITEM_REVEAL_MAX).contains(&appended)
-            && !crate::profile::off("reveal")
-        {
+            && self.messages.len() > appended
+            && !crate::profile::off("reveal");
+        if revealing {
             self.item_reveal = Some(ItemReveal {
                 count: appended,
                 start: None,
                 height: 0.,
             });
+            // Until the new messages are measured (they are laid out below
+            // the view, in the overdraw), the list stays where it was: its
+            // last old message at the bottom.
+            self.messages_state.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            self.messages_state
+                .scroll_to_reveal_item(self.messages.len() - appended - 1);
+            self.mark_read(self.messages.len());
         }
-        if let Some(ix) = reveal {
+        if revealing {
+        } else if let Some(ix) = reveal {
             self.messages_state.scroll_to(ListOffset {
                 item_ix: ix,
                 offset_in_item: px(0.),
@@ -2526,6 +2598,54 @@ impl MainView {
                 offset_in_item: px(0.),
             });
             self.mark_read(self.messages.len());
+        }
+    }
+
+    /// What the list showed at its last layout: posts there count as viewed
+    /// (`markingAsViewed && hasViews`), and the pinned bar follows the
+    /// message at the bottom edge (`findViewForPinnedTracking`).
+    fn scan_visible(&mut self) {
+        let Some(peer) = self.selected else { return };
+        let (_, _, offset) = self.scroll_metrics(Area::History);
+        self.scan_offset = offset;
+        let len = self.messages.len();
+        let viewport = self.messages_state.viewport_bounds();
+        if len == 0 || viewport.size.height <= gpui::px(0.) {
+            return;
+        }
+        let first = self
+            .messages_state
+            .logical_scroll_top()
+            .item_ix
+            .min(len - 1);
+        let mut views = Vec::new();
+        let mut bottom_id = None;
+        for ix in first..len {
+            let Some(bounds) = self.messages_state.bounds_for_item(ix) else {
+                break;
+            };
+            if bounds.top() >= viewport.bottom() {
+                break;
+            }
+            let m = &self.messages[ix];
+            if bounds.bottom() <= viewport.top() || m.id <= 0 {
+                continue;
+            }
+            bottom_id = Some(m.id);
+            let has_views =
+                m.views_text.is_some() || m.post.as_ref().is_some_and(|p| p.views.is_some());
+            if has_views && self.window_active && self.viewed.insert((peer, m.id)) {
+                views.push(m.id);
+            }
+        }
+        if !views.is_empty() {
+            let _ = self
+                .commands
+                .send(Command::ViewMessages { peer, ids: views });
+        }
+        if self.thread.is_none() {
+            let less_than = bottom_id.map_or(i32::MAX, |id| id.saturating_add(1));
+            self.track_pinned(less_than, false);
         }
     }
 
@@ -2563,13 +2683,21 @@ impl MainView {
         };
         let t = start.elapsed().as_secs_f32() / ITEM_REVEAL.as_secs_f32();
         let left = reveal.height * (1. - crate::anim::ease_out_circ(t.min(1.)));
-        self.messages_state.scroll_to(ListOffset {
-            item_ix: len,
-            offset_in_item: px(0.),
-        });
         if t >= 1. {
             self.item_reveal = None;
+            self.messages_state.scroll_to(ListOffset {
+                item_ix: len,
+                offset_in_item: px(0.),
+            });
         } else {
+            // The end (the last message's bottom at the view's bottom) less
+            // what is left: a real position, which the bottom-aligned list
+            // keeps (scrolling from "past the last item" it snaps back).
+            self.messages_state.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            self.messages_state.scroll_to_reveal_item(len - 1);
             self.messages_state.scroll_by(-gpui::px(left));
         }
     }
@@ -2670,10 +2798,32 @@ impl MainView {
     /// `readInboxTill`), if the window is active.
     fn mark_read(&mut self, visible_end: usize) {
         let Some(peer) = self.selected else { return };
-        if self.thread.is_some() {
+        if !self.window_active || visible_end == 0 {
             return;
         }
-        if !self.window_active || visible_end == 0 {
+        if let Some(thread) = &self.thread {
+            // `RepliesList::readTill`: comments and topics are read by
+            // their own request.
+            let Some(root) = thread.root else { return };
+            let Some(last) = self.messages[..visible_end.min(self.messages.len())]
+                .iter()
+                .rev()
+                .find(|m| m.id > 0)
+            else {
+                return;
+            };
+            let sent = match self.thread_read {
+                Some((p, r, max)) if p == peer && r == root => max,
+                _ => 0,
+            };
+            if last.id > sent {
+                self.thread_read = Some((peer, root, last.id));
+                let _ = self.commands.send(Command::ReadThread {
+                    peer,
+                    root,
+                    max_id: last.id,
+                });
+            }
             return;
         }
         let Some(last) = self.messages.get(visible_end.min(self.messages.len()) - 1) else {
@@ -6047,8 +6197,21 @@ impl Focusable for MainView {
     }
 }
 
+/// The account shown no more (switched away, logged out): offline.
+impl Drop for MainView {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::WindowActive(false));
+    }
+}
+
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // `Updates::updateOnline`: online while the window is active.
+        let active = window.is_window_active();
+        if self.sent_active != Some(active) {
+            self.sent_active = Some(active);
+            let _ = self.commands.send(Command::WindowActive(active));
+        }
         self.custom_locked.set(self.custom_emoji_locked(cx));
         self.ask_reactions();
         self.reactions_ui.premium = self
@@ -6391,8 +6554,10 @@ impl MainView {
             .child(list_content);
 
         let day = {
+            // Under the header and the pinned bar: the background stays
+            // where it is when the bar comes or goes.
             let top = if self.selected.is_some() {
-                TOP_BAR_HEIGHT
+                TOP_BAR_HEIGHT + self.pinned_bar_height()
             } else {
                 0.
             };
@@ -6425,6 +6590,8 @@ impl MainView {
                 let header =
                     self.render_header(&chat, border, !self.back_stack.is_empty(), window, cx);
                 self.step_item_reveal(window);
+                self.step_item_scroll(window);
+                self.scan_visible();
                 let view = cx.entity();
                 let weak = view.downgrade();
                 let messages = list(self.messages_state.clone(), move |i, window, cx| {

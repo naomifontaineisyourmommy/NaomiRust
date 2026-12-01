@@ -33,5 +33,10 @@ a `tdr patch` comment.
    underline position for Open Sans (0.075 em under the baseline) instead of
    `descent * 0.618`, as tdesktop's links and underlined text.
 
+7. `src/elements/list.rs`, `ListState::bounds_for_item`: an item above the
+   scroll top has bounds too (a negative top) once it was measured, so an
+   animated scroll up to a message (the pinned bar's click) starts from where
+   that message really is.
+
 To update GPUI: copy the new release here, drop its examples the same way and
 apply the patches again.
