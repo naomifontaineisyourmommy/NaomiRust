@@ -295,8 +295,11 @@
   the view). New tdesktop icons: add them to `upstream/upstream.lock.toml`
   (path, upstream path, sha256) and `assets/tdesktop-icons`.
 - Our own settings: `app_settings.rs` (`data/naomirust.txt`, demo `naomirust-demo.txt`),
-  shown under "NaomiRust Settings" (`Layers::naomi_page`, `naomi_content`). Demo:
-  `--settings` / `--settings=naomi` open Settings / that page.
+  shown under "NaomiRust Settings" (`Layers::naomi_page`, `naomi_content`, each row
+  with a tooltip `SettingTip`; pages slide in `settings_pages`). Demo:
+  `--settings` / `--settings=naomi` open Settings / that page. The drafts fix is
+  switched through `tdr_data::KEEP_LOCAL_DRAFTS`.
+- `one_line` takes its parent's width: inside a flex row give it a width.
 - Unwrapped media (stickers, round videos) draw no name; their forward and reply
   sit in a service panel beside them (`side_panel`), the right action after the
   time (`action_left`). Replies carry a 32 px picture (`ReplyLine.image`).

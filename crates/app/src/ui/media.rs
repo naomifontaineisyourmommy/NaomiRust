@@ -1440,7 +1440,14 @@ impl MainView {
                             ),
                             gpui::size(gpui::px(fw), gpui::px(fh)),
                         );
-                        paint_cover(window, inner, Corners::default(), image.clone(), (iw, ih));
+                        // Filling it all but a fraction of a pixel, it takes the
+                        // rounding (else its square corners would show).
+                        let fitted = if fw >= w - 1. && fh >= h - 1. {
+                            corners
+                        } else {
+                            Corners::default()
+                        };
+                        paint_cover(window, inner, fitted, image.clone(), (iw, ih));
                     }
                 }
             },
@@ -3466,7 +3473,8 @@ fn frame_resize_expands((w, h): (f32, f32), (iw, ih): (f32, f32), (n, d): (f32, 
     }
     let scale = (w / iw).max(h / ih);
     let (bw, bh) = (iw * scale, ih * scale);
-    bw <= w + 0.01 && bh * n <= h * d
+    // (Within a pixel: sizes here are rounded to device pixels separately.)
+    bw <= w + 1. && bh * n <= h * d
 }
 
 /// `FrameResizeMayExpand` (3/4, less a pixel of the smallest side).

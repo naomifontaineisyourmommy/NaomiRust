@@ -267,6 +267,11 @@ fn to_storage(s: State) -> UpdateState {
     }
 }
 
+/// Our fix for drafts (`Drafts::keep_local_on_empty_cloud`), switched in
+/// NaomiRust Settings ("Ignore empty drafts from server"); on by default.
+pub static KEEP_LOCAL_DRAFTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
 impl Sync {
     pub fn new(client: Client, store: Storage) -> Result<Self> {
         let state = store.update_state()?.map(to_engine);
@@ -1099,6 +1104,8 @@ impl Sync {
     /// Turns the cloud drafts collected while applying into local draft changes, and
     /// clears drafts that were sent from another device.
     fn apply_drafts(&mut self, applied: &mut Applied) -> Result<()> {
+        self.drafts.keep_local_on_empty_cloud =
+            KEEP_LOCAL_DRAFTS.load(std::sync::atomic::Ordering::Relaxed);
         let mut changes = Vec::new();
         let mut cloud = std::mem::take(&mut self.dialog_drafts);
         cloud.append(&mut applied.cloud_drafts);

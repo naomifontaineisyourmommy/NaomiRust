@@ -24,18 +24,25 @@ pub fn load(demo: bool) {
         return;
     };
     for line in text.lines() {
-        if let Some((key, value)) = line.split_once('=')
-            && key.trim() == "highlight_mono"
-        {
-            HIGHLIGHT_MONO.store(value.trim() != "0", Ordering::Relaxed);
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let on = value.trim() != "0";
+        match key.trim() {
+            "highlight_mono" => HIGHLIGHT_MONO.store(on, Ordering::Relaxed),
+            "keep_local_drafts" => {
+                tdr_data::KEEP_LOCAL_DRAFTS.store(on, Ordering::Relaxed);
+            }
+            _ => {}
         }
     }
 }
 
 fn save() {
     let text = format!(
-        "highlight_mono={}\n",
-        u8::from(HIGHLIGHT_MONO.load(Ordering::Relaxed))
+        "highlight_mono={}\nkeep_local_drafts={}\n",
+        u8::from(highlight_mono()),
+        u8::from(keep_local_drafts()),
     );
     if let Err(e) = tdr_api::write_atomic(&path(), text.as_bytes()) {
         tracing::error!("settings: {e}");
@@ -48,5 +55,16 @@ pub fn highlight_mono() -> bool {
 
 pub fn set_highlight_mono(on: bool) {
     HIGHLIGHT_MONO.store(on, Ordering::Relaxed);
+    save();
+}
+
+/// "Ignore empty drafts from server": our fix for drafts
+/// (`tdr_data::drafts`, `Drafts::keep_local_on_empty_cloud`).
+pub fn keep_local_drafts() -> bool {
+    tdr_data::KEEP_LOCAL_DRAFTS.load(Ordering::Relaxed)
+}
+
+pub fn set_keep_local_drafts(on: bool) {
+    tdr_data::KEEP_LOCAL_DRAFTS.store(on, Ordering::Relaxed);
     save();
 }

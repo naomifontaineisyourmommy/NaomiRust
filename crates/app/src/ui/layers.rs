@@ -106,8 +106,12 @@ pub(super) struct Layers {
     /// The link under the mouse in a label: (label, link index).
     pub link_hover: Option<(&'static str, usize)>,
     pub settings_scroll: gpui::ScrollHandle,
-    /// Settings shows the "NaomiRust Settings" page (our own section).
+    /// Settings shows the "NaomiRust Settings" page (our own section), the
+    /// slide to or from it (`Info::WrapWidget`'s `showAnimated`), and the
+    /// pages' heights at their last frames.
     pub naomi_page: std::cell::Cell<bool>,
+    pub page_slide: std::cell::Cell<Option<(std::time::Instant, bool)>>,
+    pub page_heights: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
     /// Where the Settings rows start in the window (for their ripples), and their width.
     pub settings_left: std::cell::Cell<f32>,
     pub settings_width: std::cell::Cell<f32>,

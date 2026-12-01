@@ -33,6 +33,9 @@ const RIGHT_SKIP: f32 = 20.;
 const QR_SIZE: f32 = 34.;
 const QR_INSET: f32 = 5.;
 /// `settingsButton`: padding (60, 10, 22, 10) around a 20 px line, the icon at 20,
+/// Our section's icon: the apple red, calmer.
+const NAOMI_ICON_COLOR: tdr_theme::Color = tdr_theme::Color(0xd4645cff);
+
 /// `toggleSkip`.
 const ROW_HEIGHT: f32 = 40.;
 const ROW_TEXT_LEFT: f32 = 60.;
@@ -161,17 +164,15 @@ impl MainView {
         };
         let lead_el = match lead {
             Lead::None => div(),
+            // The tray's plane, a softer red than the tray's.
             Lead::App => div()
                 .absolute()
-                .left(px(ROW_ICON_LEFT))
+                .left(px(ROW_ICON_LEFT + 2.))
                 .top_0()
                 .h_full()
                 .flex()
                 .items_center()
-                .child(
-                    gpui::img(gpui::ImageSource::Render(icons::app_logo()))
-                        .size(gpui::px(icon_width(Icon::MenuManage, window))),
-                ),
+                .child(icon(Icon::TrayPlane, NAOMI_ICON_COLOR, window)),
             Lead::Icon(glyph) => div()
                 .absolute()
                 .left(px(ROW_ICON_LEFT))
@@ -296,14 +297,14 @@ impl MainView {
     /// What a row opens or switches (most sections come later).
     fn settings_row_clicked(&mut self, id: &'static str) {
         match id {
-            "settings-naomi" => {
-                self.layers.naomi_page.set(true);
-                self.layers
-                    .settings_scroll
-                    .set_offset(gpui::point(px(0.), px(0.)));
-            }
+            "settings-naomi" => self.show_settings_page(true),
             "naomi-highlight-mono" => {
                 crate::app_settings::set_highlight_mono(!crate::app_settings::highlight_mono());
+            }
+            "naomi-keep-drafts" => {
+                crate::app_settings::set_keep_local_drafts(
+                    !crate::app_settings::keep_local_drafts(),
+                );
             }
             _ => {}
         }
@@ -311,21 +312,127 @@ impl MainView {
 
     /// Our own section: NaomiRust's settings (`app_settings`).
     fn naomi_content(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
-        div()
-            .flex()
-            .flex_col()
-            .child(div().flex_none().h(px(SKIP)))
-            .child(self.settings_row(
+        let rows = [
+            (
                 "naomi-highlight-mono",
-                Lead::None,
                 "Highlight monospaced text",
-                None,
-                Some(crate::app_settings::highlight_mono()),
-                width,
-                window,
-                cx,
-            ))
-            .child(div().flex_none().h(px(SKIP)))
+                crate::app_settings::highlight_mono(),
+                "When the mouse is over a one-line piece of code (monospaced text) in a \
+                 message, a soft band shows under it with a \"Click to copy\" hint beside \
+                 the message. A click copies the code either way.",
+            ),
+            (
+                "naomi-keep-drafts",
+                "Ignore empty drafts from server",
+                crate::app_settings::keep_local_drafts(),
+                "Telegram on another device can send an empty draft for a chat you are \
+                 typing in here (it just opened the chat), and the original app then \
+                 erases your unsent text. With this on, an empty draft from the server \
+                 never erases it; it is cleared when the message is sent from anywhere.",
+            ),
+        ];
+        let mut content = div().flex().flex_col().child(div().flex_none().h(px(SKIP)));
+        for (id, text, on, tip) in rows {
+            content = content.child(
+                self.settings_row(id, Lead::None, text, None, Some(on), width, window, cx)
+                    .tooltip(move |_, cx| gpui::AppContext::new(cx, |_| SettingTip(tip)).into()),
+            );
+        }
+        content.child(div().flex_none().h(px(SKIP)))
+    }
+
+    /// Settings' main page or our page, the page switch sliding (the new page
+    /// from the right, the old one leaving to the left and fading, the height
+    /// following: `Info::WrapWidget::showAnimated`).
+    fn settings_pages(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let naomi = self.layers.naomi_page.get();
+        let heights = self.layers.page_heights.clone();
+        let measured = |content: gpui::Div, naomi: bool| {
+            let heights = heights.clone();
+            content.relative().child(
+                gpui::canvas(
+                    move |bounds, _, _| {
+                        let (main, ours) = heights.get();
+                        let h = f32::from(bounds.size.height);
+                        heights.set(if naomi { (main, h) } else { (h, ours) });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .left_0()
+                .top_0()
+                .size_full(),
+            )
+        };
+        let page = |this: &Self, naomi: bool, cx: &mut Context<Self>| {
+            let content = if naomi {
+                this.naomi_content(width, window, cx)
+            } else {
+                this.settings_content(width, window, cx)
+            };
+            measured(content, naomi)
+        };
+        let slide = self
+            .layers
+            .page_slide
+            .get()
+            .filter(|(start, _)| start.elapsed() < PAGE_SLIDE);
+        let Some((start, _)) = slide else {
+            self.layers.page_slide.set(None);
+            return page(self, naomi, cx);
+        };
+        window.request_animation_frame();
+        let t = start.elapsed().as_secs_f32() / PAGE_SLIDE.as_secs_f32();
+        let p = crate::anim::ease_out_circ(t.clamp(0., 1.));
+        let (main_h, ours_h) = self.layers.page_heights.get();
+        let (from_h, to_h) = if naomi {
+            (main_h, ours_h)
+        } else {
+            (ours_h, main_h)
+        };
+        let h = if from_h > 0. && to_h > 0. {
+            from_h + (to_h - from_h) * p
+        } else {
+            to_h.max(from_h)
+        };
+        // Forward: the new page comes from the right; back: from the left.
+        let dir = if naomi { 1. } else { -1. };
+        div()
+            .relative()
+            .overflow_hidden()
+            .w(gpui::px(width))
+            .h(gpui::px(h))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(gpui::px(-dir * width * PAGE_SLIDE_SHIFT * p))
+                    .w(gpui::px(width))
+                    .opacity(1. - p)
+                    .child(page(self, !naomi, cx)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(gpui::px(dir * width * (1. - p)))
+                    .w(gpui::px(width))
+                    .child(page(self, naomi, cx)),
+            )
+    }
+
+    /// Opens our page or goes back to the main one, sliding.
+    fn show_settings_page(&mut self, naomi: bool) {
+        if self.layers.naomi_page.get() == naomi {
+            return;
+        }
+        self.layers.naomi_page.set(naomi);
+        self.layers
+            .page_slide
+            .set(Some((std::time::Instant::now(), naomi)));
+        self.layers
+            .settings_scroll
+            .set_offset(gpui::point(px(0.), px(0.)));
     }
 
     /// `SetupInterfaceScale`'s slider: the scale in use, among 50 %..300 % in 5 %
@@ -745,11 +852,7 @@ impl MainView {
         let p = self.palette();
         self.layers.settings_width.set(width);
         let naomi = self.layers.naomi_page.get();
-        let content = if naomi {
-            self.naomi_content(width, window, cx)
-        } else {
-            self.settings_content(width, window, cx)
-        };
+        let content = self.settings_pages(width, window, cx);
         let (box_left, box_top, ..) = {
             let size = window.viewport_size();
             Self::settings_geometry(
@@ -759,33 +862,37 @@ impl MainView {
         };
         let buttons = div()
             .flex()
-            .child(self.top_bar_button(
-                "settings-search",
-                Icon::TopBarSearch,
-                48.,
-                7.,
-                window,
-                cx,
-                |_, _, _| {},
-            ))
-            .child(self.top_bar_button(
-                "settings-menu",
-                Icon::MenuDots,
-                40.,
-                16.,
-                window,
-                cx,
-                move |this, _, cx| {
-                    // The menu's top right at `infoLayerTopBarMenuPosition` from
-                    // the button.
-                    let toggle_left = box_left + width - lg(48.) - lg(40.);
-                    let at = gpui::point(
-                        gpui::px(toggle_left + lg(MENU_POSITION.0)),
-                        gpui::px(lg(TITLE_HEIGHT) + box_top + lg(MENU_POSITION.1)),
-                    );
-                    this.open_settings_menu(at, cx);
-                },
-            ))
+            .when(!naomi, |d| {
+                d.child(self.top_bar_button(
+                    "settings-search",
+                    Icon::TopBarSearch,
+                    48.,
+                    7.,
+                    window,
+                    cx,
+                    |_, _, _| {},
+                ))
+            })
+            .when(!naomi, |d| {
+                d.child(self.top_bar_button(
+                    "settings-menu",
+                    Icon::MenuDots,
+                    40.,
+                    16.,
+                    window,
+                    cx,
+                    move |this, _, cx| {
+                        // The menu's top right at `infoLayerTopBarMenuPosition` from
+                        // the button.
+                        let toggle_left = box_left + width - lg(48.) - lg(40.);
+                        let at = gpui::point(
+                            gpui::px(toggle_left + lg(MENU_POSITION.0)),
+                            gpui::px(lg(TITLE_HEIGHT) + box_top + lg(MENU_POSITION.1)),
+                        );
+                        this.open_settings_menu(at, cx);
+                    },
+                ))
+            })
             .child(self.top_bar_button(
                 "settings-close",
                 Icon::InfoClose,
@@ -805,7 +912,7 @@ impl MainView {
                 16.,
                 window,
                 cx,
-                |this, _, _| this.layers.naomi_page.set(false),
+                |this, _, _| this.show_settings_page(false),
             )
         });
         let title = if naomi {
@@ -866,11 +973,7 @@ impl MainView {
         self.layers.settings_left.set(left);
         self.layers.settings_width.set(width);
         let naomi = self.layers.naomi_page.get();
-        let content = if naomi {
-            self.naomi_content(width, window, cx)
-        } else {
-            self.settings_content(width, window, cx)
-        };
+        let content = self.settings_pages(width, window, cx);
         let title_font = scale::font(SECTION_TITLE_FONT);
         let back_y = ((SECTION_TOP_BAR - icons::style_size(Icon::Back).1) / 2.).floor();
         let top_bar = div()
@@ -889,7 +992,7 @@ impl MainView {
                 cx,
                 |this, _, _| {
                     if this.layers.naomi_page.get() {
-                        this.layers.naomi_page.set(false);
+                        this.show_settings_page(false);
                     } else {
                         this.layers.hide_all();
                     }
@@ -919,6 +1022,7 @@ impl MainView {
                     .top_0()
                     .right_0()
                     .flex()
+                    .when(naomi, |d| d.invisible())
                     .child(self.icon_button(
                         "settings-section-search",
                         Icon::TopBarSearch,
@@ -1500,3 +1604,31 @@ const SCHEMES: [Scheme; 4] = [
         ],
     },
 ];
+
+/// A setting's explanation under the mouse (`Ui::Tooltip`'s look: `tooltipBg`,
+/// `tooltipFg`, `tooltipBorderFg`), shown after GPUI's tooltip delay.
+struct SettingTip(&'static str);
+
+impl gpui::Render for SettingTip {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _ = (window, cx);
+        let p =
+            tdr_theme::palette(crate::tray_menu::DARK.load(std::sync::atomic::Ordering::Relaxed));
+        let font = scale::font(13.);
+        div()
+            .max_w(gpui::px(lg(320.)))
+            .px(px(8.))
+            .py(px(5.))
+            .bg(c(p.tooltip_bg))
+            .border_1()
+            .border_color(c(p.tooltip_border_fg))
+            .text_size(font.size)
+            .line_height(font.line_height())
+            .text_color(c(p.tooltip_fg))
+            .child(self.0)
+    }
+}
+
+/// `slideDuration` and how far the old page moves aside.
+const PAGE_SLIDE: std::time::Duration = std::time::Duration::from_millis(240);
+const PAGE_SLIDE_SHIFT: f32 = 0.25;

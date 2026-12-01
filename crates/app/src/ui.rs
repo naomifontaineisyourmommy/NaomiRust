@@ -1179,11 +1179,15 @@ impl MainView {
         state.set_scroll_handler(move |event, _window, cx| {
             let near_top = event.visible_range.start <= LOAD_OLDER_THRESHOLD;
             let at_bottom = event.visible_range.end >= event.count;
+            // At the very end now (`visible_range` is of the position before
+            // this scroll: from the bottom the first step up still "reaches"
+            // the end, and an update then threw the chat back down).
+            let at_end_now = !event.is_scrolled;
             let visible_end = event.visible_range.end;
             let view = view.clone();
             cx.defer(move |cx| {
                 let _ = view.update(cx, |v, cx| {
-                    v.stick_to_bottom = at_bottom && !v.newer_available;
+                    v.stick_to_bottom = at_end_now && !v.newer_available;
                     v.stop_scroll_anim(Area::History);
                     v.scrolled(Area::History, cx);
                     v.mark_read(visible_end);
@@ -1863,8 +1867,13 @@ impl MainView {
             let (_, max, _) = self.scroll_metrics(area);
             if (to_end || to >= max - 1.) && !self.messages.is_empty() {
                 self.stick_to_bottom = true;
-                self.messages_state
-                    .scroll_to_reveal_item(self.messages.len() - 1);
+                // Past the last item: the bottom-aligned list follows its real
+                // end whatever heights its items turn out to have (revealing
+                // the last item used its estimated height and stopped short).
+                self.messages_state.scroll_to(ListOffset {
+                    item_ix: self.messages.len(),
+                    offset_in_item: px(0.),
+                });
                 self.mark_read(self.messages.len());
             }
         }
@@ -4278,7 +4287,12 @@ impl MainView {
                         .items_center()
                         .font_weight(FontWeight::SEMIBOLD)
                         .children(sender.map(|(name, color)| {
+                            // `one_line` takes its parent's width: the name's own.
+                            let w = text_width(window, name, FONT_SIZE, FontWeight::SEMIBOLD)
+                                .ceil()
+                                + 1.;
                             div()
+                                .w(gpui::px(w))
                                 .flex_shrink()
                                 .min_w(px(0.))
                                 .text_color(c(name_color(p, *color)))

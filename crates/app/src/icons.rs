@@ -183,6 +183,8 @@ pub enum Icon {
     MiniForward,
     MiniAudio,
     MiniFile,
+    /// tdesktop's tray plane (`tray_monochrome.svg`): our settings section.
+    TrayPlane,
     /// `youtubeIcon`: its background and its arrow.
     YoutubePlayBg,
     YoutubePlay,
@@ -364,6 +366,7 @@ impl Icon {
             Icon::HistoryFilePlay => Source::Png(icon_bytes!("history_file_play")),
             Icon::DialogsMiniPlay => Source::Png(icon_bytes!("dialogs__dialogs_mini_play")),
             Icon::MiniForward => Source::Png(icon_bytes!("mini_forward")),
+            Icon::TrayPlane => svg_bytes!("tray_monochrome", 20, 20),
             Icon::MiniAudio => svg_bytes!("menu__rich__audio", 18, 18),
             Icon::MiniFile => svg_bytes!("local_storage__documents", 18, 18),
             Icon::YoutubePlayBg => Source::Png(icon_bytes!("media_youtube_play_bg")),
@@ -871,25 +874,6 @@ pub fn telegram_logo() -> Arc<RenderImage> {
         .expect("bundled logo")
         .to_rgba8();
         // GPUI expects BGRA.
-        for px in image.pixels_mut() {
-            px.0.swap(0, 2);
-        }
-        Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
-            image
-        )]))
-    });
-    LOGO.clone()
-}
-
-/// The app's logo (`assets/icons/app-icon-64.png`), BGRA.
-pub fn app_logo() -> Arc<RenderImage> {
-    static LOGO: LazyLock<Arc<RenderImage>> = LazyLock::new(|| {
-        let mut image = image::load_from_memory_with_format(
-            include_bytes!("../../../assets/icons/app-icon-64.png"),
-            image::ImageFormat::Png,
-        )
-        .expect("bundled logo")
-        .to_rgba8();
         for px in image.pixels_mut() {
             px.0.swap(0, 2);
         }
