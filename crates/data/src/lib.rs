@@ -2466,6 +2466,51 @@ fn pinned_key(peer: PeerKey) -> String {
     format!("pinned:{}:{}", peer.kind as i64, peer.id)
 }
 
+fn topics_key(peer: PeerKey) -> String {
+    format!("topics:{}:{}", peer.kind as i64, peer.id)
+}
+
+fn topic_of(topic: &enums::ForumTopic, now: i32) -> Option<Topic> {
+    let enums::ForumTopic::ForumTopic(f) = topic else {
+        return None;
+    };
+    Some(Topic {
+        id: f.id,
+        title: f.title.clone(),
+        icon_color: f.icon_color,
+        icon_emoji: f.icon_emoji_id,
+        top_message: f.top_message,
+        unread: f.unread_count,
+        pinned: f.pinned,
+        closed: f.closed,
+        hidden: f.hidden,
+        muted: convert::mute_until(&f.notify_settings).is_some_and(|u| u > now),
+    })
+}
+
+/// The forum's topics as the server last listed them (its first page),
+/// `None` when never loaded or of another layer.
+pub fn cached_topics(store: &Storage, peer: PeerKey) -> Option<Vec<Topic>> {
+    let raw = store.meta(&topics_key(peer)).ok()??;
+    if raw.len() < 4 || i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != tdr_tl::LAYER {
+        return None;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i32);
+    let mut out = Vec::new();
+    let mut at = 4;
+    while at + 4 <= raw.len() {
+        let len = u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]) as usize;
+        at += 4;
+        let bytes = raw.get(at..at + len)?;
+        at += len;
+        let topic = enums::ForumTopic::from_bytes(&tdr_tl::Bytes::copy_from_slice(bytes)).ok()?;
+        out.extend(topic_of(&topic, now));
+    }
+    Some(out)
+}
+
 fn wallpaper_key(peer: PeerKey) -> String {
     format!("wallpaper:{}:{}", peer.kind as i64, peer.id)
 }
@@ -3088,25 +3133,17 @@ impl Sync {
             .await?;
         let rows: Vec<MessageRow> = t.messages.iter().filter_map(convert::message_row).collect();
         self.store_loaded(&rows, &t.users, &t.chats)?;
-        Ok(t.topics
-            .iter()
-            .filter_map(|topic| match topic {
-                enums::ForumTopic::ForumTopic(f) => Some(Topic {
-                    id: f.id,
-                    title: f.title.clone(),
-                    icon_color: f.icon_color,
-                    icon_emoji: f.icon_emoji_id,
-                    top_message: f.top_message,
-                    unread: f.unread_count,
-                    pinned: f.pinned,
-                    closed: f.closed,
-                    hidden: f.hidden,
-                    muted: convert::mute_until(&f.notify_settings)
-                        .is_some_and(|u| u > self.client.server_time()),
-                }),
-                enums::ForumTopic::Deleted(_) => None,
-            })
-            .collect())
+        // Kept for the next opening (shown before the server answers).
+        let mut raw = tdr_tl::LAYER.to_le_bytes().to_vec();
+        for topic in &t.topics {
+            let bytes = tdr_tl::Serializable::to_bytes(topic);
+            raw.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            raw.extend_from_slice(&bytes);
+        }
+        let key = topics_key(peer);
+        self.store.write(|w| w.set_meta(&key, &raw))?;
+        let now = self.client.server_time();
+        Ok(t.topics.iter().filter_map(|f| topic_of(f, now)).collect())
     }
 
     /// Stores what a request brought: its messages (no history segments change)

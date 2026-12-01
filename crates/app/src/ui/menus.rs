@@ -715,6 +715,21 @@ impl MainView {
     /// A reaction of the strip was chosen (`Selector::chosen`): the menu goes and
     /// the reaction is toggled; the expand button waits for the full panel.
     pub(super) fn strip_chosen(&mut self, key: Option<tdr_data::describe::ReactionKey>, k: usize) {
+        let from = self
+            .text_ui
+            .menu
+            .as_ref()
+            .and_then(|m| m.strip.as_ref())
+            .and_then(|s| s.image_bounds(k));
+        self.strip_chosen_from(key, from);
+    }
+
+    /// A reaction chosen where its picture was at `from` (it flies from there).
+    pub(super) fn strip_chosen_from(
+        &mut self,
+        key: Option<tdr_data::describe::ReactionKey>,
+        from: Option<gpui::Bounds<gpui::Pixels>>,
+    ) {
         let Some(open) = &mut self.text_ui.menu else {
             return;
         };
@@ -722,7 +737,6 @@ impl MainView {
             return;
         };
         let (peer, msg_id, tags) = (strip.peer, strip.msg_id, strip.tags);
-        let from = strip.image_bounds(k);
         open.menu.hide();
         if self.react_premium_error(msg_id, &key, tags) {
             return;

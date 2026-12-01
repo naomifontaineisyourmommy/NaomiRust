@@ -1,0 +1,253 @@
+//! A sent text flying from the field into its bubble
+//! (`Ui::MessageSendingTextFlight`): the field's text stays where it was
+//! until the message comes, then the message rises from there to its place
+//! in the list (`kDuration`), sliding sideways first (`kSlideDuration`), the
+//! field's text fading into the bubble (`kFadeDuration`). The list makes room
+//! for it meanwhile (`RevealHeight`) and leaves its own copy out
+//! (`hasAnimatedMessage`).
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AnyElement, Bounds, IntoElement, ParentElement, Pixels, Point, Styled, WeakEntity, Window,
+    anchored, canvas, deferred, div, point,
+};
+
+use super::{MainView, PaneRef, c};
+use crate::scale;
+
+/// `kDuration`, `kSlideDuration`, `kFadeDuration`, `kGiveUpTimeout`.
+pub(super) const DURATION: Duration = Duration::from_millis(280);
+const SLIDE: f32 = 160.;
+const FADE: f32 = 110.;
+const GIVE_UP: Duration = Duration::from_millis(1000);
+/// `historyPaddingBottom`: the lowest a message stands in the list.
+const PADDING_BOTTOM: f32 = 8.;
+
+/// Where the flying copy's text was drawn (window coordinates).
+pub(super) type TextAt = Rc<Cell<Option<Point<Pixels>>>>;
+
+pub(super) struct SendFlight {
+    /// The sent text as the field showed it.
+    text: String,
+    /// The field's text's top left and width (window coordinates).
+    from: Point<Pixels>,
+    width: f32,
+    captured: Instant,
+    /// The message once it came, when, and when it started to fly.
+    pub(super) msg_id: Option<i32>,
+    arrived: Option<Instant>,
+    start: Option<Instant>,
+    /// The flying row's start against its place (`_residual`).
+    residual: Option<(f32, f32)>,
+    /// Where the flying copy's text and row were painted last.
+    text_at: Rc<Cell<Option<Point<Pixels>>>>,
+    row_at: Rc<Cell<Option<Point<Pixels>>>>,
+}
+
+/// `RiseProgress`: `CubicBezier(0.25, 0.1, 0.25, 1)`.
+pub(super) fn rise(t: f32) -> f32 {
+    crate::anim::cubic_bezier((0.25, 0.1), (0.25, 1.), t)
+}
+
+impl SendFlight {
+    pub(super) fn new(text: String, from: Point<Pixels>, width: f32) -> Self {
+        Self {
+            text,
+            from,
+            width,
+            captured: Instant::now(),
+            msg_id: None,
+            arrived: None,
+            start: None,
+            residual: None,
+            text_at: Rc::new(Cell::new(None)),
+            row_at: Rc::new(Cell::new(None)),
+        }
+    }
+
+    /// Too late to start (`StartDeadline`): the message just appears.
+    pub(super) fn late(&self) -> bool {
+        self.msg_id.is_none() && self.captured.elapsed() + DURATION > GIVE_UP
+    }
+
+    /// The message `text` came: it flies if it is ours.
+    pub(super) fn matches(&self, text: &str) -> bool {
+        self.msg_id.is_none() && !self.late() && text.trim() == self.text.trim()
+    }
+
+    pub(super) fn arrived(&mut self, id: i32) {
+        self.msg_id = Some(id);
+        self.arrived = Some(Instant::now());
+    }
+
+    fn elapsed_ms(&self) -> f32 {
+        self.start.map_or(0., |s| s.elapsed().as_secs_f32() * 1000.)
+    }
+
+    pub(super) fn done(&self) -> bool {
+        self.start.is_some_and(|s| s.elapsed() >= DURATION)
+    }
+
+    /// The list's progress of making room (0 to 1).
+    pub(super) fn reveal_progress(&self) -> Option<f32> {
+        let start = self.start?;
+        Some(rise(
+            (start.elapsed().as_secs_f32() / DURATION.as_secs_f32()).min(1.),
+        ))
+    }
+}
+
+impl MainView {
+    /// The flight's id while the list leaves its message out.
+    pub(super) fn flying_id(&self) -> Option<i32> {
+        self.send_flight.as_ref().and_then(|f| f.msg_id)
+    }
+
+    /// One frame: drops a flight that is over or never came.
+    pub(super) fn step_send_flight(&mut self, window: &mut Window) {
+        let Some(flight) = &mut self.send_flight else {
+            return;
+        };
+        if flight.done() || (flight.msg_id.is_none() && flight.late()) {
+            self.send_flight = None;
+            return;
+        }
+        window.request_animation_frame();
+    }
+
+    /// The flying copy over the chat: the field's text, then the message.
+    pub(super) fn render_send_flight(
+        &mut self,
+        window: &Window,
+        view: &WeakEntity<Self>,
+    ) -> Option<AnyElement> {
+        let p = self.palette();
+        let flight = self.send_flight.as_ref()?;
+        let font = scale::font(13.);
+        let (text, width, from) = (flight.text.clone(), flight.width, flight.from);
+        let source = move |opacity: f32| {
+            div()
+                .w(gpui::px(width.max(1.)))
+                .text_size(font.size)
+                .line_height(font.line_height())
+                .text_color(c(p.history_text_out_fg))
+                .opacity(opacity)
+                .child(text.clone())
+        };
+        let Some(id) = flight.msg_id else {
+            // Not here yet: the text stays where it was typed.
+            return Some(deferred(anchored().position(from).child(source(1.))).into_any_element());
+        };
+        let ix = self.messages.iter().position(|m| m.id == id)?;
+        // `globalLiveTopLeft` clamped into the list (`clampedTarget`).
+        let viewport = self.messages_state.viewport_bounds();
+        let row = self.messages_state.bounds_for_item(ix).or_else(|| {
+            let above = self.messages_state.bounds_for_item(ix.checked_sub(1)?)?;
+            Some(Bounds::new(
+                point(viewport.left(), above.bottom()),
+                gpui::size(viewport.size.width, gpui::px(0.)),
+            ))
+        })?;
+        let height = f32::from(row.size.height);
+        let lowest = (f32::from(viewport.bottom()) - height - scale::lg(PADDING_BOTTOM))
+            .max(f32::from(viewport.top()));
+        let target = (
+            f32::from(viewport.left()),
+            f32::from(row.top()).clamp(f32::from(viewport.top()), lowest),
+        );
+        let flight = self.send_flight.as_mut()?;
+        let offset = match (flight.text_at.get(), flight.row_at.get()) {
+            (Some(t), Some(r)) => Some((f32::from(t.x - r.x), f32::from(t.y - r.y))),
+            _ => None,
+        };
+        if flight.residual.is_none() {
+            if let Some((dx, dy)) = offset {
+                flight.residual = Some((
+                    f32::from(from.x) - dx - target.0,
+                    f32::from(from.y) - dy - target.1,
+                ));
+                flight.start = Some(Instant::now());
+            } else if flight
+                .arrived
+                .is_some_and(|a| a.elapsed() > Duration::from_millis(80))
+            {
+                // Its text was never drawn: it just rises.
+                flight.residual = Some((0., 0.));
+                flight.start = Some(Instant::now());
+            }
+        }
+        let elapsed = flight.elapsed_ms();
+        let (rx, ry) = flight.residual.unwrap_or((0., 0.));
+        let slide = 1. - crate::anim::ease_out_quint((elapsed / SLIDE).min(1.));
+        let up = 1. - rise((elapsed / DURATION.as_millis() as f32).min(1.));
+        let at = point(
+            gpui::px(target.0 + rx * slide),
+            gpui::px(target.1 + ry * up),
+        );
+        let mix = if flight.residual.is_some() {
+            (elapsed / FADE).min(1.)
+        } else {
+            0.
+        };
+        let (text_at, row_at) = (flight.text_at.clone(), flight.row_at.clone());
+        let text_offset = offset.unwrap_or((0., 0.));
+        let pane = PaneRef {
+            peer: self.selected,
+            messages: &self.messages,
+            unread_bar: None,
+            highlight: None,
+            live: false,
+            thread_root: self.thread.as_ref().and_then(|t| t.root),
+        };
+        self.flight_text_at.replace(Some(text_at));
+        let message = self.render_message_in(pane, ix, window, view);
+        self.flight_text_at.replace(None);
+        let width = f32::from(viewport.size.width);
+        Some(
+            deferred(
+                anchored().position(at).child(
+                    div()
+                        .relative()
+                        .w(gpui::px(width))
+                        .child(
+                            canvas(
+                                move |bounds, _, _| row_at.set(Some(bounds.origin)),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                        // Not measured yet: drawn unseen for its text's place.
+                        .child(div().opacity(mix.max(0.001)).child(message))
+                        .children((mix < 1.).then(|| {
+                            div()
+                                .absolute()
+                                .left(gpui::px(text_offset.0))
+                                .top(gpui::px(text_offset.1))
+                                .child(source(1. - mix))
+                        })),
+                ),
+            )
+            .into_any_element(),
+        )
+    }
+}
+
+/// Wraps a message's text so the flight learns where it is drawn.
+pub(super) fn mark_text(text: AnyElement, at: Rc<Cell<Option<Point<Pixels>>>>) -> AnyElement {
+    div()
+        .relative()
+        .child(
+            canvas(
+                move |bounds, _, _| at.set(Some(bounds.origin)),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+        .child(text)
+        .into_any_element()
+}

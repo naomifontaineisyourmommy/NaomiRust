@@ -63,6 +63,8 @@ pub(super) struct ThreadView {
 pub(super) struct ForumView {
     pub peer: PeerKey,
     pub topics: Option<Vec<TopicItem>>,
+    /// When the topics came (they fade in).
+    pub appear: Option<Instant>,
     pub start: Instant,
     /// The open topic (highlighted).
     pub active: Option<i32>,
@@ -186,6 +188,7 @@ impl MainView {
         self.forum = Some(ForumView {
             peer,
             topics: None,
+            appear: None,
             start: Instant::now(),
             active: None,
         });
@@ -278,12 +281,40 @@ impl MainView {
             .or_else(|| chat.as_ref().map(|c| c.status.clone()))
             .unwrap_or_default();
         let active = forum.active.filter(|_| self.selected == Some(peer));
+        let appear = super::skeleton::appear_opacity(forum.appear);
+        if appear < 1. {
+            window.request_animation_frame();
+        }
         let rows: Vec<AnyElement> = match &forum.topics {
             Some(topics) => topics
                 .iter()
-                .map(|t| self.render_topic_row(peer, t, active == Some(t.id), width, window, cx))
+                .map(|t| {
+                    div()
+                        .opacity(appear)
+                        .child(self.render_topic_row(
+                            peer,
+                            t,
+                            active == Some(t.id),
+                            width,
+                            window,
+                            cx,
+                        ))
+                        .into_any_element()
+                })
                 .collect(),
-            None => Vec::new(),
+            None => vec![self.skeleton_rows(
+                &super::skeleton::RowShape {
+                    height: TOPIC_ROW_HEIGHT,
+                    photo: (TOPIC_ICON_POSITION.0, TOPIC_ICON_POSITION.1, TOPIC_ICON),
+                    text_left: TOPIC_NAME_LEFT,
+                    name_top: TOPIC_NAME_TOP,
+                    text_top: TOPIC_TEXT_TOP,
+                },
+                width,
+                f32::from(window.viewport_size().height),
+                forum.start,
+                window,
+            )],
         };
         let bar = div()
             .flex_none()

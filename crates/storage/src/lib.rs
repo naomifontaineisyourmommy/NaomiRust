@@ -554,6 +554,59 @@ impl Storage {
         })
     }
 
+    /// Up to `each` cached messages of the history segment on both sides of
+    /// `id` (it included), newest first: a window around a message deep in
+    /// the cached history, instead of everything down to it.
+    pub fn around(&self, peer: PeerKey, id: i32, each: usize) -> Result<Vec<MessageRow>> {
+        let Some((top, Some(from))) = self
+            .conn
+            .prepare_cached(
+                "SELECT top_message, cached_from FROM dialogs WHERE kind = ?1 AND id = ?2",
+            )?
+            .query_row(params![peer.kind as i64, peer.id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?
+        else {
+            return Ok(Vec::new());
+        };
+        let read = |sql: &str, lo: i32, hi: i32| -> Result<Vec<MessageRow>> {
+            let mut stmt = self.conn.prepare_cached(sql)?;
+            stmt.query_map(
+                params![peer.kind as i64, peer.id, lo, hi, each as i64],
+                |r| {
+                    Ok(MessageRow {
+                        peer,
+                        id: r.get(0)?,
+                        date: r.get(1)?,
+                        from: peer_key(r.get(2)?, r.get(3)?),
+                        out: r.get(4)?,
+                        text: r.get(5)?,
+                        raw: raw(r.get(6)?, r.get(7)?),
+                    })
+                },
+            )?
+            .collect::<Result<Vec<_>>>()
+        };
+        let mut newer = read(
+            "SELECT id, date, from_kind, from_id, out, text, raw_layer, raw FROM messages
+             WHERE kind = ?1 AND peer_id = ?2 AND id > ?3 AND id <= ?4
+             ORDER BY id ASC LIMIT ?5",
+            id,
+            top,
+        )?;
+        let older = read(
+            "SELECT id, date, from_kind, from_id, out, text, raw_layer, raw FROM messages
+             WHERE kind = ?1 AND peer_id = ?2 AND id <= ?4 AND id >= ?3
+             ORDER BY id DESC LIMIT ?5",
+            from,
+            id,
+        )?;
+        newer.reverse();
+        newer.extend(older);
+        Ok(newer)
+    }
+
     /// The chat list of `folder_id` (0 = main), pinned first, then by last message.
     /// All local drafts: chat, text, date.
     pub fn drafts(&self) -> Result<Vec<(PeerKey, String, i32)>> {

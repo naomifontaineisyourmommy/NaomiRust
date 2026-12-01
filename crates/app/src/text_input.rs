@@ -760,6 +760,16 @@ impl TextInput {
     }
 
     /// The lines the text takes, wrapped (1 when empty).
+    /// Where the text is drawn (its top left, scrolled, window coordinates)
+    /// and how wide (the sending flight starts there).
+    pub fn text_frame(&self) -> Option<(Point<Pixels>, f32)> {
+        let bounds = self.bounds?;
+        Some((
+            point(bounds.left(), bounds.top() - self.scroll_y),
+            f32::from(bounds.size.width),
+        ))
+    }
+
     pub fn shown_lines(&self) -> usize {
         self.layout.as_ref().map_or(1, |l| {
             (l.height / f32::from(line_height())).round().max(1.) as usize

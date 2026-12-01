@@ -1635,24 +1635,43 @@ fn chat_wallpaper(
 /// background, as last seen), on its own connection: the data thread may be
 /// busy with the network for a while (the start's sync, the previous chat's
 /// requests). The data thread sends the fresh state after.
+/// What the cache reader shows at once: an opened chat, an opened forum's
+/// topics.
+#[derive(Clone, Copy, PartialEq)]
+enum CacheJob {
+    Chat(PeerKey),
+    Forum(PeerKey),
+}
+
 fn spawn_cache_reader(
     path: PathBuf,
     tx: mpsc::UnboundedSender<Update>,
-) -> std::sync::mpsc::Sender<PeerKey> {
-    let (job_tx, job_rx) = std::sync::mpsc::channel::<PeerKey>();
+) -> std::sync::mpsc::Sender<CacheJob> {
+    let (job_tx, job_rx) = std::sync::mpsc::channel::<CacheJob>();
     std::thread::Builder::new()
         .name("cache reader".into())
         .spawn(move || {
             let mut store: Option<Storage> = None;
-            while let Ok(mut peer) = job_rx.recv() {
+            while let Ok(mut job) = job_rx.recv() {
                 // Only the last of quick clicks.
                 while let Ok(next) = job_rx.try_recv() {
-                    peer = next;
+                    job = next;
                 }
                 if store.is_none() {
                     store = Storage::open_reader(&path).ok();
                 }
                 let Some(store) = &store else { continue };
+                let peer = match job {
+                    CacheJob::Chat(peer) => peer,
+                    CacheJob::Forum(peer) => {
+                        if let Some(topics) = tdr_data::cached_topics(store, peer) {
+                            let ctx = Context::load(store);
+                            let topics = topic_items(store, peer, &topics, &ctx);
+                            let _ = tx.send(Update::Topics { peer, topics });
+                        }
+                        continue;
+                    }
+                };
                 let shown = Shown::Latest(open_count(store, peer));
                 if let Err(e) = send_history(store, peer, &shown, None, &tx) {
                     debug!("cached history: {e}");
@@ -3388,7 +3407,10 @@ pub fn start(
                         }
                         cmd => {
                             if let Command::OpenChat(peer) = &cmd {
-                                let _ = cache_reader.send(*peer);
+                                let _ = cache_reader.send(CacheJob::Chat(*peer));
+                            }
+                            if let Command::OpenForum(peer) = &cmd {
+                                let _ = cache_reader.send(CacheJob::Forum(*peer));
                             }
                             if data_tx.send(cmd).is_err() {
                                 break;
@@ -5069,7 +5091,19 @@ async fn run(
                             Some(id) => sync.store().count_from(peer, id)?,
                             None => None,
                         };
-                        if let Some(n) = cached_from {
+                        if let Some(n) = cached_from
+                            && n > HISTORY * 2
+                            && let Some(id) = msg_id
+                        {
+                            // Deep in the cached history: a window around it at
+                            // once (`showAtPosition` loads around, not down to it).
+                            let rows = sync.store().around(peer, id, WINDOW_PAGE as usize)?;
+                            shown = Shown::Window {
+                                rows,
+                                older_done: false,
+                                newer_done: false,
+                            };
+                        } else if let Some(n) = cached_from {
                             shown = Shown::Latest(open_count(sync.store(), peer).max(n + 30));
                         } else if msg_id.is_none() {
                             // The latest messages: the cached ones now, then fresh.

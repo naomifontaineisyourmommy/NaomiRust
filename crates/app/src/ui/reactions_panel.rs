@@ -405,11 +405,15 @@ impl MainView {
                         );
                     }
                     Cell::Custom(id) => {
+                        let bounds_out = strip.custom_bounds.clone();
+                        let bounds_in = strip.custom_bounds.clone();
                         content = content.child(
                             cell_div(index, left, top)
                                 .child(
                                     canvas(
-                                        |_, _, _| {},
+                                        move |bounds, _, _| {
+                                            bounds_out.borrow_mut().insert(id, bounds);
+                                        },
                                         move |bounds, _, window, _| {
                                             let side = custom_side as f32 / scale::get();
                                             let at = point(
@@ -430,11 +434,19 @@ impl MainView {
                                     .size_full(),
                                 )
                                 .on_click(move |_, _, cx| {
+                                    // From the emoji's picture in its cell.
+                                    let from = bounds_in.borrow().get(&id).map(|b| {
+                                        let side = gpui::px(custom_side as f32 / scale::get());
+                                        gpui::Bounds::new(
+                                            point(
+                                                b.origin.x + (b.size.width - side) / 2.,
+                                                b.origin.y + (b.size.height - side) / 2.,
+                                            ),
+                                            gpui::size(side, side),
+                                        )
+                                    });
                                     let _ = click.update(cx, |this, cx| {
-                                        this.strip_chosen(
-                                            Some(ReactionKey::Custom(id)),
-                                            usize::MAX,
-                                        );
+                                        this.strip_chosen_from(Some(ReactionKey::Custom(id)), from);
                                         cx.notify();
                                     });
                                 }),

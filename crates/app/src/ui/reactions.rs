@@ -314,9 +314,14 @@ impl MainView {
             clip(r.center.as_ref(), image).or_else(|| clip(r.select.as_ref(), image))
         });
         let effect = available.and_then(|r| clip(r.around.as_ref(), image * 2));
-        let icon = available
-            .and_then(|r| r.select.as_ref())
-            .map(|d| Clip::new(d.id, (lg(STRIP_IMAGE) * HOVER_SCALE * s).round() as u32));
+        let fly_side = (lg(STRIP_IMAGE) * HOVER_SCALE * s).round() as u32;
+        let icon = match &key {
+            // A custom emoji flies as itself (`ChosenReaction::icon`).
+            ReactionKey::Custom(id) => Some(Clip::new(*id, fly_side)),
+            _ => available
+                .and_then(|r| r.select.as_ref())
+                .map(|d| Clip::new(d.id, fly_side)),
+        };
         let emoji = match &key {
             ReactionKey::Emoji(e) => tdr_emoji::find(e).map(|(e, _)| e),
             _ => None,
@@ -1310,6 +1315,10 @@ pub(super) struct StripState {
     pub(super) unhovered: Option<(usize, std::time::Instant)>,
     /// Where the cells are on screen (the fly animation starts there).
     pub(super) cell_bounds: std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>,
+    /// The full panel's custom emoji, where each was drawn (they fly from
+    /// there when chosen).
+    pub(super) custom_bounds:
+        std::rc::Rc<std::cell::RefCell<HashMap<i64, gpui::Bounds<gpui::Pixels>>>>,
     /// Custom emoji allowed (the expand button is always there) and Saved
     /// Messages tags (the about text over the strip).
     pub(super) custom_allowed: bool,
@@ -1353,6 +1362,7 @@ impl StripState {
             hovered: None,
             unhovered: None,
             cell_bounds: Default::default(),
+            custom_bounds: Default::default(),
             expanded: None,
             panel_scroll: gpui::ScrollHandle::new(),
         }

@@ -85,6 +85,12 @@ impl MainView {
     }
 
     /// The list the window shows: the open folder's or the archive's.
+    /// The shown chat list has not come yet (a folder or the archive opened
+    /// for the first time): placeholders stand in.
+    pub(super) fn list_loading(&self) -> bool {
+        self.dialogs.is_empty() && !self.folder_lists.contains_key(&self.shown_list_id())
+    }
+
     pub(super) fn shown_list_id(&self) -> i32 {
         if self.archive_open {
             crate::bridge::ARCHIVE_LIST

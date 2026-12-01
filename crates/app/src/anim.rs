@@ -14,6 +14,47 @@ pub fn ease_out_circ(t: f32) -> f32 {
 }
 
 /// `anim::sineInOut`.
+/// `anim::easeOutQuint`.
+pub fn ease_out_quint(t: f32) -> f32 {
+    1. - (1. - t).powi(5)
+}
+
+/// A CSS-like cubic Bézier easing through (0, 0), `p1`, `p2`, (1, 1)
+/// (`Ui::Premium::CubicBezier`): `t` is the time (x), the result its y.
+pub fn cubic_bezier((x1, y1): (f32, f32), (x2, y2): (f32, f32), t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    let at = |a: f32, b: f32, s: f32| {
+        let u = 1. - s;
+        3. * u * u * s * a + 3. * u * s * s * b + s * s * s
+    };
+    let slope = |a: f32, b: f32, s: f32| {
+        let u = 1. - s;
+        3. * u * u * a + 6. * u * s * (b - a) + 3. * s * s * (1. - b)
+    };
+    // The curve's parameter whose x is `t` (Newton, then bisection).
+    let mut s = t;
+    for _ in 0..8 {
+        let dx = at(x1, x2, s) - t;
+        let d = slope(x1, x2, s);
+        if dx.abs() < 1e-5 || d.abs() < 1e-6 {
+            break;
+        }
+        s = (s - dx / d).clamp(0., 1.);
+    }
+    if (at(x1, x2, s) - t).abs() > 1e-3 {
+        let (mut lo, mut hi) = (0., 1.);
+        for _ in 0..30 {
+            s = (lo + hi) / 2.;
+            if at(x1, x2, s) < t {
+                lo = s;
+            } else {
+                hi = s;
+            }
+        }
+    }
+    at(y1, y2, s)
+}
+
 pub fn sine_in_out(t: f32) -> f32 {
     -((std::f32::consts::PI * t).cos() - 1.) / 2.
 }

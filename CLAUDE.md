@@ -325,6 +325,21 @@
 - Opening a chat shows the cache first through the `cache reader` thread
   (`Storage::open_reader`, `spawn_cache_reader`): history, pinned
   (`tdr_data::cached_pinned`) and background (`cached_wallpaper`).
+- Unread reactions: `dialogs.unread_reactions` (schema 10), patched by
+  `updateMessageReactions` (`describe::reactions_unread`), read by
+  `Sync::read_message_contents` (`Command::ReadContents` from `scan_visible`);
+  the list comes from `Sync::unread_reactions` (`Update::UnreadReactions`), the
+  corner button is `render_unread_reactions_button`. A deleted top message
+  falls back to the previous cached one (`Writer::fix_deleted_top`) or
+  `Applied::lost_tops` reloads the entry.
+- Sending: `ui/send_flight.rs` (the text flies from the field,
+  `MessageSendingTextFlight`); reveals scroll against the new message
+  (`place_reveal`), never from an absolute offset. List placeholders:
+  `ui/skeleton.rs` (`list_loading`, `list_appear`). Forum topics are cached in
+  `meta` (`tdr_data::cached_topics`, shown by the cache reader's
+  `CacheJob::Forum`).
+- Bot buttons: `BotButton.color`/`icon` (`keyboardButtonStyle`),
+  `bot_keyboard::button_label`. Invoices are `Plan::Card` with `boxed: false`.
 - The pinned bar follows the message at the list's bottom edge
   (`MainView::scan_visible` -> `track_pinned`); `show_message` scrolls to a
   message with the animation (GPUI patch 7 gives bounds above the top).
