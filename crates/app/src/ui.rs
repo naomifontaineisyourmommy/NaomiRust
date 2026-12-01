@@ -395,8 +395,18 @@ struct ReplyDraft {
 /// `historyReplyPadding`, `historyReplyTop` / `historyReplyBottom`: a reply's box in
 /// a message.
 const REPLY_PADDING: [f32; 4] = [11., 2., 6., 2.];
+/// `historyReplyPreviewMargin` (left, top, right, bottom), `historyReplyPreview`,
+/// `historyQuoteStyle.outline`.
+const REPLY_PREVIEW_MARGIN: (f32, f32, f32, f32) = (7., 4., 4., 4.);
+const REPLY_PREVIEW: f32 = media::REPLY_PREVIEW;
+const REPLY_QUOTE_OUTLINE: f32 = 3.;
 /// `msgReplyPadding.left`: the gap between unwrapped media and its info.
 const MSG_REPLY_PADDING_LEFT: f32 = 6.;
+/// `msgTagBadgePadding`'s sides.
+const TAG_BADGE_PADDING_X: f32 = 5.;
+/// `msgReplyPadding.right`, `.top`.
+const MSG_REPLY_PADDING_RIGHT: f32 = 11.;
+const MSG_REPLY_PADDING_TOP: f32 = 6.;
 const REPLY_TOP: f32 = 2.;
 const REPLY_BOTTOM: f32 = 2.;
 /// `historyReplyHeight`, `historyReplySkip`, `historyReplyIconPosition`,
@@ -1045,6 +1055,13 @@ impl MainView {
         // `--demo --about`: the About box at once (screenshots).
         if accounts.read(cx).is_demo() && std::env::args().any(|a| a == "--about") {
             layers.show_layer(layers::LayerBox::About);
+        }
+        // `--demo --settings[=naomi]`: Settings at once (its page too).
+        if accounts.read(cx).is_demo()
+            && let Some(arg) = std::env::args().find(|a| a.starts_with("--settings"))
+        {
+            layers.show_special(layers::Special::Settings);
+            layers.naomi_page.set(arg == "--settings=naomi");
         }
 
         Self {
@@ -2060,6 +2077,10 @@ impl MainView {
             }
             Update::MediaProgress { key, loaded } => {
                 self.media_progress_came(key, loaded);
+                cx.notify();
+            }
+            Update::VideoUserpic(found) => {
+                self.video_userpic_came(found);
                 cx.notify();
             }
             Update::VideoStream { key, file } => {
@@ -3608,10 +3629,7 @@ impl MainView {
             (lg(MSG_MAX_WIDTH).min(chat_width - lg(reserved)) - 2. * pad_x).max(lg(120.));
         let text_font = scale::font(FONT_SIZE);
         let date_font = scale::font(DATE_FONT_SIZE);
-        let sender = item
-            .sender
-            .as_ref()
-            .filter(|_| !prev_attached && !comments_root);
+        let sender = item.sender.as_ref().filter(|_| !prev_attached);
         // Media is not drawn yet: its caption stands in ("Photo", "Voice message").
         // Media not drawn yet: its caption stands in ("Photo", "Voice message").
         let media = item.media.as_ref().filter(|_| plan.is_none());
@@ -3652,6 +3670,11 @@ impl MainView {
                     && post.is_none_or(|p| p.comments.is_none())
                     && !comments_root)
         });
+        // `UnwrappedMedia`: stickers and round videos have no bubble, so no
+        // name; the forward, `via` and the reply go in a panel beside them
+        // (`drawSurrounding`).
+        let unwrapped_side = bubbleless && plan.as_ref().is_some_and(|p| p.unwrapped());
+        let sender = sender.filter(|_| !unwrapped_side);
         let time_text = if item.edited {
             format!("edited {}", item.time)
         } else {
@@ -3664,7 +3687,9 @@ impl MainView {
         };
         // The views before it: the eye (`historyViewsWidth`) and the count, then
         // `historyViewsSpace`.
-        let views = post.and_then(|p| p.views.clone());
+        let views = post
+            .and_then(|p| p.views.clone())
+            .or_else(|| item.views_text.clone());
         let views_w = views.as_ref().map_or(0., |v| {
             lg(VIEWS_WIDTH)
                 + text_width(window, v, DATE_FONT_SIZE, FontWeight::NORMAL).ceil()
@@ -3754,12 +3779,41 @@ impl MainView {
         let reactions_w = reactions.map_or(0., |r| {
             Self::reactions_max_width(r, skip_w, window).min(max_text)
         });
+        // `HistoryMessageVia`: "via @bot" after the name, or alone when there
+        // is no name; in the forward line when it is a forward.
+        let via = item.via.as_ref().filter(|_| !unwrapped_side);
+        // `RightBadge`: "channel" is not shown in the post's own thread.
+        let badge = item
+            .badge
+            .as_ref()
+            .filter(|b| !(b.channel && pane.thread_root.is_some()))
+            .filter(|_| sender.is_some());
+        let via_in_name = via.filter(|_| item.forwarded.is_none());
+        let name_line = sender.is_some() || via_in_name.is_some();
+        let via_w = via_in_name.map_or(0., |v| {
+            text_width(
+                window,
+                &format!(" via {v}"),
+                FONT_SIZE,
+                FontWeight::SEMIBOLD,
+            )
+        });
+        let badge_w = badge.map_or(0., |b| {
+            let text_w = text_width(window, &b.text, FONT_SIZE, FontWeight::NORMAL);
+            lg(MSG_PADDING_X)
+                + match b.role {
+                    crate::bridge::BadgeRole::User => text_w,
+                    _ => (lg(TAG_BADGE_PADDING_X) * 2. + text_w).max(text_font.height - lg(1.)),
+                }
+        });
         let name_w = sender.map_or(0., |(name, _)| {
             text_width(window, name, FONT_SIZE, FontWeight::SEMIBOLD)
-        });
+        }) + via_w
+            + badge_w;
         // "Forwarded from [userpic] Name" (`HistoryMessageForwarded::text`).
         const FORWARDED_FROM: &str = "Forwarded from ";
-        let forwarded = item.forwarded.as_ref();
+        let side_forwarded = item.forwarded.as_ref().filter(|_| unwrapped_side);
+        let forwarded = item.forwarded.as_ref().filter(|_| !unwrapped_side);
         let forwarded_w = forwarded.map_or(0., |f| {
             text_width(window, FORWARDED_FROM, FONT_SIZE, FontWeight::SEMIBOLD)
                 + f.author
@@ -3774,7 +3828,9 @@ impl MainView {
             .reply
             .as_ref()
             .filter(|r| pane.thread_root != Some(r.msg_id));
-        let reply_w = reply.map_or(0., |r| {
+        let side_reply = reply.filter(|_| unwrapped_side);
+        let reply = reply.filter(|_| !unwrapped_side);
+        let reply_w = side_reply.or(reply).map_or(0., |r| {
             lg(REPLY_PADDING[0])
                 + text_width(window, &r.name, FONT_SIZE, FontWeight::SEMIBOLD).max(text_width(
                     window,
@@ -3898,7 +3954,14 @@ impl MainView {
         // The group side is the one with the userpic (left) or, for outgoing messages in
         // a narrow chat, the right side. The last message of a group has a tail there,
         // where its bottom corner is square (`countMessageRounding`, `Corner::Tail`).
-        let tail_corner = if next_attached { small } else { px(0.) };
+        // `skipTail`: the comments root has none.
+        let tail_corner = if next_attached {
+            small
+        } else if comments_root {
+            large
+        } else {
+            px(0.)
+        };
         let (tl, tr, bl, br) = if right_side {
             (
                 large,
@@ -3966,14 +4029,14 @@ impl MainView {
             } else {
                 let above = media_on_top.unwrap_or(true);
                 let has_text = !text.is_empty();
-                let something_above = sender.is_some()
-                    || forwarded.is_some()
-                    || reply.is_some()
-                    || (!above && has_text);
-                let something_below = (reactions.is_some() && !reactions_outside)
-                    || comments.is_some()
-                    || (above && has_text);
+                let something_above =
+                    name_line || forwarded.is_some() || reply.is_some() || (!above && has_text);
+                // `updateMediaInBubbleState`: the comments bar does not count
+                // (the media stays at the bottom, its corners square above it).
+                let something_below =
+                    (reactions.is_some() && !reactions_outside) || (above && has_text);
                 let (top, bottom) = (!something_above, !something_below);
+                let round_bottom = bottom && comments.is_none();
                 let w = inner + 2. * pad_x;
                 let h = self.media_height(plan, w, (top, bottom), inner, window);
                 media_h = h;
@@ -3981,8 +4044,8 @@ impl MainView {
                 let corners = gpui::Corners {
                     top_left: if top { tl } else { zero },
                     top_right: if top { tr } else { zero },
-                    bottom_left: if bottom { bl } else { zero },
-                    bottom_right: if bottom { br } else { zero },
+                    bottom_left: if round_bottom { bl } else { zero },
+                    bottom_right: if round_bottom { br } else { zero },
                 };
                 if bottom && plan.info_over() {
                     info_over = Some(media::InfoOver::Image);
@@ -4177,14 +4240,64 @@ impl MainView {
             .text_color(c(fg))
             .flex()
             .flex_col()
-            .children(sender.map(|(name, color)| {
-                div()
-                    .w(gpui::px(inner))
-                    .h(text_font.line_height())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(name_color(p, *color)))
-                    .child(one_line(name.clone()))
-            }))
+            .when(name_line, |d| {
+                let service_fg = if item.out {
+                    p.msg_out_service_fg
+                } else {
+                    p.msg_in_service_fg
+                };
+                let badge_el = badge.map(|b| {
+                    let color = match b.role {
+                        crate::bridge::BadgeRole::Creator => p.rank_owner_fg,
+                        crate::bridge::BadgeRole::Admin => p.rank_admin_fg,
+                        crate::bridge::BadgeRole::User => p.rank_user_fg,
+                    };
+                    let pill = b.role != crate::bridge::BadgeRole::User;
+                    let mut tint = c(color);
+                    tint.a = 0.15;
+                    div()
+                        .flex_none()
+                        .ml(px(MSG_PADDING_X))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(c(color))
+                        .when(pill, |d| {
+                            d.px(px(TAG_BADGE_PADDING_X))
+                                .h(gpui::px(text_font.height - lg(1.)))
+                                .flex()
+                                .items_center()
+                                .rounded_full()
+                                .bg(tint)
+                        })
+                        .child(b.text.clone())
+                });
+                d.child(
+                    div()
+                        .w(gpui::px(inner))
+                        .h(text_font.line_height())
+                        .flex()
+                        .items_center()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .children(sender.map(|(name, color)| {
+                            div()
+                                .flex_shrink()
+                                .min_w(px(0.))
+                                .text_color(c(name_color(p, *color)))
+                                .child(one_line(name.clone()))
+                        }))
+                        .children(via_in_name.map(|v| {
+                            div()
+                                .flex_none()
+                                .text_color(c(service_fg))
+                                .child(if sender.is_some() {
+                                    format!("\u{a0}via {v}")
+                                } else {
+                                    format!("via {v}")
+                                })
+                        }))
+                        .child(div().flex_1())
+                        .children(badge_el),
+                )
+            })
             .children(forwarded.map(|f| {
                 let fwd_fg = if item.out {
                     p.msg_out_service_fg
@@ -4212,7 +4325,10 @@ impl MainView {
                                 false,
                             ))
                     }))
-                    .child(div().flex_1().min_w(px(0.)).child(one_line(f.name.clone())))
+                    .child(div().flex_1().min_w(px(0.)).child(one_line(match via {
+                        Some(v) => format!("{} via {v}", f.name),
+                        None => f.name.clone(),
+                    })))
             }))
             .children(
                 reply.map(|r| self.render_reply_box(r, item.out, inner, pane.live, window, view)),
@@ -4262,7 +4378,7 @@ impl MainView {
             }));
         // The tail (`bubble_tail`) hangs outside the square corner; the shadow line
         // continues under it (`PaintBubbleGeneric`).
-        let tail = (!next_attached && !bubbleless).then(|| {
+        let tail = (!next_attached && !bubbleless && !comments_root).then(|| {
             let (tail_w, tail_h) = (lg(TAIL_SIZE.0), lg(TAIL_SIZE.1));
             let fill = c(bg);
             div()
@@ -4293,12 +4409,63 @@ impl MainView {
             + text_h
             + reactions_h
             + text_font.height
-                * (sender.is_some() as u8 + forwarded.is_some() as u8 + media_line.is_some() as u8)
-                    as f32;
+                * (name_line as u8 + forwarded.is_some() as u8 + media_line.is_some() as u8) as f32;
         // "Go to original" (`drawRightAction`): a round button beside the bubble, at
         // its bottom (`historyFastShareBottom` up, centered on short bubbles).
         // `displayFastShare`: channel posts get the round "share" button there
         // (forwarding is not done yet: a stub).
+        let side_panel = (side_forwarded.is_some() || side_reply.is_some()).then(|| {
+            let pad = lg(MSG_REPLY_PADDING_LEFT);
+            let pad_r = lg(MSG_REPLY_PADDING_RIGHT);
+            let fwd_text = side_forwarded.map(|f| format!("{FORWARDED_FROM}{}", f.name));
+            let fwd_w = fwd_text.as_ref().map_or(0., |t| {
+                2. * pad + text_width(window, t, FONT_SIZE, FontWeight::SEMIBOLD) + pad_r
+            });
+            let room = (chat_width - lg(reserved) - media_sticker_w - pad).max(lg(60.));
+            let panel_w = fwd_w
+                .max(side_reply.map_or(0., |_| pad + reply_w))
+                .min(room);
+            let panel = div()
+                .absolute()
+                .top_0()
+                .w(gpui::px(panel_w))
+                .when(right_side, |d| d.right(gpui::px(media_sticker_w + pad)))
+                .when(!right_side, |d| d.left(gpui::px(media_sticker_w + pad)))
+                .rounded(px(MSG_RADIUS_SMALL))
+                .bg(c(p.msg_service_bg))
+                .text_color(c(p.msg_service_fg))
+                .flex()
+                .flex_col()
+                .py(gpui::px(lg(MSG_REPLY_PADDING_TOP)))
+                .children(fwd_text.map(|t| {
+                    div()
+                        .pl(gpui::px(pad))
+                        .pr(gpui::px(pad_r))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t)
+                }))
+                .children(side_reply.map(|r| {
+                    div().pl(gpui::px(pad / 2.)).child(self.render_reply_box(
+                        r,
+                        item.out,
+                        panel_w - pad,
+                        pane.live,
+                        window,
+                        view,
+                    ))
+                }));
+            (panel, panel_w)
+        });
+        let action_left = (unwrapped_side && !right_side).then(|| {
+            let info_full =
+                lg(MSG_REPLY_PADDING_LEFT) + info_w + 2. * lg(media::DATE_IMG_PADDING.0);
+            let full_right = media_sticker_w + info_full;
+            let panel_right = side_panel.as_ref().map_or(0., |(_, w)| {
+                media_sticker_w + lg(MSG_REPLY_PADDING_LEFT) + w
+            });
+            full_right.max(panel_right) + lg(FAST_SHARE_LEFT)
+        });
+        let side_panel = side_panel.map(|(panel, _)| panel);
         let right_comments_button = right_comments.map(|small| {
             let size = lg(FAST_SHARE_SIZE);
             let font = scale::font(FONT_SIZE);
@@ -4324,7 +4491,10 @@ impl MainView {
                 .absolute()
                 .bottom(gpui::px(skip))
                 .when(right_side, |d| d.left(side))
-                .when(!right_side, |d| d.right(side))
+                .when(!right_side, |d| match action_left {
+                    Some(x) => d.left(gpui::px(x)),
+                    None => d.right(side),
+                })
                 .w(gpui::px(bw))
                 .h(gpui::px(bh))
                 .rounded(gpui::px(size / 2.))
@@ -4367,7 +4537,10 @@ impl MainView {
                     .absolute()
                     .bottom(gpui::px(skip))
                     .when(right_side, |d| d.left(side))
-                    .when(!right_side, |d| d.right(side))
+                    .when(!right_side, |d| match action_left {
+                        Some(x) => d.left(gpui::px(x)),
+                        None => d.right(side),
+                    })
                     .size(gpui::px(size))
                     .rounded_full()
                     .bg(c(p.msg_service_bg))
@@ -4388,7 +4561,10 @@ impl MainView {
                 .absolute()
                 .bottom(gpui::px(skip))
                 .when(right_side, |d| d.left(side))
-                .when(!right_side, |d| d.right(side))
+                .when(!right_side, |d| match action_left {
+                    Some(x) => d.left(gpui::px(x)),
+                    None => d.right(side),
+                })
                 .size(gpui::px(size))
                 .rounded_full()
                 .bg(c(p.msg_service_bg))
@@ -4412,9 +4588,8 @@ impl MainView {
                 let text_top = pad_y
                     + reply_h
                     + text_font.height
-                        * (sender.is_some() as u8
-                            + forwarded.is_some() as u8
-                            + media_line.is_some() as u8) as f32;
+                        * (name_line as u8 + forwarded.is_some() as u8 + media_line.is_some() as u8)
+                            as f32;
                 let gap = lg(FAST_SHARE_LEFT)
                     + if original.is_some() || post.is_some() {
                         lg(FAST_SHARE_SIZE) + lg(FAST_SHARE_LEFT)
@@ -4462,6 +4637,7 @@ impl MainView {
             .flex_none()
             .child(bubble)
             .children(tail)
+            .children(side_panel)
             .children(go_to)
             .children(share)
             .children(right_comments_button)
@@ -4763,6 +4939,36 @@ impl MainView {
         let quote = r.quote;
         let (peer, msg_id) = (r.peer, r.msg_id);
         let view = view.clone();
+        // `historyReplyPreview` 32 px at `historyReplyPreviewMargin`'s left
+        // and top, the text after it (`previewSkip`).
+        let preview = r.image.as_ref().map(|image| {
+            div()
+                .absolute()
+                .left(px(REPLY_PREVIEW_MARGIN.0))
+                .top(px(REPLY_PREVIEW_MARGIN.1))
+                .size(px(REPLY_PREVIEW))
+                .child(self.reply_preview(image, _window))
+        });
+        let preview_skip = if preview.is_some() {
+            lg(REPLY_QUOTE_OUTLINE)
+                + lg(REPLY_PREVIEW_MARGIN.0)
+                + lg(REPLY_PREVIEW)
+                + lg(REPLY_PREVIEW_MARGIN.2)
+                - lg(REPLY_PADDING[0])
+        } else {
+            0.
+        };
+        let type_icon = r.type_icon.map(|kind| {
+            let kind = match kind {
+                crate::bridge::TypeIcon::Audio => Icon::MiniAudio,
+                crate::bridge::TypeIcon::File => Icon::MiniFile,
+            };
+            div()
+                .flex_none()
+                .pt(px(1.))
+                .mr(px(3.))
+                .child(icon(kind, text_fg, _window))
+        });
         div()
             .id(SharedString::from(format!("reply-{}-{}", peer.id, msg_id)))
             .relative()
@@ -4786,9 +4992,11 @@ impl MainView {
                 .top_0()
                 .size_full(),
             )
+            .children(preview)
             .child(
                 div()
                     .h(font.line_height())
+                    .ml(gpui::px(preview_skip))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(name_fg))
                     .child(one_line(r.name.clone())),
@@ -4796,8 +5004,11 @@ impl MainView {
             .child(
                 div()
                     .h(font.line_height())
+                    .ml(gpui::px(preview_skip))
+                    .flex()
                     .text_color(c(text_fg))
-                    .child(one_line(r.text.clone())),
+                    .children(type_icon)
+                    .child(div().flex_1().min_w(px(0.)).child(one_line(r.text.clone()))),
             )
             .on_click(move |_, window, cx| {
                 if live {

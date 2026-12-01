@@ -294,3 +294,12 @@
 - Link previews open their URL on click (`MainView::me` gives media handlers
   the view). New tdesktop icons: add them to `upstream/upstream.lock.toml`
   (path, upstream path, sha256) and `assets/tdesktop-icons`.
+- Our own settings: `app_settings.rs` (`data/naomirust.txt`, demo `naomirust-demo.txt`),
+  shown under "NaomiRust Settings" (`Layers::naomi_page`, `naomi_content`). Demo:
+  `--settings` / `--settings=naomi` open Settings / that page.
+- Unwrapped media (stickers, round videos) draw no name; their forward and reply
+  sit in a service panel beside them (`side_panel`), the right action after the
+  time (`action_left`). Replies carry a 32 px picture (`ReplyLine.image`).
+  Group badges: `MessageItem.badge` (admins from `bridge::load_admins`).
+- `MediaUi::stream_frame` plays any streamed video file (also our profile
+  photo's video in Settings, `Command::LoadVideoUserpic`).

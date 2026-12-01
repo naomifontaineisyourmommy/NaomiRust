@@ -819,6 +819,23 @@ pub async fn download_part(client: &Client, loc: &FileLoc, offset: usize) -> Res
             .into(),
             *dc_id,
         ),
+        // A profile photo's video (`thumb_size` "u").
+        FileLoc::Photo {
+            id,
+            access_hash,
+            file_reference,
+            dc_id,
+            size,
+        } => (
+            types::InputPhotoFileLocation {
+                id: *id,
+                access_hash: *access_hash,
+                file_reference: tdr_tl::Bytes::copy_from_slice(file_reference),
+                thumb_size: size.clone(),
+            }
+            .into(),
+            *dc_id,
+        ),
         _ => return Err(Error::Unsupported("a part of a non-document")),
     };
     let request = functions::upload::GetFile {
@@ -832,6 +849,27 @@ pub async fn download_part(client: &Client, loc: &FileLoc, offset: usize) -> Res
         enums::upload::File::File(part) => Ok(part.bytes.to_vec()),
         _ => Err(Error::Unsupported("CDN file")),
     }
+}
+
+/// A profile photo's video (`video_sizes`, type "u": the square MP4 that
+/// `Ui::UserpicButton` plays) and its size in bytes.
+pub fn photo_video(photo: &enums::Photo) -> Option<(FileLoc, usize)> {
+    let enums::Photo::Photo(p) = photo else {
+        return None;
+    };
+    p.video_sizes.as_ref()?.iter().find_map(|v| match v {
+        enums::VideoSize::VideoSize(v) if v.r#type == "u" => Some((
+            FileLoc::Photo {
+                id: p.id,
+                access_hash: p.access_hash,
+                file_reference: p.file_reference.to_vec(),
+                dc_id: p.dc_id,
+                size: "u".into(),
+            },
+            v.size.max(0) as usize,
+        )),
+        _ => None,
+    })
 }
 
 /// Downloads a whole file, telling `progress` the bytes received so far.

@@ -171,6 +171,13 @@ impl Player {
         self.shared.waiting.load(Ordering::Relaxed) && self.shared.queue.lock().unwrap().is_empty()
     }
 
+    /// Where it plays in its loop and the loop's length, milliseconds
+    /// (`Gif::paintTimestampMark`).
+    pub fn position_ms(&self) -> Option<(u64, u64)> {
+        let duration = *self.duration_ms.lock().unwrap();
+        (duration > 0 && self.current.is_some()).then(|| (self.clock % duration, duration))
+    }
+
     /// Milliseconds left until the loop's end (`Gif::drawCornerStatus`).
     pub fn left_ms(&self) -> Option<u64> {
         let duration = *self.duration_ms.lock().unwrap();

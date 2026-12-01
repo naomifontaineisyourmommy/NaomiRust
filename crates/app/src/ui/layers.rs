@@ -106,6 +106,8 @@ pub(super) struct Layers {
     /// The link under the mouse in a label: (label, link index).
     pub link_hover: Option<(&'static str, usize)>,
     pub settings_scroll: gpui::ScrollHandle,
+    /// Settings shows the "NaomiRust Settings" page (our own section).
+    pub naomi_page: std::cell::Cell<bool>,
     /// Where the Settings rows start in the window (for their ripples), and their width.
     pub settings_left: std::cell::Cell<f32>,
     pub settings_width: std::cell::Cell<f32>,
@@ -198,6 +200,7 @@ impl Layers {
     pub fn show_special(&mut self, special: Special) {
         if self.special != Some(special) {
             self.settings_scroll = gpui::ScrollHandle::new();
+            self.naomi_page.set(false);
         }
         self.start(Action::ShowSpecial(special));
     }

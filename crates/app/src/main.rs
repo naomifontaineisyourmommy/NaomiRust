@@ -11,6 +11,7 @@ static ALLOCATOR: memory::Counting = memory::Counting;
 
 mod accounts;
 mod anim;
+mod app_settings;
 mod bridge;
 mod clipboard;
 mod custom_emoji;
@@ -209,6 +210,7 @@ fn main() {
     install_crash_log();
 
     let demo = std::env::args().any(|a| a == "--demo");
+    app_settings::load(demo);
     // Rendered emoji are cached on disk; the demo keeps its own cache (its fake
     // emoji, and a demo may run beside the app).
     let cache_dir = data_dir().join(if demo { "cache-demo" } else { "cache" });

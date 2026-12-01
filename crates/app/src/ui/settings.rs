@@ -61,6 +61,8 @@ enum Lead {
     Star {
         credits: bool,
     },
+    /// The app's logo (our own section).
+    App,
 }
 
 impl MainView {
@@ -159,6 +161,17 @@ impl MainView {
         };
         let lead_el = match lead {
             Lead::None => div(),
+            Lead::App => div()
+                .absolute()
+                .left(px(ROW_ICON_LEFT))
+                .top_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .child(
+                    gpui::img(gpui::ImageSource::Render(icons::app_logo()))
+                        .size(gpui::px(icon_width(Icon::MenuManage, window))),
+                ),
             Lead::Icon(glyph) => div()
                 .absolute()
                 .left(px(ROW_ICON_LEFT))
@@ -273,10 +286,46 @@ impl MainView {
                     cx.notify();
                 }),
             )
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, _, cx| {
                 this.release_buttons();
+                this.settings_row_clicked(id);
                 cx.notify();
             }))
+    }
+
+    /// What a row opens or switches (most sections come later).
+    fn settings_row_clicked(&mut self, id: &'static str) {
+        match id {
+            "settings-naomi" => {
+                self.layers.naomi_page.set(true);
+                self.layers
+                    .settings_scroll
+                    .set_offset(gpui::point(px(0.), px(0.)));
+            }
+            "naomi-highlight-mono" => {
+                crate::app_settings::set_highlight_mono(!crate::app_settings::highlight_mono());
+            }
+            _ => {}
+        }
+    }
+
+    /// Our own section: NaomiRust's settings (`app_settings`).
+    fn naomi_content(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .child(div().flex_none().h(px(SKIP)))
+            .child(self.settings_row(
+                "naomi-highlight-mono",
+                Lead::None,
+                "Highlight monospaced text",
+                None,
+                Some(crate::app_settings::highlight_mono()),
+                width,
+                window,
+                cx,
+            ))
+            .child(div().flex_none().h(px(SKIP)))
     }
 
     /// `SetupInterfaceScale`'s slider: the scale in use, among 50 %..300 % in 5 %
@@ -449,7 +498,30 @@ impl MainView {
                     .absolute()
                     .left(px(PHOTO_LEFT))
                     .top(px(PHOTO_TOP))
-                    .child(self.active_userpic(PHOTO_SIZE, cx)),
+                    .child(self.active_userpic(PHOTO_SIZE, cx))
+                    // `UserpicButton` plays the photo's video over it.
+                    .children(
+                        self.video_userpic_frame(lg(PHOTO_SIZE))
+                            .map(|(image, size)| {
+                                let side = lg(PHOTO_SIZE);
+                                gpui::canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, window, _| {
+                                        super::media::paint_frame_cover(
+                                            window,
+                                            bounds,
+                                            gpui::Corners::all(gpui::px(side / 2.)),
+                                            image.clone(),
+                                            size,
+                                        );
+                                    },
+                                )
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .size(gpui::px(side))
+                            }),
+                    ),
             )
             .children(name_el.map(|el| place(NAME_TOP, el)))
             .children(phone_el.map(|el| place(PHONE_TOP, el)))
@@ -552,8 +624,9 @@ impl MainView {
             ),
             ("settings-privacy", Icon::MenuLock, "Privacy and Security"),
             ("settings-chat", Icon::MenuChatBubble, "Chat Settings"),
-            ("settings-folders", Icon::MenuShowInFolder, "Folders"),
+            ("settings-folders", Icon::MenuShowInFolder, "Chat Folders"),
             ("settings-advanced", Icon::MenuManage, "Advanced"),
+            ("settings-naomi", Icon::MenuManage, "NaomiRust Settings"),
             ("settings-devices", Icon::MenuUnmute, "Speakers and Camera"),
             (
                 "settings-power",
@@ -562,7 +635,13 @@ impl MainView {
             ),
         ];
         for (id, glyph, text) in sections {
-            content = content.child(row(self, id, Lead::Icon(glyph), text, None, cx));
+            // Our own section after "Advanced", with the app's logo.
+            let lead = if id == "settings-naomi" {
+                Lead::App
+            } else {
+                Lead::Icon(glyph)
+            };
+            content = content.child(row(self, id, lead, text, None, cx));
         }
         content = content
             .child(row(
@@ -665,7 +744,12 @@ impl MainView {
     ) -> AnyElement {
         let p = self.palette();
         self.layers.settings_width.set(width);
-        let content = self.settings_content(width, window, cx);
+        let naomi = self.layers.naomi_page.get();
+        let content = if naomi {
+            self.naomi_content(width, window, cx)
+        } else {
+            self.settings_content(width, window, cx)
+        };
         let (box_left, box_top, ..) = {
             let size = window.viewport_size();
             Self::settings_geometry(
@@ -713,7 +797,23 @@ impl MainView {
             ));
         let _ = p;
         self.layers.settings_left.set(box_left);
-        self.info_layer_frame(width, max_h, buttons, content, cx)
+        let back = naomi.then(|| {
+            self.top_bar_button(
+                "settings-naomi-back",
+                Icon::Back,
+                56.,
+                16.,
+                window,
+                cx,
+                |this, _, _| this.layers.naomi_page.set(false),
+            )
+        });
+        let title = if naomi {
+            "NaomiRust Settings"
+        } else {
+            "Settings"
+        };
+        self.info_layer_frame(width, max_h, (title, back), buttons, content, cx)
     }
 
     /// The scrolled content of Settings with its `ScrollArea` bar: shown when the
@@ -765,7 +865,12 @@ impl MainView {
         let p = self.palette();
         self.layers.settings_left.set(left);
         self.layers.settings_width.set(width);
-        let content = self.settings_content(width, window, cx);
+        let naomi = self.layers.naomi_page.get();
+        let content = if naomi {
+            self.naomi_content(width, window, cx)
+        } else {
+            self.settings_content(width, window, cx)
+        };
         let title_font = scale::font(SECTION_TITLE_FONT);
         let back_y = ((SECTION_TOP_BAR - icons::style_size(Icon::Back).1) / 2.).floor();
         let top_bar = div()
@@ -782,7 +887,13 @@ impl MainView {
                 (p.box_title_close_fg, p.box_title_close_fg_over),
                 window,
                 cx,
-                |this, _, _| this.layers.hide_all(),
+                |this, _, _| {
+                    if this.layers.naomi_page.get() {
+                        this.layers.naomi_page.set(false);
+                    } else {
+                        this.layers.hide_all();
+                    }
+                },
             ))
             .child(
                 div()
@@ -796,7 +907,11 @@ impl MainView {
                     .line_height(title_font.line_height())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(p.window_bold_fg))
-                    .child("Settings"),
+                    .child(if naomi {
+                        "NaomiRust Settings"
+                    } else {
+                        "Settings"
+                    }),
             )
             .child(
                 div()
@@ -854,26 +969,30 @@ impl MainView {
         &self,
         width: f32,
         max_h: f32,
+        (title, back): (&'static str, Option<gpui::Stateful<gpui::Div>>),
         buttons: gpui::Div,
         content: gpui::Div,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette();
         let title_font = scale::font(TITLE_FONT);
+        // A section's page: the back arrow at the left, the title after it.
+        let title_left = if back.is_some() { 56. } else { TOP_TITLE.0 };
         let top_bar = div()
             .flex_none()
             .relative()
             .h(px(TOP_BAR))
+            .children(back.map(|b| div().absolute().left_0().top_0().child(b)))
             .child(
                 div()
                     .absolute()
-                    .left(px(TOP_TITLE.0))
+                    .left(px(title_left))
                     .top(px(TOP_TITLE.1))
                     .text_size(title_font.size)
                     .line_height(title_font.line_height())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(p.box_title_fg))
-                    .child("Settings"),
+                    .child(title),
             )
             .child(div().absolute().top_0().right_0().child(buttons));
         div()
@@ -987,7 +1106,7 @@ impl MainView {
             cx,
             |this, _, _| this.layers.hide_all(),
         ));
-        self.info_layer_frame(width, max_h, buttons, content, cx)
+        self.info_layer_frame(width, max_h, ("Settings", None), buttons, content, cx)
     }
 
     /// A `Ui::Checkbox` with `settingsCheckbox` (rows with `settingsCheckboxPadding`):

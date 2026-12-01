@@ -1029,6 +1029,10 @@ impl MainView {
 
     /// The highlight for this text: where and how much.
     pub(super) fn code_highlight(&self, key: TextKey) -> Option<(Bounds<Pixels>, f32)> {
+        // NaomiRust Settings: "Highlight monospaced text".
+        if !crate::app_settings::highlight_mono() {
+            return None;
+        }
         let h = self.text_ui.code_hint.as_ref().filter(|h| h.key == key)?;
         Some((h.current(), h.level.value()))
     }

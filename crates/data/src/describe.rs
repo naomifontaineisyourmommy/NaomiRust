@@ -124,6 +124,10 @@ pub struct MessageInfo {
     pub invert_media: bool,
     /// A voice or round video message not played yet (`media_unread`).
     pub media_unread: bool,
+    /// The sender's tag in the group (`from_rank`).
+    pub from_rank: Option<String>,
+    /// Sent through an inline bot (`via_bot_id`).
+    pub via_bot: Option<i64>,
     /// A rich message's text (`rich_message`, flattened by `rich`; its
     /// entities are `entities`), instead of the empty `message`.
     pub rich_text: Option<String>,
@@ -517,6 +521,8 @@ fn message_info_of(m: &tdr_tl::types::Message) -> MessageInfo {
             reactions: m.reactions.as_ref().and_then(reactions_of),
             invert_media: m.invert_media,
             media_unread: m.media_unread,
+            from_rank: m.from_rank.clone(),
+            via_bot: m.via_bot_id,
             rich_text: None,
         }
     }

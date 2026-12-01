@@ -88,6 +88,11 @@ const FILE_THUMB_GROUPED: FileLayout = FileLayout {
     thumb_skip: 14.,
 };
 /// `historyAudioDownloadSize`, `historyAudioDownloadShift`,
+/// `historyReplyPreview`, `roundRadiusSmall`.
+pub(super) const REPLY_PREVIEW: f32 = 32.;
+const REPLY_PREVIEW_RADIUS: f32 = 3.;
+/// `historyVideoTimestampProgressLine`.
+const VIDEO_TIMESTAMP_LINE: f32 = 4.;
 /// `historyGroupRadialSize`: the play button of a small album part.
 const GROUP_RADIAL_SIZE: f32 = 44.;
 /// `msgFileRadialLine`.
@@ -199,6 +204,9 @@ pub(super) struct MediaUi {
     videos_asked: RefCell<HashMap<String, u32>>,
     videos_wanted: RefCell<Vec<(FileLoc, Origin, usize)>>,
     videos_failed: RefCell<HashSet<String>>,
+    /// Our profile photo's video: asked for, and what came.
+    video_userpic_asked: Cell<bool>,
+    video_userpic: RefCell<Option<(FileLoc, usize)>>,
 }
 
 /// A video not painted for this long stops (its thread and its frames go).
@@ -216,6 +224,8 @@ pub(super) struct Playing {
     buffering: bool,
     /// Bytes downloaded while the file still downloads.
     loading: Option<usize>,
+    /// Where it plays and the loop's length, milliseconds.
+    position: Option<(u64, u64)>,
 }
 
 /// The message a file came in (its file reference is refreshed from it).
@@ -653,6 +663,13 @@ impl MainView {
             self.media_ui.videos_failed.borrow_mut().remove(&key);
         }
         let side = ((w.max(h) * scale::get()).ceil() as u32).max(2);
+        self.stream_frame(doc.file(), doc.size.max(0) as usize, side)
+    }
+
+    /// A video file playing (streamed while it downloads) at `side` device
+    /// pixels: asked for on the first call, then its frame.
+    fn stream_frame(&self, loc: FileLoc, size: usize, side: u32) -> Option<Playing> {
+        let key = loc.key();
         let now = Instant::now();
         let mut streams = self.media_ui.streams.borrow_mut();
         let mut players = self.media_ui.players.borrow_mut();
@@ -661,9 +678,9 @@ impl MainView {
             if let std::collections::hash_map::Entry::Vacant(e) = asked.entry(key) {
                 e.insert(side);
                 self.media_ui.videos_wanted.borrow_mut().push((
-                    doc.file(),
+                    loc,
                     self.media_ui.origin.get(),
-                    doc.size.max(0) as usize,
+                    size,
                 ));
             }
             return None;
@@ -685,12 +702,30 @@ impl MainView {
         }
         let left = player.left_ms();
         let frame = player.frame();
+        let position = player.position_ms();
         Some(Playing {
+            position,
             buffering: frame.is_none() || player.buffering(),
             frame,
             left,
             loading: (!file.is_complete()).then(|| file.loaded()),
         })
+    }
+
+    /// Our profile photo's video (`UserpicButton` plays it in Settings): its
+    /// frame `side` logical pixels big, once asked for and loaded.
+    pub(super) fn video_userpic_frame(&self, side: f32) -> Option<(Arc<RenderImage>, (u32, u32))> {
+        if !self.media_ui.video_userpic_asked.replace(true) {
+            let _ = self.commands.send(Command::LoadVideoUserpic);
+        }
+        let (loc, size) = self.media_ui.video_userpic.borrow().clone()?;
+        self.media_ui.origin.set(None);
+        let side = ((side * scale::get()).ceil() as u32).max(2);
+        self.stream_frame(loc, size, side)?.frame
+    }
+
+    pub(super) fn video_userpic_came(&mut self, found: Option<(FileLoc, usize)>) {
+        *self.media_ui.video_userpic.borrow_mut() = found;
     }
 
     /// A video's file came (maybe still downloading): it starts playing.
@@ -1371,12 +1406,11 @@ impl MainView {
             |_, _, _| {},
             move |bounds, _, window, _| {
                 let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                // `DecideFrameResize`: cropped while 8/9 of it stays.
+                // `DecideFrameResize` (3/4): cropped at the top and the
+                // bottom while 3/4 of it stays, else fitted over its blur.
                 let cover = sharp.as_ref().is_some_and(|(_, (iw, ih))| {
-                    let (iw, ih) = (*iw as f32, *ih as f32);
-                    let scale = (w / iw).max(h / ih);
-                    let visible = ((w / scale) / iw).min((h / scale) / ih);
-                    visible >= 8. / 9. || blurred.is_none()
+                    frame_resize_expands((w, h), (*iw as f32, *ih as f32), (3., 4.))
+                        || blurred.is_none()
                 });
                 // Under a picture that covers it all nothing is painted: its
                 // antialiased edge would show what is under it as a line.
@@ -1528,6 +1562,28 @@ impl MainView {
             }
             _ => None,
         };
+        // `paintTimestampMark`: a playing video's position, a line at its
+        // bottom (`historyVideoTimestampProgressLine`), from 200 ms on.
+        let mark = playing
+            .as_ref()
+            .filter(|_| !gif)
+            .filter(|p| p.frame.is_some())
+            .and_then(|p| p.position)
+            .filter(|(at, _)| *at >= 200)
+            .map(|(at, total)| {
+                let (played, rest) = (c(p.window_bg_active), c(p.mediaview_playback_progress_fg));
+                let progress = at as f32 / total as f32;
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        paint_timestamp_mark(window, bounds, corners, progress, (played, rest));
+                    },
+                )
+                .absolute()
+                .left_0()
+                .top_0()
+                .size_full()
+            });
         let gif = gif || playing.is_some();
         // `historyGroupRadialSize` in a small part.
         let thumb = if small { lg(GROUP_RADIAL_SIZE) } else { thumb };
@@ -1536,6 +1592,7 @@ impl MainView {
             .w(gpui::px(w))
             .h(gpui::px(h))
             .child(picture)
+            .children(mark)
             .children(overlay)
             .when(!small, |d| {
                 d.child(date_pill(
@@ -1800,9 +1857,30 @@ impl MainView {
         image: &crate::bridge::PreviewImage,
         window: &Window,
     ) -> AnyElement {
+        self.mini_picture(image, MINI_PREVIEW, MINI_PREVIEW_RADIUS, true, window)
+    }
+
+    /// A replied message's media picture (`historyReplyPreview`: 32 px,
+    /// `RoundSmall`).
+    pub(super) fn reply_preview(
+        &self,
+        image: &crate::bridge::PreviewImage,
+        window: &Window,
+    ) -> AnyElement {
+        self.mini_picture(image, REPLY_PREVIEW, REPLY_PREVIEW_RADIUS, false, window)
+    }
+
+    fn mini_picture(
+        &self,
+        image: &crate::bridge::PreviewImage,
+        side: f32,
+        radius: f32,
+        play_icon: bool,
+        window: &Window,
+    ) -> AnyElement {
         let p = self.palette();
         self.media_ui.origin.set(Some(image.origin));
-        let side = lg(MINI_PREVIEW);
+        let side = lg(side);
         let picture = if image.spoiler {
             None
         } else {
@@ -1818,11 +1896,7 @@ impl MainView {
                 (b, (size.width.0 as u32, size.height.0 as u32))
             })
         });
-        let corners = Corners::all(gpui::px(if image.round {
-            side / 2.
-        } else {
-            lg(MINI_PREVIEW_RADIUS)
-        }));
+        let corners = Corners::all(gpui::px(if image.round { side / 2. } else { lg(radius) }));
         let fill = p.msg_file_in_bg;
         div()
             .relative()
@@ -1850,7 +1924,7 @@ impl MainView {
                 )
                 .size_full(),
             )
-            .children(image.play.then(|| {
+            .children((play_icon && image.play).then(|| {
                 div()
                     .absolute()
                     .inset_0()
@@ -3221,6 +3295,70 @@ fn paint_cover(
     let _ = window.paint_image_cropped(bounds, corners, image, 0, source);
 }
 
+/// A video frame covering `bounds` (the profile photo's video).
+pub(super) fn paint_frame_cover(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    corners: Corners<Pixels>,
+    image: Arc<RenderImage>,
+    (w, h): (u32, u32),
+) {
+    paint_cover(window, bounds, corners, image, (w as f32, h as f32));
+}
+
+/// `PaintVideoTimestampMark`: a line at the media's bottom, the played part in
+/// `windowBgActive`, the rest in `mediaviewPlaybackProgressFg`, its ends
+/// following the bottom corners.
+fn paint_timestamp_mark(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    corners: Corners<Pixels>,
+    progress: f32,
+    (played, rest): (gpui::Rgba, gpui::Rgba),
+) {
+    let line = gpui::px(lg(VIDEO_TIMESTAMP_LINE));
+    let (rl, rr) = (corners.bottom_left, corners.bottom_right);
+    let w = bounds.size.width;
+    if bounds.size.height <= line || w <= rl + rr || progress > 1. {
+        return;
+    }
+    let used = w - rl - rr;
+    let edge = rl + used * progress;
+    let top = bounds.origin.y + bounds.size.height - line;
+    let x = bounds.origin.x;
+    if edge > gpui::px(0.) {
+        let clip = Bounds::new(point(x, top), gpui::size(edge, line));
+        window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
+            window.paint_quad(
+                gpui::fill(
+                    Bounds::new(
+                        point(x, top - rl * 2.),
+                        gpui::size(edge + rl, line + rl * 2.),
+                    ),
+                    played,
+                )
+                .corner_radii(rl),
+            );
+        });
+    }
+    if w - edge > gpui::px(0.) {
+        let left = x + edge;
+        let clip = Bounds::new(point(left, top), gpui::size(w - edge, line));
+        window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
+            window.paint_quad(
+                gpui::fill(
+                    Bounds::new(
+                        point(left - rr, top - rr * 2.),
+                        gpui::size(w - edge + rr, line + rr * 2.),
+                    ),
+                    rest,
+                )
+                .corner_radii(rr),
+            );
+        });
+    }
+}
+
 /// `PaintWaveform`: the bars of a voice message, played part `progress`.
 fn paint_waveform(
     window: &mut Window,
@@ -3311,18 +3449,33 @@ fn photo_height(dims: (i32, i32), w: f32, _caption_w: f32) -> f32 {
     adjust_for_less_crop(desired, (w, h.max(lg(MIN_PHOTO_SIZE))))
 }
 
-/// `adjustHeightForLessCrop`: taller rather than cropped when the bubble is
-/// wider than the picture (`FrameResizeMayExpand`: up to 4/3).
+/// `adjustHeightForLessCrop`: as tall as the picture at that width when
+/// it could be cropped to the current size (`FrameResizeMayExpand`).
 fn adjust_for_less_crop((dw, dh): (f32, f32), (w, h): (f32, f32)) -> f32 {
-    if dw <= 0. || dh <= 0. {
+    if dw <= 0. || dh <= 0. || !frame_resize_may_expand((w, h), (dw, dh)) {
         return h;
     }
-    let natural = w * dh / dw;
-    if natural > h && natural <= h * 4. / 3. {
-        natural.max(h)
-    } else {
-        h
+    h.max(w * dh / dw)
+}
+
+/// `DecideFrameResize`: covering `outer` cuts only its top and bottom, and
+/// at most `1 - n / d` of its height.
+fn frame_resize_expands((w, h): (f32, f32), (iw, ih): (f32, f32), (n, d): (f32, f32)) -> bool {
+    if w <= 0. || h <= 0. || iw <= 0. || ih <= 0. {
+        return false;
     }
+    let scale = (w / iw).max(h / ih);
+    let (bw, bh) = (iw * scale, ih * scale);
+    bw <= w + 0.01 && bh * n <= h * d
+}
+
+/// `FrameResizeMayExpand` (3/4, less a pixel of the smallest side).
+fn frame_resize_may_expand(outer: (f32, f32), original: (f32, f32)) -> bool {
+    let min = outer.0.min(outer.1).min(original.0).min(original.1);
+    if 2. * 3. * min < 2. * 4. + 4. * min {
+        return false;
+    }
+    frame_resize_expands(outer, original, (3. * min - 4., 4. * min))
 }
 
 /// `Gif::videoSize`: its dimensions, else its thumbnail's (logical).

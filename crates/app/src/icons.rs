@@ -881,6 +881,25 @@ pub fn telegram_logo() -> Arc<RenderImage> {
     LOGO.clone()
 }
 
+/// The app's logo (`assets/icons/app-icon-64.png`), BGRA.
+pub fn app_logo() -> Arc<RenderImage> {
+    static LOGO: LazyLock<Arc<RenderImage>> = LazyLock::new(|| {
+        let mut image = image::load_from_memory_with_format(
+            include_bytes!("../../../assets/icons/app-icon-64.png"),
+            image::ImageFormat::Png,
+        )
+        .expect("bundled logo")
+        .to_rgba8();
+        for px in image.pixels_mut() {
+            px.0.swap(0, 2);
+        }
+        Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+            image
+        )]))
+    });
+    LOGO.clone()
+}
+
 /// The bubble tail filled with `rgba` (0xRRGGBBAA) at `w` x `h` device pixels,
 /// mirrored for the right side, with a transparent border of one pixel. An image,
 /// not a path: GPUI draws every batch of paths through a window-sized 4x MSAA

@@ -1308,6 +1308,52 @@ impl Sync {
         Ok(Some(self.count_online(members, users)?))
     }
 
+    /// Our own profile photo's video, if it has one (`users.getFullUser`).
+    pub async fn self_video_userpic(&mut self) -> Result<Option<(media::FileLoc, usize)>> {
+        let enums::users::UserFull::UserFull(full) = self
+            .client
+            .invoke(&functions::users::GetFullUser {
+                id: enums::InputUser::InputUserSelf,
+            })
+            .await?;
+        let enums::UserFull::UserFull(user) = &full.full_user;
+        Ok(user.profile_photo.as_ref().and_then(media::photo_video))
+    }
+
+    /// A supergroup's admins (`channelParticipantsAdmins`): user id, whether
+    /// they own it and their custom title (`rank`), for the badges by their
+    /// names (`Message::refreshRightBadge`).
+    pub async fn load_admins(&mut self, peer: PeerKey) -> Result<Vec<(i64, bool, Option<String>)>> {
+        let Some(access_hash) = self.store.access_hash(peer)? else {
+            return Ok(Vec::new());
+        };
+        let answer = self
+            .client
+            .invoke(&functions::channels::GetParticipants {
+                channel: types::InputChannel {
+                    channel_id: peer.id,
+                    access_hash,
+                }
+                .into(),
+                filter: enums::ChannelParticipantsFilter::ChannelParticipantsAdmins,
+                offset: 0,
+                limit: 200,
+                hash: 0,
+            })
+            .await?;
+        let enums::channels::ChannelParticipants::ChannelParticipants(p) = answer else {
+            return Ok(Vec::new());
+        };
+        Ok(p.participants
+            .iter()
+            .filter_map(|p| match p {
+                enums::ChannelParticipant::Creator(c) => Some((c.user_id, true, c.rank.clone())),
+                enums::ChannelParticipant::Admin(a) => Some((a.user_id, false, a.rank.clone())),
+                _ => None,
+            })
+            .collect())
+    }
+
     fn count_online(&mut self, members: i32, users: Vec<enums::User>) -> Result<(i32, i32, bool)> {
         let now = self.client.server_time();
         let rows: Vec<_> = users.iter().filter_map(convert::user_row).collect();

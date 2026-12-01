@@ -97,6 +97,8 @@ pub enum Command {
         origin: Option<(PeerKey, i32)>,
         size: usize,
     },
+    /// Our own profile photo's video, if any (`Update::VideoUserpic`).
+    LoadVideoUserpic,
     /// Not in the file cache (the file thread looked): stream it.
     FetchStream {
         loc: tdr_data::media::FileLoc,
@@ -226,6 +228,8 @@ pub enum Update {
         key: String,
         loaded: bool,
     },
+    /// Our profile photo's video and its size (`None`: there is none).
+    VideoUserpic(Option<(tdr_data::media::FileLoc, usize)>),
     /// A video's file to play, maybe still downloading (`Command::StreamVideo`).
     VideoStream {
         key: String,
@@ -1075,6 +1079,12 @@ pub struct MessageItem {
     pub original: Option<(PeerKey, i32)>,
     /// The caption goes above the media (`invert_media`).
     pub invert_media: bool,
+    /// The views of a channel post's copy in its discussion group.
+    pub views_text: Option<String>,
+    /// "@bot" it was sent through (`HistoryMessageVia`).
+    pub via: Option<String>,
+    /// The badge by the sender's name in groups (`RightBadge`).
+    pub badge: Option<Badge>,
     /// Formatting and links of `text`, as byte ranges of it.
     pub entities: Vec<TextEntity>,
     /// When the original of a forward was sent, when it was edited (its menu
@@ -1361,6 +1371,64 @@ pub struct ReplyLine {
     pub text: String,
     /// The text is a quote of it (the quote icon).
     pub quote: bool,
+    /// Its media's picture (`historyReplyPreview`), or the icon before a
+    /// song's or a file's name.
+    pub image: Option<PreviewImage>,
+    pub type_icon: Option<TypeIcon>,
+}
+
+/// The badge by a sender's name (`Message::refreshRightBadge`): a member's
+/// tag in grey, an admin's or the owner's title on a tinted pill.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Badge {
+    pub text: String,
+    pub role: BadgeRole,
+    /// "channel" on a post's copy in its discussion group (not in its thread).
+    pub channel: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadgeRole {
+    User,
+    Admin,
+    Creator,
+}
+
+/// The admins of the supergroups opened (user, owner, title), for the badges.
+static GROUP_ADMINS: std::sync::LazyLock<std::sync::Mutex<HashMap<PeerKey, Admins>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A group's admins: user id -> (the owner, their title).
+type Admins = HashMap<i64, (bool, Option<String>)>;
+
+/// Loads a supergroup's admins once per run; true when they came now.
+async fn load_admins(sync: &mut Sync, peer: PeerKey) -> bool {
+    if peer.kind != PeerKind::Channel || GROUP_ADMINS.lock().unwrap().contains_key(&peer) {
+        return false;
+    }
+    let group = sync
+        .store()
+        .peer(peer)
+        .ok()
+        .flatten()
+        .is_some_and(|p| describe::peer_info(&p).kind == ChatKind::Group);
+    if !group {
+        return false;
+    }
+    match sync.load_admins(peer).await {
+        Ok(list) => {
+            let map = list
+                .into_iter()
+                .map(|(id, creator, rank)| (id, (creator, rank)))
+                .collect();
+            GROUP_ADMINS.lock().unwrap().insert(peer, map);
+            true
+        }
+        Err(e) => {
+            error!("admins: {e}");
+            false
+        }
+    }
 }
 
 /// The "Forwarded from" line (`HistoryMessageForwarded::text`).
@@ -1988,6 +2056,65 @@ fn message_items(store: &Storage, peer: PeerKey, messages: &[MessageRow]) -> Vec
                 forwarded,
                 original: fwd.and_then(|f| f.original),
                 invert_media: info.invert_media,
+                views_text: info
+                    .views
+                    .filter(|_| discussion_post)
+                    .map(present::count_short),
+                via: info.via_bot.and_then(|id| {
+                    store
+                        .peer(PeerKey::user(id))
+                        .ok()
+                        .flatten()
+                        .and_then(|row| describe::username(&row))
+                        .map(|name| format!("@{name}"))
+                }),
+                badge: if out || post {
+                    None
+                } else if discussion_post {
+                    Some(Badge {
+                        text: "channel".into(),
+                        role: BadgeRole::User,
+                        channel: true,
+                    })
+                } else if is_group {
+                    let admins = GROUP_ADMINS.lock().unwrap();
+                    let admin = m
+                        .from
+                        .filter(|k| k.kind == PeerKind::User)
+                        .and_then(|k| admins.get(&peer)?.get(&k.id).cloned());
+                    match admin {
+                        Some((creator, rank)) => Some(Badge {
+                            text: rank.filter(|r| !r.is_empty()).unwrap_or_else(|| {
+                                if creator { "owner" } else { "admin" }.to_string()
+                            }),
+                            role: if creator {
+                                BadgeRole::Creator
+                            } else {
+                                BadgeRole::Admin
+                            },
+                            channel: false,
+                        }),
+                        // An anonymous admin signs with their title.
+                        None if m.from == Some(peer) => {
+                            info.post_author.clone().map(|text| Badge {
+                                text,
+                                role: BadgeRole::User,
+                                channel: false,
+                            })
+                        }
+                        None => info
+                            .from_rank
+                            .clone()
+                            .filter(|r| !r.is_empty())
+                            .map(|text| Badge {
+                                text,
+                                role: BadgeRole::User,
+                                channel: false,
+                            }),
+                    }
+                } else {
+                    None
+                },
             }
         })
         .collect()
@@ -2042,6 +2169,8 @@ fn reply_line(
                 name,
                 text: quote.clone().unwrap_or_default(),
                 quote: quote.is_some(),
+                image: None,
+                type_icon: None,
             });
         }
         let key = (peer, msg_id);
@@ -2060,6 +2189,8 @@ fn reply_line(
             color: None,
             text: String::new(),
             quote: false,
+            image: None,
+            type_icon: None,
         });
     };
     let me = PeerKey::user(ctx.self_id);
@@ -2074,6 +2205,21 @@ fn reply_line(
         .flatten()
         .is_some_and(|p| describe::peer_info(&p).kind == ChatKind::Channel);
     let (media, service, info) = message_content(store, &row, is_channel);
+    // `Reply::paint`: the media's picture (`replyPreview`), or the icon of a
+    // song or a file before its name.
+    let view = tdr_data::media::of_message(&row.raw);
+    let image = view
+        .as_ref()
+        .and_then(|v| preview_images(v, (peer, msg_id)).into_iter().next());
+    let type_icon = match &view {
+        Some(tdr_data::media::MediaView::Document { doc, .. }) if image.is_none() => match doc.kind
+        {
+            tdr_data::media::DocKind::Audio => Some(TypeIcon::Audio),
+            tdr_data::media::DocKind::File => Some(TypeIcon::File),
+            _ => None,
+        },
+        _ => None,
+    };
     let text = match quote.clone() {
         Some(q) => q,
         None => {
@@ -2093,6 +2239,8 @@ fn reply_line(
         color: Some(author_of(store, sender).color),
         text,
         quote: quote.is_some(),
+        image,
+        type_icon,
     })
 }
 
@@ -3122,6 +3270,9 @@ fn send_history(
                         forwarded: None,
                         original: None,
                         invert_media: false,
+                        views_text: None,
+                        via: None,
+                        badge: None,
                         entities: Vec::new(),
                         forward_date: None,
                         edit_date: None,
@@ -3546,6 +3697,10 @@ async fn run(
                         send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
                         // Supergroups and channels: the full info (members, gifts).
                         load_full(&mut sync, peer, shown_dialogs, &mut folders, &tx).await?;
+                        // A supergroup's admins for the badges by the names.
+                        if load_admins(&mut sync, peer).await {
+                            send_history(sync.store(), peer, &shown, None, &tx)?;
+                        }
                     }
                     Command::Read { peer, max_id } => match sync.read_history(peer, max_id).await {
                         Ok(_) => send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?,
@@ -3761,6 +3916,12 @@ async fn run(
                             });
                         }
                     }
+                    Command::LoadVideoUserpic => match sync.self_video_userpic().await {
+                        Ok(found) => {
+                            let _ = tx.send(Update::VideoUserpic(found));
+                        }
+                        Err(e) => error!("video userpic: {e}"),
+                    },
                     Command::FetchStream { loc, origin, size } => {
                         let key = loc.key();
                         streams.retain(|_, file| {
@@ -4069,6 +4230,10 @@ async fn run(
                         send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
                         // Supergroups and channels: the full info (members, gifts).
                         load_full(&mut sync, peer, shown_dialogs, &mut folders, &tx).await?;
+                        // A supergroup's admins for the badges by the names.
+                        if load_admins(&mut sync, peer).await {
+                            send_history(sync.store(), peer, &shown, None, &tx)?;
+                        }
                     }
                     Command::OpenUsername { username, post } => {
                         match sync.resolve_username(&username).await {
@@ -4988,6 +5153,9 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
                 forwarded: None,
                 original: None,
                 invert_media: false,
+                views_text: None,
+                via: None,
+                badge: None,
                 entities,
                 forward_date: None,
                 edit_date: None,
@@ -5492,6 +5660,9 @@ pub fn start_demo(
                     forwarded: None,
                     original: None,
                     invert_media: false,
+                    views_text: None,
+                    via: None,
+                    badge: None,
                     entities: Vec::new(),
                     forward_date: None,
                     edit_date: None,
@@ -5522,6 +5693,9 @@ pub fn start_demo(
                 forwarded: None,
                 original: None,
                 invert_media: false,
+                views_text: None,
+                via: None,
+                badge: None,
                 entities,
                 forward_date: None,
                 edit_date: None,
@@ -5714,6 +5888,9 @@ pub fn start_demo(
                             forwarded: None,
                             original: None,
                             invert_media: false,
+                            views_text: None,
+                            via: None,
+                            badge: None,
                             entities: Vec::new(),
                             forward_date: None,
                             edit_date: None,
@@ -5725,6 +5902,8 @@ pub fn start_demo(
                                 color: Some(color_index(2)),
                                 text: "Great post!".into(),
                                 quote: false,
+                                image: None,
+                                type_icon: None,
                             }),
                             thread_root: Some(root),
                             media_view: None,
@@ -5795,6 +5974,7 @@ pub fn start_demo(
                 | Command::FetchCustomEmoji(_)
                 | Command::FetchMedia(..)
                 | Command::FetchStream { .. }
+                | Command::LoadVideoUserpic
                 | Command::RefreshFileReference { .. }
                 | Command::RefreshEmojiKeywords { .. }
                 | Command::ToggleEmojiSet { .. } => {}
@@ -6086,6 +6266,9 @@ pub fn start_demo(
                                 forwarded: None,
                                 original: None,
                                 invert_media: false,
+                                views_text: None,
+                                via: None,
+                                badge: None,
                                 entities: Vec::new(),
                                 forward_date: None,
                                 edit_date: None,
@@ -6146,6 +6329,9 @@ pub fn start_demo(
                         forwarded: None,
                         original: None,
                         invert_media: false,
+                        views_text: None,
+                        via: None,
+                        badge: None,
                         entities,
                         forward_date: None,
                         edit_date: None,
@@ -6178,6 +6364,8 @@ pub fn start_demo(
                         color: Some(target.author.color),
                         text: target.text.lines().next().unwrap_or("").to_string(),
                         quote: false,
+                        image: None,
+                        type_icon: None,
                     });
                 }
             }
