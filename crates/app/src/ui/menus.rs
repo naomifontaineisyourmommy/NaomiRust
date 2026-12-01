@@ -938,9 +938,7 @@ impl MainView {
             // Replies, editing, pins, forwarding, deleting, selecting messages,
             // contacts, calendar export, profiles and notifications come later.
             MenuAction::Reply(peer, msg_id) => self.start_reply(peer, msg_id, window, cx),
-            MenuAction::PinMessage(peer, id, unpin) => {
-                self.layers.show_layer(super::layers::LayerBox::Pin { peer, id, unpin });
-            }
+            MenuAction::PinMessage(peer, id, unpin) => self.show_pin_box(peer, id, unpin),
             MenuAction::QuoteReply
             | MenuAction::Edit
             | MenuAction::Forward

@@ -141,6 +141,37 @@ pub enum BotAction {
 pub struct BotButton {
     pub text: String,
     pub action: BotAction,
+    /// Its background (`HistoryMessageMarkupButton::Color`).
+    pub color: ButtonColor,
+    /// A custom emoji before the text (`Visual::iconId`).
+    pub icon: Option<i64>,
+}
+
+/// A button's background (`keyboardButtonStyle`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ButtonColor {
+    #[default]
+    Normal,
+    Primary,
+    Danger,
+    Success,
+}
+
+/// `ParseVisual`: danger wins over primary over success.
+fn button_visual(style: Option<&enums::KeyboardButtonStyle>) -> (ButtonColor, Option<i64>) {
+    let Some(enums::KeyboardButtonStyle::KeyboardButtonStyle(s)) = style else {
+        return (ButtonColor::Normal, None);
+    };
+    let color = if s.bg_danger {
+        ButtonColor::Danger
+    } else if s.bg_primary {
+        ButtonColor::Primary
+    } else if s.bg_success {
+        ButtonColor::Success
+    } else {
+        ButtonColor::Normal
+    };
+    (color, s.icon.filter(|&id| id != 0))
 }
 
 /// A message's buttons (`HistoryMessageReplyMarkup`).
@@ -179,8 +210,11 @@ fn markup(m: &enums::ReplyMarkup) -> Markup {
                         .map(|b| {
                             let enums::KeyboardButton::KeyboardButton(b) = b;
                             use enums::ButtonType as T;
+                            let (color, icon) = button_visual(b.style.as_ref());
                             BotButton {
                                 text: b.text.clone(),
+                                color,
+                                icon,
                                 action: match &b.r#type {
                                     T::Default => BotAction::Text,
                                     T::RequestPhone => BotAction::RequestPhone,
@@ -210,8 +244,11 @@ fn markup(m: &enums::ReplyMarkup) -> Markup {
                         .map(|b| {
                             let enums::KeyboardInlineButton::KeyboardInlineButton(b) = b;
                             use enums::InlineButtonType as T;
+                            let (color, icon) = button_visual(b.style.as_ref());
                             BotButton {
                                 text: b.text.clone(),
+                                color,
+                                icon,
                                 action: match &b.r#type {
                                     T::Url(u) => BotAction::Url(u.url.clone()),
                                     T::UrlAuth(u) => BotAction::UrlAuth(u.url.clone()),
@@ -352,6 +389,28 @@ pub struct Reactions {
     /// Saved Messages tags (`reactions_as_tags`).
     pub tags: bool,
     pub can_see_list: bool,
+    /// A recent reaction we have not seen (`MessageReactions::hasUnread`).
+    pub unread: bool,
+}
+
+/// `Data::Reactions::HasUnread`: a recent reaction is marked unread.
+pub fn reactions_unread(r: &enums::MessageReactions) -> bool {
+    let enums::MessageReactions::MessageReactions(r) = r;
+    r.recent_reactions.iter().flatten().any(|p| {
+        let enums::MessagePeerReaction::MessagePeerReaction(p) = p;
+        p.unread
+    })
+}
+
+/// `MessageReactions::markRead`: no recent reaction is unread any more.
+pub fn mark_reactions_read(r: &mut enums::MessageReactions) -> bool {
+    let enums::MessageReactions::MessageReactions(r) = r;
+    let mut changed = false;
+    for p in r.recent_reactions.iter_mut().flatten() {
+        let enums::MessagePeerReaction::MessagePeerReaction(p) = p;
+        changed |= std::mem::take(&mut p.unread);
+    }
+    changed
 }
 
 /// `HistoryItem::updateReactions`: the reactions of `reactions`; a `min` list
@@ -415,6 +474,10 @@ fn reactions_of(r: &enums::MessageReactions) -> Option<Reactions> {
             .collect(),
         tags: r.reactions_as_tags,
         can_see_list: r.can_see_list,
+        unread: r.recent_reactions.iter().flatten().any(|p| {
+            let enums::MessagePeerReaction::MessagePeerReaction(p) = p;
+            p.unread
+        }),
     })
 }
 
@@ -632,6 +695,9 @@ pub fn message_info(row: &MessageRow) -> MessageInfo {
         }
         Some(enums::Message::Service(m)) => MessageInfo {
             service: Some(service(&m.action)),
+            // A pin names its message through the reply header.
+            reply: m.reply_to.as_ref().and_then(reply_to),
+            reactions: m.reactions.as_ref().and_then(reactions_of),
             ..Default::default()
         },
         _ => MessageInfo::default(),

@@ -165,6 +165,10 @@ pub struct Applied {
     /// Our own account went offline on another device (`updateUserStatus`):
     /// an online client says so again (`Updates::updateOnline`).
     pub other_offline: bool,
+    /// Chats whose entries are asked for again (`requestDialogEntry`): the
+    /// top message was deleted with no cached one before it, or a message
+    /// we don't have got an unread reaction.
+    pub lost_tops: Vec<PeerKey>,
     /// Cloud drafts seen while applying; turned into `draft_changes` by `Sync`.
     cloud_drafts: Vec<(PeerKey, drafts::CloudDraft, bool)>,
 }
@@ -173,6 +177,7 @@ impl Applied {
     fn merge(&mut self, other: Applied) {
         self.new_messages.extend(other.new_messages);
         self.edited += other.edited;
+        self.lost_tops.extend(other.lost_tops);
         self.deleted += other.deleted;
         self.reloaded |= other.reloaded;
         self.marks_changed |= other.marks_changed;
@@ -431,6 +436,12 @@ impl Sync {
         if self.listed.contains(&peer) {
             return Ok(false);
         }
+        self.load_dialog_entry(peer).await
+    }
+
+    /// The chat's entry from the server (`messages.getPeerDialogs`), stored;
+    /// false when there is no such chat any more.
+    pub async fn load_dialog_entry(&mut self, peer: PeerKey) -> Result<bool> {
         let Some(input) = self.input_peer(peer) else {
             return Ok(false);
         };
@@ -478,6 +489,7 @@ impl Sync {
                     mute_until: convert::mute_until(&d.notify_settings),
                     unread_mentions: d.unread_mentions_count,
                     unread_mark: d.unread_mark,
+                    unread_reactions: d.unread_reactions_count,
                 }
             })
             .collect();
@@ -962,6 +974,7 @@ impl Sync {
                 mute_until: convert::mute_until(&d.notify_settings),
                 unread_mentions: d.unread_mentions_count,
                 unread_mark: d.unread_mark,
+                unread_reactions: d.unread_reactions_count,
             });
         }
         let complete = !slice || dialogs.len() < DIALOGS_PAGE as usize || rows.is_empty();
@@ -2010,6 +2023,7 @@ fn apply_item(
                     mute_until: convert::mute_until(&d.notify_settings),
                     unread_mentions: d.unread_mentions_count,
                     unread_mark: d.unread_mark,
+                    unread_reactions: d.unread_reactions_count,
                 })?;
             }
         }
@@ -2053,6 +2067,35 @@ fn patch_message(
 }
 
 /// `markMediaAndMentionRead`: a voice or round video played, a mention seen.
+/// `HistoryItem::markContentsRead`: the media played, the mention and the
+/// reactions seen (one fewer unread reaction for the chat).
+fn read_contents(
+    w: &tdr_storage::Writer<'_>,
+    peer: PeerKey,
+    id: i32,
+    applied: &mut Applied,
+) -> tdr_storage::Result<()> {
+    let mut reactions_read = false;
+    let changed = patch_message(w, peer, id, |m| {
+        let media = clear_media_unread(m);
+        let reactions = match m {
+            enums::Message::Message(m) => m.reactions.as_mut(),
+            enums::Message::Service(m) => m.reactions.as_mut(),
+            enums::Message::Empty(_) => None,
+        };
+        reactions_read = reactions.is_some_and(describe::mark_reactions_read);
+        media || reactions_read
+    })?;
+    if reactions_read {
+        w.add_unread_reactions(peer, -1)?;
+        applied.marks_changed = true;
+    }
+    if changed {
+        applied.edited += 1;
+    }
+    Ok(())
+}
+
 fn clear_media_unread(m: &mut enums::Message) -> bool {
     let flag = match m {
         enums::Message::Message(m) => &mut m.media_unread,
@@ -2135,17 +2178,37 @@ fn apply_update(
         // list keeps which we chose).
         U::MessageReactions(x) => {
             let peer = convert::peer_key(&x.peer);
-            let changed = patch_message(w, peer, x.msg_id, |m| match m {
-                enums::Message::Message(m) => {
-                    m.reactions = Some(describe::reactions(&x.reactions, m.reactions.as_ref()));
-                    true
-                }
-                enums::Message::Service(m) => {
-                    m.reactions = Some(describe::reactions(&x.reactions, m.reactions.as_ref()));
-                    true
-                }
-                enums::Message::Empty(_) => false,
+            // `HistoryItem::updateReactions`: a reaction we have not seen
+            // counts the message among the chat's unread reactions.
+            let mut unread = None;
+            let changed = patch_message(w, peer, x.msg_id, |m| {
+                let reactions = match m {
+                    enums::Message::Message(m) => &mut m.reactions,
+                    enums::Message::Service(m) => &mut m.reactions,
+                    enums::Message::Empty(_) => return false,
+                };
+                let had = reactions.as_ref().is_some_and(describe::reactions_unread);
+                let new = describe::reactions(&x.reactions, reactions.as_ref());
+                unread = Some((had, describe::reactions_unread(&new)));
+                *reactions = Some(new);
+                true
             })?;
+            match unread {
+                Some((false, true)) => {
+                    w.add_unread_reactions(peer, 1)?;
+                    applied.marks_changed = true;
+                }
+                Some((true, false)) => {
+                    w.add_unread_reactions(peer, -1)?;
+                    applied.marks_changed = true;
+                }
+                Some(_) => {}
+                // Not here: the count may have changed.
+                None if describe::reactions_unread(&x.reactions) => {
+                    applied.lost_tops.push(peer);
+                }
+                None => {}
+            }
             if changed {
                 applied.edited += 1;
             }
@@ -2155,18 +2218,14 @@ fn apply_update(
         U::ReadMessagesContents(x) => {
             for id in &x.messages {
                 for peer in w.common_message_peers(*id)? {
-                    if patch_message(w, peer, *id, clear_media_unread)? {
-                        applied.edited += 1;
-                    }
+                    read_contents(w, peer, *id, applied)?;
                 }
             }
         }
         U::ChannelReadMessagesContents(x) => {
             let peer = PeerKey::channel(x.channel_id);
             for id in &x.messages {
-                if patch_message(w, peer, *id, clear_media_unread)? {
-                    applied.edited += 1;
-                }
+                read_contents(w, peer, *id, applied)?;
             }
         }
         U::ChannelMessageViews(x) => {
@@ -2229,12 +2288,22 @@ fn apply_update(
             }
         }
         U::DeleteMessages(x) => {
+            let tops = w.common_tops(&x.messages)?;
             w.delete_common_messages(&x.messages)?;
             applied.deleted += x.messages.len();
+            for peer in tops {
+                if !w.fix_deleted_top(peer)? {
+                    applied.lost_tops.push(peer);
+                }
+            }
         }
         U::DeleteChannelMessages(x) => {
-            w.delete_messages(PeerKey::channel(x.channel_id), &x.messages)?;
+            let peer = PeerKey::channel(x.channel_id);
+            w.delete_messages(peer, &x.messages)?;
             applied.deleted += x.messages.len();
+            if !w.fix_deleted_top(peer)? {
+                applied.lost_tops.push(peer);
+            }
         }
         // Login alerts and other notices: the server sends them as updates, the client
         // shows them as messages from "Telegram" (`Session::serviceNotification`).
@@ -2776,6 +2845,98 @@ impl Sync {
         Ok(())
     }
 
+    /// The first of the chat's messages with unseen reactions
+    /// (`UnreadThings::requestReactions`: `kFirstRequestLimit` from the
+    /// oldest), stored; the server's count replaces ours.
+    pub async fn unread_reactions(&mut self, peer: PeerKey) -> Result<Vec<i32>> {
+        const LIMIT: i32 = 10;
+        let access_hash = self.store.access_hash(peer)?;
+        let Some(input) = convert::input_peer(peer, access_hash) else {
+            return Ok(Vec::new());
+        };
+        let answer = self
+            .client
+            .invoke(&functions::messages::GetUnreadReactions {
+                peer: input,
+                top_msg_id: None,
+                saved_peer_id: None,
+                offset_id: 1,
+                add_offset: -LIMIT,
+                limit: LIMIT,
+                max_id: 0,
+                min_id: 0,
+            })
+            .await?;
+        let (messages, chats, users, count) = match answer {
+            enums::messages::Messages::Messages(m) => {
+                let count = m.messages.len() as i32;
+                (m.messages, m.chats, m.users, count)
+            }
+            enums::messages::Messages::Slice(m) => (m.messages, m.chats, m.users, m.count),
+            enums::messages::Messages::ChannelMessages(m) => {
+                (m.messages, m.chats, m.users, m.count)
+            }
+            enums::messages::Messages::NotModified(_) => return Ok(Vec::new()),
+        };
+        let rows: Vec<MessageRow> = messages.iter().filter_map(convert::message_row).collect();
+        self.store_loaded(&rows, &users, &chats)?;
+        self.store.write(|w| w.set_unread_reactions(peer, count))?;
+        let mut ids: Vec<i32> = rows.iter().map(|m| m.id).collect();
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    /// `ApiWrap::markContentsRead`: messages seen with their unread
+    /// reactions (or media, mentions): read here first, then on the server
+    /// (`messages.readMessageContents`, `channels.readMessageContents`).
+    pub async fn read_message_contents(&mut self, peer: PeerKey, ids: &[i32]) -> Result<Applied> {
+        let mut applied = Applied::default();
+        self.store.write(|w| {
+            for id in ids {
+                read_contents(w, peer, *id, &mut applied)?;
+            }
+            Ok(())
+        })?;
+        let access_hash = self.store.access_hash(peer)?;
+        if peer.kind == PeerKind::Channel {
+            let Some(enums::InputPeer::Channel(c)) = convert::input_peer(peer, access_hash) else {
+                return Ok(applied);
+            };
+            self.client
+                .invoke(&functions::channels::ReadMessageContents {
+                    channel: types::InputChannel {
+                        channel_id: c.channel_id,
+                        access_hash: c.access_hash,
+                    }
+                    .into(),
+                    id: ids.to_vec(),
+                })
+                .await?;
+            return Ok(applied);
+        }
+        let enums::messages::AffectedMessages::AffectedMessages(affected) = self
+            .client
+            .invoke(&functions::messages::ReadMessageContents { id: ids.to_vec() })
+            .await?;
+        let update = types::UpdateReadMessagesContents {
+            messages: ids.to_vec(),
+            pts: affected.pts,
+            pts_count: affected.pts_count,
+            date: None,
+        };
+        let more = self
+            .feed(
+                types::UpdateShort {
+                    update: update.into(),
+                    date: self.client.server_time(),
+                }
+                .into(),
+            )
+            .await?;
+        applied.merge(more);
+        Ok(applied)
+    }
+
     /// The chat's pinned messages (`messages.search` with
     /// `inputMessagesFilterPinned`), oldest first, stored.
     pub async fn pinned_messages(&mut self, peer: PeerKey) -> Result<Vec<MessageRow>> {
@@ -3075,6 +3236,7 @@ impl Sync {
                     mute_until: None,
                     unread_mentions: 0,
                     unread_mark: false,
+                    unread_reactions: 0,
                 }),
                 _ => None,
             };

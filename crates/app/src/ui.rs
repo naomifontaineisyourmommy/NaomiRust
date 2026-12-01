@@ -389,6 +389,11 @@ fn service_pill(p: &Palette, text: String, width: f32) -> gpui::Div {
 /// `historyViewsWidth`, `historyViewsSpace`, `historyViewsTop`: the eye of a post's
 /// views (its top from the date line's bottom).
 const VIEWS_WIDTH: f32 = 20.;
+/// `historyUnreadThingsSkip`: between the corner buttons.
+const UNREAD_THINGS_SKIP: f32 = 4.;
+/// `historyPinWidth`, `historyPinTop`.
+const PIN_WIDTH: f32 = 24.;
+const PIN_TOP: f32 = -18.;
 const VIEWS_SPACE: f32 = 8.;
 const VIEWS_TOP: f32 = -15.;
 /// `historyCommentsButtonHeight`, `historyCommentsSkipLeft/Text/Right`.
@@ -848,6 +853,15 @@ pub struct MainView {
     /// bar was hidden at.
     pinned: HashMap<PeerKey, pinned_bar::Pinned>,
     pinned_hidden: HashMap<PeerKey, i32>,
+    /// The pin box's checkbox ("Also pin for", "Notify all members").
+    pin_option: bool,
+    /// Loaded messages with unseen reactions per chat, oldest first.
+    unread_reactions: HashMap<PeerKey, Vec<i32>>,
+    /// Those already reported as seen (`markContentsRead`).
+    reactions_seen: HashSet<(PeerKey, i32)>,
+    reactions_button_shown: Fade,
+    /// Where the reactions button goes while it hides.
+    reactions_button_last: Option<i32>,
     /// The animated scroll to a message (the pinned bar's click).
     item_scroll: Option<pinned_bar::ItemScroll>,
     /// The reply keyboard hidden by its button (the keyboard's message).
@@ -1191,6 +1205,11 @@ impl MainView {
             send_as: HashMap::new(),
             pinned: HashMap::new(),
             pinned_hidden: HashMap::new(),
+            pin_option: false,
+            unread_reactions: HashMap::new(),
+            reactions_seen: HashSet::new(),
+            reactions_button_shown: Fade::new(0., TO_DOWN_DURATION),
+            reactions_button_last: None,
             item_scroll: None,
             bot_keyboard_hidden: HashMap::new(),
             history_bar: Scrollbar::default(),
@@ -2460,6 +2479,14 @@ impl MainView {
             }
             Update::Pinned { peer, list } => self.set_pinned(peer, list),
             Update::OpenUrl(url) => cx.open_url(&url),
+            Update::UnreadReactions { peer, ids } => {
+                let seen = &self.reactions_seen;
+                let ids: Vec<i32> = ids
+                    .into_iter()
+                    .filter(|id| !seen.contains(&(peer, *id)))
+                    .collect();
+                self.unread_reactions.insert(peer, ids);
+            }
             Update::BotAnswered { peer, msg_id } => {
                 self.bot_loading
                     .retain(|&(p, m, _, _), _| !(p == peer && m == msg_id));
@@ -2619,6 +2646,7 @@ impl MainView {
             .item_ix
             .min(len - 1);
         let mut views = Vec::new();
+        let mut reactions_seen = Vec::new();
         let mut bottom_id = None;
         for ix in first..len {
             let Some(bounds) = self.messages_state.bounds_for_item(ix) else {
@@ -2632,6 +2660,15 @@ impl MainView {
                 continue;
             }
             bottom_id = Some(m.id);
+            // `withReaction`: read once the reactions (at the bubble's
+            // bottom) are on screen.
+            if self.window_active
+                && m.reactions.as_ref().is_some_and(|r| r.unread)
+                && bounds.bottom() <= viewport.bottom()
+                && self.reactions_seen.insert((peer, m.id))
+            {
+                reactions_seen.push(m.id);
+            }
             let has_views =
                 m.views_text.is_some() || m.post.as_ref().is_some_and(|p| p.views.is_some());
             if has_views && self.window_active && self.viewed.insert((peer, m.id)) {
@@ -2642,6 +2679,15 @@ impl MainView {
             let _ = self
                 .commands
                 .send(Command::ViewMessages { peer, ids: views });
+        }
+        if !reactions_seen.is_empty() {
+            if let Some(list) = self.unread_reactions.get_mut(&peer) {
+                list.retain(|id| !reactions_seen.contains(id));
+            }
+            let _ = self.commands.send(Command::ReadContents {
+                peer,
+                ids: reactions_seen,
+            });
         }
         if self.thread.is_none() {
             let less_than = bottom_id.map_or(i32::MAX, |id| id.saturating_add(1));
@@ -3748,11 +3794,33 @@ impl MainView {
         });
         // The text line ends before the badge or the pin.
         let pinned = item.unread == 0 && item.pinned;
+        let first_w = if badge.is_some() {
+            badge_width + lg(UNREAD_PADDING)
+        } else if pinned {
+            icon_width(Icon::DialogsPinned, window) + lg(UNREAD_PADDING)
+        } else {
+            0.
+        };
+        // `PaintBadges`: the reaction's heart left of the counter
+        // (`dialogsUnreadReaction`, grey in a muted chat).
+        let heart = (item.unread_reactions > 0).then(|| {
+            let color = if active {
+                p.dialogs_name_fg_active
+            } else if item.muted {
+                p.dialogs_unread_bg_muted
+            } else {
+                p.dialogs_reaction_icon_fg
+            };
+            div()
+                .absolute()
+                .right(gpui::px(lg(DIALOG_PADDING_X) + first_w))
+                .top(badge_top(DIALOG_TEXT_TOP))
+                .child(icon(Icon::DialogsUnreadReaction, color, window))
+        });
         let text_right = lg(DIALOG_PADDING_X)
-            + if badge.is_some() {
-                badge_width + lg(UNREAD_PADDING)
-            } else if pinned {
-                icon_width(Icon::DialogsPinned, window) + lg(UNREAD_PADDING)
+            + first_w
+            + if heart.is_some() {
+                icon_width(Icon::DialogsUnreadReaction, window) + lg(UNREAD_PADDING)
             } else {
                 0.
             };
@@ -3812,6 +3880,7 @@ impl MainView {
                     .top(badge_top(DIALOG_TEXT_TOP))
                     .child(b)
             }))
+            .children(heart)
             .when(pinned, |d| {
                 d.child(
                     div()
@@ -4153,7 +4222,11 @@ impl MainView {
         // ends with a skip block that size (`skipBlockWidth/Height`): on its last line
         // when it fits there, otherwise on a line of its own.
         let date_w = text_width(window, &time_text, DATE_FONT_SIZE, FontWeight::NORMAL).ceil();
+        // `Flag::Pinned`: the pin between the views and the date
+        // (`historyPinWidth`).
+        let pin_w = if item.pinned { lg(PIN_WIDTH) } else { 0. };
         let info_w = views_w
+            + pin_w
             + date_w
             + if item.read.is_some() {
                 lg(SEND_STATE_SPACE)
@@ -4420,6 +4493,7 @@ impl MainView {
         // from what is around it.
         let info_line = media::InfoLine {
             views: views.clone(),
+            pinned: item.pinned,
             time: time_text.clone(),
             read: item.read,
         };
@@ -4605,6 +4679,29 @@ impl MainView {
                     )
                     .child(v)
             }))
+            .when(item.pinned, |d| {
+                // `historyPinInIcon` in the date's color, `historyPinOutIcon`
+                // in the checks' one, `historyPinTop` over the line's bottom.
+                let color = if item.out {
+                    p.history_out_icon_fg
+                } else {
+                    date_fg
+                };
+                d.child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .w(px(PIN_WIDTH))
+                        .h(date_font.line_height())
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(gpui::px(date_font.height + lg(PIN_TOP)))
+                                .child(icon(Icon::HistoryPin, color, window)),
+                        ),
+                )
+            })
             .child(time_text)
             .children(item.read.map(|read| {
                 let kind = if read {
@@ -5338,6 +5435,7 @@ impl MainView {
             let kind = match kind {
                 crate::bridge::TypeIcon::Audio => Icon::MiniAudio,
                 crate::bridge::TypeIcon::File => Icon::MiniFile,
+                crate::bridge::TypeIcon::Invoice => Icon::MiniInvoice,
             };
             div()
                 .flex_none()
@@ -5443,6 +5541,7 @@ impl MainView {
             let kind = match kind {
                 crate::bridge::TypeIcon::Audio => Icon::MiniAudio,
                 crate::bridge::TypeIcon::File => Icon::MiniFile,
+                crate::bridge::TypeIcon::Invoice => Icon::MiniInvoice,
             };
             div()
                 .flex_none()
@@ -5968,6 +6067,82 @@ impl MainView {
             )
     }
 
+    /// The counter over a corner button (`HistoryDownButton::setUnreadCount`,
+    /// `ComputeUnreadBadgeText` with four digits).
+    fn jump_badge(&self, count: i32, window: &Window) -> gpui::Div {
+        let p = self.palette();
+        let count = count.to_string();
+        let text = if count.len() > 5 {
+            format!("..{}", &count[count.len() - 4..])
+        } else {
+            count
+        };
+        let font = scale::font(FONT_SIZE);
+        let w = (text_width(window, &text, FONT_SIZE, FontWeight::SEMIBOLD).ceil()
+            + 2. * lg(UNREAD_PADDING))
+        .max(lg(TO_DOWN_BADGE_SIZE));
+        div()
+            .absolute()
+            .top_0()
+            .left(gpui::px(((lg(TO_DOWN_WIDTH) - w) / 2.).floor()))
+            .w(gpui::px(w))
+            .h(px(TO_DOWN_BADGE_SIZE))
+            .rounded(px(TO_DOWN_BADGE_SIZE / 2.))
+            .bg(c(p.dialogs_unread_bg))
+            .text_color(c(p.dialogs_unread_fg))
+            .text_size(font.size)
+            .line_height(font.line_height())
+            .font_weight(FontWeight::SEMIBOLD)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(text)
+    }
+
+    /// `CornerButtons::_reactions` (`historyUnreadReactions`): over the
+    /// "down" button while the chat has messages with reactions we have not
+    /// seen, sliding in from the right; a click shows the oldest of them.
+    fn render_unread_reactions_button(
+        &mut self,
+        down_shown: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let peer = self.selected?;
+        let count = self.chat_item(peer).map_or(0, |d| d.unread_reactions);
+        let first = self
+            .unread_reactions
+            .get(&peer)
+            .and_then(|ids| ids.first().copied());
+        let show = self.thread.is_none() && count > 0 && first.is_some();
+        self.reactions_button_shown.set(if show { 1. } else { 0. });
+        let shown = self.reactions_button_shown.value();
+        if shown <= 0. {
+            return None;
+        }
+        let first = first.or(self.reactions_button_last)?;
+        self.reactions_button_last = Some(first);
+        let right = lg(TO_DOWN_RIGHT) * shown - lg(TO_DOWN_WIDTH) * (1. - shown);
+        let bottom =
+            lg(TO_DOWN_BOTTOM) + (lg(TO_DOWN_HEIGHT) + lg(UNREAD_THINGS_SKIP)) * down_shown;
+        Some(
+            self.render_jump_button(
+                "history-unread-reactions",
+                Icon::HistoryUnreadReaction,
+                0.,
+                window,
+                cx,
+            )
+            .children((count > 0).then(|| self.jump_badge(count, window)))
+            .right(gpui::px(right))
+            .bottom(gpui::px(bottom))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.show_message(peer, first, window, cx);
+                cx.notify();
+            })),
+        )
+    }
+
     /// The round "scroll down" button of the chat (`historyToDown`), or the chat list's
     /// "scroll to top" one (`dialogsToUp`: the same with the arrow flipped, 1 px lower).
     fn render_jump_button(
@@ -6347,6 +6522,7 @@ impl MainView {
             || self.pin_drag.as_ref().is_some_and(PinDrag::animating)
             || self.scroll_date.animating()
             || self.to_down_shown.animating()
+            || self.reactions_button_shown.animating()
             || self.to_up_shown.animating()
         {
             window.request_animation_frame();
@@ -6613,35 +6789,7 @@ impl MainView {
                         .and_then(|peer| self.chat_item(peer))
                         .filter(|d| !d.rights.forum)
                         .map_or(0, |d| d.unread);
-                    let badge = (unread > 0).then(|| {
-                        let count = unread.to_string();
-                        // `ComputeUnreadBadgeText` with four digits.
-                        let text = if count.len() > 5 {
-                            format!("..{}", &count[count.len() - 4..])
-                        } else {
-                            count
-                        };
-                        let font = scale::font(FONT_SIZE);
-                        let w = (text_width(window, &text, FONT_SIZE, FontWeight::SEMIBOLD).ceil()
-                            + 2. * lg(UNREAD_PADDING))
-                        .max(lg(TO_DOWN_BADGE_SIZE));
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left(gpui::px(((lg(TO_DOWN_WIDTH) - w) / 2.).floor()))
-                            .w(gpui::px(w))
-                            .h(px(TO_DOWN_BADGE_SIZE))
-                            .rounded(px(TO_DOWN_BADGE_SIZE / 2.))
-                            .bg(c(p.dialogs_unread_bg))
-                            .text_color(c(p.dialogs_unread_fg))
-                            .text_size(font.size)
-                            .line_height(font.line_height())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(text)
-                    });
+                    let badge = (unread > 0).then(|| self.jump_badge(unread, window));
                     self.render_jump_button("history-to-down", Icon::DownArrow, 0., window, cx)
                         .children(badge)
                         .bottom(gpui::px(slide - lg(TO_DOWN_HEIGHT)))
@@ -6683,7 +6831,8 @@ impl MainView {
                     .child(messages)
                     .children(floating_date)
                     .children(scrollbar)
-                    .children(to_down);
+                    .children(to_down)
+                    .children(self.render_unread_reactions_button(down_shown, window, cx));
                 let chat_h = f32::from(window.viewport_size().height) - lg(TITLE_HEIGHT);
                 let feed = feed.children(self.render_emoji_panel(chat_h, window, cx));
                 let placeholder = self.field_placeholder();
@@ -6692,7 +6841,8 @@ impl MainView {
                 let has_text = !self.input.read(cx).is_empty();
                 let field_extras = self.render_field_extras(self.chat_width(window), window, cx);
                 let reply_bar = self.render_reply_bar(window, cx);
-                let reply_keyboard = self.render_reply_keyboard(self.chat_width(window), cx);
+                let reply_keyboard =
+                    self.render_reply_keyboard(self.chat_width(window), window, cx);
                 let replying = reply_bar.is_some();
                 let composer = div()
                     .relative()

@@ -24,7 +24,7 @@ pub use rusqlite::Error;
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Schema version (`PRAGMA user_version`); bump with a migration in [`migrate`].
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 10;
 
 /// Message ids above this are made by the client (tdesktop's `ServerMaxMsgId`), e.g.
 /// service notifications that the server sends as updates rather than messages.
@@ -120,6 +120,9 @@ pub struct DialogRow {
     pub unread_mentions: i32,
     /// Marked as unread by hand (`dialog.unread_mark`).
     pub unread_mark: bool,
+    /// Our messages with reactions we have not seen
+    /// (`unread_reactions_count`).
+    pub unread_reactions: i32,
 }
 
 /// A chat-list entry with what is needed to show it.
@@ -143,6 +146,7 @@ pub struct UnreadRow {
     pub broadcast: bool,
     pub mentions: i32,
     pub mark: bool,
+    pub reactions: i32,
 }
 
 /// See [`Storage::history`].
@@ -243,6 +247,12 @@ fn migrate(conn: &mut Connection) -> Result<()> {
                 raw       BLOB NOT NULL,
                 PRIMARY KEY (kind, id)
              ) WITHOUT ROWID;",
+        )?;
+    }
+    if version < 10 {
+        // `dialog.unread_reactions_count`.
+        tx.execute_batch(
+            "ALTER TABLE dialogs ADD COLUMN unread_reactions INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -565,6 +575,16 @@ impl Storage {
 
     /// Unread count and read marks of one chat: (unread, read_inbox_max_id,
     /// read_outbox_max_id).
+    /// How many of our messages in the chat have reactions we have not seen.
+    pub fn unread_reactions(&self, peer: PeerKey) -> Result<i32> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT unread_reactions FROM dialogs WHERE kind = ?1 AND id = ?2")?
+            .query_row(params![peer.kind as i64, peer.id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0))
+    }
+
     pub fn read_marks(&self, peer: PeerKey) -> Result<Option<(i32, i32, i32)>> {
         self.conn
             .prepare_cached(
@@ -582,7 +602,7 @@ impl Storage {
     pub fn unread_counts(&self) -> Result<Vec<UnreadRow>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT d.kind, d.id, d.folder_id, d.unread_count, d.mute_until,
-                    COALESCE(p.is_megagroup, 0), d.unread_mentions, d.unread_mark
+                    COALESCE(p.is_megagroup, 0), d.unread_mentions, d.unread_mark, d.unread_reactions
              FROM dialogs d
              LEFT JOIN peers p ON p.kind = d.kind AND p.id = d.id",
         )?;
@@ -600,6 +620,7 @@ impl Storage {
                 broadcast: peer.kind == PeerKind::Channel && !megagroup,
                 mentions: r.get(6)?,
                 mark: r.get(7)?,
+                reactions: r.get(8)?,
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -612,7 +633,7 @@ impl Storage {
                     m.date, m.from_kind, m.from_id, m.out, m.text, m.raw_layer, m.raw,
                     dr.text, dr.date,
                     d.read_inbox_max_id, d.read_outbox_max_id, d.mute_until,
-                    d.unread_mentions, d.unread_mark
+                    d.unread_mentions, d.unread_mark, d.unread_reactions
              FROM dialogs d
              LEFT JOIN peers p ON p.kind = d.kind AND p.id = d.id
              LEFT JOIN messages m ON m.kind = d.kind AND m.peer_id = d.id AND m.id = d.top_message
@@ -639,6 +660,7 @@ impl Storage {
                 mute_until: r.get(28)?,
                 unread_mentions: r.get(29)?,
                 unread_mark: r.get(30)?,
+                unread_reactions: r.get(31)?,
             };
             let peer = match r.get::<_, Option<i64>>(8)? {
                 Some(_) => Some(read_peer_at(r, 8)?),
@@ -864,6 +886,67 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Users' and basic groups' chats whose top message is one of `ids`
+    /// (looked up before the messages go).
+    pub fn common_tops(&self, ids: &[i32]) -> Result<Vec<PeerKey>> {
+        let mut stmt = self.tx.prepare_cached(
+            "SELECT kind, id FROM dialogs WHERE kind IN (0, 1) AND top_message = ?1",
+        )?;
+        let mut out = Vec::new();
+        for id in ids {
+            let rows = stmt.query_map([id], |r| {
+                Ok(PeerKey {
+                    kind: PeerKind::from_i64(r.get(0)?),
+                    id: r.get(1)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// After deletions: a chat whose top message went shows the newest cached
+    /// message before it (`History::itemRemoved` -> `lastAvailableMessage`).
+    /// False when there is none (the chat's entry is asked for again).
+    pub fn fix_deleted_top(&self, peer: PeerKey) -> Result<bool> {
+        let Some((top, cached_from)) = self
+            .tx
+            .prepare_cached(
+                "SELECT top_message, cached_from FROM dialogs WHERE kind = ?1 AND id = ?2",
+            )?
+            .query_row(params![peer.kind as i64, peer.id], |r| {
+                Ok((r.get::<_, i32>(0)?, r.get::<_, i32>(1)?))
+            })
+            .optional()?
+        else {
+            return Ok(true);
+        };
+        if self.message(peer, top)?.is_some() {
+            return Ok(true);
+        }
+        let previous: Option<(i32, i32)> = self
+            .tx
+            .prepare_cached(
+                "SELECT id, date FROM messages WHERE kind = ?1 AND peer_id = ?2 AND id < ?3 AND id >= ?4
+                 ORDER BY id DESC LIMIT 1",
+            )?
+            .query_row(params![peer.kind as i64, peer.id, top, cached_from], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let Some((id, date)) = previous else {
+            return Ok(false);
+        };
+        self.tx
+            .prepare_cached(
+                "UPDATE dialogs SET top_message = ?3, top_date = ?4 WHERE kind = ?1 AND id = ?2",
+            )?
+            .execute(params![peer.kind as i64, peer.id, id, date])?;
+        Ok(true)
+    }
+
     pub fn delete_all_messages(&self, peer: PeerKey) -> Result<()> {
         self.tx
             .prepare_cached("DELETE FROM messages WHERE kind = ?1 AND peer_id = ?2")?
@@ -949,10 +1032,12 @@ impl Writer<'_> {
         self.tx
             .prepare_cached(
                 "INSERT INTO dialogs (kind, id, top_message, top_date, pinned, folder_id, unread_count, pts, cached_from,
-                                      read_inbox_max_id, read_outbox_max_id, mute_until, unread_mentions, unread_mark)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?3, ?10, ?11, ?12, ?13, ?14)
+                                      read_inbox_max_id, read_outbox_max_id, mute_until, unread_mentions, unread_mark,
+                                      unread_reactions)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?3, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT (kind, id) DO UPDATE SET
                     unread_mentions  = excluded.unread_mentions,
+                    unread_reactions = excluded.unread_reactions,
                     unread_mark      = excluded.unread_mark,
                     read_inbox_max_id  = MAX(dialogs.read_inbox_max_id, excluded.read_inbox_max_id),
                     read_outbox_max_id = MAX(dialogs.read_outbox_max_id, excluded.read_outbox_max_id),
@@ -984,7 +1069,7 @@ impl Writer<'_> {
                 d.read_inbox_max_id,
                 d.read_outbox_max_id,
                 d.mute_until
-            , d.unread_mentions, d.unread_mark])?;
+            , d.unread_mentions, d.unread_mark, d.unread_reactions])?;
         Ok(())
     }
 
@@ -1011,6 +1096,26 @@ impl Writer<'_> {
                 "UPDATE dialogs SET unread_mentions = unread_mentions + 1 WHERE kind = ?1 AND id = ?2",
             )?
             .execute(params![peer.kind as i64, peer.id])?;
+        Ok(())
+    }
+
+    /// One more (or fewer) of our messages with an unseen reaction
+    /// (`History::unreadReactions().add` / `erase`).
+    pub fn add_unread_reactions(&self, peer: PeerKey, delta: i32) -> Result<()> {
+        self.tx
+            .prepare_cached(
+                "UPDATE dialogs SET unread_reactions = MAX(0, unread_reactions + ?3)
+                 WHERE kind = ?1 AND id = ?2",
+            )?
+            .execute(params![peer.kind as i64, peer.id, delta])?;
+        Ok(())
+    }
+
+    /// The server's count (`messages.getUnreadReactions` answers it).
+    pub fn set_unread_reactions(&self, peer: PeerKey, count: i32) -> Result<()> {
+        self.tx
+            .prepare_cached("UPDATE dialogs SET unread_reactions = ?3 WHERE kind = ?1 AND id = ?2")?
+            .execute(params![peer.kind as i64, peer.id, count])?;
         Ok(())
     }
 
@@ -1279,6 +1384,7 @@ mod tests {
             mute_until: None,
             unread_mentions: 0,
             unread_mark: false,
+            unread_reactions: 0,
         };
         s.write(|w| {
             w.put_message(&msg(tg, 100, 1000, false, "old"))?;
@@ -1339,6 +1445,7 @@ mod tests {
                     mute_until: None,
                     unread_mentions: 0,
                     unread_mark: false,
+                    unread_reactions: 0,
                 })?;
             }
             Ok(())
@@ -1484,6 +1591,7 @@ mod tests {
                 mute_until: None,
                 unread_mentions: 0,
                 unread_mark: false,
+                unread_reactions: 0,
             })?;
             w.extend_history(c, 30, false, &page)
         })
@@ -1515,6 +1623,7 @@ mod tests {
             mute_until: None,
             unread_mentions: 0,
             unread_mark: false,
+            unread_reactions: 0,
         };
         // Chat list load: only the top message is known.
         s.write(|w| {
@@ -1595,6 +1704,7 @@ mod tests {
             mute_until: None,
             unread_mentions: 0,
             unread_mark: false,
+            unread_reactions: 0,
         };
         s.write(|w| {
             for (id, date) in [(1, 100), (2, 200), (3, 300), (4, 400), (5, 500)] {

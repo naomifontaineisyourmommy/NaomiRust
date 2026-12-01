@@ -9,6 +9,7 @@ use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Window, canvas, div,
 };
+use tdr_data::describe::PeerKind;
 use tdr_data::tdr_storage::PeerKey;
 
 use super::layers::LayerBox;
@@ -400,11 +401,7 @@ impl MainView {
                         state.retarget();
                     }
                 } else if can_pin {
-                    this.layers.show_layer(LayerBox::Pin {
-                        peer,
-                        id: jump_to,
-                        unpin: true,
-                    });
+                    this.show_pin_box(peer, jump_to, true);
                 } else {
                     this.pinned_hidden.insert(peer, newest);
                 }
@@ -435,6 +432,18 @@ impl MainView {
     }
 
     /// `PinMessageBox` / the unpin confirmation.
+    /// Opens `PinMessageBox` (or the unpin confirmation) with its checkbox
+    /// at its default: "Also pin for" off, "Notify all members" on.
+    pub(super) fn show_pin_box(&mut self, peer: PeerKey, id: i32, unpin: bool) {
+        self.pin_option = self
+            .chat_item(peer)
+            .is_some_and(|c| c.kind == PeerKind::Group);
+        self.layers.show_layer(LayerBox::Pin { peer, id, unpin });
+    }
+
+    /// `PinMessageBox`: older than the newest pin (`IsOldForPin`) it asks
+    /// so; a private chat (not Saved Messages) offers "Also pin for", a
+    /// group (pinning the newest) "Notify all members".
     pub(super) fn render_pin_box(
         &self,
         peer: PeerKey,
@@ -445,11 +454,39 @@ impl MainView {
     ) -> AnyElement {
         let p = self.palette();
         let font = scale::font(14.);
+        let chat = self.chat_item(peer);
+        let kind = chat.map(|c| c.kind);
+        let group = kind == Some(PeerKind::Group);
+        let old = self
+            .pinned
+            .get(&peer)
+            .and_then(|s| s.list.iter().map(|i| i.id).max())
+            .is_some_and(|top| id < top);
         let text = if unpin {
             "Would you like to unpin this message?"
+        } else if old {
+            "Do you want to pin an older message while leaving a more recent one pinned?"
+        } else if group {
+            "Pin this message in the group?"
         } else {
             "Would you like to pin this message?"
         };
+        let option: Option<gpui::SharedString> = if unpin {
+            None
+        } else if matches!(kind, Some(PeerKind::User | PeerKind::Bot))
+            && !chat.is_some_and(|c| c.is_saved)
+        {
+            let name = chat.map_or(String::new(), |c| {
+                c.name.split_whitespace().next().unwrap_or("").to_string()
+            });
+            Some(format!("Also pin for {name}").into())
+        } else if !old && group {
+            Some("Notify all members".into())
+        } else {
+            None
+        };
+        let notify = option.as_ref().is_some_and(|_| group);
+        let checked = self.pin_option;
         let body = div()
             .px(px(24.))
             .pt(px(24.))
@@ -457,7 +494,18 @@ impl MainView {
             .text_size(font.size)
             .line_height(px(22.))
             .text_color(c(p.box_text_fg))
-            .child(text);
+            .child(text)
+            .children(option.map(|label| {
+                // `urlAuthCheckbox` under the text (`boxPadding` above).
+                div().mt(px(10.)).ml(px(-22.)).child(
+                    self.settings_checkbox("pin-option", label, checked, window, cx)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pin_option = !this.pin_option;
+                            cx.notify();
+                        })),
+                )
+            }));
+        let has_option = !unpin && (notify || !group);
         let confirm = self.box_button(
             "pin-confirm",
             if unpin { "Unpin" } else { "Pin" },
@@ -466,7 +514,16 @@ impl MainView {
             cx,
             move |this, _, cx| {
                 this.layers.hide_layer();
-                let _ = this.commands.send(Command::Pin { peer, id, unpin });
+                // Unchecked: `f_silent` in a group, `f_pm_oneside` in a
+                // private chat.
+                let off = has_option && !this.pin_option;
+                let _ = this.commands.send(Command::Pin {
+                    peer,
+                    id,
+                    unpin,
+                    silent: off && group,
+                    one_side: off && !group,
+                });
                 cx.notify();
             },
         );

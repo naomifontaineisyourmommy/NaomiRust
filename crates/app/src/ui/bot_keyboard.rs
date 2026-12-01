@@ -11,7 +11,7 @@ use gpui::{
     MouseButton, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
     WeakEntity, Window, canvas, div, prelude::FluentBuilder,
 };
-use tdr_data::describe::{BotAction, BotButton, Markup};
+use tdr_data::describe::{BotAction, BotButton, ButtonColor, Markup};
 use tdr_data::tdr_storage::PeerKey;
 
 use super::{MainView, c};
@@ -90,6 +90,14 @@ impl MainView {
                 let text_w = (button_w - 2. * lg(INLINE_PADDING)).max(lg(10.));
                 let action = button.action.clone();
                 let id = SharedString::from(format!("bot-kb-{msg_id}-{r}-{b}"));
+                // `KeyboardStyle::paintButtonBg` / `paintButtonStart`.
+                let (bg, fg) = match button.color {
+                    ButtonColor::Normal => (p.msg_service_bg, p.msg_service_fg),
+                    ButtonColor::Primary => (p.bot_kb_inline_primary_bg, WHITE),
+                    ButtonColor::Danger => (p.bot_kb_inline_danger_bg, WHITE),
+                    ButtonColor::Success => (p.bot_kb_inline_success_bg, WHITE),
+                };
+                let hover_group = SharedString::from(format!("{id}-g"));
                 let ripple = self.ripple_layer_rgba(
                     &id,
                     button_w,
@@ -123,15 +131,23 @@ impl MainView {
                         .rounded_bl(px(bl))
                         .rounded_br(px(br))
                         .overflow_hidden()
-                        .bg(c(p.msg_service_bg))
+                        .bg(c(bg))
+                        .group(hover_group.clone())
                         .flex()
                         .items_center()
                         .justify_center()
                         .text_size(font.size)
                         .line_height(font.line_height())
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(c(p.msg_service_fg))
+                        .text_color(c(fg))
                         .cursor_pointer()
+                        // `msgBotKbOverBgAdd` over the button under the mouse.
+                        .child(
+                            div()
+                                .absolute()
+                                .size_full()
+                                .group_hover(hover_group, |s| s.bg(c(p.msg_bot_kb_over_bg_add))),
+                        )
                         .child(
                             canvas(
                                 move |bounds, _, _| {
@@ -171,19 +187,13 @@ impl MainView {
                                     a: 0.5,
                                 })
                         }))
-                        .child(
-                            div()
-                                .flex()
-                                .justify_center()
-                                .w(gpui::px(text_w))
-                                .child(one_line(button.text.clone()).centered()),
-                        )
+                        .child(button_label(button, text_w, fg, window))
                         .children(kind_icon.map(|glyph| {
                             div()
                                 .absolute()
                                 .top(px(INLINE_ICON_PADDING))
                                 .right(px(INLINE_ICON_PADDING))
-                                .child(icon(glyph, p.msg_service_fg, window))
+                                .child(icon(glyph, p.msg_bot_kb_icon_fg, window))
                         }))
                         .on_mouse_down(MouseButton::Left, move |e, _, cx| {
                             let origin = bounds_map
@@ -330,6 +340,7 @@ impl MainView {
     pub(super) fn render_reply_keyboard(
         &self,
         width: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let peer = self.selected?;
@@ -359,8 +370,29 @@ impl MainView {
                 let msg_id = kb.msg_id;
                 let single_use = kb.single_use;
                 let id = SharedString::from(format!("reply-kb-{r}-{b}"));
-                let ripple =
-                    self.ripple_layer(&id, button_w, lg(KB_HEIGHT), p.bot_kb_down_bg, false);
+                // `BotKeyboard`'s `Style::paintButtonBg` / `paintButtonStart`;
+                // colored buttons ripple in `shadowFg`.
+                let (bg, fg, ripple_color, over) = match button.color {
+                    ButtonColor::Normal => (
+                        p.bot_kb_bg,
+                        p.bot_kb_color,
+                        p.bot_kb_down_bg,
+                        half(c(p.bot_kb_down_bg)),
+                    ),
+                    color => (
+                        match color {
+                            ButtonColor::Primary => p.bot_kb_primary_bg,
+                            ButtonColor::Danger => p.bot_kb_danger_bg,
+                            _ => p.bot_kb_success_bg,
+                        },
+                        WHITE,
+                        p.shadow_fg,
+                        c(p.msg_bot_kb_over_bg_add),
+                    ),
+                };
+                let hover_group = SharedString::from(format!("{id}-g"));
+                let webview = matches!(button.action, BotAction::WebView(_));
+                let ripple = self.ripple_layer(&id, button_w, lg(KB_HEIGHT), ripple_color, false);
                 let (down_id, bounds_id) = (id.clone(), id.clone());
                 let bounds_map = self.bot_button_bounds.clone();
                 let bounds_set = self.bot_button_bounds.clone();
@@ -374,7 +406,15 @@ impl MainView {
                         .h(px(KB_HEIGHT))
                         .rounded(px(RADIUS_SMALL))
                         .overflow_hidden()
-                        .bg(c(p.bot_kb_bg))
+                        .bg(c(bg))
+                        .group(hover_group.clone())
+                        // Not in tdesktop (only inline buttons light up there).
+                        .child(
+                            div()
+                                .absolute()
+                                .size_full()
+                                .group_hover(hover_group, move |s| s.bg(over)),
+                        )
                         .child(
                             canvas(
                                 move |bounds, _, _| {
@@ -410,15 +450,24 @@ impl MainView {
                         .text_size(font.size)
                         .line_height(font.line_height())
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(c(p.bot_kb_color))
+                        .text_color(c(fg))
                         .cursor_pointer()
-                        .child(
-                            div()
-                                .w(gpui::px((button_w - 2. * lg(KB_MARGIN)).max(lg(10.))))
-                                .flex()
-                                .justify_center()
-                                .child(one_line(button.text.clone()).centered()),
-                        )
+                        .child(button_label(
+                            button,
+                            (button_w - 2. * lg(KB_MARGIN)).max(lg(10.)),
+                            fg,
+                            window,
+                        ))
+                        .when(webview, |d| {
+                            // `markupWebview` in the text's color.
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top(px(KB_MARGIN / 4.))
+                                    .right(px(KB_MARGIN / 4.))
+                                    .child(icon(Icon::BotKbWebview, fg, window)),
+                            )
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if action == BotAction::Text {
                                 // `HistoryWidget::sendBotCommand`: in groups
@@ -459,6 +508,112 @@ impl MainView {
                 .into_any_element(),
         )
     }
+}
+
+const WHITE: tdr_theme::Color = tdr_theme::Color(0xffffffff);
+
+fn half(mut color: gpui::Rgba) -> gpui::Rgba {
+    color.a *= 0.5;
+    color
+}
+
+/// A button's text, one line cut to `width`: a custom emoji first when it has
+/// one (`Visual::iconId`), the stars currency of a Buy button as a star
+/// (`kCreditsCurrency` replaced in `ReplyKeyboard`).
+pub(super) fn button_label(
+    button: &BotButton,
+    width: f32,
+    color: tdr_theme::Color,
+    window: &Window,
+) -> AnyElement {
+    if button.action == BotAction::Buy {
+        // The stars currency and the star emoji become `starIconEmojiLarge`
+        // (the star in the text's color, `padding.top` -2).
+        let text = replace_word(&button.text, "XTR", "\u{2b50}").replace('\u{fe0f}', "");
+        let mut row = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(gpui::px(width));
+        for (i, part) in text.split('\u{2b50}').enumerate() {
+            if i > 0 {
+                row = row.child(div().flex_none().relative().top(px(-2.)).child(icon(
+                    Icon::StarLarge,
+                    color,
+                    window,
+                )));
+            }
+            if !part.is_empty() {
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .child(part.to_string()),
+                );
+            }
+        }
+        return row.into_any_element();
+    }
+    let text = button.text.clone();
+    let side = crate::custom_emoji::size_normal();
+    let size = f32::from(scale::dpx(side as f32));
+    let emoji = button.icon.map(|id| {
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let y = bounds.top() + (bounds.size.height - gpui::px(size)) / 2.;
+                crate::custom_emoji::paint(
+                    id,
+                    gpui::point(bounds.left(), y),
+                    side,
+                    c(color).into(),
+                    window,
+                );
+            },
+        )
+        .flex_none()
+        .w(gpui::px(size))
+        .h_full()
+        .when(!text.is_empty(), |d| d.mr(px(4.)))
+    });
+    let room = width - emoji.as_ref().map_or(0., |_| size + lg(4.));
+    div()
+        .flex()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .w(gpui::px(width))
+        .children(emoji)
+        .when(!text.is_empty(), |d| {
+            d.child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .max_w(gpui::px(room.max(lg(10.))))
+                    .child(one_line(text).centered()),
+            )
+        })
+        .into_any_element()
+}
+
+/// `text` with `word` (whole) replaced by `with`.
+fn replace_word(text: &str, word: &str, with: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(word) {
+        let before = rest[..at].chars().next_back();
+        let after = rest[at + word.len()..].chars().next();
+        let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        out.push_str(&rest[..at]);
+        if boundary(before) && boundary(after) {
+            out.push_str(with);
+        } else {
+            out.push_str(word);
+        }
+        rest = &rest[at + word.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `KeyboardStyle::paintButtonLoading`: a glare (`Ui::GlareEffect`, as wide

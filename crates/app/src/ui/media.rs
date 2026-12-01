@@ -125,6 +125,10 @@ fn call_icon(call: &crate::bridge::CallLine) -> Icon {
     }
 }
 /// `msgWaveformBar`, `msgWaveformSkip`, `msgWaveformMin`, `msgWaveformMax`,
+/// `historyTranscribeSkip`, `historyTranscribeSize`, `historyTranscribeRadius`.
+const TRANSCRIBE_SKIP: f32 = 10.;
+const TRANSCRIBE_SIZE: (f32, f32) = (28., 22.);
+const TRANSCRIBE_RADIUS: f32 = 4.;
 /// `kWaveformSamplesCount`.
 const WAVE_BAR: f32 = 2.;
 const WAVE_SKIP: f32 = 1.;
@@ -276,6 +280,7 @@ pub(super) enum InfoOver {
 #[derive(Clone, Debug)]
 pub(super) struct InfoLine {
     pub(super) views: Option<String>,
+    pub(super) pinned: bool,
     pub(super) time: String,
     pub(super) read: Option<bool>,
 }
@@ -323,6 +328,10 @@ pub(super) enum Plan {
         title: String,
         lines: Vec<String>,
         photo: Option<PhotoRef>,
+        /// In a quote box like a link preview; an invoice's text is not
+        /// (`HistoryView::Invoice`: the title and the description in the
+        /// bubble's padding).
+        boxed: bool,
     },
 }
 
@@ -1007,6 +1016,7 @@ impl MainView {
                     title: emoji.clone(),
                     lines: Vec::new(),
                     photo: None,
+                    boxed: true,
                 },
             },
             MediaView::Game {
@@ -1017,17 +1027,41 @@ impl MainView {
                 title: title.clone(),
                 lines: vec![description.clone()],
                 photo: photo.clone(),
+                boxed: true,
             },
             MediaView::Invoice {
                 title,
                 description,
                 amount,
                 currency,
-            } => Plan::Card {
-                title: title.clone(),
-                lines: vec![description.clone(), format_amount(*amount, currency)],
-                photo: None,
-            },
+                receipt,
+                test,
+                paid_media,
+            } => {
+                // `IsOrdinaryUnpaidCreditsInvoice` shows no status line;
+                // others end with "AMOUNT INVOICE" / "RECEIPT" (TEST ...).
+                let ordinary = currency == "XTR" && receipt.is_none() && !test && !paid_media;
+                let mut lines = vec![description.clone()];
+                if !ordinary {
+                    let label = match (receipt.is_some(), *test) {
+                        (true, true) => "Test receipt",
+                        (true, false) => "Receipt",
+                        (false, true) => "Test invoice",
+                        (false, false) => "Invoice",
+                    };
+                    lines.push(format!(
+                        "{} {}",
+                        format_amount(*amount, currency),
+                        label.to_uppercase()
+                    ));
+                }
+                Plan::Card {
+                    title: title.clone(),
+                    lines,
+                    photo: None,
+                    boxed: false,
+                }
+            }
             MediaView::Giveaway {
                 quantity, months, ..
             } => Plan::Card {
@@ -1041,11 +1075,13 @@ impl MainView {
                     None => format!("{quantity} prize{}.", if *quantity == 1 { "" } else { "s" }),
                 }],
                 photo: None,
+                boxed: true,
             },
             MediaView::Story => Plan::Card {
                 title: "Story".into(),
                 lines: vec!["This story is not shown here yet.".into()],
                 photo: None,
+                boxed: true,
             },
             MediaView::Todo(todo) => Plan::Card {
                 title: todo.title.clone(),
@@ -1055,6 +1091,7 @@ impl MainView {
                     .map(|(t, done)| format!("{} {t}", if *done { "☑" } else { "☐" }))
                     .collect(),
                 photo: None,
+                boxed: true,
             },
             // `lng_message_unsupported`: plain text in the bubble.
             MediaView::Unsupported => return None,
@@ -1093,7 +1130,8 @@ impl MainView {
                             + lg(layout.padding[0])
                             + lg(layout.padding[2])
                             + lg(layout.thumb)
-                            + lg(layout.thumb_skip),
+                            + lg(layout.thumb_skip)
+                            + lg(TRANSCRIBE_SKIP + TRANSCRIBE_SIZE.0),
                     );
                 } else {
                     let name = text_width(window, &file_name(doc), FONT, FontWeight::SEMIBOLD);
@@ -1165,13 +1203,23 @@ impl MainView {
                     .max(lg(MSG_MIN_WIDTH))
                     .min(lg(super::MSG_MAX_WIDTH))
             }
-            Plan::Card { title, lines, .. } => {
+            Plan::Card {
+                title,
+                lines,
+                boxed,
+                ..
+            } => {
                 let mut w = text_width(window, title, FONT, FontWeight::SEMIBOLD);
                 for l in lines {
                     w = w.max(text_width(window, l, FONT, FontWeight::NORMAL));
                 }
                 let _ = item;
-                (pads + lg(PAGE_PADDING[0]) + lg(PAGE_PADDING[2]) + w)
+                let inside = if *boxed {
+                    lg(PAGE_PADDING[0]) + lg(PAGE_PADDING[2])
+                } else {
+                    0.
+                };
+                (pads + inside + w)
                     .max(lg(MSG_MIN_WIDTH))
                     .min(lg(super::MSG_MAX_WIDTH))
             }
@@ -1312,11 +1360,28 @@ impl MainView {
                     };
                 page_box_padding((top, bottom)).1 + box_h + page_box_padding((top, bottom)).3
             }
-            Plan::Card { lines, photo, .. } => {
-                let inner = w - pads - lg(PAGE_PADDING[0]) - lg(PAGE_PADDING[2]);
-                let mut h = lg(PAGE_PADDING[1]) + line_h + lg(PAGE_PADDING[3]);
-                for l in lines {
-                    h += wrap(window, l, FONT, FontWeight::NORMAL, inner, 6).len() as f32 * line_h;
+            Plan::Card {
+                lines,
+                photo,
+                boxed,
+                ..
+            } => {
+                let (inner, mut h) = if *boxed {
+                    (
+                        w - pads - lg(PAGE_PADDING[0]) - lg(PAGE_PADDING[2]),
+                        lg(PAGE_PADDING[1]) + line_h + lg(PAGE_PADDING[3]),
+                    )
+                } else {
+                    (w - pads, line_h)
+                };
+                for (i, l) in lines.iter().enumerate() {
+                    if !*boxed && i > 0 {
+                        // The status line (`mediaInBubbleSkip` above it).
+                        h += lg(MEDIA_IN_BUBBLE_SKIP);
+                    }
+                    let max = if *boxed { 6 } else { 4096 };
+                    h +=
+                        wrap(window, l, FONT, FontWeight::NORMAL, inner, max).len() as f32 * line_h;
                 }
                 if let Some(p) = photo {
                     h += lg(MEDIA_IN_BUBBLE_SKIP) + photo_height(p.dimensions(), inner, 0.);
@@ -1414,10 +1479,12 @@ impl MainView {
                 title,
                 lines,
                 photo,
+                boxed,
             } => self.render_card(
                 title,
                 lines,
                 photo.as_ref(),
+                *boxed,
                 (w, h),
                 (out, top, bottom),
                 window,
@@ -2255,7 +2322,43 @@ impl MainView {
                 p.msg_waveform_in_inactive
             };
             let waveform = doc.waveform.clone();
-            let wave_w = name_w + lg(WAVE_SKIP);
+            // `TranscribeButton` after the waveform (`historyTranscribeSkip`),
+            // as tall as its top line.
+            let transcribe_w = lg(TRANSCRIBE_SKIP + TRANSCRIBE_SIZE.0);
+            let wave_w = name_w - transcribe_w + lg(WAVE_SKIP);
+            let file_fg = if out {
+                p.msg_file_out_bg
+            } else {
+                p.msg_file_in_bg
+            };
+            let mut button_bg = c(file_fg);
+            button_bg.a *= if out { 0.18 } else { 0.12 };
+            let me = self.me.clone();
+            root = root.child(
+                div()
+                    .id(gpui::SharedString::from(format!("transcribe-{}", doc.id)))
+                    .absolute()
+                    .left(gpui::px(
+                        name_left + name_w - transcribe_w + lg(TRANSCRIBE_SKIP),
+                    ))
+                    .top(gpui::px(ty))
+                    .w(scale::px(TRANSCRIBE_SIZE.0))
+                    .h(scale::px(TRANSCRIBE_SIZE.1))
+                    .rounded(scale::px(TRANSCRIBE_RADIUS))
+                    .bg(button_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .child(icon(Icon::Transcribe, file_fg, window))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        let _ = me.update(cx, |this, cx| {
+                            this.show_toast("Speech recognition is not here yet.", None);
+                            cx.notify();
+                        });
+                    }),
+            );
             // An incoming voice message not listened to yet is drawn as
             // played through (`progress` 1 with `hasUnreadMediaFlag`).
             let progress = if !out && self.media_ui.unread.get() {
@@ -3122,11 +3225,13 @@ impl MainView {
     }
 
     /// Media this client draws as a simple card: a title and lines in a box.
+    #[allow(clippy::too_many_arguments)]
     fn render_card(
         &self,
         title: &str,
         lines: &[String],
         photo: Option<&PhotoRef>,
+        card: bool,
         (w, h): (f32, f32),
         (out, top, bottom): (bool, bool, bool),
         window: &Window,
@@ -3145,9 +3250,15 @@ impl MainView {
             p.history_text_in_fg
         };
         let box_w = w - pl - pr;
-        let inner = box_w - lg(PAGE_PADDING[0]) - lg(PAGE_PADDING[2]);
-        let left = lg(PAGE_PADDING[0]);
-        let mut y = lg(PAGE_PADDING[1]);
+        let (inner, left, mut y) = if card {
+            (
+                box_w - lg(PAGE_PADDING[0]) - lg(PAGE_PADDING[2]),
+                lg(PAGE_PADDING[0]),
+                lg(PAGE_PADDING[1]),
+            )
+        } else {
+            (box_w, 0., 0.)
+        };
         let mut boxed = div()
             .absolute()
             .left(gpui::px(pl))
@@ -3155,16 +3266,18 @@ impl MainView {
             .w(gpui::px(box_w))
             .h(gpui::px(h - pt - pb))
             .text_size(scale::font(FONT).size)
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        crate::rich_text::paint_quote_box(bounds, bar, false, window);
-                    },
+            .when(card, |d| {
+                d.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            crate::rich_text::paint_quote_box(bounds, bar, false, window);
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
                 )
-                .absolute()
-                .size_full(),
-            )
+            })
             .child(text_line(
                 title.to_string(),
                 (left, y),
@@ -3173,8 +3286,12 @@ impl MainView {
                 FontWeight::SEMIBOLD,
             ));
         y += line_h;
-        for l in lines {
-            for line in wrap(window, l, FONT, FontWeight::NORMAL, inner, 6) {
+        for (i, l) in lines.iter().enumerate() {
+            if !card && i > 0 {
+                y += lg(MEDIA_IN_BUBBLE_SKIP);
+            }
+            let max = if card { 6 } else { 4096 };
+            for line in wrap(window, l, FONT, FontWeight::NORMAL, inner, max) {
                 boxed = boxed.child(text_line(
                     line,
                     (left, y),
@@ -3243,6 +3360,14 @@ pub(super) fn render_info_pill(
                 .child(icon(Icon::HistoryViews, fg, window))
                 .child(v)
         }))
+        // `historyPinInvertedIcon`.
+        .when(info.pinned, |d| {
+            d.child(div().flex_none().w(gpui::px(lg(24.))).child(icon(
+                Icon::HistoryPin,
+                fg,
+                window,
+            )))
+        })
         .child(info.time.clone())
         .children(info.read.map(|read| {
             div().pl(gpui::px(lg(4.))).child(icon(
@@ -4229,6 +4354,10 @@ fn poll_votes_text(poll: &PollView) -> String {
 
 /// `Ui::FillAmountAndCurrency`, roughly: "12.50 USD".
 fn format_amount(amount: i64, currency: &str) -> String {
+    if currency == "XTR" {
+        // Stars have no fraction (`FillAmountAndCurrency`).
+        return format!("{amount} {currency}");
+    }
     format!("{}.{:02} {currency}", amount / 100, (amount % 100).abs())
 }
 

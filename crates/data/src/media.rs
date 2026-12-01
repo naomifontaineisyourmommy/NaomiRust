@@ -306,6 +306,11 @@ pub enum MediaView {
         description: String,
         amount: i64,
         currency: String,
+        /// The receipt's message once paid (`receipt_msg_id`).
+        receipt: Option<i32>,
+        test: bool,
+        /// Paid media (`extended_media`).
+        paid_media: bool,
     },
     Story,
     Giveaway {
@@ -663,6 +668,9 @@ pub fn media_view(media: &enums::MessageMedia) -> Option<MediaView> {
             description: i.description.clone(),
             amount: i.total_amount,
             currency: i.currency.clone(),
+            receipt: i.receipt_msg_id.filter(|&id| id != 0),
+            test: i.test,
+            paid_media: i.extended_media.is_some(),
         },
         M::Story(_) => MediaView::Story,
         M::Giveaway(g) => MediaView::Giveaway {

@@ -51,6 +51,10 @@ pub enum Command {
         peer: PeerKey,
         id: i32,
         unpin: bool,
+        /// Members are not notified (the box's checkbox off).
+        silent: bool,
+        /// A private chat's pin only for us (`pm_oneside`).
+        one_side: bool,
     },
     /// Post in a chat as another of its send-as peers (`saveDefaultSendAs`).
     SaveSendAs {
@@ -103,6 +107,11 @@ pub enum Command {
     Read {
         peer: PeerKey,
         max_id: i32,
+    },
+    /// Messages seen with their unread reactions (`markContentsRead`).
+    ReadContents {
+        peer: PeerKey,
+        ids: Vec<i32>,
     },
     /// Custom emoji are needed (their documents and files; once per id).
     LoadCustomEmoji(Vec<i64>),
@@ -237,6 +246,8 @@ pub struct ArchiveInfo {
     pub more: usize,
     /// Chats with unread messages (a grey badge: the archive is muted).
     pub unread: u32,
+    /// A chat in it has reactions we have not seen (`BadgesState::reaction`).
+    pub reactions: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +264,12 @@ pub enum Update {
     BotAnswered {
         peer: PeerKey,
         msg_id: i32,
+    },
+    /// The first of a chat's messages with reactions we have not seen,
+    /// oldest first (`UnreadThings`: the corner button goes to them).
+    UnreadReactions {
+        peer: PeerKey,
+        ids: Vec<i32>,
     },
     /// A chat's pinned messages, oldest first (`HistoryView::PinnedTracker`).
     Pinned {
@@ -412,6 +429,8 @@ pub enum Update {
 #[derive(Debug, Clone)]
 pub struct DialogItem {
     pub peer: PeerKey,
+    /// Our messages with reactions not seen yet (the heart badge).
+    pub unread_reactions: i32,
     pub name: String,
     pub initials: String,
     /// tdesktop's color index (`PeerData::colorIndex`).
@@ -821,6 +840,8 @@ pub struct LastLine {
 pub enum TypeIcon {
     File,
     Audio,
+    /// `dialogsMiniInvoiceIcon` before an invoice's title.
+    Invoice,
 }
 
 /// The formatting a chat list's preview keeps (`DialogsPreviewText`: italic,
@@ -999,6 +1020,17 @@ fn last_line_of(store: &Storage, m: &MessageRow, is_channel: bool) -> LastLine {
     if let Some(s) = service {
         return LastLine {
             accent: Some(s),
+            ..Default::default()
+        };
+    }
+    // `MediaInvoice::toPreview`: the card icon and the title, as text.
+    if let Some(tdr_data::media::MediaView::Invoice { title, .. }) =
+        tdr_data::media::of_message(&m.raw)
+    {
+        return LastLine {
+            type_icon: Some(TypeIcon::Invoice),
+            text: title,
+            forwarded: info.forward.is_some(),
             ..Default::default()
         };
     }
@@ -1200,6 +1232,8 @@ pub struct MessageReactions {
     pub buttons: Vec<ReactionButton>,
     /// Saved Messages tags (`reactions_as_tags`): drawn as tags.
     pub tags: bool,
+    /// A reaction to our message not seen yet (`hasUnreadReaction`).
+    pub unread: bool,
 }
 
 /// One reaction under a message: its count or who chose it.
@@ -1410,6 +1444,7 @@ fn reaction_buttons(
     Some(MessageReactions {
         buttons,
         tags: r.tags,
+        unread: r.unread,
     })
 }
 
@@ -1959,11 +1994,19 @@ fn message_content(
     let service = info.service.as_ref().map(|s| {
         let from_id = m.from.map(|f| f.id);
         let from = peer_name(store, m.from.unwrap_or(m.peer));
-        if *s == describe::Service::PinMessage
-            && let Some(id) = info.reply.as_ref().and_then(|r| r.msg_id)
-            && let Some(what) = pinned_what(store, m.peer, id)
-        {
-            return format!("{from} pinned {what}");
+        if *s == describe::Service::PinMessage {
+            // `preparePinnedText`: the message's media or "text" once it is
+            // here, "Loading..." while asked for, a deleted one otherwise.
+            let what = match info.reply.as_ref().and_then(|r| r.msg_id) {
+                Some(id) => pinned_what(store, m.peer, id),
+                None => Pinned::Deleted,
+            };
+            return match what {
+                Pinned::Media(media) => format!("{from} pinned {media}"),
+                Pinned::Text(text) => format!("{from} pinned \"{text}\""),
+                Pinned::Loading => format!("{from} pinned Loading..."),
+                Pinned::Deleted => format!("{from} pinned a deleted message"),
+            };
         }
         present::service_text(s, &from, from_id, m.out, is_channel, |id| {
             peer_name(store, PeerKey::user(id))
@@ -1973,49 +2016,59 @@ fn message_content(
     (media, service, info)
 }
 
-/// What a pin service message names (`HistoryService::preparePinnedText`):
-/// "«text…»" cut at `kPinnedMessageTextLimit`, or the media ("a photo"); `None`
-/// while the message is not here (it is asked for, like a reply's).
-fn pinned_what(store: &Storage, peer: PeerKey, id: i32) -> Option<String> {
+/// What a pin service message names (`HistoryService::preparePinnedText`).
+enum Pinned {
+    /// `Media::pinnedTextSubstring`: "a photo", "«question»".
+    Media(String),
+    /// The text cut at `kPinnedMessageTextLimit`.
+    Text(String),
+    /// Not here yet: asked for like a reply's message.
+    Loading,
+    Deleted,
+}
+
+fn pinned_what(store: &Storage, peer: PeerKey, id: i32) -> Pinned {
     let Some(row) = store.message(peer, id).ok().flatten() else {
         let key = (peer, id);
-        if !DELETED_REPLIES.lock().unwrap().contains(&key)
-            && ASKED_REPLIES.lock().unwrap().insert(key)
-        {
+        if DELETED_REPLIES.lock().unwrap().contains(&key) {
+            return Pinned::Deleted;
+        }
+        if ASKED_REPLIES.lock().unwrap().insert(key) {
             PENDING_REPLIES.lock().unwrap().push(key);
         }
-        return None;
+        return Pinned::Loading;
     };
     let info = describe::message_info(&row);
-    let text = row_text(&row, &info);
-    let line: String = text.lines().next().unwrap_or("").to_string();
-    if !line.is_empty() {
-        const LIMIT: usize = 16;
-        let cut: String = line.chars().take(LIMIT).collect();
-        let more = line.chars().count() > LIMIT;
-        return Some(format!("\"{cut}{}\"", if more { "…" } else { "" }));
-    }
     use describe::Media as M;
-    Some(
-        match info.media.as_ref()? {
-            M::Photo => "a photo",
-            M::Video => "a video",
-            M::Gif => "a GIF",
-            M::VoiceMessage => "a voice message",
-            M::VideoMessage => "a video message",
-            M::Audio(_) => "an audio file",
-            M::Sticker(e) if !e.is_empty() => return Some(format!("a {e} sticker")),
-            M::Sticker(_) => "a sticker",
-            M::File(_) => "a file",
-            M::Contact => "a contact information",
-            M::Location | M::LiveLocation | M::Venue(_) => "a location mark",
-            M::Game(g) => return Some(format!("the game «{g}»")),
-            M::Story => "a story",
-            M::Poll(_) => "a poll",
-            _ => "a message",
-        }
-        .to_string(),
-    )
+    let media = match info.media.as_ref() {
+        Some(M::Photo) => Some("a photo".to_string()),
+        Some(M::Video) => Some("a video".into()),
+        Some(M::Gif) => Some("a GIF".into()),
+        Some(M::VoiceMessage) => Some("a voice message".into()),
+        Some(M::VideoMessage) => Some("a video message".into()),
+        Some(M::Audio(_)) => Some("an audio file".into()),
+        Some(M::Sticker(e)) if !e.is_empty() => Some(format!("a {e} sticker")),
+        Some(M::Sticker(_)) => Some("a sticker".into()),
+        Some(M::File(_)) => Some("a file".into()),
+        Some(M::Contact) => Some("a contact information".into()),
+        Some(M::Location | M::LiveLocation | M::Venue(_)) => Some("a location mark".into()),
+        Some(M::Game(g)) => Some(format!("the game «{g}»")),
+        Some(M::Story) => Some("a story".into()),
+        Some(M::Poll(q) | M::Invoice(q) | M::Dice(q)) => Some(format!("«{q}»")),
+        _ => None,
+    };
+    if let Some(media) = media {
+        return Pinned::Media(media);
+    }
+    // Up to 16 characters, cut only when more than 5 would go.
+    const LIMIT: usize = 16;
+    let text = row_text(&row, &info);
+    let count = text.chars().count();
+    if count > LIMIT + 5 {
+        Pinned::Text(format!("{}…", text.chars().take(LIMIT).collect::<String>()))
+    } else {
+        Pinned::Text(text)
+    }
 }
 
 /// Text of a message row: older cache rows stored placeholders for media and service
@@ -2275,6 +2328,7 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
     };
     DialogItem {
         peer,
+        unread_reactions: d.dialog.unread_reactions,
         initials: if is_replies {
             REPLIES_USERPIC.to_string()
         } else {
@@ -2666,6 +2720,7 @@ fn demo_archive_row(archived: &[DialogItem], in_menu: bool) -> ArchiveInfo {
             .collect(),
         more: archived.len() - shown,
         unread: archived.iter().filter(|d| d.unread > 0).count() as u32,
+        reactions: archived.iter().any(|d| d.unread_reactions > 0),
     }
 }
 
@@ -3607,6 +3662,7 @@ fn archive_info(store: &Storage) -> anyhow::Result<Option<ArchiveInfo>> {
         .max(list.len());
     let unread_of = |d: &DialogView| d.dialog.unread_count > 0 || d.dialog.unread_mark;
     let unread = list.iter().filter(|d| unread_of(d)).count() as u32;
+    let list_all_reactions = list.iter().any(|d| d.dialog.unread_reactions > 0);
     // `Folder::reorderLastHistories`: the list's first chats (its pinned ones,
     // then by time with drafts) until eight unpinned were seen, ordered by
     // their last message's date.
@@ -3638,6 +3694,7 @@ fn archive_info(store: &Storage) -> anyhow::Result<Option<ArchiveInfo>> {
             .collect(),
         more: count - shown.len(),
         unread,
+        reactions: list_all_reactions,
     }))
 }
 
@@ -3659,6 +3716,7 @@ fn chat_info(store: &Storage, peer: PeerKey) -> Option<DialogItem> {
             mute_until: None,
             unread_mentions: 0,
             unread_mark: false,
+            unread_reactions: 0,
         },
         peer: Some(row),
         top: None,
@@ -3962,6 +4020,31 @@ fn changed(a: &Applied) -> bool {
         || !a.draft_changes.is_empty()
 }
 
+/// `UnreadThings::preloadEnoughReactions`: the chat's first messages with
+/// unseen reactions, when it has any (not in broadcast channels).
+async fn load_unread_reactions(sync: &mut Sync, peer: PeerKey, tx: &mpsc::UnboundedSender<Update>) {
+    let count = sync.store().unread_reactions(peer).unwrap_or(0);
+    let broadcast = peer.kind == PeerKind::Channel
+        && sync
+            .store()
+            .peer(peer)
+            .ok()
+            .flatten()
+            .is_some_and(|p| describe::peer_info(&p).kind == ChatKind::Channel);
+    let ids = if count > 0 && !broadcast {
+        match sync.unread_reactions(peer).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                error!("unread reactions: {e}");
+                return;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let _ = tx.send(Update::UnreadReactions { peer, ids });
+}
+
 /// What changed reaches the screen: the chat list, the open chat, its pinned
 /// bar.
 async fn after_applied(
@@ -3975,6 +4058,11 @@ async fn after_applied(
 ) -> anyhow::Result<()> {
     if !changed(applied) && !applied.filters_changed {
         return Ok(());
+    }
+    for &peer in &applied.lost_tops {
+        if let Err(e) = sync.load_dialog_entry(peer).await {
+            debug!("dialog entry after a deleted top: {e}");
+        }
     }
     send_dialogs(sync.store(), shown_dialogs, folders, tx)?;
     send_draft_changes(applied, tx);
@@ -4386,10 +4474,14 @@ async fn run(
                         }
                         let _ = tx.send(Update::BotAnswered { peer, msg_id });
                     }
-                    Command::Pin { peer, id, unpin } => {
-                        // `PinMessageBox`'s defaults: members are notified, a
-                        // private chat pins for both.
-                        match sync.update_pinned(peer, id, unpin, false, false).await {
+                    Command::Pin {
+                        peer,
+                        id,
+                        unpin,
+                        silent,
+                        one_side,
+                    } => {
+                        match sync.update_pinned(peer, id, unpin, silent, one_side).await {
                             Ok(applied) => send_draft_changes(&applied, &tx),
                             Err(e) => {
                                 error!("pin: {e}");
@@ -4468,6 +4560,7 @@ async fn run(
                             _ => Shown::Latest(open_count(sync.store(), peer)),
                         };
                         send_history(sync.store(), peer, &shown, None, &tx)?;
+                        load_unread_reactions(&mut sync, peer, &tx).await;
                         if let Shown::Latest(count) = shown {
                             match sync.history(peer, count).await {
                                 Ok(_) => send_history(sync.store(), peer, &shown, None, &tx)?,
@@ -4485,6 +4578,18 @@ async fn run(
                         if load_admins(&mut sync, peer).await {
                             send_history(sync.store(), peer, &shown, None, &tx)?;
                         }
+                    }
+                    Command::ReadContents { peer, ids } => {
+                        match sync.read_message_contents(peer, &ids).await {
+                            Ok(_) => {
+                                send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
+                                if open == Some(peer) {
+                                    send_history(sync.store(), peer, &shown, None, &tx)?;
+                                }
+                            }
+                            Err(e) => error!("read contents: {e}"),
+                        }
+                        load_unread_reactions(&mut sync, peer, &tx).await;
                     }
                     Command::Read { peer, max_id } => match sync.read_history(peer, max_id).await {
                         Ok(_) => send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?,
@@ -5439,10 +5544,12 @@ fn demo_reactions(chat: i64, m: &MessageItem) -> Option<MessageReactions> {
             0 => Some(MessageReactions {
                 buttons: vec![tag("❤"), tag("👍")],
                 tags: true,
+                unread: false,
             }),
             1 => Some(MessageReactions {
                 buttons: vec![tag("🔥")],
                 tags: true,
+                unread: false,
             }),
             _ => None,
         };
@@ -5462,6 +5569,7 @@ fn demo_reactions(chat: i64, m: &MessageItem) -> Option<MessageReactions> {
                 button(K::Emoji("👍".into()), 1, false, &[false]),
             ],
             tags: false,
+            unread: m.out,
         }),
         3 if !private => Some(MessageReactions {
             buttons: vec![
@@ -5471,6 +5579,7 @@ fn demo_reactions(chat: i64, m: &MessageItem) -> Option<MessageReactions> {
                 button(K::Emoji("🎉".into()), 1_234, false, &[]),
             ],
             tags: false,
+            unread: false,
         }),
         _ => None,
     }
@@ -6028,21 +6137,35 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
 
 /// A bot's message with inline buttons, then one with a reply keyboard.
 fn demo_bot_messages(date: i32, id: i32) -> Vec<MessageItem> {
-    use describe::{BotAction as A, BotButton as B, Markup};
+    use describe::{BotAction as A, BotButton as B, ButtonColor as Color, Markup};
     let b = |text: &str, action: A| B {
         text: text.into(),
         action,
+        color: Default::default(),
+        icon: None,
+    };
+    let colored = |mut button: B, color: Color| {
+        button.color = color;
+        button
     };
     let inline = Markup::Inline(vec![
         vec![
             b("Open site", A::Url("https://telegram.org".into())),
-            b("Press me", A::Callback(b"demo".to_vec())),
+            colored(b("Press me", A::Callback(b"demo".to_vec())), Color::Primary),
+        ],
+        vec![
+            colored(b("Delete", A::Callback(b"demo".to_vec())), Color::Danger),
+            colored(b("Confirm", A::Callback(b"demo".to_vec())), Color::Success),
         ],
         vec![b("Copy the code", A::Copy("NAOMI-2026".into()))],
+        vec![b("Pay XTR 1,000", A::Buy)],
     ]);
     let keyboard = Markup::Keyboard {
         rows: vec![
-            vec![b("Yes", A::Text), b("No", A::Text)],
+            vec![
+                colored(b("Yes", A::Text), Color::Success),
+                colored(b("No", A::Text), Color::Danger),
+            ],
             vec![b("Maybe later", A::Text)],
         ],
         resize: true,
@@ -6098,6 +6221,7 @@ fn demo_toggle_tag(
     let mut r = reactions.unwrap_or(MessageReactions {
         buttons: Vec::new(),
         tags: true,
+        unread: false,
     });
     if r.buttons.iter().any(|b| b.key == *key) {
         r.buttons.retain(|b| b.key != *key);
@@ -6287,6 +6411,7 @@ pub fn start_demo(
         .map(
             |(i, (name, kind, last, unread, muted, pinned, read, date))| DialogItem {
                 peer: PeerKey::user(i as i64 + 1),
+                unread_reactions: i32::from(i == 0),
                 name: name.to_string(),
                 initials: initials(name),
                 color: color_index(i as i64 + 1),
@@ -6363,6 +6488,7 @@ pub fn start_demo(
         let name = format!("{} {}", fillers[k as usize % fillers.len()], k + 1);
         dialogs.push(DialogItem {
             peer: PeerKey::user(id),
+            unread_reactions: 0,
             initials: initials(&name),
             name,
             color: color_index(id),
@@ -6410,6 +6536,7 @@ pub fn start_demo(
         let id = 500 + k as i64;
         DialogItem {
             peer: PeerKey::user(id),
+            unread_reactions: 0,
             initials: initials(name),
             name: name.to_string(),
             color: color_index(id),
@@ -6903,6 +7030,24 @@ pub fn start_demo(
                     ))));
                     continue;
                 }
+                Command::ReadContents { peer, .. } => {
+                    if let Some(d) = dialogs.iter_mut().find(|d| d.peer == peer) {
+                        d.unread_reactions = 0;
+                    }
+                    let _ = up_tx.send(Update::UnreadReactions {
+                        peer,
+                        ids: Vec::new(),
+                    });
+                    let _ = up_tx.send(Update::Dialogs {
+                        folder: demo_folder,
+                        list: dialogs
+                            .iter()
+                            .filter(|d| folder_of(demo_folder, d))
+                            .cloned()
+                            .collect(),
+                    });
+                    continue;
+                }
                 Command::SetMuted { peer, mute } => {
                     if let Some(d) = dialogs.iter_mut().find(|d| d.peer == peer) {
                         d.muted = mute;
@@ -6934,6 +7079,17 @@ pub fn start_demo(
                         })
                         .collect();
                     let _ = up_tx.send(Update::Pinned { peer, list });
+                    // Its unseen reactions (the corner button, the badge).
+                    let unread = dialogs
+                        .iter()
+                        .find(|d| d.peer == peer)
+                        .is_some_and(|d| d.unread_reactions > 0);
+                    let ids = history
+                        .iter()
+                        .filter(|m| unread && m.reactions.as_ref().is_some_and(|r| r.unread))
+                        .map(|m| m.id)
+                        .collect();
+                    let _ = up_tx.send(Update::UnreadReactions { peer, ids });
                 }
                 Command::OpenChat(peer)
                     if dialogs

@@ -183,6 +183,18 @@ pub enum Icon {
     MiniForward,
     MiniAudio,
     MiniFile,
+    /// `dialogsMiniInvoiceIcon` (`payments/payment_card-18x18`).
+    MiniInvoice,
+    /// `historyPinInIcon` / `Out`: a pinned message's mark before its time.
+    HistoryPin,
+    /// `historyTranscribeInIcon` / `Out` (`chat/voice_to_text`).
+    Transcribe,
+    /// `historyUnreadReactions` corner button (`history_unread_reaction`).
+    HistoryUnreadReaction,
+    /// `dialogsUnreadReaction` (`dialogs_chatlist_reaction-18x18`).
+    DialogsUnreadReaction,
+    /// `starIconEmojiLarge` (`settings/premium/star`).
+    StarLarge,
     /// `historyVideoDownload` (the corner status of a
     /// video not downloaded), `historyVideoMessageMute` (a video playing muted).
     VideoDownload,
@@ -261,6 +273,8 @@ enum Source {
     Png([&'static [u8]; 3]),
     /// A vector icon drawn at this style size (`name-WxH` in tdesktop's styles).
     Svg(&'static [u8], u32, u32),
+    /// Masks drawn at another style size (`name-WxH` of a PNG).
+    PngSized([&'static [u8]; 3], u32, u32),
 }
 
 macro_rules! icon_bytes {
@@ -424,6 +438,12 @@ impl Icon {
             Icon::ReplyUser => Source::Png(icon_bytes!("chat__reply_type_user")),
             Icon::MiniAudio => svg_bytes!("menu__rich__audio", 18, 18),
             Icon::MiniFile => svg_bytes!("local_storage__documents", 18, 18),
+            Icon::MiniInvoice => Source::PngSized(icon_bytes!("payments__payment_card"), 18, 18),
+            Icon::HistoryPin => Source::Png(icon_bytes!("history_pin")),
+            Icon::Transcribe => Source::Png(icon_bytes!("chat__voice_to_text")),
+            Icon::HistoryUnreadReaction => Source::Png(icon_bytes!("history_unread_reaction")),
+            Icon::DialogsUnreadReaction => svg_bytes!("dialogs__dialogs_chatlist_reaction", 18, 18),
+            Icon::StarLarge => Source::Png(icon_bytes!("settings__premium__star")),
             Icon::YoutubePlayBg => Source::Png(icon_bytes!("media_youtube_play_bg")),
             Icon::YoutubePlay => Source::Png(icon_bytes!("media_youtube_play")),
             Icon::VideoPlayBg => Source::Png(icon_bytes!("media_video_play_bg")),
@@ -589,7 +609,7 @@ fn base_size(icon: Icon) -> (u32, u32) {
             let base = decode(files[0]);
             (base.width(), base.height())
         }
-        Source::Svg(_, w, h) => (w, h),
+        Source::Svg(_, w, h) | Source::PngSized(_, w, h) => (w, h),
     };
     BASE_SIZES.lock().unwrap().insert(icon, size);
     size
@@ -621,7 +641,9 @@ fn tinted(icon: Icon, color: Color, scale_factor: f32) -> Arc<Tinted> {
     let width = crate::scale::device(base_w as f32).max(1.);
     let height = crate::scale::device(base_h as f32).max(1.);
     let mut mask = match icon.source() {
-        Source::Png(files) => decode(files[scale_index(scale_factor)]),
+        Source::Png(files) | Source::PngSized(files, ..) => {
+            decode(files[scale_index(scale_factor)])
+        }
         Source::Svg(svg, _, _) => render_svg(svg, width as u32, height as u32),
     };
     if mask.width() != width as u32 || mask.height() != height as u32 {

@@ -425,7 +425,15 @@ impl MainView {
                     .and_then(|t| t.title.clone());
             }
         }
-        Some((MessageReactions { buttons, tags }, pills))
+        let unread = r.is_some_and(|r| r.unread);
+        Some((
+            MessageReactions {
+                buttons,
+                tags,
+                unread,
+            },
+            pills,
+        ))
     }
 
     /// `LookupPossibleReactions`: Saved Messages tags (ours, then the default

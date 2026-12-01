@@ -1215,14 +1215,15 @@ impl MainView {
 
     /// A `Ui::Checkbox` with `settingsCheckbox` (rows with `settingsCheckboxPadding`):
     /// the rounded square, the check when on, the label. Not wired yet.
-    fn settings_checkbox(
+    pub(super) fn settings_checkbox(
         &self,
         id: &'static str,
-        label: &'static str,
+        label: impl Into<gpui::SharedString>,
         checked: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let label: gpui::SharedString = label.into();
         let p = self.palette();
         let [pl, pt, _, pb] = CHECKBOX_PADDING;
         let font = scale::font(13.);

@@ -165,9 +165,28 @@ impl MainView {
                 .into_any_element();
         }
         let (text, marked) = entry_text(info);
+        let first_w = if badge.is_some() {
+            badge_width + lg(UNREAD_PADDING)
+        } else {
+            0.
+        };
+        // A chat inside has reactions we have not seen (the folder's
+        // `BadgesState::reaction`).
+        let heart = info.reactions.then(|| {
+            div()
+                .absolute()
+                .right(gpui::px(lg(DIALOG_PADDING_X) + first_w))
+                .top(badge_top)
+                .child(icon(
+                    Icon::DialogsUnreadReaction,
+                    p.dialogs_reaction_icon_fg,
+                    window,
+                ))
+        });
         let text_right = lg(DIALOG_PADDING_X)
-            + if badge.is_some() {
-                badge_width + lg(UNREAD_PADDING)
+            + first_w
+            + if heart.is_some() {
+                crate::icons::icon_width(Icon::DialogsUnreadReaction, window) + lg(UNREAD_PADDING)
             } else {
                 0.
             };
@@ -199,7 +218,8 @@ impl MainView {
                     .right(px(DIALOG_PADDING_X))
                     .top(badge_top)
                     .child(b)
-            }));
+            }))
+            .children(heart);
         row.into_any_element()
     }
 
@@ -561,6 +581,7 @@ mod tests {
             names: vec![("Ann".into(), false), ("Bob".into(), true)],
             more: 2,
             unread: 1,
+            reactions: false,
         };
         let (text, marked) = entry_text(&info);
         assert_eq!(text, "Ann, Bob and 2 more chats");
