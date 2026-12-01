@@ -180,6 +180,31 @@ pub(crate) fn text_width(window: &Window, text: &str, size: f32, weight: FontWei
         .fold(0., f32::max)
 }
 
+/// [`text_width`] with emoji as the images they are drawn as (`emoji::shape_text`).
+pub(crate) fn text_width_emoji(window: &Window, text: &str, size: f32, weight: FontWeight) -> f32 {
+    let mut f = font(FONT_FAMILY);
+    f.weight = weight;
+    let emoji = crate::emoji::find_all(text);
+    if emoji.is_empty() {
+        return text_width(window, text, size, weight);
+    }
+    let run = TextRun {
+        len: text.len(),
+        font: f,
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let (display, runs) = crate::emoji::shape_text(text, 0, &emoji, vec![run], px(size));
+    f32::from(
+        window
+            .text_system()
+            .shape_line(display.into(), px(size), &runs, None)
+            .width,
+    )
+}
+
 /// tdesktop's two-color userpic gradients, by color index
 /// (`ColorIndexToPaletteIndex`: 0, 7, 4, 1, 6, 3, 5).
 fn userpic_colors(p: &Palette, index: u8) -> (Color, Color) {
@@ -3816,7 +3841,7 @@ impl MainView {
                 }
         });
         let name_w = sender.map_or(0., |(name, _)| {
-            text_width(window, name, FONT_SIZE, FontWeight::SEMIBOLD)
+            text_width_emoji(window, name, FONT_SIZE, FontWeight::SEMIBOLD)
         }) + via_w
             + badge_w;
         // "Forwarded from [userpic] Name" (`HistoryMessageForwarded::text`).
@@ -4128,7 +4153,9 @@ impl MainView {
                 media::InfoOver::Image => {
                     pill.right(gpui::px(lg(media::DATE_IMG_DELTA)))
                         .bottom(gpui::px(
-                            lg(media::DATE_IMG_DELTA) + if bubbleless { reactions_h } else { 0. },
+                            // Over the media, above the comments bar under it.
+                            lg(media::DATE_IMG_DELTA)
+                                + if bubbleless { reactions_h } else { comments_h },
                         ))
                 }
                 // `UnwrappedMedia::calculateFullRight`: beside the sticker.
@@ -4288,7 +4315,7 @@ impl MainView {
                         .font_weight(FontWeight::SEMIBOLD)
                         .children(sender.map(|(name, color)| {
                             // `one_line` takes its parent's width: the name's own.
-                            let w = text_width(window, name, FONT_SIZE, FontWeight::SEMIBOLD)
+                            let w = text_width_emoji(window, name, FONT_SIZE, FontWeight::SEMIBOLD)
                                 .ceil()
                                 + 1.;
                             div()
