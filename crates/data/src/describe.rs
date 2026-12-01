@@ -45,7 +45,10 @@ pub enum Service {
     ChatCreate {
         title: String,
     },
-    ChannelCreate,
+    /// A channel or supergroup made (`messageActionChannelCreate`).
+    ChannelCreate {
+        title: String,
+    },
     EditTitle {
         title: String,
     },
@@ -69,10 +72,172 @@ pub enum Service {
     },
     GroupCall {
         ended: bool,
+        /// How long it went (`duration`), when it ended.
+        duration: Option<i32>,
+    },
+    /// `messageActionInviteToGroupCall`.
+    InviteToGroupCall {
+        users: Vec<i64>,
+    },
+    /// `messageActionSetMessagesTTL`: seconds, 0 when switched off.
+    SetTtl {
+        period: i32,
+    },
+    TopicCreate {
+        title: String,
+    },
+    /// `messageActionTopicEdit`: what changed.
+    TopicEdit {
+        title: Option<String>,
+        icon_changed: bool,
+        closed: Option<bool>,
+        hidden: Option<bool>,
+    },
+    /// A bot's own text (`messageActionCustomAction`).
+    Custom {
+        text: String,
+    },
+    BotAllowed {
+        domain: Option<String>,
+    },
+    GameScore {
+        score: i32,
+    },
+    BoostApply {
+        boosts: i32,
     },
     ScreenshotTaken,
     ContactSignUp,
     Other,
+}
+
+/// What a bot's button does (`HistoryMessageMarkupButton::Type`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotAction {
+    /// Sends its text (`Default`).
+    Text,
+    Url(String),
+    /// `getBotCallbackAnswer` with this data.
+    Callback(Vec<u8>),
+    SwitchInline {
+        query: String,
+        same_peer: bool,
+    },
+    Copy(String),
+    UserProfile(i64),
+    /// Login to a site (`urlAuth`): its URL is opened here.
+    UrlAuth(String),
+    WebView(String),
+    Game,
+    Buy,
+    RequestPhone,
+    RequestLocation,
+    RequestPoll,
+    RequestPeer,
+    Disabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotButton {
+    pub text: String,
+    pub action: BotAction,
+}
+
+/// A message's buttons (`HistoryMessageReplyMarkup`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Markup {
+    /// Under the message (`replyInlineMarkup`).
+    Inline(Vec<Vec<BotButton>>),
+    /// Instead of the field's emoji panel (`replyKeyboardMarkup`).
+    Keyboard {
+        rows: Vec<Vec<BotButton>>,
+        resize: bool,
+        single_use: bool,
+        placeholder: Option<String>,
+    },
+    Hide,
+    ForceReply {
+        placeholder: Option<String>,
+    },
+}
+
+fn markup(m: &enums::ReplyMarkup) -> Markup {
+    use enums::ReplyMarkup as R;
+    match m {
+        R::ReplyKeyboardHide(_) => Markup::Hide,
+        R::ReplyKeyboardForceReply(f) => Markup::ForceReply {
+            placeholder: f.placeholder.clone(),
+        },
+        R::ReplyKeyboardMarkup(k) => Markup::Keyboard {
+            rows: k
+                .rows
+                .iter()
+                .map(|r| {
+                    let enums::KeyboardButtonRow::KeyboardButtonRow(r) = r;
+                    r.buttons
+                        .iter()
+                        .map(|b| {
+                            let enums::KeyboardButton::KeyboardButton(b) = b;
+                            use enums::ButtonType as T;
+                            BotButton {
+                                text: b.text.clone(),
+                                action: match &b.r#type {
+                                    T::Default => BotAction::Text,
+                                    T::RequestPhone => BotAction::RequestPhone,
+                                    T::RequestGeoLocation => BotAction::RequestLocation,
+                                    T::RequestPoll(_) => BotAction::RequestPoll,
+                                    T::RequestPeer(_) | T::InputButtonTypeRequestPeer(_) => {
+                                        BotAction::RequestPeer
+                                    }
+                                    T::SimpleWebView(w) => BotAction::WebView(w.url.clone()),
+                                },
+                            }
+                        })
+                        .collect()
+                })
+                .collect(),
+            resize: k.resize,
+            single_use: k.single_use,
+            placeholder: k.placeholder.clone(),
+        },
+        R::ReplyInlineMarkup(i) => Markup::Inline(
+            i.rows
+                .iter()
+                .map(|r| {
+                    let enums::KeyboardInlineButtonRow::KeyboardInlineButtonRow(r) = r;
+                    r.buttons
+                        .iter()
+                        .map(|b| {
+                            let enums::KeyboardInlineButton::KeyboardInlineButton(b) = b;
+                            use enums::InlineButtonType as T;
+                            BotButton {
+                                text: b.text.clone(),
+                                action: match &b.r#type {
+                                    T::Url(u) => BotAction::Url(u.url.clone()),
+                                    T::UrlAuth(u) => BotAction::UrlAuth(u.url.clone()),
+                                    T::InputInlineButtonTypeUrlAuth(u) => {
+                                        BotAction::UrlAuth(u.url.clone())
+                                    }
+                                    T::WebView(w) => BotAction::WebView(w.url.clone()),
+                                    T::Callback(c) => BotAction::Callback(c.data.to_vec()),
+                                    T::Game => BotAction::Game,
+                                    T::Buy => BotAction::Buy,
+                                    T::SwitchInline(s) => BotAction::SwitchInline {
+                                        query: s.query.clone(),
+                                        same_peer: s.same_peer,
+                                    },
+                                    T::UserProfile(u) => BotAction::UserProfile(u.user_id),
+                                    T::InputInlineButtonTypeUserProfile(_) => BotAction::Disabled,
+                                    T::Copy(c) => BotAction::Copy(c.copy_text.clone()),
+                                    T::Disabled => BotAction::Disabled,
+                                },
+                            }
+                        })
+                        .collect()
+                })
+                .collect(),
+        ),
+    }
 }
 
 /// What a message replies to (`messageReplyHeader`).
@@ -122,6 +287,10 @@ pub struct MessageInfo {
     pub reactions: Option<Reactions>,
     /// The caption goes above the media (`invert_media`).
     pub invert_media: bool,
+    /// Pinned in its chat (`pinned`).
+    pub pinned: bool,
+    /// A bot's buttons (`reply_markup`).
+    pub markup: Option<Markup>,
     /// A voice or round video message not played yet (`media_unread`).
     pub media_unread: bool,
     /// The sender's tag in the group (`from_rank`).
@@ -419,6 +588,8 @@ pub struct Forward {
     pub original: Option<(PeerKey, i32)>,
     /// When the original was sent (`fwd_from.date`).
     pub date: i32,
+    /// The channel post it is (`fwd_from.channel_post`).
+    pub channel_post: Option<i32>,
 }
 
 impl Forward {
@@ -515,11 +686,14 @@ fn message_info_of(m: &tdr_tl::types::Message) -> MessageInfo {
                         .zip(f.saved_from_msg_id)
                         .map(|(p, id)| (crate::convert::peer_key(p), id)),
                     date: f.date,
+                    channel_post: f.channel_post,
                 }
             }),
             entities: m.entities.as_deref().map(entities).unwrap_or_default(),
             reactions: m.reactions.as_ref().and_then(reactions_of),
             invert_media: m.invert_media,
+            pinned: m.pinned,
+            markup: m.reply_markup.as_ref().map(markup),
             media_unread: m.media_unread,
             from_rank: m.from_rank.clone(),
             via_bot: m.via_bot_id,
@@ -643,7 +817,9 @@ fn service(action: &enums::MessageAction) -> Service {
         A::ChatCreate(a) => Service::ChatCreate {
             title: a.title.clone(),
         },
-        A::ChannelCreate(_) => Service::ChannelCreate,
+        A::ChannelCreate(a) => Service::ChannelCreate {
+            title: a.title.clone(),
+        },
         A::ChatEditTitle(a) => Service::EditTitle {
             title: a.title.clone(),
         },
@@ -668,7 +844,29 @@ fn service(action: &enums::MessageAction) -> Service {
         },
         A::GroupCall(a) => Service::GroupCall {
             ended: a.duration.is_some(),
+            duration: a.duration,
         },
+        A::InviteToGroupCall(a) => Service::InviteToGroupCall {
+            users: a.users.clone(),
+        },
+        A::SetMessagesTTL(a) => Service::SetTtl { period: a.period },
+        A::TopicCreate(a) => Service::TopicCreate {
+            title: a.title.clone(),
+        },
+        A::TopicEdit(a) => Service::TopicEdit {
+            title: a.title.clone(),
+            icon_changed: a.icon_emoji_id.is_some() && a.title.is_none(),
+            closed: a.closed,
+            hidden: a.hidden,
+        },
+        A::CustomAction(a) => Service::Custom {
+            text: a.message.clone(),
+        },
+        A::BotAllowed(a) => Service::BotAllowed {
+            domain: a.domain.clone(),
+        },
+        A::GameScore(a) => Service::GameScore { score: a.score },
+        A::BoostApply(a) => Service::BoostApply { boosts: a.boosts },
         A::ScreenshotTaken => Service::ScreenshotTaken,
         A::ContactSignUp => Service::ContactSignUp,
         _ => Service::Other,
@@ -699,6 +897,8 @@ pub enum Lastseen {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PeerInfo {
     pub kind: PeerKind,
+    /// A deleted account (`user.deleted`: `isInaccessible`).
+    pub deleted: bool,
     /// The color index the peer chose (`peerColor.color`, 0..=6 are the basic ones).
     pub color: Option<u8>,
     /// Members of a group or subscribers of a channel, when the object carries it.
@@ -742,6 +942,13 @@ pub struct PeerInfo {
     pub join_request: bool,
     /// A group with topics (`forum`).
     pub forum: bool,
+    /// `canManageGroupCall`: the creator, or an admin with `manage_call`.
+    pub manage_call: bool,
+    /// A video chat goes on with nobody in it (`call_active`, not
+    /// `call_not_empty`): anyone may join it from the top bar.
+    pub call_empty: bool,
+    /// We are its anonymous admin (`amAnonymous`): we post as the group.
+    pub anonymous: bool,
 }
 
 fn color(c: &Option<enums::PeerColor>) -> Option<u8> {
@@ -773,6 +980,7 @@ pub fn peer_info(row: &PeerRow) -> PeerInfo {
                     }
                     _ => None,
                 },
+                deleted: u.deleted,
                 verified: u.verified,
                 emoji_status: u.emoji_status.as_ref().and_then(status_document),
                 premium: u.premium,
@@ -790,6 +998,9 @@ pub fn peer_info(row: &PeerRow) -> PeerInfo {
                 noforwards: false,
                 join_request: false,
                 forum: false,
+                manage_call: false,
+                call_empty: false,
+                anonymous: false,
             },
             _ => PeerInfo::default(),
         },
@@ -809,6 +1020,12 @@ pub fn peer_info(row: &PeerRow) -> PeerInfo {
                         r.delete_messages
                     }),
                 noforwards: c.noforwards,
+                manage_call: c.creator
+                    || c.admin_rights.as_ref().is_some_and(|r| {
+                        let enums::ChatAdminRights::ChatAdminRights(r) = r;
+                        r.manage_call
+                    }),
+                call_empty: c.call_active && !c.call_not_empty,
                 ..Default::default()
             },
             Some(enums::Chat::Channel(c)) => PeerInfo {
@@ -839,6 +1056,16 @@ pub fn peer_info(row: &PeerRow) -> PeerInfo {
                 noforwards: c.noforwards,
                 join_request: c.join_request,
                 forum: c.forum,
+                anonymous: c.admin_rights.as_ref().is_some_and(|r| {
+                    let enums::ChatAdminRights::ChatAdminRights(r) = r;
+                    r.anonymous
+                }),
+                manage_call: c.creator
+                    || c.admin_rights.as_ref().is_some_and(|r| {
+                        let enums::ChatAdminRights::ChatAdminRights(r) = r;
+                        r.manage_call
+                    }),
+                call_empty: c.call_active && !c.call_not_empty,
                 members: c.participants_count,
                 photo: chat_photo(&c.photo),
                 verified: c.verified,
@@ -924,6 +1151,65 @@ pub struct FullInfo {
     /// `canViewMembers`.
     pub can_view_participants: bool,
     pub reactions: AllowedReactions,
+    /// Whom we post as by default (`default_send_as`).
+    pub default_send_as: Option<tdr_storage::PeerKey>,
+}
+
+/// A chat's own background (`WallPaper`, `Data::WallPaper`): its colors
+/// (one to four), the gradient's rotation, the pattern's intensity (negative
+/// on a dark one: the pattern shows the colors through black), and its file:
+/// a pattern (`.tgv`, gzipped SVG) or a picture.
+#[derive(Debug, Clone)]
+pub struct Wallpaper {
+    pub colors: Vec<u32>,
+    pub rotation: i32,
+    pub intensity: i32,
+    pub pattern: bool,
+    pub blur: bool,
+    pub document: Option<enums::Document>,
+}
+
+pub fn wallpaper(w: &enums::WallPaper) -> Option<Wallpaper> {
+    let (settings, pattern, document) = match w {
+        enums::WallPaper::WallPaper(w) => (&w.settings, w.pattern, Some(w.document.clone())),
+        enums::WallPaper::NoFile(w) => (&w.settings, false, None),
+    };
+    let s = settings
+        .as_ref()
+        .map(|enums::WallPaperSettings::WallPaperSettings(s)| s);
+    let colors: Vec<u32> = s
+        .map(|s| {
+            [
+                s.background_color,
+                s.second_background_color,
+                s.third_background_color,
+                s.fourth_background_color,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|c| c as u32 & 0xff_ff_ff)
+            .collect()
+        })
+        .unwrap_or_default();
+    if colors.is_empty() && document.is_none() {
+        return None;
+    }
+    Some(Wallpaper {
+        colors,
+        rotation: s.and_then(|s| s.rotation).unwrap_or(0),
+        intensity: s.and_then(|s| s.intensity).unwrap_or(50),
+        pattern,
+        blur: s.is_some_and(|s| s.blur),
+        document,
+    })
+}
+
+/// A channel's own background from its cached full info.
+pub fn full_wallpaper(raw: &Option<(i32, Vec<u8>)>) -> Option<Wallpaper> {
+    match parse::<enums::ChatFull>(raw)? {
+        enums::ChatFull::ChannelFull(c) => c.wallpaper.as_ref().and_then(wallpaper),
+        _ => None,
+    }
 }
 
 /// The cached full info (`Storage::peer_full`).
@@ -942,6 +1228,7 @@ pub fn full_info(raw: &Option<(i32, Vec<u8>)>) -> Option<FullInfo> {
                 c.reactions_limit,
                 c.paid_reactions_available,
             ),
+            default_send_as: c.default_send_as.as_ref().map(crate::convert::peer_key),
         }),
         enums::ChatFull::ChatFull(c) => Some(FullInfo {
             pinned_msg_id: c.pinned_msg_id,

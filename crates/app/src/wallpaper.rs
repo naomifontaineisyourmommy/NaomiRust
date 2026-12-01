@@ -118,6 +118,8 @@ pub fn gradient_rgb(colors: &[Color], rotation: i32, progress: f32) -> Vec<[u8; 
 
 /// The default wallpaper's pattern: a gzipped SVG (`art/background.tgv`).
 const PATTERN_SVG: &[u8] = include_bytes!("../../../assets/tdesktop-art/background.tgv");
+/// The default pattern's SVG (the demo's chat background uses it).
+pub const DEFAULT_PATTERN: &[u8] = PATTERN_SVG;
 /// `WallPaper::ConstructDefault`: intensity 50, drawn as `patternOpacity` 0.5.
 const PATTERN_OPACITY: f32 = 0.5;
 
@@ -191,6 +193,133 @@ pub fn day_background(width: u32, height: u32) -> RenderImage {
             ((d * (1. - a * (1. - d))) * 255.).round() as u8
         };
         px.0 = [blend(b), blend(g), blend(r), 255]; // GPUI wants BGRA
+    }
+    RenderImage::new(smallvec::smallvec![image::Frame::new(out)])
+}
+
+/// A chat's own background as it came (`Data::WallPaper`): its colors as
+/// `0xRRGGBB`, the gradient's rotation, the pattern's intensity, and its file
+/// (the pattern's SVG or a picture).
+#[derive(Debug)]
+pub struct ChatWallpaper {
+    pub colors: Vec<u32>,
+    pub rotation: i32,
+    pub intensity: i32,
+    pub pattern: Option<Vec<u8>>,
+    pub picture: Option<Vec<u8>>,
+    pub blur: bool,
+}
+
+/// `Ui::GenerateGradient` (two colors along `rotation`), the freeform gradient
+/// (three or four), or one color, at `width` x `height`.
+fn colors_image(colors: &[u32], rotation: i32, width: u32, height: u32) -> image::RgbImage {
+    let rgb = |c: u32| [(c >> 16) as u8, (c >> 8) as u8, c as u8];
+    match colors {
+        [] => image::RgbImage::from_pixel(width, height, image::Rgb([0, 0, 0])),
+        [one] => image::RgbImage::from_pixel(width, height, image::Rgb(rgb(*one))),
+        [a, b] => {
+            let (a, b) = (rgb(*a), rgb(*b));
+            let angle = (rotation as f32).to_radians();
+            let (sin, cos) = angle.sin_cos();
+            image::RgbImage::from_fn(width, height, |x, y| {
+                // From the top (rotation 0) toward `rotation` clockwise.
+                let nx = x as f32 / width.max(1) as f32 - 0.5;
+                let ny = y as f32 / height.max(1) as f32 - 0.5;
+                let t = (nx * sin + ny * cos + 0.5).clamp(0., 1.);
+                image::Rgb(std::array::from_fn(|i| {
+                    (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8
+                }))
+            })
+        }
+        many => {
+            let colors: Vec<Color> = many.iter().map(|c| Color(c << 8 | 0xff)).collect();
+            let rgb = gradient_rgb(&colors, rotation, 1.);
+            let mut small = image::RgbImage::new(SIZE, SIZE);
+            for (px, c) in small.pixels_mut().zip(rgb) {
+                px.0 = c;
+            }
+            image::imageops::resize(&small, width, height, image::imageops::FilterType::Triangle)
+        }
+    }
+}
+
+/// A chat's own background for `width` x `height` device pixels
+/// (`CacheBackgroundByRequest`): a picture covering the area (blurred when
+/// asked), or its colors with the pattern tiled over them at its intensity
+/// (a negative one shows the colors through the pattern on black).
+pub fn render_chat(w: &ChatWallpaper, width: u32, height: u32) -> RenderImage {
+    let (width, height) = (width.max(1), height.max(1));
+    let to_bgra = |rgb: &image::RgbImage| {
+        let mut out = image::RgbaImage::new(rgb.width(), rgb.height());
+        for (o, i) in out.pixels_mut().zip(rgb.pixels()) {
+            o.0 = [i.0[2], i.0[1], i.0[0], 255];
+        }
+        out
+    };
+    if let Some(bytes) = &w.picture
+        && let Ok(picture) = image::load_from_memory(bytes)
+    {
+        let picture = picture.to_rgb8();
+        let (pw, ph) = (
+            picture.width().max(1) as f32,
+            picture.height().max(1) as f32,
+        );
+        let k = (width as f32 / pw).max(height as f32 / ph);
+        let (sw, sh) = ((pw * k).ceil() as u32, (ph * k).ceil() as u32);
+        let mut scaled =
+            image::imageops::resize(&picture, sw, sh, image::imageops::FilterType::Triangle);
+        if w.blur {
+            scaled = image::imageops::fast_blur(&scaled, 12.);
+        }
+        let cut =
+            image::imageops::crop_imm(&scaled, (sw - width) / 2, (sh - height) / 2, width, height)
+                .to_image();
+        return RenderImage::new(smallvec::smallvec![image::Frame::new(to_bgra(&cut))]);
+    }
+    let colors = colors_image(&w.colors, w.rotation, width, height);
+    let tree = w
+        .pattern
+        .as_ref()
+        .and_then(|svg| resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).ok());
+    let Some(tree) = tree else {
+        return RenderImage::new(smallvec::smallvec![image::Frame::new(to_bgra(&colors))]);
+    };
+    // The pattern scaled to the area's height, tiled from the center.
+    let size = tree.size();
+    let scale = height as f32 / size.height();
+    let tile_w = ((size.width() * scale).round() as u32).max(1);
+    let alpha: Vec<u8> = match resvg::tiny_skia::Pixmap::new(tile_w, height) {
+        Some(mut pixmap) => {
+            resvg::render(
+                &tree,
+                resvg::tiny_skia::Transform::from_scale(scale, scale),
+                &mut pixmap.as_mut(),
+            );
+            pixmap.pixels().iter().map(|p| p.alpha()).collect()
+        }
+        None => vec![0; (tile_w * height) as usize],
+    };
+    let columns = (width.div_ceil(tile_w) / 2) * 2 + 1;
+    let shift = (width as i64 - columns as i64 * tile_w as i64) / 2;
+    let opacity = (w.intensity.unsigned_abs().min(100)) as f32 / 100.;
+    let dark = w.intensity < 0;
+    let mut out = image::RgbaImage::new(width, height);
+    for (x, y, px) in out.enumerate_pixels_mut() {
+        let [r, g, b] = colors.get_pixel(x, y).0;
+        let tx = (x as i64 - shift).rem_euclid(tile_w as i64) as usize;
+        let a = alpha[y as usize * tile_w as usize + tx] as f32 / 255.;
+        let blend = |d: u8| {
+            let d = d as f32 / 255.;
+            let v = if dark {
+                // The colors through the pattern, over black.
+                d * a * opacity
+            } else {
+                // `SoftLight` of black at the pattern's opacity.
+                d * (1. - a * opacity * (1. - d))
+            };
+            (v * 255.).round() as u8
+        };
+        px.0 = [blend(b), blend(g), blend(r), 255];
     }
     RenderImage::new(smallvec::smallvec![image::Frame::new(out)])
 }

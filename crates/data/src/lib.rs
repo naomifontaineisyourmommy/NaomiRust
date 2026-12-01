@@ -187,10 +187,9 @@ const DIALOGS_PAGE: i32 = 100;
 pub struct Topic {
     pub id: i32,
     pub title: String,
-    /// `icon_color` (`ForumTopicIcons`), and whether it has a custom emoji
-    /// instead (drawn as the colored icon until custom emoji come).
+    /// `icon_color` (`ForumTopicIcons`), and its custom emoji instead.
     pub icon_color: i32,
-    pub icon_emoji: bool,
+    pub icon_emoji: Option<i64>,
     pub top_message: i32,
     pub unread: i32,
     pub pinned: bool,
@@ -239,6 +238,8 @@ pub struct Sync {
     /// Pinned entries of the main list that are not chats we keep (the archive folder,
     /// communities), with their place among the pinned: a reorder must keep them.
     pinned_extra: Vec<(usize, enums::InputDialogPeer)>,
+    /// Whom we post as in a chat (`SendAsPeers::chosen`), when not ourselves.
+    send_as: std::collections::HashMap<PeerKey, PeerKey>,
 }
 
 /// `messages.getDialogs` offsets: the last chat of the previous page.
@@ -295,6 +296,7 @@ impl Sync {
             dialogs_loaded: 0,
             listed: Default::default(),
             pinned_extra: Vec::new(),
+            send_as: std::collections::HashMap::new(),
         })
     }
 
@@ -1448,7 +1450,18 @@ impl Sync {
             .peer(PeerKey::user(self.self_id))?
             .map(|p| describe::peer_info(&p).premium)
             .unwrap_or(false);
-        let Some(row) = self.store.message(peer, msg_id)? else {
+        let mut row = self.store.message(peer, msg_id)?;
+        // Cached without its blob (a compact update before the fix) or of
+        // another layer: asked for again first, else nothing is sent.
+        if row.as_ref().is_some_and(|r| {
+            r.raw
+                .as_ref()
+                .is_none_or(|(layer, _)| *layer != tdr_tl::LAYER)
+        }) {
+            self.fetch_messages(peer, &[msg_id]).await?;
+            row = self.store.message(peer, msg_id)?;
+        }
+        let Some(row) = row else {
             return Ok(Applied::default());
         };
         let Some((layer, bytes)) = &row.raw else {
@@ -1627,7 +1640,7 @@ impl Sync {
                 entities: (!entities.is_empty()).then(|| entities.iter().map(out_entity).collect()),
                 schedule_date: None,
                 schedule_repeat_period: None,
-                send_as: None,
+                send_as: self.send_as_input(peer)?,
                 quick_reply_shortcut: None,
                 effect: None,
                 allow_paid_stars: None,
@@ -1642,7 +1655,12 @@ impl Sync {
                 peer,
                 id: sent.id,
                 date: sent.date,
-                from: Some(PeerKey::user(self.self_id)),
+                from: Some(
+                    self.send_as
+                        .get(&peer)
+                        .copied()
+                        .unwrap_or(PeerKey::user(self.self_id)),
+                ),
                 out: true,
                 text: text.to_string(),
                 raw: None,
@@ -2331,6 +2349,213 @@ impl Sync {
         Ok(rows.first().map(|m| m.peer).map(|group| (group, rows)))
     }
 
+    /// A bot's inline button pressed (`messages.getBotCallbackAnswer`): its
+    /// answer's text (shown as an alert when `true`) and URL.
+    pub async fn bot_callback(
+        &mut self,
+        peer: PeerKey,
+        msg_id: i32,
+        data: Vec<u8>,
+    ) -> Result<(Option<String>, bool, Option<String>)> {
+        let access_hash = self.store.access_hash(peer)?;
+        let Some(input) = convert::input_peer(peer, access_hash) else {
+            return Ok((None, false, None));
+        };
+        let enums::messages::BotCallbackAnswer::BotCallbackAnswer(a) = self
+            .client
+            .invoke(&functions::messages::GetBotCallbackAnswer {
+                game: false,
+                peer: input,
+                msg_id,
+                data: Some(data.into()),
+                password: None,
+            })
+            .await?;
+        Ok((a.message.clone(), a.alert, a.url.clone()))
+    }
+
+    /// A chat's own background (`userFull.wallpaper`, `channelFull.wallpaper`)
+    /// and its file's bytes (a pattern unpacked to SVG).
+    pub async fn chat_wallpaper(
+        &mut self,
+        peer: PeerKey,
+    ) -> Result<Option<(describe::Wallpaper, Option<Vec<u8>>)>> {
+        let wallpaper = match peer.kind {
+            PeerKind::User => {
+                let Some(enums::InputPeer::User(u)) = self.input_peer(peer) else {
+                    return Ok(None);
+                };
+                let enums::users::UserFull::UserFull(full) = self
+                    .client
+                    .invoke(&functions::users::GetFullUser {
+                        id: enums::InputUser::InputUser(types::InputUser {
+                            user_id: u.user_id,
+                            access_hash: u.access_hash,
+                        }),
+                    })
+                    .await?;
+                let enums::UserFull::UserFull(user) = &full.full_user;
+                user.wallpaper.as_ref().and_then(describe::wallpaper)
+            }
+            PeerKind::Channel => describe::full_wallpaper(&self.store.peer_full(peer)?),
+            PeerKind::Chat => None,
+        };
+        let Some(wallpaper) = wallpaper else {
+            return Ok(None);
+        };
+        let file = match wallpaper
+            .document
+            .as_ref()
+            .and_then(|d| media::doc_ref(d, false, false, false))
+        {
+            Some(doc) => {
+                let bytes = media::download(&self.client, &doc.file()).await?;
+                Some(if wallpaper.pattern {
+                    let mut svg = Vec::new();
+                    // Not gzipped: the SVG as it is.
+                    match std::io::Read::read_to_end(
+                        &mut flate2::read::GzDecoder::new(bytes.as_slice()),
+                        &mut svg,
+                    ) {
+                        Ok(_) => svg,
+                        Err(_) => bytes,
+                    }
+                } else {
+                    bytes
+                })
+            }
+            None => None,
+        };
+        Ok(Some((wallpaper, file)))
+    }
+
+    /// The chat's pinned messages (`messages.search` with
+    /// `inputMessagesFilterPinned`), oldest first, stored.
+    pub async fn pinned_messages(&mut self, peer: PeerKey) -> Result<Vec<MessageRow>> {
+        let access_hash = self.store.access_hash(peer)?;
+        let Some(input) = convert::input_peer(peer, access_hash) else {
+            return Ok(Vec::new());
+        };
+        let answer = self
+            .client
+            .invoke(&functions::messages::Search {
+                peer: input,
+                q: String::new(),
+                from_id: None,
+                saved_peer_id: None,
+                saved_reaction: None,
+                top_msg_id: None,
+                filter: enums::MessagesFilter::InputMessagesFilterPinned,
+                min_date: 0,
+                max_date: 0,
+                offset_id: 0,
+                add_offset: 0,
+                limit: 100,
+                max_id: 0,
+                min_id: 0,
+                hash: 0,
+            })
+            .await?;
+        let (messages, chats, users) = match answer {
+            enums::messages::Messages::Messages(m) => (m.messages, m.chats, m.users),
+            enums::messages::Messages::Slice(m) => (m.messages, m.chats, m.users),
+            enums::messages::Messages::ChannelMessages(m) => (m.messages, m.chats, m.users),
+            enums::messages::Messages::NotModified(_) => return Ok(Vec::new()),
+        };
+        let mut rows: Vec<MessageRow> = messages.iter().filter_map(convert::message_row).collect();
+        self.store_loaded(&rows, &users, &chats)?;
+        rows.sort_by_key(|m| m.id);
+        Ok(rows)
+    }
+
+    /// Pins or unpins a message (`messages.updatePinnedMessage`): `silent`
+    /// without notifying, `pm_oneside` only for us in a private chat.
+    pub async fn update_pinned(
+        &mut self,
+        peer: PeerKey,
+        id: i32,
+        unpin: bool,
+        silent: bool,
+        pm_oneside: bool,
+    ) -> Result<Applied> {
+        let access_hash = self.store.access_hash(peer)?;
+        let Some(input) = convert::input_peer(peer, access_hash) else {
+            return Ok(Applied::default());
+        };
+        let updates = self
+            .client
+            .invoke(&functions::messages::UpdatePinnedMessage {
+                silent,
+                unpin,
+                pm_oneside,
+                peer: input,
+                id,
+            })
+            .await?;
+        self.feed(updates).await
+    }
+
+    /// Whom we may post as in a group or channel (`channels.getSendAs`), with
+    /// whether each needs Premium; the peers are stored.
+    pub async fn send_as_peers(&mut self, peer: PeerKey) -> Result<Vec<(PeerKey, bool)>> {
+        let access_hash = self.store.access_hash(peer)?;
+        let Some(input) = convert::input_peer(peer, access_hash) else {
+            return Ok(Vec::new());
+        };
+        let enums::channels::SendAsPeers::SendAsPeers(list) = self
+            .client
+            .invoke(&functions::channels::GetSendAs {
+                for_paid_reactions: false,
+                for_live_stories: false,
+                peer: input,
+            })
+            .await?;
+        self.store_loaded(&[], &list.users, &list.chats)?;
+        Ok(list
+            .peers
+            .iter()
+            .map(|p| {
+                let enums::SendAsPeer::SendAsPeer(p) = p;
+                (convert::peer_key(&p.peer), p.premium_required)
+            })
+            .collect())
+    }
+
+    /// Posts in `peer` go as `chosen` (`None`: ourselves).
+    pub fn set_send_as(&mut self, peer: PeerKey, chosen: Option<PeerKey>) {
+        match chosen.filter(|c| *c != PeerKey::user(self.self_id)) {
+            Some(c) => {
+                self.send_as.insert(peer, c);
+            }
+            None => {
+                self.send_as.remove(&peer);
+            }
+        }
+    }
+
+    /// `messages.saveDefaultSendAs` (`SendAsPeers::saveChosen`).
+    pub async fn save_send_as(&mut self, peer: PeerKey, chosen: PeerKey) -> Result<()> {
+        let input = convert::input_peer(peer, self.store.access_hash(peer)?);
+        let send_as = convert::input_peer(chosen, self.store.access_hash(chosen)?);
+        if let (Some(input), Some(send_as)) = (input, send_as) {
+            self.client
+                .invoke(&functions::messages::SaveDefaultSendAs {
+                    peer: input,
+                    send_as,
+                })
+                .await?;
+        }
+        self.set_send_as(peer, Some(chosen));
+        Ok(())
+    }
+
+    fn send_as_input(&self, peer: PeerKey) -> Result<Option<enums::InputPeer>> {
+        Ok(match self.send_as.get(&peer) {
+            Some(&chosen) => convert::input_peer(chosen, self.store.access_hash(chosen)?),
+            None => None,
+        })
+    }
+
     /// A forum's topics (`messages.getForumTopics`), as the server orders them
     /// (pinned first, then by their last message), with their last messages
     /// stored.
@@ -2359,7 +2584,7 @@ impl Sync {
                     id: f.id,
                     title: f.title.clone(),
                     icon_color: f.icon_color,
-                    icon_emoji: f.icon_emoji_id.is_some(),
+                    icon_emoji: f.icon_emoji_id,
                     top_message: f.top_message,
                     unread: f.unread_count,
                     pinned: f.pinned,

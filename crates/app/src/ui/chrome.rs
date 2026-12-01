@@ -84,6 +84,8 @@ const CONNECTING_DELAY: Duration = Duration::from_millis(1000);
 pub(super) const TOP_BAR_BUTTON: f32 = 40.;
 pub(super) const TOP_BAR_MENU: f32 = 44.;
 const TOP_BAR_ICON: (f32, f32) = (4., 11.);
+/// `topBarGroupCall.iconPosition`.
+const TOP_BAR_GROUP_CALL_ICON: (f32, f32) = (4., 12.);
 pub(super) const TOP_BAR_MENU_ICON: (f32, f32) = (16., 17.);
 pub(super) const TOP_BAR_RIPPLE_TOP: f32 = 7.;
 const TOP_BAR_SKIP: f32 = -5.;
@@ -95,7 +97,7 @@ const ONE_COLUMN_BELOW: f32 = 260. + 380.;
 // chat_helpers.style: historyAttach, historySendSize, historyAiComposeButton(Position).
 pub(super) const COMPOSE_BUTTON_WIDTH: f32 = 44.;
 pub(super) const COMPOSE_BUTTON_HEIGHT: f32 = 46.;
-const COMPOSE_RIPPLE: (f32, f32) = (2., 3.);
+pub(super) const COMPOSE_RIPPLE: (f32, f32) = (2., 3.);
 const AI_BUTTON: f32 = 28.;
 const AI_POSITION: (f32, f32) = (-8., -4.);
 /// The field's own top inside the message area (`historySendPadding`).
@@ -252,6 +254,24 @@ impl MainView {
         use crate::bridge::Compose;
         let (label, direct, gift) = match chat.compose {
             Compose::Field => return None,
+            // `HistoryWidget` for an inaccessible user: the name, no field.
+            Compose::Deleted => {
+                let p = self.palette();
+                let font = scale::font(13.);
+                return Some(
+                    div()
+                        .w(gpui::px(width))
+                        .h(gpui::px(lg(COMPOSE_BUTTON_HEIGHT)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(c(p.history_compose_area_bg))
+                        .text_size(font.size)
+                        .text_color(c(p.window_sub_text_fg))
+                        .child(chat.name.clone())
+                        .into_any_element(),
+                );
+            }
             Compose::Join {
                 channel,
                 direct,
@@ -1419,6 +1439,25 @@ impl MainView {
                     }),
                 )
         });
+        // `Dialogs::Stories::List` collapsed into the field: with no stories to
+        // show only our own "add a story" (the stories are not here yet).
+        let stories = (!focused && !has_text).then(|| {
+            let color = p.dialogs_menu_icon_fg;
+            div()
+                .absolute()
+                .right(px(STORIES_ADD_RIGHT))
+                .top_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| paint_story_add(bounds, color, window),
+                    )
+                    .size(px(STORIES_ADD_SIZE)),
+                )
+        });
         div()
             .id("search-field")
             .relative()
@@ -1448,6 +1487,7 @@ impl MainView {
             )
             .child(self.search.clone())
             .children(cancel)
+            .children(stories)
     }
 
     // ----- "Connecting..." -----
@@ -1627,6 +1667,7 @@ impl MainView {
         let ripple = ((0., TOP_BAR_RIPPLE_TOP), TOP_BAR_BUTTON);
         let calls = chat.kind == K::User
             && !chat.is_saved
+            && chat.compose != crate::bridge::Compose::Deleted
             && chat.peer
                 != tdr_data::tdr_storage::PeerKey::user(tdr_data::SERVICE_NOTIFICATIONS_ID);
         let one_column = f32::from(window.viewport_size().width) < ONE_COLUMN_BELOW;
@@ -1649,6 +1690,19 @@ impl MainView {
                 Icon::TopBarCall,
                 size,
                 Some(TOP_BAR_ICON),
+                ripple,
+                colors,
+                window,
+                cx,
+                |_, _, _| {},
+            ));
+        } else if chat.rights.group_call {
+            // `topBarGroupCall` in the call's place (its click is not here yet).
+            row = row.child(self.icon_button(
+                "top-group-call",
+                Icon::TopBarGroupCall,
+                size,
+                Some(TOP_BAR_GROUP_CALL_ICON),
                 ripple,
                 colors,
                 window,
@@ -1711,6 +1765,32 @@ impl MainView {
             cx,
             |_, _, _| {},
         )
+    }
+
+    /// `historySilentToggle` (`HistoryWidget::hasSilentToggle`): a channel we
+    /// post to; its click (silent posts) is not here yet.
+    pub(super) fn render_silent(
+        &self,
+        chat: Option<&DialogItem>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<Div>> {
+        let chat = chat?;
+        if chat.kind != tdr_data::describe::PeerKind::Channel || !chat.rights.can_post {
+            return None;
+        }
+        let p = self.palette();
+        Some(self.icon_button(
+            "compose-silent",
+            Icon::InputSilent,
+            (COMPOSE_BUTTON_WIDTH, COMPOSE_BUTTON_HEIGHT),
+            None,
+            (COMPOSE_RIPPLE, 40.),
+            (p.history_compose_icon_fg, p.history_compose_icon_fg_over),
+            window,
+            cx,
+            |_, _, _| {},
+        ))
     }
 
     /// `historyAttachEmoji`: right of the field. `EmojiButton` draws the face's circle
@@ -1965,6 +2045,47 @@ impl MainView {
                 .into_any_element(),
         ]
     }
+}
+
+/// The collapsed stories' "add a story": a dashed ring with a plus.
+const STORIES_ADD_SIZE: f32 = 18.;
+const STORIES_ADD_RIGHT: f32 = 8.;
+
+fn paint_story_add(bounds: gpui::Bounds<Pixels>, color: Color, window: &mut Window) {
+    let size = f32::from(bounds.size.width);
+    let (cx, cy) = (
+        f32::from(bounds.left()) + size / 2.,
+        f32::from(bounds.top()) + size / 2.,
+    );
+    let width = scale::lg(1.5);
+    let r = size / 2. - width;
+    // Eight dashes, each followed by a gap a third of its length.
+    let dashes = 8;
+    let step = std::f32::consts::TAU / dashes as f32;
+    let arcs: Vec<Vec<(f32, f32)>> = (0..dashes)
+        .map(|k| {
+            let from = k as f32 * step - std::f32::consts::FRAC_PI_2;
+            let to = from + step * 0.72;
+            (0..=6)
+                .map(|i| {
+                    let a = from + (to - from) * i as f32 / 6.;
+                    (cx + r * a.cos(), cy + r * a.sin())
+                })
+                .collect()
+        })
+        .collect();
+    let half = r * 0.5;
+    let plus_h = vec![(cx - half, cy), (cx + half, cy)];
+    let plus_v = vec![(cx, cy - half), (cx, cy + half)];
+    let mut lines: Vec<&[(f32, f32)]> = arcs.iter().map(|a| a.as_slice()).collect();
+    lines.push(&plus_h);
+    lines.push(&plus_v);
+    crate::vector::paint_strokes(
+        &lines,
+        crate::vector::Stroke::new(width).cap(crate::vector::Cap::Round),
+        c(color),
+        window,
+    );
 }
 
 /// `CrossAnimation` at rest: an X in a `CANCEL_SIZE` square, 1.5 px strokes.

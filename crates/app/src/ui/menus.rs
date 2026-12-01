@@ -439,8 +439,9 @@ impl MainView {
         let can_edit = item.out
             && item.forwarded.is_none()
             && (is_saved || now - i64::from(item.date) < EDIT_TIME_LIMIT);
-        // Pinning in groups and channels needs rights we do not load yet.
-        let can_pin = !is_group && !is_channel;
+        // `canPin`: private chats, the groups and channels we manage.
+        let can_pin = item.service.is_none() && chat.is_some_and(Self::can_pin);
+        let _ = is_group;
         let can_delete = (!is_group && !is_channel) || item.out;
         let selection = self.text_selection_range(key);
         let upon_selected = match (&selection, hit) {
@@ -485,7 +486,19 @@ impl MainView {
             e.push(Entry::action("Edit", Icon::MenuEdit, MenuAction::Edit));
         }
         if can_pin {
-            e.push(Entry::action("Pin", Icon::MenuPin, MenuAction::Pin));
+            e.push(if item.pinned {
+                Entry::action(
+                    "Unpin",
+                    Icon::MenuUnpin,
+                    MenuAction::PinMessage(key.0, key.1, true),
+                )
+            } else {
+                Entry::action(
+                    "Pin",
+                    Icon::MenuPin,
+                    MenuAction::PinMessage(key.0, key.1, false),
+                )
+            });
         }
         if !upon_selected && link_copy.is_none() && !item.text.is_empty() {
             e.push(Entry::action(
@@ -925,9 +938,11 @@ impl MainView {
             // Replies, editing, pins, forwarding, deleting, selecting messages,
             // contacts, calendar export, profiles and notifications come later.
             MenuAction::Reply(peer, msg_id) => self.start_reply(peer, msg_id, window, cx),
+            MenuAction::PinMessage(peer, id, unpin) => {
+                self.layers.show_layer(super::layers::LayerBox::Pin { peer, id, unpin });
+            }
             MenuAction::QuoteReply
             | MenuAction::Edit
-            | MenuAction::Pin
             | MenuAction::Forward
             | MenuAction::Delete
             | MenuAction::Select

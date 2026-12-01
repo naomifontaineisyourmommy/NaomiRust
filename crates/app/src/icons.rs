@@ -183,6 +183,39 @@ pub enum Icon {
     MiniForward,
     MiniAudio,
     MiniFile,
+    /// `historyVideoDownload` (the corner status of a
+    /// video not downloaded), `historyVideoMessageMute` (a video playing muted).
+    VideoDownload,
+    VideoMute,
+    /// `topBarGroupCall`: start or join a video chat or live stream.
+    TopBarGroupCall,
+    /// `msgBotKb*Icon`: an inline button's kind at its top right.
+    BotKbUrl,
+    BotKbSwitch,
+    BotKbPayment,
+    BotKbWebview,
+    BotKbCopy,
+    /// `historyBotKeyboardShow` / `Hide`.
+    BotKeyboardShow,
+    BotKeyboardHide,
+    /// `historyPinnedShowAll`, `menuIconUnpin`.
+    PinnedShowAll,
+    MenuUnpin,
+    /// `EmptyUserpic::PaintRepliesMessages`: the Replies chat's userpic.
+    RepliesUserpic,
+    /// `historySilentToggle`: a channel's silent posts.
+    InputSilent,
+    /// A call in the chat (`HistoryView::Call`): the arrows, the call button.
+    CallArrowIn,
+    CallArrowOut,
+    CallAnswer,
+    CallCamera,
+    /// `dialogsInaccessibleUserpic`: a deleted account's userpic.
+    InaccessibleUserpic,
+    /// `historyReplyChannel` / `Group` / `User`: before an external reply's name.
+    ReplyChannel,
+    ReplyGroup,
+    ReplyUser,
     /// tdesktop's tray plane (`tray_monochrome.svg`): our settings section.
     TrayPlane,
     /// `youtubeIcon`: its background and its arrow.
@@ -367,6 +400,28 @@ impl Icon {
             Icon::DialogsMiniPlay => Source::Png(icon_bytes!("dialogs__dialogs_mini_play")),
             Icon::MiniForward => Source::Png(icon_bytes!("mini_forward")),
             Icon::TrayPlane => svg_bytes!("tray_monochrome", 20, 20),
+            Icon::InaccessibleUserpic => Source::Png(icon_bytes!("dialogs__inaccessible_userpic")),
+            Icon::VideoDownload => Source::Png(icon_bytes!("player__playlist_download")),
+            Icon::TopBarGroupCall => Source::Png(icon_bytes!("top_bar_group_call")),
+            Icon::InputSilent => Source::Png(icon_bytes!("chat__input_silent")),
+            Icon::RepliesUserpic => Source::Png(icon_bytes!("replies_userpic")),
+            Icon::PinnedShowAll => Source::Png(icon_bytes!("pinned_show_all")),
+            Icon::BotKbUrl => Source::Png(icon_bytes!("inline_button_url")),
+            Icon::BotKbSwitch => Source::Png(icon_bytes!("inline_button_switch")),
+            Icon::BotKbPayment => Source::Png(icon_bytes!("inline_button_card")),
+            Icon::BotKbWebview => Source::Png(icon_bytes!("inline_button_web")),
+            Icon::BotKbCopy => Source::Png(icon_bytes!("inline_button_copy")),
+            Icon::BotKeyboardShow => Source::Png(icon_bytes!("chat__input_bot_keyboard")),
+            Icon::BotKeyboardHide => Source::Png(icon_bytes!("chat__input_bot_keyboard_hide")),
+            Icon::MenuUnpin => Source::Png(icon_bytes!("menu__unpin")),
+            Icon::CallArrowIn => Source::Png(icon_bytes!("calls__call_arrow_in")),
+            Icon::CallArrowOut => Source::Png(icon_bytes!("calls__call_arrow_out")),
+            Icon::CallAnswer => Source::Png(icon_bytes!("calls__call_answer")),
+            Icon::CallCamera => Source::Png(icon_bytes!("calls__call_camera_active")),
+            Icon::VideoMute => Source::Png(icon_bytes!("volume_mute")),
+            Icon::ReplyChannel => Source::Png(icon_bytes!("chat__reply_type_channel")),
+            Icon::ReplyGroup => Source::Png(icon_bytes!("chat__reply_type_group")),
+            Icon::ReplyUser => Source::Png(icon_bytes!("chat__reply_type_user")),
             Icon::MiniAudio => svg_bytes!("menu__rich__audio", 18, 18),
             Icon::MiniFile => svg_bytes!("local_storage__documents", 18, 18),
             Icon::YoutubePlayBg => Source::Png(icon_bytes!("media_youtube_play_bg")),

@@ -429,6 +429,14 @@ fn shift_tags(tags: &mut [TagSpan], range: Range<usize>, inserted: usize) {
 }
 
 impl TextInput {
+    /// The text shown while the field is empty (`InputField::setPlaceholder`).
+    pub fn set_placeholder(&mut self, text: &'static str, cx: &mut Context<Self>) {
+        if self.placeholder.as_ref() != text {
+            self.placeholder = text.into();
+            cx.notify();
+        }
+    }
+
     pub fn new(
         placeholder: impl Into<SharedString>,
         palette: &'static Palette,

@@ -5725,6 +5725,7 @@ dependencies = [
 name = "tdr-data"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "getrandom 0.4.3",
  "tdr-api",
  "tdr-crypto",

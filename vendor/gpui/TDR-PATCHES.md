@@ -29,5 +29,9 @@ a `tdr patch` comment.
    (a sub-rectangle of its atlas tile) with rounded corners: photos cropped to
    their place in the chat (`Images::Prepare`'s cover crop with rounding).
 
+6. `src/text_system/line.rs`, `paint_line`: the underline sits at Qt's
+   underline position for Open Sans (0.075 em under the baseline) instead of
+   `descent * 0.618`, as tdesktop's links and underlined text.
+
 To update GPUI: copy the new release here, drop its examples the same way and
 apply the patches again.

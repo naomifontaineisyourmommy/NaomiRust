@@ -306,3 +306,15 @@
   Group badges: `MessageItem.badge` (admins from `bridge::load_admins`).
 - `MediaUi::stream_frame` plays any streamed video file (also our profile
   photo's video in Settings, `Command::LoadVideoUserpic`).
+- Calls are `media::Plan::Call` (`MessageItem.call`, `bridge::call_line`), no
+  bottom info. Pinned: `ui/pinned_bar.rs` (`Update::Pinned`, `Command::Pin`,
+  `LayerBox::Pin`). Send as: `ui/send_as_box.rs` (`Update::SendAs`,
+  `Sync::send_as` used by `send_text`). Bot buttons: `describe::Markup`,
+  `ui/bot_keyboard.rs` (inline under the bubble, reply keyboard under the field).
+  Chat wallpapers: `Sync::chat_wallpaper` -> `Update::Wallpaper` ->
+  `wallpaper::render_chat` (`MainView::chat_background`). Replies chat:
+  `bridge::REPLIES_ID`, `DialogItem.is_replies`. Forum badges count unread
+  topics (`bridge::FORUM_UNREAD`, `preload_forums`). New messages slide in
+  (`MainView::item_reveal`). Demo: Daniel (`--open=7`) has calls, bot buttons
+  and a wallpaper; Alice (`--open=1`) has pinned messages.
+

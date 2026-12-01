@@ -79,6 +79,14 @@ pub(super) enum LayerBox {
     EmojiSet,
     /// "Remove "<set>"?" (`MainView::emoji_set_removing`).
     RemoveEmojiSet,
+    /// "Send message as..." for a chat (`Ui::ChooseSendAsBox`).
+    SendAs(tdr_data::tdr_storage::PeerKey),
+    /// Pin or unpin a message (`PinMessageBox`).
+    Pin {
+        peer: tdr_data::tdr_storage::PeerKey,
+        id: i32,
+        unpin: bool,
+    },
 }
 
 /// `LayerStackWidget::BackgroundWidget::Action`.
@@ -1024,6 +1032,10 @@ impl MainView {
                 LayerBox::Countries => self.render_country_box(window, cx),
                 LayerBox::EmojiSet => self.render_emoji_set_box(window, cx),
                 LayerBox::RemoveEmojiSet => self.render_remove_emoji_set(window, cx),
+                LayerBox::SendAs(peer) => self.render_send_as_box(peer, window, cx),
+                LayerBox::Pin { peer, id, unpin } => {
+                    self.render_pin_box(peer, id, unpin, window, cx)
+                }
             };
             root = root.child(
                 div()

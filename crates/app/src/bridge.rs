@@ -25,6 +25,23 @@ use crate::rich_text::{Kind as TextKind, TextEntity};
 #[derive(Debug, Clone)]
 pub enum Command {
     OpenChat(PeerKey),
+    /// An inline button with callback data pressed.
+    BotCallback {
+        peer: PeerKey,
+        msg_id: i32,
+        data: Vec<u8>,
+    },
+    /// Pin or unpin a message (`messages.updatePinnedMessage`).
+    Pin {
+        peer: PeerKey,
+        id: i32,
+        unpin: bool,
+    },
+    /// Post in a chat as another of its send-as peers (`saveDefaultSendAs`).
+    SaveSendAs {
+        peer: PeerKey,
+        chosen: PeerKey,
+    },
     /// Open a chat where it was left (its scroll state was kept): the same part of
     /// its history as then, plus a page.
     ReopenChat(PeerKey),
@@ -209,6 +226,24 @@ pub struct ArchiveInfo {
 
 #[derive(Debug, Clone)]
 pub enum Update {
+    /// A chat's own background (`None`: the theme's).
+    Wallpaper {
+        peer: PeerKey,
+        wallpaper: Option<Arc<crate::wallpaper::ChatWallpaper>>,
+    },
+    /// A URL to open (a bot's callback answer).
+    OpenUrl(String),
+    /// A chat's pinned messages, oldest first (`HistoryView::PinnedTracker`).
+    Pinned {
+        peer: PeerKey,
+        list: Vec<PinnedItem>,
+    },
+    /// Whom we may post as in a chat, and whom we do (`SendAsPeers`).
+    SendAs {
+        peer: PeerKey,
+        list: Vec<SendAsItem>,
+        chosen: PeerKey,
+    },
     /// A custom emoji's document and file.
     CustomEmoji {
         doc: tdr_data::emoji_sets::EmojiDocument,
@@ -365,6 +400,9 @@ pub struct DialogItem {
     pub kind: ChatKind,
     /// The chat with yourself: "Saved Messages" with the bookmark userpic.
     pub is_saved: bool,
+    /// The "Replies" chat (`PeerData::isRepliesChat`): replies to us in
+    /// groups, each under its sender with "View in chat".
+    pub is_replies: bool,
     /// After the name (`Ui::PeerBadge`).
     pub badge: PeerBadge,
     pub last: LastLine,
@@ -414,6 +452,8 @@ pub struct ChatRights {
     pub can_post: bool,
     /// A group with topics: it opens its topics list.
     pub forum: bool,
+    /// The top bar's video chat button (`TopBarWidget::groupCallsEnabled`).
+    pub group_call: bool,
 }
 
 /// The bottom of a chat (`HistoryWidget::updateControlsVisibility`): the message
@@ -438,6 +478,24 @@ pub enum Compose {
         direct: bool,
         gift: bool,
     },
+    /// A deleted account can't be written to: its name instead of the field.
+    Deleted,
+}
+
+/// tdesktop's `EmptyUserpic::InaccessibleName`: the initials of a deleted
+/// account, drawn as its icon.
+pub const INACCESSIBLE: &str = "\u{0}inaccessible";
+/// The Replies chat's userpic (`EmptyUserpic::PaintRepliesMessages`).
+pub const REPLIES_USERPIC: &str = "\u{0}replies";
+/// `PeerData::isRepliesChat`: the Replies bot.
+pub const REPLIES_ID: i64 = 1_271_266_957;
+
+fn initials_of(name: &str, info: &describe::PeerInfo) -> String {
+    if info.deleted {
+        INACCESSIBLE.to_string()
+    } else {
+        initials(name)
+    }
 }
 
 impl Compose {
@@ -445,7 +503,9 @@ impl Compose {
         let channel = info.kind == ChatKind::Channel;
         let direct = info.direct_messages;
         let gift = channel && full.is_some_and(|f| f.stargifts);
-        if peer.kind == PeerKind::Channel && info.left {
+        if info.deleted {
+            Compose::Deleted
+        } else if peer.kind == PeerKind::Channel && info.left {
             Compose::Join {
                 channel,
                 direct,
@@ -1085,6 +1145,14 @@ pub struct MessageItem {
     pub via: Option<String>,
     /// The badge by the sender's name in groups (`RightBadge`).
     pub badge: Option<Badge>,
+    /// A voice or round video message not played yet (`isUnreadMedia`).
+    pub media_unread: bool,
+    /// A call (`HistoryView::Call`): drawn as its own media.
+    pub call: Option<CallLine>,
+    /// Pinned in its chat (the menu's "Pin" / "Unpin").
+    pub pinned: bool,
+    /// A bot's buttons: inline ones under it, a keyboard for the field.
+    pub markup: Option<Arc<describe::Markup>>,
     /// Formatting and links of `text`, as byte ranges of it.
     pub entities: Vec<TextEntity>,
     /// When the original of a forward was sent, when it was edited (its menu
@@ -1347,8 +1415,10 @@ pub struct Post {
 pub struct TopicItem {
     pub id: i32,
     pub title: String,
-    /// `icon_color`; the "General" topic (id 1) has its "#" icon.
+    /// `icon_color`; the "General" topic (id 1) has its "#" icon; a custom
+    /// emoji instead (`icon_emoji_id`).
     pub icon_color: i32,
+    pub icon_emoji: Option<i64>,
     pub general: bool,
     pub last: LastLine,
     pub time: String,
@@ -1375,6 +1445,41 @@ pub struct ReplyLine {
     /// song's or a file's name.
     pub image: Option<PreviewImage>,
     pub type_icon: Option<TypeIcon>,
+    /// A quote or a reply to another chat: the text on up to five lines
+    /// (`HistoryMessageReply::_multiline`, `kNonExpandedLinesLimit`).
+    pub multiline: bool,
+    /// The other chat's kind before the name of an external reply
+    /// (`Reply::PeerEmoji`).
+    pub peer_icon: Option<ReplyPeerIcon>,
+    /// A reply to someone in another group: its name after the sender's
+    /// short name and the icon (`groupNameAdded`).
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyPeerIcon {
+    User,
+    Group,
+    Channel,
+}
+
+fn reply_peer_icon(store: &Storage, key: PeerKey) -> ReplyPeerIcon {
+    match key.kind {
+        PeerKind::User => ReplyPeerIcon::User,
+        PeerKind::Chat => ReplyPeerIcon::Group,
+        PeerKind::Channel => {
+            let group = store
+                .peer(key)
+                .ok()
+                .flatten()
+                .is_some_and(|p| describe::peer_info(&p).kind == ChatKind::Group);
+            if group {
+                ReplyPeerIcon::Group
+            } else {
+                ReplyPeerIcon::Channel
+            }
+        }
+    }
 }
 
 /// The badge by a sender's name (`Message::refreshRightBadge`): a member's
@@ -1431,9 +1536,202 @@ async fn load_admins(sync: &mut Sync, peer: PeerKey) -> bool {
     }
 }
 
+/// A pinned message in the bar over the history (`Ui::MessageBar`'s content).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PinnedItem {
+    pub id: i32,
+    /// Its first line, or its media's or action's caption.
+    pub text: String,
+    pub image: Option<PreviewImage>,
+}
+
+/// Asks for the chat's own background (and its file) and sends it.
+async fn load_wallpaper(sync: &mut Sync, peer: PeerKey, tx: &mpsc::UnboundedSender<Update>) {
+    let wallpaper = match sync.chat_wallpaper(peer).await {
+        Ok(w) => w.map(|(w, file)| {
+            let (pattern, picture) = if w.pattern {
+                (file, None)
+            } else {
+                (None, file)
+            };
+            Arc::new(crate::wallpaper::ChatWallpaper {
+                colors: w.colors,
+                rotation: w.rotation,
+                intensity: w.intensity,
+                pattern,
+                picture,
+                blur: w.blur,
+            })
+        }),
+        Err(e) => {
+            error!("wallpaper: {e}");
+            return;
+        }
+    };
+    let _ = tx.send(Update::Wallpaper { peer, wallpaper });
+}
+
+/// Asks for the chat's pinned messages and sends them.
+async fn load_pinned(sync: &mut Sync, peer: PeerKey, tx: &mpsc::UnboundedSender<Update>) {
+    let rows = match sync.pinned_messages(peer).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            error!("pinned: {e}");
+            return;
+        }
+    };
+    let store = sync.store();
+    let is_channel = store
+        .peer(peer)
+        .ok()
+        .flatten()
+        .is_some_and(|p| describe::peer_info(&p).kind == ChatKind::Channel);
+    let list = rows
+        .iter()
+        .map(|m| {
+            let (media, service, info) = message_content(store, m, is_channel);
+            let full = row_text(m, &info);
+            let first = full.lines().next().unwrap_or("").to_string();
+            let image = tdr_data::media::of_message(&m.raw)
+                .as_ref()
+                .and_then(|v| preview_images(v, (peer, m.id)).into_iter().next());
+            PinnedItem {
+                id: m.id,
+                text: if first.is_empty() {
+                    media.or(service).unwrap_or_default()
+                } else {
+                    first
+                },
+                image,
+            }
+        })
+        .collect();
+    let _ = tx.send(Update::Pinned { peer, list });
+}
+
+/// A peer we may post as (`Ui::ChooseSendAsBox`'s rows).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SendAsItem {
+    pub key: PeerKey,
+    pub name: String,
+    pub initials: String,
+    pub color: u8,
+    pub photo: Option<(i64, i32)>,
+    /// "personal account", "Anonymous admin", "N subscribers".
+    pub status: String,
+    /// Locked without Telegram Premium.
+    pub premium_required: bool,
+}
+
+/// Asks whom we may post as in a group or channel (`SendAsPeers::refresh`)
+/// and whom we do (`ResolveChosen`), when there is a choice.
+async fn load_send_as(
+    sync: &mut Sync,
+    peer: PeerKey,
+    full: Option<&describe::FullInfo>,
+    tx: &mpsc::UnboundedSender<Update>,
+) {
+    let list = match sync.send_as_peers(peer).await {
+        Ok(list) => list,
+        Err(e) => {
+            error!("send as: {e}");
+            return;
+        }
+    };
+    let store = sync.store();
+    let info = store
+        .peer(peer)
+        .ok()
+        .flatten()
+        .map(|p| describe::peer_info(&p))
+        .unwrap_or_default();
+    // `shouldChoose`: two at least; channels only with signatures (not here).
+    if list.len() < 2 || info.kind != ChatKind::Group {
+        return;
+    }
+    let ctx = Context::load(store);
+    let me = PeerKey::user(ctx.self_id);
+    let items: Vec<SendAsItem> = list
+        .iter()
+        .map(|&(key, premium_required)| {
+            let row = store.peer(key).ok().flatten();
+            let pinfo = row.as_ref().map(describe::peer_info).unwrap_or_default();
+            let name = peer_name(store, key);
+            let author = author_of(store, key);
+            SendAsItem {
+                key,
+                status: if key == me {
+                    "personal account".into()
+                } else if pinfo.kind == ChatKind::Group {
+                    "Anonymous admin".into()
+                } else {
+                    present::count_text(
+                        pinfo.members.unwrap_or(0).max(1),
+                        "subscriber",
+                        "subscribers",
+                    )
+                },
+                initials: author.initials,
+                color: author.color,
+                photo: pinfo.photo,
+                name,
+                premium_required,
+            }
+        })
+        .collect();
+    let fallback = if info.anonymous { peer } else { me };
+    let wanted = full.and_then(|f| f.default_send_as).unwrap_or(fallback);
+    let chosen = if items.iter().any(|i| i.key == wanted) {
+        wanted
+    } else {
+        items[0].key
+    };
+    sync.set_send_as(peer, Some(chosen));
+    let _ = tx.send(Update::SendAs {
+        peer,
+        list: items,
+        chosen,
+    });
+}
+
+/// A call in the history (`HistoryView::Call`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallLine {
+    pub title: String,
+    /// The time, and the duration of a call that took place
+    /// (`lng_call_duration_info`).
+    pub status: String,
+    pub missed: bool,
+    pub video: bool,
+}
+
+fn call_line(service: &describe::Service, out: bool, date: i32) -> Option<CallLine> {
+    let describe::Service::Call {
+        video,
+        missed,
+        duration,
+    } = service
+    else {
+        return None;
+    };
+    let time = present::message_time(date);
+    Some(CallLine {
+        title: present::call_title(*video, *missed, out).to_string(),
+        status: match duration.filter(|d| *d > 0 && !*missed) {
+            Some(d) => format!("{time}, {}", present::duration_words(d)),
+            None => time,
+        },
+        missed: *missed,
+        video: *video,
+    })
+}
+
 /// The "Forwarded from" line (`HistoryMessageForwarded::text`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForwardLine {
+    /// A click on the name opens the channel at the post
+    /// (`JumpToMessageClickHandler` for `IsForwardedFromChannel`).
+    pub link: Option<(PeerKey, Option<i32>)>,
     pub name: String,
     /// The original sender (hidden senders have no userpic there).
     pub author: Option<Author>,
@@ -1519,13 +1817,64 @@ fn message_content(
     let info = describe::message_info(m);
     let service = info.service.as_ref().map(|s| {
         let from_id = m.from.map(|f| f.id);
-        let from = m.from.map_or_else(String::new, |f| peer_name(store, f));
+        let from = peer_name(store, m.from.unwrap_or(m.peer));
+        if *s == describe::Service::PinMessage
+            && let Some(id) = info.reply.as_ref().and_then(|r| r.msg_id)
+            && let Some(what) = pinned_what(store, m.peer, id)
+        {
+            return format!("{from} pinned {what}");
+        }
         present::service_text(s, &from, from_id, m.out, is_channel, |id| {
             peer_name(store, PeerKey::user(id))
         })
     });
     let media = info.media.as_ref().map(present::media_label);
     (media, service, info)
+}
+
+/// What a pin service message names (`HistoryService::preparePinnedText`):
+/// "«text…»" cut at `kPinnedMessageTextLimit`, or the media ("a photo"); `None`
+/// while the message is not here (it is asked for, like a reply's).
+fn pinned_what(store: &Storage, peer: PeerKey, id: i32) -> Option<String> {
+    let Some(row) = store.message(peer, id).ok().flatten() else {
+        let key = (peer, id);
+        if !DELETED_REPLIES.lock().unwrap().contains(&key)
+            && ASKED_REPLIES.lock().unwrap().insert(key)
+        {
+            PENDING_REPLIES.lock().unwrap().push(key);
+        }
+        return None;
+    };
+    let info = describe::message_info(&row);
+    let text = row_text(&row, &info);
+    let line: String = text.lines().next().unwrap_or("").to_string();
+    if !line.is_empty() {
+        const LIMIT: usize = 16;
+        let cut: String = line.chars().take(LIMIT).collect();
+        let more = line.chars().count() > LIMIT;
+        return Some(format!("\"{cut}{}\"", if more { "…" } else { "" }));
+    }
+    use describe::Media as M;
+    Some(
+        match info.media.as_ref()? {
+            M::Photo => "a photo",
+            M::Video => "a video",
+            M::Gif => "a GIF",
+            M::VoiceMessage => "a voice message",
+            M::VideoMessage => "a video message",
+            M::Audio(_) => "an audio file",
+            M::Sticker(e) if !e.is_empty() => return Some(format!("a {e} sticker")),
+            M::Sticker(_) => "a sticker",
+            M::File(_) => "a file",
+            M::Contact => "a contact information",
+            M::Location | M::LiveLocation | M::Venue(_) => "a location mark",
+            M::Game(g) => return Some(format!("the game «{g}»")),
+            M::Story => "a story",
+            M::Poll(_) => "a poll",
+            _ => "a message",
+        }
+        .to_string(),
+    )
 }
 
 /// Text of a message row: older cache rows stored placeholders for media and service
@@ -1696,6 +2045,7 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
     let peer = d.dialog.peer;
     let info = d.peer.as_ref().map(describe::peer_info).unwrap_or_default();
     let is_saved = peer == PeerKey::user(ctx.self_id);
+    let is_replies = peer == PeerKey::user(REPLIES_ID);
     let name = if is_saved {
         "Saved Messages".to_string()
     } else {
@@ -1708,12 +2058,16 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
         _ => info.kind,
     };
     let is_channel = kind == ChatKind::Channel;
+    // A forum counts its unread topics, nothing until they came.
+    let forum_unread = info
+        .forum
+        .then(|| forum_badge(peer, d.dialog.unread_count).unwrap_or((0, false)));
     let last = d.top.as_ref().map(|m| {
         let info = describe::message_info(m);
         let mut line = last_line_of(store, m, is_channel);
         // `showForwardsFromSender`: Saved Messages show whom it came from, the
         // arrow only for a forward of a forward.
-        if is_saved {
+        if is_saved || is_replies {
             line.forwarded = info.forward.as_ref().is_some_and(|f| f.forward_of_forward);
         }
         // `HistoryItem::toPreview` with `spoilerLoginCode`: a login code from
@@ -1756,7 +2110,8 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
         .flatten()
         .and_then(|raw| describe::full_info(&Some(raw)));
     let now = Local::now();
-    let status = if is_saved {
+    // `TopBarWidget::paintTopBar`: Saved Messages and Replies have no status.
+    let status = if is_saved || is_replies {
         String::new()
     } else if peer == PeerKey::user(tdr_data::SERVICE_NOTIFICATIONS_ID) {
         "service notifications".into()
@@ -1769,21 +2124,26 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
                 .unwrap_or_else(|| "last seen a long time ago".into()),
             ChatKind::Group => info
                 .members
-                .map(|n| present::count_text(n, "member", "members"))
+                .map(|n| present::count_text(n.max(1), "member", "members"))
                 .unwrap_or_default(),
             ChatKind::Channel => info
                 .members
-                .map(|n| present::count_text(n, "subscriber", "subscribers"))
+                .map(|n| present::count_text(n.max(1), "subscriber", "subscribers"))
                 .unwrap_or_default(),
         }
     };
     DialogItem {
         peer,
-        initials: initials(&name),
+        initials: if is_replies {
+            REPLIES_USERPIC.to_string()
+        } else {
+            initials_of(&name, &info)
+        },
         color: info.color.unwrap_or_else(|| color_index(peer.id)),
         photo: info.photo,
         kind,
         is_saved,
+        is_replies,
         badge: if is_saved {
             PeerBadge::None
         } else {
@@ -1801,18 +2161,25 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
             .map(|date| present::dialogs_date(date, now))
             .unwrap_or_default(),
         draft: d.draft.as_ref().map(|(text, _)| text.clone()),
-        unread: d.dialog.unread_count,
-        muted,
+        unread: forum_unread.map_or(d.dialog.unread_count, |(n, _)| n),
+        muted: muted || forum_unread.is_some_and(|(_, all_muted)| all_muted),
         pinned: d.dialog.pinned,
         read_inbox_max_id: d.dialog.read_inbox_max_id,
         status,
         lastseen: info.lastseen.filter(|_| {
             kind == ChatKind::User
                 && !is_saved
+                && !is_replies
                 && peer != PeerKey::user(tdr_data::SERVICE_NOTIFICATIONS_ID)
         }),
         compose: if is_saved {
             Compose::Field
+        } else if is_replies {
+            // `HistoryWidget::isMuteUnmute`: nothing is written to Replies.
+            Compose::MuteUnmute {
+                direct: false,
+                gift: false,
+            }
         } else {
             Compose::of(peer, &info, full.as_ref())
         },
@@ -1827,6 +2194,7 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
             discussion: full.as_ref().is_some_and(|f| f.linked_chat.is_some()),
             can_post: info.can_post,
             forum: info.forum,
+            group_call: peer.kind != PeerKind::User && (info.manage_call || info.call_empty),
         },
         reactions: if peer.kind == PeerKind::User {
             Some(describe::AllowedReactions::all())
@@ -1842,7 +2210,7 @@ fn author_of(store: &Storage, key: PeerKey) -> Author {
     let info = row.as_ref().map(describe::peer_info).unwrap_or_default();
     Author {
         key: Some(key),
-        initials: initials(&name),
+        initials: initials_of(&name, &info),
         color: info.color.unwrap_or_else(|| color_index(key.id)),
         photo: info.photo,
     }
@@ -1862,6 +2230,7 @@ fn message_items(store: &Storage, peer: PeerKey, messages: &[MessageRow]) -> Vec
     let is_group = peer_kind == ChatKind::Group;
     let is_channel = peer_kind == ChatKind::Channel;
     let is_saved = peer == PeerKey::user(ctx.self_id);
+    let is_replies = peer == PeerKey::user(REPLIES_ID);
     let read_outbox = store
         .read_marks(peer)
         .ok()
@@ -1886,8 +2255,8 @@ fn message_items(store: &Storage, peer: PeerKey, messages: &[MessageRow]) -> Vec
             };
             // `HistoryItem::displayFrom`: Saved Messages show forwards under their
             // original sender (or whom they were saved from).
-            let saved_from = fwd.filter(|_| is_saved && !out).map(|f| {
-                if f.forward_of_forward {
+            let saved_from = fwd.filter(|_| (is_saved && !out) || is_replies).map(|f| {
+                if f.forward_of_forward && !is_replies {
                     (f.saved_from, f.saved_from_name.clone())
                 } else {
                     (f.from, f.from_name.clone())
@@ -1920,14 +2289,27 @@ fn message_items(store: &Storage, peer: PeerKey, messages: &[MessageRow]) -> Vec
                     (author, Some((peer_name(store, peer), color)))
                 }
                 None => {
-                    let key = if m.out { me } else { m.from.unwrap_or(peer) };
+                    // Sent as the group or a channel (`SendAsPeers`): ours, under
+                    // that name (`displayFrom` is not us).
+                    let sent_as = (m.out && is_group)
+                        .then(|| m.from.unwrap_or(peer))
+                        .filter(|k| *k != me);
+                    let key = match sent_as {
+                        Some(k) => k,
+                        None if m.out => me,
+                        None => m.from.unwrap_or(peer),
+                    };
                     let author = authors
                         .entry(key)
                         .or_insert_with(|| author_of(store, key))
                         .clone();
-                    let sender = (is_group && !m.out)
-                        .then(|| m.from.map(|from| (peer_name(store, from), author.color)))
-                        .flatten();
+                    let sender = if let Some(k) = sent_as {
+                        Some((peer_name(store, k), author.color))
+                    } else {
+                        (is_group && !m.out)
+                            .then(|| m.from.map(|from| (peer_name(store, from), author.color)))
+                            .flatten()
+                    };
                     (author, sender)
                 }
             };
@@ -1941,7 +2323,7 @@ fn message_items(store: &Storage, peer: PeerKey, messages: &[MessageRow]) -> Vec
                         && f.original.is_some_and(|(k, _)| Some(k) == f.from)
                 });
             let forwarded = fwd
-                .filter(|_| !discussion_post)
+                .filter(|_| !discussion_post && !is_replies)
                 .filter(|f| {
                     !is_saved
                         || (f.forward_of_forward
@@ -1954,6 +2336,10 @@ fn message_items(store: &Storage, peer: PeerKey, messages: &[MessageRow]) -> Vec
                         .or_else(|| f.from_name.clone())
                         .unwrap_or_default();
                     ForwardLine {
+                        link: f
+                            .from
+                            .filter(|k| k.kind == PeerKind::Channel)
+                            .map(|k| (k, f.channel_post)),
                         // `lng_forwarded_signed`: "Channel (Author)".
                         name: match &f.post_author {
                             Some(a) => format!("{name} ({a})"),
@@ -1967,10 +2353,14 @@ fn message_items(store: &Storage, peer: PeerKey, messages: &[MessageRow]) -> Vec
                         }),
                     }
                 });
-            // Calls are bubbles with their caption, not service lines.
-            let call = info.service.as_ref().is_some_and(present::is_call);
+            // Calls are bubbles with their own media, not service lines.
+            let call_item = info
+                .service
+                .as_ref()
+                .and_then(|s| call_line(s, out, m.date));
+            let call = call_item.is_some();
             let (text, entities) = if call {
-                (service.clone().unwrap_or_default(), Vec::new())
+                (String::new(), Vec::new())
             } else {
                 message_text(&row_text(m, &info), &info.entities)
             };
@@ -2056,10 +2446,12 @@ fn message_items(store: &Storage, peer: PeerKey, messages: &[MessageRow]) -> Vec
                 forwarded,
                 original: fwd.and_then(|f| f.original),
                 invert_media: info.invert_media,
-                views_text: info
-                    .views
-                    .filter(|_| discussion_post)
-                    .map(present::count_short),
+                media_unread: info.media_unread,
+                call: call_item,
+                pinned: info.pinned,
+                markup: info.markup.clone().map(Arc::new),
+                // Forwards of channel posts carry their views too.
+                views_text: info.views.filter(|_| !post).map(present::count_short),
                 via: info.via_bot.and_then(|id| {
                     store
                         .peer(PeerKey::user(id))
@@ -2171,6 +2563,9 @@ fn reply_line(
                 quote: quote.is_some(),
                 image: None,
                 type_icon: None,
+                multiline: true,
+                peer_icon: reply.from.map(|k| reply_peer_icon(store, k)),
+                group: None,
             });
         }
         let key = (peer, msg_id);
@@ -2191,6 +2586,9 @@ fn reply_line(
             quote: false,
             image: None,
             type_icon: None,
+            multiline: false,
+            peer_icon: None,
+            group: None,
         });
     };
     let me = PeerKey::user(ctx.self_id);
@@ -2232,15 +2630,31 @@ fn reply_line(
             }
         }
     };
+    let external = peer != chat;
+    let group_added = external
+        && sender != peer
+        && (peer.kind == PeerKind::Chat
+            || store
+                .peer(peer)
+                .ok()
+                .flatten()
+                .is_some_and(|p| describe::peer_info(&p).kind == ChatKind::Group));
     Some(ReplyLine {
         peer,
         msg_id,
-        name: peer_name(store, sender),
+        name: if group_added {
+            short_name(store, sender, ctx.self_id)
+        } else {
+            peer_name(store, sender)
+        },
+        group: group_added.then(|| peer_name(store, peer)),
         color: Some(author_of(store, sender).color),
         text,
         quote: quote.is_some(),
         image,
         type_icon,
+        multiline: quote.is_some() || peer != chat,
+        peer_icon: (peer != chat).then(|| reply_peer_icon(store, peer)),
     })
 }
 
@@ -2346,6 +2760,8 @@ fn members_text(store: &Storage, peer: PeerKey, count: i32) -> String {
         .ok()
         .flatten()
         .is_some_and(|p| describe::peer_info(&p).kind == ChatKind::Channel);
+    // `ChannelData::membersCount`: one at least.
+    let count = count.max(1);
     if channel {
         present::count_text(count, "subscriber", "subscribers")
     } else {
@@ -2815,6 +3231,8 @@ async fn load_full(
     folders: &mut Folders,
     tx: &mpsc::UnboundedSender<Update>,
 ) -> anyhow::Result<()> {
+    load_pinned(sync, peer, tx).await;
+    load_wallpaper(sync, peer, tx).await;
     // A basic group: its participants' online state and its full info (the
     // reactions it allows).
     if peer.kind == PeerKind::Chat {
@@ -2839,6 +3257,7 @@ async fn load_full(
     }
     match sync.load_full(peer).await {
         Ok(Some(full)) => {
+            load_send_as(sync, peer, Some(&full), tx).await;
             if let Some(n) = full.members {
                 let text = members_text(sync.store(), peer, n);
                 let _ = tx.send(Update::Members { peer, text });
@@ -3161,6 +3580,87 @@ fn absorb_into_thread(shown: &mut Shown, peer: PeerKey, new: &[MessageRow]) {
 
 /// A forum's topics as its list shows them (`Dialogs::Ui::PaintRow` of a topic):
 /// the last message's sender and text, its time, the unread count.
+/// A forum's badge in the chat list (`History::chatListBadgesState`): its
+/// unread topics (`CountInBadge::Chats`), the unmuted ones if any
+/// (`IncludeInBadge::UnmutedOrAll`), with whether they are all muted. Known
+/// after its first topics came (`Data::Forum::preloadTopics`); the dialog's
+/// unread count at that time and when, to ask again when it changes.
+type ForumUnread = HashMap<PeerKey, ((i32, bool), i32, std::time::Instant)>;
+static FORUM_UNREAD: std::sync::LazyLock<std::sync::Mutex<ForumUnread>> =
+    std::sync::LazyLock::new(Default::default);
+/// Forums whose topics the list wants (asked at the top of the data loop).
+static FORUMS_WANTED: std::sync::Mutex<Vec<PeerKey>> = std::sync::Mutex::new(Vec::new());
+/// Asked again at most this often while its unread count keeps changing.
+const FORUM_UNREAD_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn forum_unread_of(topics: &[tdr_data::Topic]) -> (i32, bool) {
+    let unread: Vec<&tdr_data::Topic> = topics.iter().filter(|t| t.unread > 0).collect();
+    let unmuted = unread.iter().filter(|t| !t.muted).count() as i32;
+    if unmuted > 0 {
+        (unmuted, false)
+    } else {
+        (unread.len() as i32, !unread.is_empty())
+    }
+}
+
+/// The forum's badge if known; else (or when its unread count changed long
+/// enough ago) its topics are asked for.
+fn forum_badge(peer: PeerKey, dialog_unread: i32) -> Option<(i32, bool)> {
+    let known = FORUM_UNREAD.lock().unwrap().get(&peer).copied();
+    let stale = known.is_none_or(|(_, at_unread, when)| {
+        at_unread != dialog_unread && when.elapsed() > FORUM_UNREAD_REFRESH
+    });
+    if stale {
+        let mut wanted = FORUMS_WANTED.lock().unwrap();
+        if !wanted.contains(&peer) {
+            wanted.push(peer);
+        }
+    }
+    known.map(|(badge, ..)| badge)
+}
+
+fn remember_forum(peer: PeerKey, topics: &[tdr_data::Topic], dialog_unread: i32) {
+    FORUM_UNREAD.lock().unwrap().insert(
+        peer,
+        (
+            forum_unread_of(topics),
+            dialog_unread,
+            std::time::Instant::now(),
+        ),
+    );
+}
+
+/// Asks for the first topics of the forums the list showed, then sends the
+/// list again with their badges.
+async fn preload_forums(
+    sync: &mut Sync,
+    shown_dialogs: usize,
+    folders: &mut Folders,
+    tx: &mpsc::UnboundedSender<Update>,
+) -> anyhow::Result<()> {
+    let wanted: Vec<PeerKey> = std::mem::take(&mut *FORUMS_WANTED.lock().unwrap());
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    for peer in wanted {
+        let dialog_unread = sync
+            .store()
+            .read_marks(peer)
+            .ok()
+            .flatten()
+            .map_or(0, |m| m.0);
+        match sync.forum_topics(peer, TOPICS_PAGE).await {
+            Ok(topics) => remember_forum(peer, &topics, dialog_unread),
+            Err(e) => {
+                error!("forum topics: {e}");
+                // Not again until it changes.
+                remember_forum(peer, &[], dialog_unread);
+            }
+        }
+    }
+    send_dialogs(sync.store(), shown_dialogs, folders, tx)
+}
+
 fn topic_items(
     store: &Storage,
     peer: PeerKey,
@@ -3182,7 +3682,7 @@ fn topic_items(
                         if m.out {
                             Some("You".to_string())
                         } else {
-                            m.from.map(|f| short_name(store, f, ctx.self_id))
+                            Some(short_name(store, m.from.unwrap_or(peer), ctx.self_id))
                         }
                     })
                     .flatten();
@@ -3192,6 +3692,7 @@ fn topic_items(
                 id: t.id,
                 title: t.title.clone(),
                 icon_color: t.icon_color,
+                icon_emoji: t.icon_emoji,
                 general: t.id == 1,
                 last,
                 time: top
@@ -3273,6 +3774,10 @@ fn send_history(
                         views_text: None,
                         via: None,
                         badge: None,
+                        media_unread: false,
+                        call: None,
+                        pinned: false,
+                        markup: None,
                         entities: Vec::new(),
                         forward_date: None,
                         edit_date: None,
@@ -3470,6 +3975,7 @@ async fn run(
     let mut logging_out = false;
     loop {
         resolve_replies(&mut sync, open, &shown, &tx).await?;
+        preload_forums(&mut sync, shown_dialogs, &mut folders, &tx).await?;
         tokio::select! {
             cmd = commands.recv() => {
                 let Some(cmd) = cmd else { break };
@@ -3592,6 +4098,15 @@ async fn run(
                     }
                     Command::OpenForum(peer) => match sync.forum_topics(peer, TOPICS_PAGE).await {
                         Ok(topics) => {
+                            let dialog_unread = sync
+                                .store()
+                                .read_marks(peer)
+                                .ok()
+                                .flatten()
+                                .map_or(0, |m| m.0);
+                            remember_forum(peer, &topics, dialog_unread);
+                            // Its header's members (`_subsectionTopBar`).
+                            load_full(&mut sync, peer, shown_dialogs, &mut folders, &tx).await?;
                             let ctx = Context::load(sync.store());
                             let topics = topic_items(sync.store(), peer, &topics, &ctx);
                             let _ = tx.send(Update::Topics { peer, topics });
@@ -3620,6 +4135,39 @@ async fn run(
                         }
                         if open == Some(peer) {
                             send_history(sync.store(), peer, &shown, None, &tx)?;
+                        }
+                    }
+                    Command::BotCallback { peer, msg_id, data } => {
+                        match sync.bot_callback(peer, msg_id, data).await {
+                            Ok((message, _alert, url)) => {
+                                if let Some(text) = message.filter(|t| !t.is_empty()) {
+                                    let _ = tx.send(Update::Toast(text));
+                                }
+                                if let Some(url) = url {
+                                    let _ = tx.send(Update::OpenUrl(url));
+                                }
+                            }
+                            Err(e) => error!("bot callback: {e}"),
+                        }
+                    }
+                    Command::Pin { peer, id, unpin } => {
+                        // `PinMessageBox`'s defaults: members are notified, a
+                        // private chat pins for both.
+                        match sync.update_pinned(peer, id, unpin, false, false).await {
+                            Ok(applied) => send_draft_changes(&applied, &tx),
+                            Err(e) => {
+                                error!("pin: {e}");
+                                let _ = tx.send(Update::Toast(format!("Couldn't pin: {e}")));
+                            }
+                        }
+                        load_pinned(&mut sync, peer, &tx).await;
+                        if open == Some(peer) {
+                            send_history(sync.store(), peer, &shown, None, &tx)?;
+                        }
+                    }
+                    Command::SaveSendAs { peer, chosen } => {
+                        if let Err(e) = sync.save_send_as(peer, chosen).await {
+                            error!("send as: {e}");
                         }
                     }
                     Command::Leave(peer) => {
@@ -5156,6 +5704,10 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
                 views_text: None,
                 via: None,
                 badge: None,
+                media_unread: false,
+                call: None,
+                pinned: false,
+                markup: None,
                 entities,
                 forward_date: None,
                 edit_date: None,
@@ -5167,7 +5719,125 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
                 reactions: None,
             }
         })
+        .chain(
+            // Calls: incoming with a duration, a missed one, an outgoing video.
+            [
+                (false, false, false, Some(343)),
+                (false, true, false, None),
+                (true, false, true, Some(42)),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(k, (out, missed, video, duration))| {
+                let date = start + (count + k as i32) * 60;
+                let service = describe::Service::Call {
+                    video,
+                    missed,
+                    duration,
+                };
+                MessageItem {
+                    id: 3000 + count + k as i32,
+                    out,
+                    text: String::new(),
+                    media: None,
+                    service: None,
+                    edited: false,
+                    read: out.then_some(false),
+                    time: present::message_time(date),
+                    date,
+                    sender: None,
+                    author: demo_author(out),
+                    forwarded: None,
+                    original: None,
+                    invert_media: false,
+                    views_text: None,
+                    via: None,
+                    badge: None,
+                    media_unread: false,
+                    call: call_line(&service, out, date),
+                    pinned: false,
+                    markup: None,
+                    entities: Vec::new(),
+                    forward_date: None,
+                    edit_date: None,
+                    post: None,
+                    reply: None,
+                    thread_root: None,
+                    media_view: None,
+                    grouped_id: None,
+                    reactions: None,
+                }
+            }),
+        )
+        .chain(demo_bot_messages(
+            start + (count + 3) * 60,
+            3000 + count + 3,
+        ))
         .collect()
+}
+
+/// A bot's message with inline buttons, then one with a reply keyboard.
+fn demo_bot_messages(date: i32, id: i32) -> Vec<MessageItem> {
+    use describe::{BotAction as A, BotButton as B, Markup};
+    let b = |text: &str, action: A| B {
+        text: text.into(),
+        action,
+    };
+    let inline = Markup::Inline(vec![
+        vec![
+            b("Open site", A::Url("https://telegram.org".into())),
+            b("Press me", A::Callback(b"demo".to_vec())),
+        ],
+        vec![b("Copy the code", A::Copy("NAOMI-2026".into()))],
+    ]);
+    let keyboard = Markup::Keyboard {
+        rows: vec![
+            vec![b("Yes", A::Text), b("No", A::Text)],
+            vec![b("Maybe later", A::Text)],
+        ],
+        resize: true,
+        single_use: false,
+        placeholder: None,
+    };
+    [
+        ("Choose what to do:", inline),
+        ("Do you like it?", keyboard),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(k, (text, markup))| MessageItem {
+        id: id + k as i32,
+        out: false,
+        text: text.into(),
+        media: None,
+        service: None,
+        edited: false,
+        read: None,
+        time: present::message_time(date + k as i32 * 60),
+        date: date + k as i32 * 60,
+        sender: None,
+        author: demo_author(false),
+        forwarded: None,
+        original: None,
+        invert_media: false,
+        views_text: None,
+        via: None,
+        badge: None,
+        media_unread: false,
+        call: None,
+        pinned: false,
+        markup: Some(Arc::new(markup)),
+        entities: Vec::new(),
+        forward_date: None,
+        edit_date: None,
+        post: None,
+        reply: None,
+        thread_root: None,
+        media_view: None,
+        grouped_id: None,
+        reactions: None,
+    })
+    .collect()
 }
 
 /// A tag of the demo's Saved Messages put on or taken off.
@@ -5373,6 +6043,7 @@ pub fn start_demo(
                 photo: None,
                 kind: *kind,
                 is_saved: *name == "Saved Messages",
+                is_replies: false,
                 // The demo shows every badge (an emoji status of a demo
                 // custom emoji).
                 badge: match *name {
@@ -5449,6 +6120,7 @@ pub fn start_demo(
             kind: ChatKind::User,
             badge: PeerBadge::None,
             is_saved: false,
+            is_replies: false,
             last: line(None, None, "ok"),
             last_read: None,
             time: present::dialogs_date(today(12, 0) - (30 + k as i32) * day, now),
@@ -5501,12 +6173,13 @@ pub fn start_demo(
             },
             badge: PeerBadge::None,
             is_saved: false,
+            is_replies: false,
             last: line(None, None, "Archived a while ago"),
             last_read: None,
             time: present::dialogs_date(today(9, 0) - (2 + k as i32) * day, now),
             unread: if k == 1 || k == 4 { 3 } else { 0 },
-            muted: true,
             pinned: false,
+            muted: false,
             draft: None,
             read_inbox_max_id: 1005,
             status: "last seen a long time ago".into(),
@@ -5663,6 +6336,10 @@ pub fn start_demo(
                     views_text: None,
                     via: None,
                     badge: None,
+                    media_unread: false,
+                    call: None,
+                    pinned: false,
+                    markup: None,
                     entities: Vec::new(),
                     forward_date: None,
                     edit_date: None,
@@ -5696,6 +6373,10 @@ pub fn start_demo(
                 views_text: None,
                 via: None,
                 badge: None,
+                media_unread: false,
+                call: None,
+                pinned: false,
+                markup: None,
                 entities,
                 forward_date: None,
                 edit_date: None,
@@ -5797,19 +6478,25 @@ pub fn start_demo(
                 }
                 Command::CloseArchive => continue,
                 Command::Join(_) => continue,
+                Command::SaveSendAs { .. } | Command::Pin { .. } => continue,
+                Command::BotCallback { .. } => {
+                    let _ = up_tx.send(Update::Toast("Callback answer from the bot".into()));
+                    continue;
+                }
                 Command::OpenForum(peer) => {
                     let topic =
                         |id: i32, title: &str, color: i32, text: &str, unread: i32| TopicItem {
                             id,
                             title: title.into(),
                             icon_color: color,
+                            icon_emoji: (id == 9).then_some(DEMO_CUSTOM_EMOJI[0].0),
                             general: id == 1,
                             last: line(Some("Bob"), None, text),
                             time: present::dialogs_date(today(9, 0) - id * 3600, Local::now()),
                             unread,
                             muted: false,
                             pinned: id == 2,
-                            closed: false,
+                            closed: id == 11,
                         };
                     let topics = vec![
                         topic(2, "Chat rules", 0xFB6F5F, "Be nice to each other", 0),
@@ -5854,6 +6541,7 @@ pub fn start_demo(
                         m.post = None;
                         m.sender = None;
                         m.forwarded = Some(ForwardLine {
+                            link: None,
                             name: "Telegram Tips".into(),
                             author: None,
                         });
@@ -5891,6 +6579,10 @@ pub fn start_demo(
                             views_text: None,
                             via: None,
                             badge: None,
+                            media_unread: false,
+                            call: None,
+                            pinned: false,
+                            markup: None,
                             entities: Vec::new(),
                             forward_date: None,
                             edit_date: None,
@@ -5904,6 +6596,9 @@ pub fn start_demo(
                                 quote: false,
                                 image: None,
                                 type_icon: None,
+                                multiline: false,
+                                peer_icon: None,
+                                group: None,
                             }),
                             thread_root: Some(root),
                             media_view: None,
@@ -5965,6 +6660,42 @@ pub fn start_demo(
                             .collect(),
                     });
                     continue;
+                }
+                // Alice's chat has two pinned messages (the bar's checks).
+                Command::OpenChat(peer)
+                    if dialogs
+                        .iter()
+                        .any(|d| d.peer == peer && d.name == "Alice Johnson") =>
+                {
+                    let list = history
+                        .iter()
+                        .filter(|m| !m.text.is_empty())
+                        .take(2)
+                        .map(|m| PinnedItem {
+                            id: m.id,
+                            text: m.text.lines().next().unwrap_or("").to_string(),
+                            image: None,
+                        })
+                        .collect();
+                    let _ = up_tx.send(Update::Pinned { peer, list });
+                }
+                Command::OpenChat(peer)
+                    if dialogs
+                        .iter()
+                        .any(|d| d.peer == peer && d.name.starts_with("Daniel")) =>
+                {
+                    let wallpaper = Arc::new(crate::wallpaper::ChatWallpaper {
+                        colors: vec![0x7fa381, 0xfff5c5, 0x336f55, 0xfbe37d],
+                        rotation: 0,
+                        intensity: 50,
+                        pattern: Some(crate::wallpaper::DEFAULT_PATTERN.to_vec()),
+                        picture: None,
+                        blur: false,
+                    });
+                    let _ = up_tx.send(Update::Wallpaper {
+                        peer,
+                        wallpaper: Some(wallpaper),
+                    });
                 }
                 Command::OpenChat(_)
                 | Command::CloseChat
@@ -6269,6 +7000,10 @@ pub fn start_demo(
                                 views_text: None,
                                 via: None,
                                 badge: None,
+                                media_unread: false,
+                                call: None,
+                                pinned: false,
+                                markup: None,
                                 entities: Vec::new(),
                                 forward_date: None,
                                 edit_date: None,
@@ -6332,6 +7067,10 @@ pub fn start_demo(
                         views_text: None,
                         via: None,
                         badge: None,
+                        media_unread: false,
+                        call: None,
+                        pinned: false,
+                        markup: None,
                         entities,
                         forward_date: None,
                         edit_date: None,
@@ -6366,6 +7105,9 @@ pub fn start_demo(
                         quote: false,
                         image: None,
                         type_icon: None,
+                        multiline: false,
+                        peer_icon: None,
+                        group: None,
                     });
                 }
             }
@@ -6398,6 +7140,7 @@ pub fn start_demo(
                         m.sender = Some(("Bob Smith".into(), m.author.color));
                         if k % 2 == 0 {
                             m.forwarded = Some(ForwardLine {
+                                link: None,
                                 name: "Alice Johnson".into(),
                                 author: Some(Author {
                                     key: Some(PeerKey::user(1)),

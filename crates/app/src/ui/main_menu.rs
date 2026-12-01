@@ -84,6 +84,8 @@ enum RowAction {
     AddAccount,
     Settings,
     Archive,
+    /// `showPeerHistory(self)`: the menu closes, Saved Messages opens.
+    Saved,
 }
 
 impl MainView {
@@ -223,6 +225,17 @@ impl MainView {
                 self.layers.show_special(super::layers::Special::Settings)
             }
             RowAction::Archive => self.archive_from_main_menu(cx),
+            RowAction::Saved => {
+                self.layers.hide_all();
+                let me = self
+                    .accounts
+                    .read(cx)
+                    .active()
+                    .and_then(|s| s.me.as_ref().map(|m| m.peer));
+                if let Some(me) = me {
+                    self.go_to_original(me, None, window, cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -638,10 +651,10 @@ impl MainView {
             ("menu-settings", Icon::MenuSettings, "Settings"),
         ];
         for (id, glyph, text) in items {
-            let action = if id == "menu-settings" {
-                RowAction::Settings
-            } else {
-                RowAction::None
+            let action = match id {
+                "menu-settings" => RowAction::Settings,
+                "menu-saved" => RowAction::Saved,
+                _ => RowAction::None,
             };
             list = list.child(self.menu_row(
                 id.into(),

@@ -223,42 +223,31 @@ impl MainView {
     /// unread count of the other chats.
     pub(super) fn render_forum_strip_header(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
-        let unread = self
-            .accounts
-            .read(cx)
-            .active()
-            .map(|s| s.state)
-            .filter(|s| s.unread > 0)
-            .map(|s| (s.unread, s.unread_muted));
+        // `_searchForNarrowLayout`: the narrowed list's search (its search
+        // mode is not here yet); the topics' bar has the back button.
         div()
             .flex_none()
             .relative()
             .h(px(super::TOP_BAR_HEIGHT))
             .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
             .bg(c(p.dialogs_bg))
-            .child(
-                div()
-                    .id("forum-strip-back")
-                    .relative()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .child(icon(Icon::Back, p.box_title_close_fg, window))
-                    .children(unread.map(|(count, muted)| {
-                        div()
-                            .absolute()
-                            .right(px(4.))
-                            .top(px(super::BACK_UNREAD_TOP))
-                            .child(self.count_badge(
-                                &super::main_menu::short_count(count),
-                                muted,
-                                window,
-                            ))
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| this.close_forum(cx))),
-            )
+            .child(self.icon_button(
+                "forum-strip-search",
+                Icon::TopBarSearch,
+                (super::chrome::TOP_BAR_BUTTON, super::TOP_BAR_HEIGHT),
+                None,
+                (
+                    (0., super::chrome::TOP_BAR_RIPPLE_TOP),
+                    super::chrome::TOP_BAR_BUTTON,
+                ),
+                (p.menu_icon_fg, p.menu_icon_fg_over),
+                window,
+                cx,
+                |_, _, _| {},
+            ))
     }
 
     /// The forum's column: its top bar (back, title, members) and its topics,
@@ -292,7 +281,7 @@ impl MainView {
         let rows: Vec<AnyElement> = match &forum.topics {
             Some(topics) => topics
                 .iter()
-                .map(|t| self.render_topic_row(peer, t, active == Some(t.id), window, cx))
+                .map(|t| self.render_topic_row(peer, t, active == Some(t.id), width, window, cx))
                 .collect(),
             None => Vec::new(),
         };
@@ -331,12 +320,31 @@ impl MainView {
                             .text_color(c(p.dialogs_name_fg))
                             .child(one_line(title)),
                     )
-                    .child(
-                        div()
-                            .text_color(c(p.window_sub_text_fg))
-                            .child(one_line(status)),
-                    ),
+                    .when(!status.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_color(c(p.window_sub_text_fg))
+                                .child(one_line(status)),
+                        )
+                    }),
             )
+            .child(self.icon_button(
+                "forum-menu",
+                Icon::MenuDots,
+                (super::chrome::TOP_BAR_MENU, super::TOP_BAR_HEIGHT),
+                Some(super::chrome::TOP_BAR_MENU_ICON),
+                (
+                    (0., super::chrome::TOP_BAR_RIPPLE_TOP),
+                    super::chrome::TOP_BAR_BUTTON,
+                ),
+                (p.menu_icon_fg, p.menu_icon_fg_over),
+                window,
+                cx,
+                move |this, window, _| {
+                    let at = window.mouse_position();
+                    this.open_chat_menu(at, peer);
+                },
+            ))
             .child(
                 div()
                     .absolute()
@@ -414,6 +422,7 @@ impl MainView {
         peer: PeerKey,
         topic: &TopicItem,
         active: bool,
+        width: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -457,7 +466,43 @@ impl MainView {
             } else {
                 0.
             };
-        let last_line = self.render_last_line(&topic.last, text_fg, service_fg, window);
+        // A long sender cuts the whole line (`toPreview` is one text).
+        let room = width - lg(TOPIC_NAME_LEFT) - text_right;
+        let prefix_w = topic.last.prefix.as_ref().map_or(0., |name| {
+            text_width(window, &format!("{name}: "), FONT_SIZE, FontWeight::NORMAL)
+        });
+        let last_line = if prefix_w >= room {
+            let name = topic.last.prefix.clone().unwrap_or_default();
+            div()
+                .w(gpui::px(room.max(0.)))
+                .text_color(c(service_fg))
+                .child(one_line(format!("{name}:")))
+        } else {
+            self.render_last_line(&topic.last, text_fg, service_fg, window)
+        };
+        // `dialogsLockIcon` before the time of a closed topic
+        // (`sendStateIcon`, `dialogsSendStateSkip`).
+        let lock_w = if topic.closed {
+            lg(super::DIALOG_SEND_STATE_SKIP)
+        } else {
+            0.
+        };
+        let lock_fg = if active {
+            p.dialogs_unread_bg_muted_active
+        } else {
+            p.dialogs_unread_bg_muted
+        };
+        let lock = topic.closed.then(|| {
+            div()
+                .absolute()
+                .top(px(TOPIC_NAME_TOP))
+                .right(gpui::px(
+                    lg(TOPIC_PADDING_RIGHT) + date_w + lg(super::DIALOG_SEND_STATE_SKIP)
+                        - lg(4.)
+                        - crate::icons::icon_width(Icon::PremiumLock, window),
+                ))
+                .child(icon(Icon::PremiumLock, lock_fg, window))
+        });
         let item = topic.clone();
         div()
             .id(SharedString::from(format!("topic-{}", topic.id)))
@@ -472,25 +517,46 @@ impl MainView {
                     .absolute()
                     .left(px(TOPIC_ICON_POSITION.0))
                     .top(px(TOPIC_ICON_POSITION.1))
-                    .child(crate::icons::topic_icon(
-                        topic.icon_color,
-                        topic.general,
-                        &topic.title,
-                        TOPIC_ICON,
-                        if active {
-                            p.dialogs_text_fg_active
-                        } else {
-                            p.dialogs_text_fg
-                        },
-                        window,
-                    )),
+                    .child(match topic.icon_emoji {
+                        // `Data::ForumTopic::iconId`: its custom emoji.
+                        Some(id) => {
+                            let side = (lg(TOPIC_ICON) * scale::get()).round() as u32;
+                            let color: gpui::Hsla = c(text_fg).into();
+                            gpui::canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    crate::custom_emoji::paint(
+                                        id,
+                                        bounds.origin,
+                                        side,
+                                        color,
+                                        window,
+                                    );
+                                },
+                            )
+                            .size(px(TOPIC_ICON))
+                            .into_any_element()
+                        }
+                        None => crate::icons::topic_icon(
+                            topic.icon_color,
+                            topic.general,
+                            &topic.title,
+                            TOPIC_ICON,
+                            if active {
+                                p.dialogs_text_fg_active
+                            } else {
+                                p.dialogs_text_fg
+                            },
+                            window,
+                        ),
+                    }),
             )
             .child(
                 div()
                     .absolute()
                     .left(px(TOPIC_NAME_LEFT))
                     .right(gpui::px(
-                        lg(TOPIC_PADDING_RIGHT) + date_w + lg(DIALOG_DATE_SKIP),
+                        lg(TOPIC_PADDING_RIGHT) + date_w + lg(DIALOG_DATE_SKIP) + lock_w,
                     ))
                     .top(px(TOPIC_NAME_TOP))
                     .h(text_font.line_height())
@@ -507,6 +573,7 @@ impl MainView {
                     .text_color(c(date_fg))
                     .child(topic.time.clone()),
             )
+            .children(lock)
             .child(
                 div()
                     .absolute()
@@ -514,6 +581,7 @@ impl MainView {
                     .right(gpui::px(text_right))
                     .top(px(TOPIC_TEXT_TOP))
                     .h(text_font.line_height())
+                    .overflow_hidden()
                     .child(last_line),
             )
             .children(badge.map(|b| {

@@ -105,7 +105,8 @@ pub enum MenuAction {
     Reply(PeerKey, i32),
     QuoteReply,
     Edit,
-    Pin,
+    /// Pin (or with `true` unpin) a message (`PinMessageBox`).
+    PinMessage(PeerKey, i32, bool),
     Forward,
     Delete,
     Select,

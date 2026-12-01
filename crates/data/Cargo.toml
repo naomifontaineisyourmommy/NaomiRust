@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+flate2 = "1.1"
 tdr-tl.workspace = true
 tdr-api.workspace = true
 tdr-crypto.workspace = true

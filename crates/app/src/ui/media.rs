@@ -91,6 +91,10 @@ const FILE_THUMB_GROUPED: FileLayout = FileLayout {
 /// `historyReplyPreview`, `roundRadiusSmall`.
 pub(super) const REPLY_PREVIEW: f32 = 32.;
 const REPLY_PREVIEW_RADIUS: f32 = 3.;
+/// `mediaUnreadSize`, `mediaUnreadSkip`, `mediaUnreadTop`.
+const MEDIA_UNREAD_SIZE: f32 = 7.;
+const MEDIA_UNREAD_SKIP: f32 = 5.;
+const MEDIA_UNREAD_TOP: f32 = 6.;
 /// `historyVideoTimestampProgressLine`.
 const VIDEO_TIMESTAMP_LINE: f32 = 4.;
 /// `historyGroupRadialSize`: the play button of a small album part.
@@ -101,6 +105,25 @@ const AUDIO_DOWNLOAD_SHIFT: f32 = 28.;
 const RADIAL_LINE: f32 = 3.;
 const FILE_MIN_WIDTH: f32 = 268.;
 const FILE_TOP_MINUS: f32 = 6.;
+/// `historyCall*`.
+const CALL_WIDTH: f32 = 240.;
+const CALL_HEIGHT: f32 = 56.;
+const CALL_LEFT: f32 = 16.;
+const CALL_TOP: f32 = 9.;
+const CALL_STATUS_TOP: f32 = 29.;
+const CALL_STATUS_SKIP: f32 = 4.;
+const CALL_ICON_SKIP: f32 = 8.;
+const CALL_ICON_POSITION: (f32, f32) = (12., 10.);
+const CALL_ARROW_POSITION: (f32, f32) = (-1., 1.);
+
+/// `historyCallIcon` or `historyCallCameraIcon`.
+fn call_icon(call: &crate::bridge::CallLine) -> Icon {
+    if call.video {
+        Icon::CallCamera
+    } else {
+        Icon::CallAnswer
+    }
+}
 /// `msgWaveformBar`, `msgWaveformSkip`, `msgWaveformMin`, `msgWaveformMax`,
 /// `kWaveformSamplesCount`.
 const WAVE_BAR: f32 = 2.;
@@ -204,6 +227,8 @@ pub(super) struct MediaUi {
     videos_asked: RefCell<HashMap<String, u32>>,
     videos_wanted: RefCell<Vec<(FileLoc, Origin, usize)>>,
     videos_failed: RefCell<HashSet<String>>,
+    /// The message being drawn is an unplayed voice message (`isUnreadMedia`).
+    pub(super) unread: Cell<bool>,
     /// Our profile photo's video: asked for, and what came.
     video_userpic_asked: Cell<bool>,
     video_userpic: RefCell<Option<(FileLoc, usize)>>,
@@ -291,6 +316,8 @@ pub(super) enum Plan {
     WebPage(Box<tdr_data::media::WebPageView>),
     Geo(tdr_data::media::GeoView),
     Contact(tdr_data::media::ContactView),
+    /// A call (`HistoryView::Call`).
+    Call(crate::bridge::CallLine),
     /// Games, invoices, giveaways, stories, checklists, the unsupported.
     Card {
         title: String,
@@ -912,6 +939,9 @@ impl MainView {
                 return Some(Plan::Files(docs, ids));
             }
         }
+        if let Some(call) = &item.call {
+            return Some(Plan::Call(call.clone()));
+        }
         if let Some(lines) = only_custom_emoji(item) {
             let single = custom_emoji_single(&lines);
             return Some(Plan::CustomEmoji { lines, single });
@@ -1116,6 +1146,17 @@ impl MainView {
                 }
                 w.min(lg(MAX_MEDIA_SIZE))
             }
+            // `Call::countOptimalSize`.
+            Plan::Call(call) => {
+                let title = text_width(window, &call.title, FONT, FontWeight::SEMIBOLD);
+                let status = crate::icons::icon_width(Icon::CallArrowIn, window)
+                    + lg(CALL_STATUS_SKIP)
+                    + text_width(window, &call.status, FONT, FontWeight::NORMAL);
+                let icon_skip = lg(CALL_ICON_SKIP)
+                    + crate::icons::icon_width(call_icon(call), window)
+                    + lg(CALL_ICON_POSITION.0);
+                lg(CALL_WIDTH).max(lg(CALL_LEFT) + title.max(status) + icon_skip)
+            }
             Plan::Contact(contact) => {
                 let name = format!("{} {}", contact.first_name, contact.last_name);
                 let lines = text_width(window, name.trim(), FONT, FontWeight::SEMIBOLD)
@@ -1259,6 +1300,7 @@ impl MainView {
                 }
                 h
             }
+            Plan::Call(_) => lg(CALL_HEIGHT) - if top { 0. } else { lg(FILE_TOP_MINUS) },
             Plan::Contact(contact) => {
                 let box_h = lg(PAGE_PADDING[1])
                     + lg(CONTACT_PHOTO)
@@ -1367,6 +1409,7 @@ impl MainView {
             Plan::Contact(contact) => {
                 self.render_contact(contact, (w, h), (out, top, bottom), window)
             }
+            Plan::Call(call) => self.render_call(call, (w, h), (out, top), window),
             Plan::Card {
                 title,
                 lines,
@@ -1591,6 +1634,24 @@ impl MainView {
                 .top_0()
                 .size_full()
             });
+        // `PaintVideoCornerStatus`: a video that doesn't play by itself has
+        // the download button in its status (`downloadInCorner`), the
+        // duration over the size; one playing has the mute icon after it.
+        let video_file = doc.kind == DocKind::Video;
+        let download = video_file && playing.is_none() && !small;
+        let mute = video_file && playing.as_ref().is_some_and(|p| p.frame.is_some());
+        let corner = (!small).then(|| {
+            if download {
+                corner_download_status(
+                    format_duration(doc.duration.round() as i64),
+                    format_size(doc.size),
+                    p,
+                    window,
+                )
+            } else {
+                corner_status(status.clone(), mute, p, window)
+            }
+        });
         let gif = gif || playing.is_some();
         // `historyGroupRadialSize` in a small part.
         let thumb = if small { lg(GROUP_RADIAL_SIZE) } else { thumb };
@@ -1601,15 +1662,7 @@ impl MainView {
             .child(picture)
             .children(mark)
             .children(overlay)
-            .when(!small, |d| {
-                d.child(date_pill(
-                    status,
-                    (lg(DATE_IMG_DELTA), lg(DATE_IMG_DELTA)),
-                    p.msg_date_img_bg,
-                    p.msg_date_img_fg,
-                    true,
-                ))
-            })
+            .children(corner)
             .when(!gif, |d| {
                 d.child(
                     div()
@@ -2235,18 +2288,33 @@ impl MainView {
             DocState::Loading(bytes) => format_download(bytes, doc.size.max(0) as usize),
             _ => file_status(doc),
         };
-        root.child(
+        // `isUnreadMedia`: a voice message not listened to has a dot after its
+        // status (`mediaUnreadSize` at `mediaUnreadSkip`, `mediaUnreadTop`).
+        let dot = (doc.kind == DocKind::Voice && self.media_ui.unread.get()).then(|| {
+            let status_w = text_width(window, &status, FONT, FontWeight::NORMAL).ceil();
             div()
                 .absolute()
-                .left(gpui::px(name_left))
-                .top(gpui::px(lg(layout.status_top) - top_minus))
-                .w(gpui::px(name_w))
-                .h(scale::font(FONT).line_height())
-                .text_size(scale::font(FONT).size)
-                .text_color(c(status_fg))
-                .child(one_line(status)),
-        )
-        .into_any_element()
+                .left(gpui::px(name_left + status_w + lg(MEDIA_UNREAD_SKIP)))
+                .top(gpui::px(
+                    lg(layout.status_top) - top_minus + lg(MEDIA_UNREAD_TOP),
+                ))
+                .size(gpui::px(lg(MEDIA_UNREAD_SIZE)))
+                .rounded_full()
+                .bg(c(file_bg))
+        });
+        root.children(dot)
+            .child(
+                div()
+                    .absolute()
+                    .left(gpui::px(name_left))
+                    .top(gpui::px(lg(layout.status_top) - top_minus))
+                    .w(gpui::px(name_w))
+                    .h(scale::font(FONT).line_height())
+                    .text_size(scale::font(FONT).size)
+                    .text_color(c(status_fg))
+                    .child(one_line(status)),
+            )
+            .into_any_element()
     }
 
     /// `GroupedMedia` in `Mode::Column`: the files under each other in their
@@ -2863,6 +2931,90 @@ impl MainView {
     }
 
     /// `Contact::draw`: a box with the userpic, the name and the phone.
+    /// `Call::draw`: the title, the arrow and the status under it, the call
+    /// button at the right; a click calls back (calls are not here yet).
+    fn render_call(
+        &self,
+        call: &crate::bridge::CallLine,
+        (w, h): (f32, f32),
+        (out, top): (bool, bool),
+        window: &Window,
+    ) -> AnyElement {
+        let p = self.palette();
+        let top_minus = if top { 0. } else { lg(FILE_TOP_MINUS) };
+        let (name_fg, status_fg, icon_fg) = if out {
+            (
+                p.history_file_name_out_fg,
+                p.media_out_fg,
+                p.msg_file_out_bg,
+            )
+        } else {
+            (p.history_file_name_in_fg, p.media_in_fg, p.msg_file_in_bg)
+        };
+        let arrow_fg = if call.missed {
+            p.history_call_arrow_missed_in_fg
+        } else if out {
+            p.history_call_arrow_out_fg
+        } else {
+            p.history_call_arrow_in_fg
+        };
+        let arrow = if out {
+            Icon::CallArrowOut
+        } else {
+            Icon::CallArrowIn
+        };
+        let button = call_icon(call);
+        let font = scale::font(FONT);
+        let text_w = (w
+            - lg(CALL_LEFT)
+            - lg(CALL_ICON_SKIP)
+            - crate::icons::icon_width(button, window)
+            - lg(CALL_ICON_POSITION.0))
+        .max(0.);
+        div()
+            .relative()
+            .w(gpui::px(w))
+            .h(gpui::px(h))
+            .text_size(font.size)
+            .line_height(font.line_height())
+            .child(
+                div()
+                    .absolute()
+                    .left(gpui::px(lg(CALL_LEFT)))
+                    .top(gpui::px(lg(CALL_TOP) - top_minus))
+                    .w(gpui::px(text_w))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(name_fg))
+                    .child(crate::one_line::one_line(call.title.clone())),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(gpui::px(lg(CALL_LEFT)))
+                    .top(gpui::px(lg(CALL_STATUS_TOP) - top_minus))
+                    .flex()
+                    .text_color(c(status_fg))
+                    .child(
+                        div()
+                            .flex_none()
+                            .relative()
+                            .left(gpui::px(lg(CALL_ARROW_POSITION.0)))
+                            .top(gpui::px(lg(CALL_ARROW_POSITION.1)))
+                            .mr(gpui::px(lg(CALL_STATUS_SKIP)))
+                            .child(icon(arrow, arrow_fg, window)),
+                    )
+                    .child(div().whitespace_nowrap().child(call.status.clone())),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right(gpui::px(lg(CALL_ICON_POSITION.0)))
+                    .top(gpui::px(lg(CALL_ICON_POSITION.1) - top_minus))
+                    .child(icon(button, icon_fg, window)),
+            )
+            .into_any_element()
+    }
+
     fn render_contact(
         &self,
         contact: &tdr_data::media::ContactView,
@@ -3136,6 +3288,86 @@ fn date_pill(text: String, (x, y): (f32, f32), bg: Color, fg: Color, _small: boo
         .whitespace_nowrap()
         .child(text)
 }
+
+/// `PaintVideoCornerStatus` without the download: the text on
+/// `msgDateImgBg`, the mute icon after it (`historyVideoMuteSize`).
+fn corner_status(text: String, mute: bool, p: &tdr_theme::Palette, window: &Window) -> AnyElement {
+    let pill = date_pill(
+        text,
+        (lg(DATE_IMG_DELTA), lg(DATE_IMG_DELTA)),
+        p.msg_date_img_bg,
+        p.msg_date_img_fg,
+        true,
+    );
+    if !mute {
+        return pill.into_any_element();
+    }
+    pill.flex()
+        .items_center()
+        .child(
+            div()
+                .flex_none()
+                .w(gpui::px(lg(VIDEO_MUTE_SIZE)))
+                .flex()
+                .justify_center()
+                .child(icon(Icon::VideoMute, p.history_file_thumb_icon_fg, window)),
+        )
+        .into_any_element()
+}
+
+/// `PaintVideoCornerStatus` with `download`: the download button
+/// (`historyVideoDownloadSize`) at its left, the duration over the size.
+fn corner_download_status(
+    time: String,
+    size: String,
+    p: &tdr_theme::Palette,
+    window: &Window,
+) -> AnyElement {
+    let font = scale::font(13.);
+    let pad = (lg(DATE_IMG_PADDING.0), lg(DATE_IMG_PADDING.1));
+    let side = lg(VIDEO_DOWNLOAD_SIZE);
+    div()
+        .absolute()
+        .left(gpui::px(lg(DATE_IMG_DELTA)))
+        .top(gpui::px(lg(DATE_IMG_DELTA)))
+        .h(gpui::px(side + 2. * pad.1))
+        .pl(gpui::px(pad.1))
+        .pr(gpui::px(pad.0))
+        .rounded(gpui::px(lg(6.)))
+        .bg(c(p.msg_date_img_bg))
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .flex_none()
+                .size(gpui::px(side))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(
+                    Icon::VideoDownload,
+                    p.history_file_thumb_icon_fg,
+                    window,
+                )),
+        )
+        .child(
+            div()
+                .ml(gpui::px(pad.1))
+                .flex()
+                .flex_col()
+                .text_size(font.size)
+                .line_height(font.line_height())
+                .text_color(c(p.msg_date_img_fg))
+                .whitespace_nowrap()
+                .child(time)
+                .child(size),
+        )
+        .into_any_element()
+}
+
+/// `historyVideoDownloadSize`, `historyVideoMuteSize`.
+const VIDEO_DOWNLOAD_SIZE: f32 = 44.;
+const VIDEO_MUTE_SIZE: f32 = 22.;
 
 struct PageLayout {
     height: f32,
@@ -3927,8 +4159,11 @@ fn file_name(doc: &DocRef) -> String {
 fn file_status(doc: &DocRef) -> String {
     let duration = doc.duration.round() as i64;
     match doc.kind {
-        DocKind::Voice => format_duration(duration),
-        DocKind::Audio => format!("{}, {}", format_duration(duration), format_size(doc.size)),
+        // Not downloaded (we never download voice messages first): the
+        // duration and the size (`FormatDurationAndSizeText`).
+        DocKind::Voice | DocKind::Audio => {
+            format!("{}, {}", format_duration(duration), format_size(doc.size))
+        }
         _ => format_size(doc.size),
     }
 }

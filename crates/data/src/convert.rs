@@ -282,19 +282,128 @@ pub fn message_row(message: &enums::Message) -> Option<MessageRow> {
     }
 }
 
+/// A message of the compact updates (`updateShortMessage`,
+/// `updateShortChatMessage`) as a whole `message`, as tdesktop makes one
+/// (`ApiWrap`'s `MTP_message` from them): it is cached with its blob, so its
+/// reactions, replies and the rest work as for any message.
+/// The optional parts of a compact message: forward, via bot, reply,
+/// entities, TTL.
+type ShortExtras = (
+    Option<enums::MessageFwdHeader>,
+    Option<i64>,
+    Option<enums::MessageReplyHeader>,
+    Option<Vec<enums::MessageEntity>>,
+    Option<i32>,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn short_to_message(
+    (out, mentioned, media_unread, silent): (bool, bool, bool, bool),
+    id: i32,
+    from: enums::Peer,
+    peer: enums::Peer,
+    date: i32,
+    message: &str,
+    (fwd_from, via_bot_id, reply_to, entities, ttl_period): ShortExtras,
+) -> enums::Message {
+    types::Message {
+        out,
+        mentioned,
+        media_unread,
+        silent,
+        post: false,
+        from_scheduled: false,
+        legacy: false,
+        edit_hide: false,
+        pinned: false,
+        noforwards: false,
+        invert_media: false,
+        offline: false,
+        video_processing_pending: false,
+        paid_suggested_post_stars: false,
+        paid_suggested_post_ton: false,
+        id,
+        from_id: Some(from),
+        from_boosts_applied: None,
+        from_rank: None,
+        peer_id: peer,
+        saved_peer_id: None,
+        fwd_from,
+        via_bot_id,
+        via_business_bot_id: None,
+        guestchat_via_from: None,
+        reply_to,
+        date,
+        message: message.to_string(),
+        media: None,
+        reply_markup: None,
+        entities,
+        views: None,
+        forwards: None,
+        replies: None,
+        edit_date: None,
+        post_author: None,
+        grouped_id: None,
+        reactions: None,
+        restriction_reason: None,
+        ttl_period,
+        quick_reply_shortcut_id: None,
+        effect: None,
+        factcheck: None,
+        report_delivery_until_date: None,
+        paid_message_stars: None,
+        suggested_post: None,
+        schedule_repeat_period: None,
+        summary_from_language: None,
+        rich_message: None,
+    }
+    .into()
+}
+
 pub fn short_message_row(m: &types::UpdateShortMessage, self_id: i64) -> MessageRow {
+    let from = if m.out { self_id } else { m.user_id };
+    let message = short_to_message(
+        (m.out, m.mentioned, m.media_unread, m.silent),
+        m.id,
+        types::PeerUser { user_id: from }.into(),
+        types::PeerUser { user_id: m.user_id }.into(),
+        m.date,
+        &m.message,
+        (
+            m.fwd_from.clone(),
+            m.via_bot_id,
+            m.reply_to.clone(),
+            m.entities.clone(),
+            m.ttl_period,
+        ),
+    );
     MessageRow {
         peer: PeerKey::user(m.user_id),
         id: m.id,
         date: m.date,
-        from: Some(PeerKey::user(if m.out { self_id } else { m.user_id })),
+        from: Some(PeerKey::user(from)),
         out: m.out,
         text: m.message.clone(),
-        raw: None,
+        raw: raw(&message),
     }
 }
 
 pub fn short_chat_message_row(m: &types::UpdateShortChatMessage) -> MessageRow {
+    let message = short_to_message(
+        (m.out, m.mentioned, m.media_unread, m.silent),
+        m.id,
+        types::PeerUser { user_id: m.from_id }.into(),
+        types::PeerChat { chat_id: m.chat_id }.into(),
+        m.date,
+        &m.message,
+        (
+            m.fwd_from.clone(),
+            m.via_bot_id,
+            m.reply_to.clone(),
+            m.entities.clone(),
+            m.ttl_period,
+        ),
+    );
     MessageRow {
         peer: PeerKey::chat(m.chat_id),
         id: m.id,
@@ -302,7 +411,7 @@ pub fn short_chat_message_row(m: &types::UpdateShortChatMessage) -> MessageRow {
         from: Some(PeerKey::user(m.from_id)),
         out: m.out,
         text: m.message.clone(),
-        raw: None,
+        raw: raw(&message),
     }
 }
 

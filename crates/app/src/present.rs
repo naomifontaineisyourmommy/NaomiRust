@@ -322,7 +322,9 @@ pub fn service_text(
 ) -> String {
     match service {
         Service::ChatCreate { title } => format!("{from} created the group «{title}»"),
-        Service::ChannelCreate => "Channel created".into(),
+        // `lng_action_created_chat` for a supergroup.
+        Service::ChannelCreate { .. } if is_channel => "Channel created".into(),
+        Service::ChannelCreate { title } => format!("{from} created the group «{title}»"),
         Service::EditTitle { title } if is_channel => format!("Channel renamed to «{title}»"),
         Service::EditTitle { title } => format!("{from} changed group name to «{title}»"),
         Service::EditPhoto if is_channel => "Channel photo updated".into(),
@@ -348,34 +350,134 @@ pub fn service_text(
             missed,
             duration,
         } => {
-            let kind = match (*missed, out, *video) {
-                (true, true, false) => "Cancelled call",
-                (true, true, true) => "Cancelled video call",
-                (true, false, false) => "Missed call",
-                (true, false, true) => "Missed video call",
-                (false, true, false) => "Outgoing call",
-                (false, true, true) => "Outgoing video call",
-                (false, false, false) => "Incoming call",
-                (false, false, true) => "Incoming video call",
-            };
+            let kind = call_title(*video, *missed, out);
             match duration.filter(|d| *d > 0 && !*missed) {
                 Some(d) if d >= 60 => format!("{kind} ({} min)", d / 60),
                 Some(d) => format!("{kind} ({d} sec)"),
                 None => kind.into(),
             }
         }
-        Service::GroupCall { ended: true } => "Video chat ended".into(),
-        Service::GroupCall { ended: false } if is_channel => "Live stream started".into(),
-        Service::GroupCall { ended: false } => format!("{from} started a video chat"),
+        // `lng_action_group_call_finished(_group)`.
+        Service::GroupCall {
+            ended: true,
+            duration,
+        } => {
+            let d = duration_words(duration.unwrap_or(0));
+            if is_channel {
+                format!("Live stream finished ({d})")
+            } else {
+                format!("{from} ended the video chat ({d})")
+            }
+        }
+        Service::GroupCall { ended: false, .. } if is_channel => "Live stream started".into(),
+        Service::GroupCall { ended: false, .. } => format!("{from} started a video chat"),
+        Service::InviteToGroupCall { users } => {
+            let names: Vec<String> = users.iter().map(|id| name(*id)).collect();
+            format!("{from} invited {} to the video chat", join_names(&names))
+        }
+        // `lng_action_ttl_*`.
+        Service::SetTtl { period: 0 } if is_channel => {
+            "Messages in this channel will no longer be automatically deleted".into()
+        }
+        Service::SetTtl { period: 0 } if out => "You disabled the auto-delete timer".into(),
+        Service::SetTtl { period: 0 } => format!("{from} disabled the auto-delete timer"),
+        Service::SetTtl { period } if is_channel => format!(
+            "Messages in this channel will be automatically deleted after {}",
+            ttl_text(*period)
+        ),
+        Service::SetTtl { period } if out => {
+            format!("You set messages to auto-delete in {}", ttl_text(*period))
+        }
+        Service::SetTtl { period } => {
+            format!(
+                "{from} set messages to auto-delete in {}",
+                ttl_text(*period)
+            )
+        }
+        Service::TopicCreate { title } => format!("The topic \"{title}\" was created"),
+        Service::TopicEdit {
+            closed: Some(closed),
+            ..
+        } => {
+            if *closed {
+                format!("{from} closed the topic")
+            } else {
+                format!("{from} reopened the topic")
+            }
+        }
+        Service::TopicEdit {
+            hidden: Some(hidden),
+            ..
+        } => if *hidden {
+            "Topic hidden"
+        } else {
+            "Topic unhidden"
+        }
+        .into(),
+        Service::TopicEdit {
+            title: Some(title), ..
+        } => format!("{from} renamed the topic to \"{title}\""),
+        Service::TopicEdit {
+            icon_changed: true, ..
+        } => format!("{from} changed the topic icon"),
+        Service::TopicEdit { .. } => format!("{from} removed the topic icon"),
+        Service::Custom { text } => text.clone(),
+        Service::BotAllowed { domain: Some(d) } => {
+            format!("You allowed this bot to message you when you logged in on {d}.")
+        }
+        Service::BotAllowed { domain: None } => "You allowed this bot to message you.".into(),
+        Service::GameScore { score } => format!("{from} scored {score}"),
+        // `lng_action_boost_apply`.
+        Service::BoostApply { boosts: 1 } => format!("{from} boosted the group"),
+        Service::BoostApply { boosts } => format!("{from} boosted the group {boosts} times"),
         Service::ScreenshotTaken => format!("{from} took a screenshot!"),
         Service::ContactSignUp => format!("{from} joined Telegram"),
         Service::Other => "Service message".into(),
     }
 }
 
-/// Calls are bubbles in tdesktop, not service lines.
-pub fn is_call(service: &Service) -> bool {
-    matches!(service, Service::Call { .. })
+/// `Ui::FormatTTL`: "1 day", "2 weeks", "1 month".
+fn ttl_text(seconds: i32) -> String {
+    let (n, one, many) = if seconds < 3600 {
+        ((seconds / 60).max(1), "minute", "minutes")
+    } else if seconds < 86_400 {
+        (seconds / 3600, "hour", "hours")
+    } else if seconds < 7 * 86_400 {
+        (seconds / 86_400, "day", "days")
+    } else if seconds < 30 * 86_400 {
+        (seconds / (7 * 86_400), "week", "weeks")
+    } else if seconds < 365 * 86_400 {
+        (seconds / (30 * 86_400), "month", "months")
+    } else {
+        (seconds / (365 * 86_400), "year", "years")
+    };
+    count_text(n, one, many)
+}
+
+/// `Data::MediaCall::Text`: the call's title.
+pub fn call_title(video: bool, missed: bool, out: bool) -> &'static str {
+    match (missed, out, video) {
+        (true, true, false) => "Cancelled call",
+        (true, true, true) => "Cancelled video call",
+        (true, false, false) => "Missed call",
+        (true, false, true) => "Missed video call",
+        (false, true, false) => "Outgoing call",
+        (false, true, true) => "Outgoing video call",
+        (false, false, false) => "Incoming call",
+        (false, false, true) => "Incoming video call",
+    }
+}
+
+/// `Ui::FormatDurationWords`: "5 min 43 s", "42 seconds".
+pub fn duration_words(seconds: i32) -> String {
+    if seconds > 59 {
+        // `lng_duration_minutes_seconds` of `lng_duration_minsec_*`.
+        format!("{} min {} s", seconds / 60, seconds % 60)
+    } else if seconds == 1 {
+        "1 second".into()
+    } else {
+        format!("{seconds} seconds")
+    }
 }
 
 /// `Data::OnlineText`.

@@ -301,7 +301,11 @@ fn paint_line(
                             current_underline.get_or_insert((
                                 point(
                                     glyph_origin.x,
-                                    glyph_origin.y + baseline_offset.y + (layout.descent * 0.618),
+                                    // tdr patch: Qt's underline position (Open Sans:
+                                    // about 0.075 em under the baseline), not
+                                    // 0.618 of the descent: tdesktop's links and
+                                    // underlined text are two pixels higher.
+                                    glyph_origin.y + baseline_offset.y + (layout.font_size * 0.075),
                                 ),
                                 UnderlineStyle {
                                     color: Some(run_underline.color.unwrap_or(style_run.color)),

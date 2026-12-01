@@ -32,6 +32,7 @@ use crate::text_input::{FieldMenu, Submit, TagSpan, TextInput};
 pub(crate) use chrome::paint_radial;
 
 mod archive;
+mod bot_keyboard;
 mod chrome;
 mod corner_reaction;
 mod country_box;
@@ -45,8 +46,10 @@ mod main_menu;
 mod media;
 mod menus;
 mod message_text;
+mod pinned_bar;
 mod reactions;
 mod reactions_panel;
+mod send_as_box;
 mod settings;
 mod threads;
 
@@ -234,7 +237,8 @@ fn name_color(p: &Palette, index: u8) -> Color {
 /// An empty userpic: gradient circle with initials (`Ui::EmptyUserpic::paint`), or the
 /// Saved Messages bookmark (`PaintSavedMessages`).
 fn empty_userpic(p: &Palette, size: f32, initials: &str, color: u8, saved: bool) -> gpui::Div {
-    let (top, bottom) = if saved {
+    let replies = initials == crate::bridge::REPLIES_USERPIC;
+    let (top, bottom) = if saved || replies {
         (
             p.history_peer_saved_messages_bg,
             p.history_peer_saved_messages_bg2,
@@ -263,6 +267,33 @@ fn empty_userpic(p: &Palette, size: f32, initials: &str, color: u8, saved: bool)
             )
             .size_full(),
         )
+    } else if replies {
+        // `PaintRepliesMessagesInner`: the arrow, sized for 42 px rows.
+        match crate::icons::tinted_image(crate::icons::Icon::RepliesUserpic, fg, scale::get()) {
+            Some((image, w, h, pad)) => {
+                let k = size / 42.;
+                circle.child(
+                    gpui::img(gpui::ImageSource::Render(image))
+                        .w(px((w + 2. * pad) * k))
+                        .h(px((h + 2. * pad) * k)),
+                )
+            }
+            None => circle,
+        }
+    } else if initials == crate::bridge::INACCESSIBLE {
+        // `PaintInaccessibleAccountInner`: the ghost, sized for 42 px rows.
+        match crate::icons::tinted_image(crate::icons::Icon::InaccessibleUserpic, fg, scale::get())
+        {
+            Some((image, w, h, pad)) => {
+                let k = size / 42.;
+                circle.child(
+                    gpui::img(gpui::ImageSource::Render(image))
+                        .w(gpui::px((w + 2. * pad) * k))
+                        .h(gpui::px((h + 2. * pad) * k)),
+                )
+            }
+            None => circle,
+        }
     } else {
         circle
             .text_color(c(fg))
@@ -420,6 +451,19 @@ struct ReplyDraft {
 /// `historyReplyPadding`, `historyReplyTop` / `historyReplyBottom`: a reply's box in
 /// a message.
 const REPLY_PADDING: [f32; 4] = [11., 2., 6., 2.];
+/// `Reply::PeerEmoji`: the replied chat's kind (`IconEmoji` padding:
+/// (0, 4..5, 4, 0)).
+fn reply_peer_icon(kind: crate::bridge::ReplyPeerIcon, fg: Color, window: &Window) -> gpui::Div {
+    let glyph = match kind {
+        crate::bridge::ReplyPeerIcon::User => Icon::ReplyUser,
+        crate::bridge::ReplyPeerIcon::Group => Icon::ReplyGroup,
+        crate::bridge::ReplyPeerIcon::Channel => Icon::ReplyChannel,
+    };
+    div().flex_none().pt(px(4.)).child(icon(glyph, fg, window))
+}
+
+/// `kNonExpandedLinesLimit`: a quote's lines in a reply.
+const REPLY_MAX_LINES: usize = 5;
 /// `historyReplyPreviewMargin` (left, top, right, bottom), `historyReplyPreview`,
 /// `historyQuoteStyle.outline`.
 const REPLY_PREVIEW_MARGIN: (f32, f32, f32, f32) = (7., 4., 4., 4.);
@@ -427,6 +471,8 @@ const REPLY_PREVIEW: f32 = media::REPLY_PREVIEW;
 const REPLY_QUOTE_OUTLINE: f32 = 3.;
 /// `msgReplyPadding.left`: the gap between unwrapped media and its info.
 const MSG_REPLY_PADDING_LEFT: f32 = 6.;
+/// `maxSignatureSize`: a post author's name and the time at most this wide.
+const MAX_SIGNATURE_SIZE: f32 = 144.;
 /// `msgTagBadgePadding`'s sides.
 const TAG_BADGE_PADDING_X: f32 = 5.;
 /// `msgReplyPadding.right`, `.top`.
@@ -784,6 +830,16 @@ pub struct MainView {
     /// Keep the newest message in view (true until the user scrolls up, and again once
     /// they scroll back to the bottom).
     stick_to_bottom: bool,
+    /// New messages at the bottom slide in (`HistoryWidget::startItemRevealAnimations`).
+    item_reveal: Option<ItemReveal>,
+    /// Whom we may post as per chat, and whom we do (`Main::SendAsPeers`).
+    send_as: HashMap<PeerKey, (Vec<crate::bridge::SendAsItem>, PeerKey)>,
+    /// Pinned messages per chat (`pinned_bar`), and the newest pin each chat's
+    /// bar was hidden at.
+    pinned: HashMap<PeerKey, pinned_bar::Pinned>,
+    pinned_hidden: HashMap<PeerKey, i32>,
+    /// The reply keyboard hidden by its button (the keyboard's message).
+    bot_keyboard_hidden: HashMap<PeerKey, i32>,
     history_bar: Scrollbar,
     dialogs_bar: Scrollbar,
     settings_bar: Scrollbar,
@@ -849,6 +905,10 @@ pub struct MainView {
     /// The day wallpaper for a chat area of this many device pixels.
     day_background: Option<((u32, u32), Arc<RenderImage>)>,
     day_background_busy: bool,
+    /// Chats' own backgrounds, and the open one's image at its size.
+    chat_wallpapers: HashMap<PeerKey, Option<Arc<crate::wallpaper::ChatWallpaper>>>,
+    chat_wallpaper_image: Option<(PeerKey, (u32, u32), Arc<RenderImage>)>,
+    chat_wallpaper_busy: bool,
     /// This view, for handlers made where no `Context` is at hand (media).
     pub(super) me: gpui::WeakEntity<MainView>,
     /// Opening a chat with unread messages: its `read_inbox_max_id`, until the history
@@ -1099,6 +1159,11 @@ impl MainView {
             history_complete: false,
             loading_older: false,
             stick_to_bottom: true,
+            item_reveal: None,
+            send_as: HashMap::new(),
+            pinned: HashMap::new(),
+            pinned_hidden: HashMap::new(),
+            bot_keyboard_hidden: HashMap::new(),
             history_bar: Scrollbar::default(),
             dialogs_bar: Scrollbar::default(),
             settings_bar: Scrollbar::default(),
@@ -1139,6 +1204,9 @@ impl MainView {
             center_on: None,
             day_background: None,
             day_background_busy: false,
+            chat_wallpapers: HashMap::new(),
+            chat_wallpaper_image: None,
+            chat_wallpaper_busy: false,
             me: cx.entity().downgrade(),
             text_ui: Default::default(),
             unread_target: None,
@@ -1977,6 +2045,75 @@ impl MainView {
         }
     }
 
+    /// The open chat's own background (`Data::WallPaper` set for the chat),
+    /// drawn and pinned like the day wallpaper.
+    fn chat_background(
+        &mut self,
+        top: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let peer = self.selected?;
+        let wallpaper = self.chat_wallpapers.get(&peer)?.clone()?;
+        let viewport = window.viewport_size();
+        let screen = window
+            .display(cx)
+            .map(|d| d.bounds().size)
+            .unwrap_or(viewport);
+        let width = f32::from(screen.width).max(f32::from(viewport.width));
+        let height = f32::from(screen.height).max(f32::from(viewport.height)) - TITLE_HEIGHT;
+        let scale = window.scale_factor();
+        let size = (
+            (width * scale).ceil().max(1.) as u32,
+            (height * scale).ceil().max(1.) as u32,
+        );
+        let (width, height) = (size.0 as f32 / scale, size.1 as f32 / scale);
+        let left = self.filters_width()
+            + if self.one_column() {
+                0.
+            } else {
+                self.dialogs_width(window)
+            };
+        let fresh = self
+            .chat_wallpaper_image
+            .as_ref()
+            .is_some_and(|(p, s, _)| *p == peer && *s == size);
+        if !fresh && !self.chat_wallpaper_busy {
+            self.chat_wallpaper_busy = true;
+            cx.spawn(async move |this, cx| {
+                let image = cx
+                    .background_executor()
+                    .spawn(async move { crate::wallpaper::render_chat(&wallpaper, size.0, size.1) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.chat_wallpaper_busy = false;
+                    if let Some((_, _, old)) =
+                        view.chat_wallpaper_image
+                            .replace((peer, size, Arc::new(image)))
+                    {
+                        cx.drop_image(old, None);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        let (_, _, image) = self
+            .chat_wallpaper_image
+            .as_ref()
+            .filter(|(p, ..)| *p == peer)?;
+        Some(
+            img(image.clone())
+                .absolute()
+                .left(px(-left))
+                .top(px(-top))
+                .w(px(width))
+                .h(px(height))
+                .object_fit(gpui::ObjectFit::Fill)
+                .into_any_element(),
+        )
+    }
+
     /// The day wallpaper, shown in the chat area from `top` down. Our own difference
     /// from tdesktop, which draws it for the chat area's exact size and stretches the
     /// old one while it resizes: it is drawn once for the whole screen (the window's
@@ -2278,6 +2415,21 @@ impl MainView {
             Update::ChatInfo(item) => {
                 self.extra_chats.insert(item.peer, *item);
             }
+            Update::Pinned { peer, list } => self.set_pinned(peer, list),
+            Update::OpenUrl(url) => cx.open_url(&url),
+            Update::Wallpaper { peer, wallpaper } => {
+                self.chat_wallpapers.insert(peer, wallpaper);
+                if self
+                    .chat_wallpaper_image
+                    .as_ref()
+                    .is_some_and(|(p, ..)| *p == peer)
+                {
+                    self.chat_wallpaper_image = None;
+                }
+            }
+            Update::SendAs { peer, list, chosen } => {
+                self.send_as.insert(peer, (list, chosen));
+            }
             Update::Members { peer, text } => {
                 self.members.insert(peer, text);
             }
@@ -2343,7 +2495,23 @@ impl MainView {
                 reveal = Some(ix);
             }
         }
+        // `newItemAdded` at the bottom: the new messages slide in.
+        let old_last = self.messages.last().map(|m| m.id);
+        let appended = old_last
+            .and_then(|id| new.iter().position(|m| m.id == id))
+            .map_or(0, |at| new.len() - at - 1);
         self.update_list(new);
+        if reveal.is_none()
+            && self.stick_to_bottom
+            && (1..=ITEM_REVEAL_MAX).contains(&appended)
+            && !crate::profile::off("reveal")
+        {
+            self.item_reveal = Some(ItemReveal {
+                count: appended,
+                start: None,
+                height: 0.,
+            });
+        }
         if let Some(ix) = reveal {
             self.messages_state.scroll_to(ListOffset {
                 item_ix: ix,
@@ -2358,6 +2526,51 @@ impl MainView {
                 offset_in_item: px(0.),
             });
             self.mark_read(self.messages.len());
+        }
+    }
+
+    /// `revealItemsCallback`: the list stays at its end less what is left of
+    /// the new messages' height, so they rise from under the field. Their
+    /// height is known once they were laid out.
+    fn step_item_reveal(&mut self, window: &mut Window) {
+        let Some(reveal) = self.item_reveal.as_mut() else {
+            return;
+        };
+        let len = self.messages.len();
+        if !self.stick_to_bottom || reveal.count > len {
+            self.item_reveal = None;
+            return;
+        }
+        window.request_animation_frame();
+        let start = match reveal.start {
+            Some(start) => start,
+            None => {
+                let heights: Option<f32> = (len - reveal.count..len)
+                    .map(|ix| {
+                        self.messages_state
+                            .bounds_for_item(ix)
+                            .map(|b| f32::from(b.size.height))
+                    })
+                    .sum();
+                let Some(height) = heights else {
+                    return;
+                };
+                reveal.height = height;
+                let now = Instant::now();
+                reveal.start = Some(now);
+                now
+            }
+        };
+        let t = start.elapsed().as_secs_f32() / ITEM_REVEAL.as_secs_f32();
+        let left = reveal.height * (1. - crate::anim::ease_out_circ(t.min(1.)));
+        self.messages_state.scroll_to(ListOffset {
+            item_ix: len,
+            offset_in_item: px(0.),
+        });
+        if t >= 1. {
+            self.item_reveal = None;
+        } else {
+            self.messages_state.scroll_by(-gpui::px(left));
         }
     }
 
@@ -3029,7 +3242,7 @@ impl MainView {
                 div().flex().children(check).child(status)
             }
         };
-        let name_w = text_width(window, name, FONT_SIZE, FontWeight::SEMIBOLD);
+        let name_w = text_width_emoji(window, name, FONT_SIZE, FontWeight::SEMIBOLD);
         div()
             .w_full()
             .flex()
@@ -3371,7 +3584,7 @@ impl MainView {
             ChatKind::Bot => Some((Icon::ChatBot, 1.)),
             ChatKind::User => None,
         }
-        .filter(|_| !item.is_saved);
+        .filter(|_| !item.is_saved && !item.is_replies);
         let name_left = lg(DIALOG_NAME_LEFT)
             + type_icon.map_or(0., |(kind, offset)| {
                 lg(offset) + icon_width(kind, window) + lg(CHAT_TYPE_SKIP)
@@ -3616,6 +3829,7 @@ impl MainView {
         let chat = pane.peer.and_then(|peer| self.chat_item(peer));
         let is_group = chat.is_some_and(|d| d.is_group());
         let is_saved = chat.is_some_and(|d| d.is_saved);
+        let is_replies = chat.is_some_and(|d| d.is_replies);
         let wide = chat_width >= CHAT_WIDE_WIDTH;
         // `isCommentsRootView`: a post's copy over its comments is centered, as
         // wide as a message can be, without a userpic or a name.
@@ -3624,8 +3838,9 @@ impl MainView {
         // `hasFromPhoto`: groups, and forwards from others in Saved Messages; posts
         // hide their author (`isPostHidingAuthor`).
         let post = item.post.as_ref();
-        let with_userpic =
-            post.is_none() && !comments_root && (wide || ((is_group || is_saved) && !item.out));
+        let with_userpic = post.is_none()
+            && !comments_root
+            && (wide || ((is_group || is_saved || is_replies) && !item.out));
 
         let prev_attached = start > 0 && Self::attached(pane, &pane.messages[start - 1], item);
         let next_attached = pane
@@ -3649,7 +3864,11 @@ impl MainView {
         // The round button beside the bubble takes `msgPhotoSkip` more
         // (`countGeometry`: `contentWidth -= size + (msgPhotoSkip - size)`).
         // `displayGoToOriginal`: not inside a thread (`Context::Replies`).
-        let original = item.original.filter(|_| pane.thread_root.is_none());
+        // In Replies "View in chat" under the bubble does it instead.
+        let original = item
+            .original
+            .filter(|_| pane.thread_root.is_none() && !is_replies);
+        let view_in_chat = item.original.filter(|_| is_replies && post.is_none());
         let reserved = MSG_SIDE
             + MSG_MARGIN_FAR
             + if with_userpic { MSG_PHOTO_SKIP } else { 0. }
@@ -3716,7 +3935,28 @@ impl MainView {
         };
         // `BottomInfo::layoutDateText`: "Author, edited 12:30".
         let time_text = match post.and_then(|p| p.signature.as_ref()) {
-            Some(author) => format!("{author}, {time_text}"),
+            // `maxSignatureSize`: the author is cut to fit with the rest.
+            Some(author) => {
+                let after = format!(", {time_text}");
+                let after_w = text_width(window, &after, DATE_FONT_SIZE, FontWeight::NORMAL);
+                let room = lg(MAX_SIGNATURE_SIZE) - after_w;
+                let fits =
+                    |t: &str| text_width(window, t, DATE_FONT_SIZE, FontWeight::NORMAL) <= room;
+                let name = if fits(author) {
+                    author.clone()
+                } else {
+                    let mut chars: Vec<char> = author.chars().collect();
+                    loop {
+                        chars.pop();
+                        let cut: String =
+                            chars.iter().collect::<String>().trim_end().to_string() + "…";
+                        if chars.is_empty() || fits(&cut) {
+                            break cut;
+                        }
+                    }
+                };
+                format!("{name}{after}")
+            }
             None => time_text,
         };
         // The views before it: the eye (`historyViewsWidth`) and the count, then
@@ -3736,9 +3976,11 @@ impl MainView {
         let right_comments = post
             .filter(|p| unwrapped_plan && p.comments.is_some())
             .map(|p| p.comments_small.clone());
+        // `lng_replies_view_original`: Replies show the bar to their chat.
         let comments = post
             .and_then(|p| p.comments.clone())
-            .filter(|_| !unwrapped_plan);
+            .filter(|_| !unwrapped_plan)
+            .or_else(|| view_in_chat.map(|_| "View in chat".to_string()));
         // The button is as wide as its parts at least (less the bubble's padding).
         let repliers = post.map_or(&[][..], |p| p.repliers.as_slice());
         let comments_w = comments.as_ref().map_or(0., |t| {
@@ -3874,15 +4116,21 @@ impl MainView {
                 ))
                 + lg(REPLY_PADDING[2])
         });
-        let reply_h = if reply.is_some() {
+        let reply_h = reply.map_or(0., |r| {
+            let lines = if r.multiline {
+                let room = (max_text - lg(REPLY_PADDING[0]) - lg(REPLY_PADDING[2])).max(lg(20.));
+                ((text_width(window, &r.text, FONT_SIZE, FontWeight::NORMAL) / room).ceil()
+                    as usize)
+                    .clamp(1, REPLY_MAX_LINES)
+            } else {
+                1
+            };
             lg(REPLY_TOP)
                 + lg(REPLY_PADDING[1])
-                + 2. * text_font.height
+                + (1 + lines) as f32 * text_font.height
                 + lg(REPLY_PADDING[3])
                 + lg(REPLY_BOTTOM)
-        } else {
-            0.
-        };
+        });
         // The media's width counts as the text's (it spans the whole bubble).
         let media_inner = plan.as_ref().filter(|_| !bubbleless).map_or(0., |p| {
             self.media_max_width(p, text_item, window) - 2. * pad_x
@@ -4026,6 +4274,7 @@ impl MainView {
             read: item.read,
         };
         let media_key = (pane.peer.unwrap_or(PeerKey::user(0)), item.id);
+        self.media_ui.unread.set(item.media_unread);
         let mut info_over: Option<media::InfoOver> = None;
         let mut media_h = 0.;
         let mut media_sticker_w = 0.;
@@ -4034,11 +4283,13 @@ impl MainView {
         if let Some(plan) = &plan {
             if let Some((w, h)) = bubbleless_size {
                 let unwrapped = plan.unwrapped();
+                // `skipBubbleTail`: without a bubble no tail, the free
+                // bottom corners are large (`countBubbleRounding`).
                 let corners = gpui::Corners {
                     top_left: tl,
                     top_right: tr,
-                    bottom_left: if next_attached { bl } else { small },
-                    bottom_right: if next_attached { br } else { small },
+                    bottom_left: if next_attached { bl } else { large },
+                    bottom_right: if next_attached { br } else { large },
                 };
                 let corners = if unwrapped {
                     gpui::Corners::default()
@@ -4264,12 +4515,12 @@ impl MainView {
             .rounded_tl(tl)
             .rounded_tr(tr)
             .rounded_bl(if bubbleless && !next_attached {
-                small
+                large
             } else {
                 bl
             })
             .rounded_br(if bubbleless && !next_attached {
-                small
+                large
             } else {
                 br
             })
@@ -4370,6 +4621,19 @@ impl MainView {
                         Some(v) => format!("{} via {v}", f.name),
                         None => f.name.clone(),
                     })))
+                    // The channel's post opens there (`JumpToMessageClickHandler`).
+                    .id(SharedString::from(format!(
+                        "fwd-{}-{}",
+                        text_key.0.id, item.id
+                    )))
+                    .when_some(f.link.filter(|_| pane.live), |d, (peer, post)| {
+                        let view = view.clone();
+                        d.cursor_pointer().on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.go_to_original(peer, post, window, cx);
+                            });
+                        })
+                    })
             }))
             .children(
                 reply.map(|r| self.render_reply_box(r, item.out, inner, pane.live, window, view)),
@@ -4399,7 +4663,10 @@ impl MainView {
                         view,
                     ))
             }))
-            .when(info_over.is_none(), |d| d.child(info))
+            // `Call::customInfoLayout`: a call shows its time in its status.
+            .when(info_over.is_none() && item.call.is_none(), |d| {
+                d.child(info)
+            })
             .children(info_pill)
             .when(comments_h > 0., |d| d.pb(gpui::px(pad_y + comments_h)))
             .children(comments.map(|text| {
@@ -4409,8 +4676,15 @@ impl MainView {
                 let live = pane.live;
                 let view = view.clone();
                 self.render_comments_button(item.id, text, repliers, bg, inner + 2. * pad_x, window)
-                    .on_click(move |_, _, cx| {
-                        if let (true, Some(channel)) = (live, channel) {
+                    .on_click(move |_, window, cx| {
+                        if !live {
+                            return;
+                        }
+                        if let Some((peer, msg_id)) = view_in_chat {
+                            let _ = view.update(cx, |this, cx| {
+                                this.go_to_original(peer, Some(msg_id), window, cx);
+                            });
+                        } else if let Some(channel) = channel {
                             let _ = view.update(cx, |this, cx| {
                                 this.open_comments(channel, post_id, discussion, cx);
                             });
@@ -4756,6 +5030,19 @@ impl MainView {
                 ),
             None => div().flex_none().child(bubble),
         };
+        // `ReplyKeyboard`: a bot's inline buttons under the bubble.
+        let bubble = match item.markup.as_deref() {
+            Some(tdr_data::describe::Markup::Inline(rows)) if !rows.is_empty() => div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .when(right_side, |d| d.items_end())
+                .child(bubble)
+                .child(self.render_inline_keyboard(
+                    pane.peer, item.id, rows, bubble_w, pane.live, window, view,
+                )),
+            _ => bubble,
+        };
         let avatar_slot = with_userpic.then(|| {
             let author = &item.author;
             div()
@@ -4913,7 +5200,10 @@ impl MainView {
                 .flex_none()
                 .ml(px(1.))
                 .mt(px(7.))
-                .mr(px(2.))
+                // `padding.right` and the space after the emoji.
+                .mr(gpui::px(
+                    lg(2.) + text_width(window, " ", FONT_SIZE, FontWeight::NORMAL),
+                ))
                 .size(px(6.))
                 .rounded_full()
                 .bg(c(service_fg))
@@ -5038,19 +5328,54 @@ impl MainView {
                 div()
                     .h(font.line_height())
                     .ml(gpui::px(preview_skip))
+                    .flex()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(name_fg))
-                    .child(one_line(r.name.clone())),
+                    .children(
+                        r.peer_icon
+                            .filter(|_| r.group.is_none())
+                            .map(|kind| reply_peer_icon(kind, name_fg, _window).mr(px(4.))),
+                    )
+                    .child(match &r.group {
+                        None => div().flex_1().min_w(px(0.)).child(one_line(r.name.clone())),
+                        Some(group) => {
+                            let name_w =
+                                text_width(_window, &r.name, FONT_SIZE, FontWeight::SEMIBOLD)
+                                    .ceil();
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .child(div().flex_none().child(r.name.clone()))
+                                .children(r.peer_icon.map(|kind| {
+                                    reply_peer_icon(kind, name_fg, _window)
+                                        .ml(px(4.))
+                                        .mr(px(2.))
+                                }))
+                                .child(div().flex_1().min_w(px(0.)).child(one_line(group.clone())))
+                                .min_w(gpui::px(name_w))
+                        }
+                    }),
             )
-            .child(
+            .child(if r.multiline {
+                div()
+                    .ml(gpui::px(preview_skip))
+                    .w(gpui::px(
+                        (width - lg(REPLY_PADDING[0]) - lg(REPLY_PADDING[2]) - preview_skip)
+                            .max(lg(20.)),
+                    ))
+                    .text_color(c(text_fg))
+                    .line_clamp(REPLY_MAX_LINES)
+                    .child(r.text.clone())
+            } else {
                 div()
                     .h(font.line_height())
                     .ml(gpui::px(preview_skip))
                     .flex()
                     .text_color(c(text_fg))
                     .children(type_icon)
-                    .child(div().flex_1().min_w(px(0.)).child(one_line(r.text.clone()))),
-            )
+                    .child(div().flex_1().min_w(px(0.)).child(one_line(r.text.clone())))
+            })
             .on_click(move |_, window, cx| {
                 if live {
                     let _ = view.update(cx, |this, cx| {
@@ -5397,7 +5722,9 @@ impl MainView {
         })
         .size_full()
         .pb(px(8.));
-        let day = self.day_background(TOP_BAR_HEIGHT, window, cx);
+        let day = self
+            .chat_background(TOP_BAR_HEIGHT, window, cx)
+            .or_else(|| self.day_background(TOP_BAR_HEIGHT, window, cx));
         let feed = self
             .with_chat_background(div(), day)
             .relative()
@@ -6069,7 +6396,8 @@ impl MainView {
             } else {
                 0.
             };
-            self.day_background(top, window, cx)
+            self.chat_background(top, window, cx)
+                .or_else(|| self.day_background(top, window, cx))
         };
         let right = match self.selected.and_then(|peer| self.chat_item(peer)) {
             None => self
@@ -6096,6 +6424,7 @@ impl MainView {
                 let chat = chat.clone();
                 let header =
                     self.render_header(&chat, border, !self.back_stack.is_empty(), window, cx);
+                self.step_item_reveal(window);
                 let view = cx.entity();
                 let weak = view.downgrade();
                 let messages = list(self.messages_state.clone(), move |i, window, cx| {
@@ -6190,9 +6519,13 @@ impl MainView {
                     .children(to_down);
                 let chat_h = f32::from(window.viewport_size().height) - lg(TITLE_HEIGHT);
                 let feed = feed.children(self.render_emoji_panel(chat_h, window, cx));
+                let placeholder = self.field_placeholder();
+                self.input
+                    .update(cx, |i, cx| i.set_placeholder(placeholder, cx));
                 let has_text = !self.input.read(cx).is_empty();
                 let field_extras = self.render_field_extras(self.chat_width(window), window, cx);
                 let reply_bar = self.render_reply_bar(window, cx);
+                let reply_keyboard = self.render_reply_keyboard(self.chat_width(window), cx);
                 let replying = reply_bar.is_some();
                 let composer = div()
                     .relative()
@@ -6204,6 +6537,7 @@ impl MainView {
                     .text_color(c(p.history_compose_area_fg))
                     .when(!replying, |d| d.border_t_1().border_color(border))
                     .child(self.render_attach(window, cx))
+                    .children(self.render_send_as_button(cx))
                     .child(
                         div()
                             .id("composer-field")
@@ -6242,6 +6576,12 @@ impl MainView {
                             )
                             .child(self.input.clone()),
                     )
+                    .children(self.render_bot_keyboard_toggle(window, cx))
+                    .children(self.render_silent(
+                        self.selected.and_then(|peer| self.chat_item(peer)),
+                        window,
+                        cx,
+                    ))
                     .child(
                         // `TabbedPanel::eventFilter`: the panel follows the mouse over
                         // the button.
@@ -6261,6 +6601,12 @@ impl MainView {
                     .flex()
                     .flex_col()
                     .child(header)
+                    .children(
+                        self.thread
+                            .is_none()
+                            .then(|| self.render_pinned_bar(&chat, window, cx))
+                            .flatten(),
+                    )
                     .child(feed)
                     .child(
                         self.thread
@@ -6277,6 +6623,7 @@ impl MainView {
                                     .when(replying, |d| d.border_t_1().border_color(border))
                                     .children(reply_bar)
                                     .child(composer)
+                                    .children(reply_keyboard)
                                     .into_any_element()
                             }),
                     );
@@ -6534,3 +6881,15 @@ impl MainView {
         }
     }
 }
+
+/// A slide of new messages in (`Ui::ItemRevealAnimation`): how many at the
+/// end, since when, their height.
+struct ItemReveal {
+    count: usize,
+    start: Option<Instant>,
+    height: f32,
+}
+
+/// `itemRevealDuration`; more messages at once just appear.
+const ITEM_REVEAL: std::time::Duration = std::time::Duration::from_millis(150);
+const ITEM_REVEAL_MAX: usize = 3;
