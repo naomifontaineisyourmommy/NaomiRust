@@ -349,7 +349,9 @@
   `Command::Transcribe` (local, or `messages.transcribeAudio`) and
   `Update::Transcript`; the UI is `ui/transcripts.rs` (the text stands in the
   item's text before its caption, the bubble glow, the button outline in
-  `media.rs`). The setting is `app_settings::local_transcription`. Research:
+  `media.rs`). The settings are `app_settings::local_transcription` and
+  `transcription_langs` (`ui/language_box.rs`; the pack is `models::pack_of`,
+  only the checked languages are passed; the cache key holds them). Research:
   `docs/research/`. `tdr probe transcribe` times a real voice message
   (counts only).
 - Bot buttons: `BotButton.color`/`icon` (`keyboardButtonStyle`),
