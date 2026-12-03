@@ -3877,19 +3877,31 @@ fn paint_waveform(
     } else {
         waveform.len()
     };
-    let count = ((width / step).floor() as usize).min(samples).max(1);
+    // As many bars as fit: tdesktop stops at one per sample (the waveform
+    // then ends short of a bubble widened by its text); more bars than
+    // samples are drawn between them.
+    let count = ((width / step).floor() as usize).max(1);
     let max_value = waveform.iter().copied().max().unwrap_or(0) as f32 + 1.;
     let delta = lg(WAVE_MAX) - lg(WAVE_MIN);
     let active_w = width * progress;
+    let sample = |i: usize| waveform.get(i.min(samples - 1)).copied().unwrap_or(0) as f32;
     for k in 0..count {
-        // Each bar takes the peak of its share of the samples.
-        let from = k * samples / count;
-        let to = ((k + 1) * samples / count).max(from + 1);
-        let value = waveform
-            .get(from..to.min(waveform.len()))
-            .and_then(|s| s.iter().max())
-            .copied()
-            .unwrap_or(0) as f32;
+        let value = if count <= samples {
+            // Each bar takes the peak of its share of the samples.
+            let from = k * samples / count;
+            let to = ((k + 1) * samples / count).max(from + 1);
+            waveform
+                .get(from..to.min(waveform.len()))
+                .and_then(|s| s.iter().max())
+                .copied()
+                .unwrap_or(0) as f32
+        } else {
+            // Between the two nearest samples.
+            let at = (k as f32 + 0.5) * samples as f32 / count as f32 - 0.5;
+            let i = at.max(0.).floor() as usize;
+            let f = (at - i as f32).clamp(0., 1.);
+            sample(i) + (sample(i + 1) - sample(i)) * f
+        };
         let bar_value = (value * delta + max_value / 2.) / max_value;
         let bar_h = lg(WAVE_MIN) + bar_value;
         let left = k as f32 * step;
