@@ -3486,3 +3486,18 @@ sha256 = "4941a3897229927559c29ed3acc3553576c74955e7246687e2dadc4a69f6afaf"
 path = "assets/tdesktop-icons/dialogs__dialogs_sending@3x.png"
 upstream = "Telegram/Resources/icons/dialogs/dialogs_sending@3x.png"
 sha256 = "9c877c67d6e04b46ac1044d9bb5887a327fad3004bc6f49fca176853a60cafeb"
+
+[[vendored]]
+path = "assets/tdesktop-icons/chat__voice_to_text_collapse.png"
+upstream = "Telegram/Resources/icons/chat/voice_to_text_collapse.png"
+sha256 = "3fa0eae1a555f089edecafe6e79cb2b8d8145bd0edfd7a823f8cebbe3fa6ccc4"
+
+[[vendored]]
+path = "assets/tdesktop-icons/chat__voice_to_text_collapse@2x.png"
+upstream = "Telegram/Resources/icons/chat/voice_to_text_collapse@2x.png"
+sha256 = "cbe5755654e51921f56416f00b021b3e62e45ed3003014f0454eb5e02ebdf7c8"
+
+[[vendored]]
+path = "assets/tdesktop-icons/chat__voice_to_text_collapse@3x.png"
+upstream = "Telegram/Resources/icons/chat/voice_to_text_collapse@3x.png"
+sha256 = "4ba79e57235542a99a5b841d1e0ff9bde6f02e008bb115d71b32938944f3ea5f"

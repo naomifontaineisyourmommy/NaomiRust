@@ -342,6 +342,16 @@
   `ui/skeleton.rs` (`list_loading`, `list_appear`). Forum topics are cached in
   `meta` (`tdr_data::cached_topics`, shown by the cache reader's
   `CacheJob::Forum`).
+- Voice transcription: `tdr-speech` (tinyasr, the recognizer of Telegram's
+  mobile apps, pinned by commit with its models from the same commit:
+  `models::COMMIT`; Ogg/Opus through `opus-rs`), `transcribe.rs` (models in
+  `data/speech`, fetched at start, one worker), the bridge's
+  `Command::Transcribe` (local, or `messages.transcribeAudio`) and
+  `Update::Transcript`; the UI is `ui/transcripts.rs` (the text stands in the
+  item's text before its caption, the bubble glow, the button outline in
+  `media.rs`). The setting is `app_settings::local_transcription`. Research:
+  `docs/research/`. `tdr probe transcribe` times a real voice message
+  (counts only).
 - Bot buttons: `BotButton.color`/`icon` (`keyboardButtonStyle`),
   `bot_keyboard::button_label`. Invoices are `Plan::Card` with `boxed: false`.
 - The pinned bar follows the message at the list's bottom edge

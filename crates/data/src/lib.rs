@@ -169,6 +169,9 @@ pub struct Applied {
     /// top message was deleted with no cached one before it, or a message
     /// we don't have got an unread reaction.
     pub lost_tops: Vec<PeerKey>,
+    /// Server transcriptions that changed (`updateTranscribedAudio`): its
+    /// id, still pending, the text so far.
+    pub transcriptions: Vec<(i64, bool, String)>,
     /// Cloud drafts seen while applying; turned into `draft_changes` by `Sync`.
     cloud_drafts: Vec<(PeerKey, drafts::CloudDraft, bool)>,
 }
@@ -178,6 +181,7 @@ impl Applied {
         self.new_messages.extend(other.new_messages);
         self.edited += other.edited;
         self.lost_tops.extend(other.lost_tops);
+        self.transcriptions.extend(other.transcriptions);
         self.deleted += other.deleted;
         self.reloaded |= other.reloaded;
         self.marks_changed |= other.marks_changed;
@@ -2236,6 +2240,11 @@ fn apply_update(
                 applied.edited += 1;
             }
         }
+        U::TranscribedAudio(x) => {
+            applied
+                .transcriptions
+                .push((x.transcription_id, x.pending, x.text.clone()));
+        }
         U::ChannelMessageForwards(x) => {
             let peer = PeerKey::channel(x.channel_id);
             if patch_message(w, peer, x.id, |m| {
@@ -2464,6 +2473,16 @@ fn set_user_status(
 
 fn pinned_key(peer: PeerKey) -> String {
     format!("pinned:{}:{}", peer.kind as i64, peer.id)
+}
+
+fn transcript_key(peer: PeerKey, id: i32) -> String {
+    format!("transcript:{}:{}:{id}", peer.kind as i64, peer.id)
+}
+
+/// A voice message's text, once transcribed (here or by the server).
+pub fn cached_transcript(store: &Storage, peer: PeerKey, id: i32) -> Option<String> {
+    let raw = store.meta(&transcript_key(peer, id)).ok()??;
+    String::from_utf8(raw).ok()
 }
 
 fn topics_key(peer: PeerKey) -> String {
@@ -2888,6 +2907,35 @@ impl Sync {
             })
             .await?;
         Ok(())
+    }
+
+    /// Keeps a voice message's text for the next time it is asked for.
+    pub fn save_transcript(&mut self, peer: PeerKey, id: i32, text: &str) -> Result<()> {
+        let key = transcript_key(peer, id);
+        self.store.write(|w| w.set_meta(&key, text.as_bytes()))?;
+        Ok(())
+    }
+
+    /// `messages.transcribeAudio`: the server's text of a voice message
+    /// (Premium, or a trial): its transcription id, still pending (the rest
+    /// comes as `updateTranscribedAudio`), the text so far.
+    pub async fn transcribe_audio(
+        &mut self,
+        peer: PeerKey,
+        id: i32,
+    ) -> Result<(i64, bool, String)> {
+        let access_hash = self.store.access_hash(peer)?;
+        let Some(input) = convert::input_peer(peer, access_hash) else {
+            return Err(Error::Unsupported("transcription of this chat"));
+        };
+        let enums::messages::TranscribedAudio::TranscribedAudio(t) = self
+            .client
+            .invoke(&functions::messages::TranscribeAudio {
+                peer: input,
+                msg_id: id,
+            })
+            .await?;
+        Ok((t.transcription_id, t.pending, t.text))
     }
 
     /// The first of the chat's messages with unseen reactions

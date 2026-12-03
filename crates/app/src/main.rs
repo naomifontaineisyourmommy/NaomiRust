@@ -39,6 +39,7 @@ mod spoiler;
 mod stream;
 mod text_input;
 mod toast;
+mod transcribe;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
@@ -211,6 +212,10 @@ fn main() {
 
     let demo = std::env::args().any(|a| a == "--demo");
     app_settings::load(demo);
+    // The voice recognizer's models, once (`transcribe`).
+    if !demo {
+        transcribe::prefetch();
+    }
     // Rendered emoji are cached on disk; the demo keeps its own cache (its fake
     // emoji, and a demo may run beside the app).
     let cache_dir = data_dir().join(if demo { "cache-demo" } else { "cache" });

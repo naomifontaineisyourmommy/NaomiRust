@@ -126,6 +126,7 @@ async fn main() -> Result<()> {
         ["probe", "login"] => probe_login().await,
         ["probe", "media"] => probe_media().await,
         ["probe", "download-speed"] => probe_download_speed().await,
+        ["probe", "transcribe"] => probe_transcribe().await,
         ["logout"] => logout().await,
         ["selftest", "reconnect"] => selftest_reconnect().await,
         ["selftest", "unknown-key"] => selftest_unknown_key().await,
@@ -1231,6 +1232,85 @@ async fn probe_download_speed() -> Result<()> {
         "{mb:.1} MB in parallel: {many:.2} s ({:.2} MB/s), {} bytes",
         mb / many,
         bytes.len()
+    );
+    Ok(())
+}
+
+/// Downloads the speech models and transcribes Saved Messages' newest voice
+/// message on this computer (timings, word and character counts, language
+/// only: never the text).
+async fn probe_transcribe() -> Result<()> {
+    use tdr_data::media::{DocKind, MediaView as V, of_message};
+    let dir = data_dir().join("speech");
+    let pack = tdr_speech::models::pack_for("ru");
+    let names = vec![
+        tdr_speech::models::pack_file(pack),
+        tdr_speech::models::VAD.to_string(),
+    ];
+    let started = std::time::Instant::now();
+    let mut last = 0;
+    tdr_speech::models::ensure(&dir, &names, &mut |name, bytes| {
+        if bytes >= last + 8 * 1024 * 1024 {
+            last = bytes;
+            println!("{name}: {} MB", bytes / 1048576);
+        }
+    })
+    .map_err(|e| anyhow::anyhow!(e))?;
+    println!("models ready in {:.1} s", started.elapsed().as_secs_f64());
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let started = std::time::Instant::now();
+    let engine = tdr_speech::Engine::load(&dir, pack, threads).map_err(|e| anyhow::anyhow!(e))?;
+    println!(
+        "loaded in {:.2} s ({threads} threads)",
+        started.elapsed().as_secs_f64()
+    );
+    let client = logged_in()?;
+    let store = open_cache()?;
+    let self_id = store.meta_i64("self_id")?.unwrap_or(0);
+    let mut peers = vec![tdr_data::tdr_storage::PeerKey::user(self_id)];
+    peers.extend(store.dialogs(0, 60)?.iter().map(|d| d.dialog.peer));
+    let mut voice = None;
+    for peer in peers {
+        let history = store.history(peer, 300)?;
+        voice = history
+            .messages
+            .iter()
+            .find_map(|m| match of_message(&m.raw)? {
+                V::Document { doc, .. } if doc.kind == DocKind::Voice => Some((peer, m.id)),
+                _ => None,
+            });
+        if voice.is_some() {
+            break;
+        }
+    }
+    let Some((peer, id)) = voice else {
+        println!("no voice messages");
+        return Ok(());
+    };
+    let mut sync = Sync::new(client.clone(), open_cache()?)?;
+    sync.fetch_messages(peer, &[id]).await?;
+    let row = open_cache()?.message(peer, id)?.context("message")?;
+    let Some(V::Document { doc, .. }) = of_message(&row.raw) else {
+        bail!("no document");
+    };
+    let bytes = tdr_data::media::download(&client, &doc.file()).await?;
+    let started = std::time::Instant::now();
+    let audio = tdr_speech::ogg::decode(&bytes).map_err(|e| anyhow::anyhow!(e))?;
+    let seconds = audio.len() as f64 / 16000.;
+    println!(
+        "{} bytes, {seconds:.1} s of audio, decoded in {:.2} s",
+        bytes.len(),
+        started.elapsed().as_secs_f64()
+    );
+    let started = std::time::Instant::now();
+    let text = engine
+        .transcribe_samples(&audio, &mut |_| {})
+        .map_err(|e| anyhow::anyhow!(e))?;
+    println!(
+        "transcribed in {:.2} s: {} words, {} characters",
+        started.elapsed().as_secs_f64(),
+        text.split_whitespace().count(),
+        text.chars().count()
     );
     Ok(())
 }

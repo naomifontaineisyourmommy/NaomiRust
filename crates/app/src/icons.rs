@@ -191,6 +191,8 @@ pub enum Icon {
     HistoryPin,
     /// `historyTranscribeInIcon` / `Out` (`chat/voice_to_text`).
     Transcribe,
+    /// `historyTranscribeInHide` / `Out` (`chat/voice_to_text_collapse`).
+    TranscribeHide,
     /// `historyUnreadReactions` corner button (`history_unread_reaction`).
     HistoryUnreadReaction,
     /// `dialogsUnreadReaction` (`dialogs_chatlist_reaction-18x18`).
@@ -443,6 +445,7 @@ impl Icon {
             Icon::MiniInvoice => Source::PngSized(icon_bytes!("payments__payment_card"), 18, 18),
             Icon::HistoryPin => Source::Png(icon_bytes!("history_pin")),
             Icon::Transcribe => Source::Png(icon_bytes!("chat__voice_to_text")),
+            Icon::TranscribeHide => Source::Png(icon_bytes!("chat__voice_to_text_collapse")),
             Icon::HistoryUnreadReaction => Source::Png(icon_bytes!("history_unread_reaction")),
             Icon::DialogsUnreadReaction => svg_bytes!("dialogs__dialogs_chatlist_reaction", 18, 18),
             Icon::StarLarge => Source::Png(icon_bytes!("settings__premium__star")),

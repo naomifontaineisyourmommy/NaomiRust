@@ -306,6 +306,11 @@ impl MainView {
                     !crate::app_settings::keep_local_drafts(),
                 );
             }
+            "naomi-local-transcription" => {
+                crate::app_settings::set_local_transcription(
+                    !crate::app_settings::local_transcription(),
+                );
+            }
             _ => {}
         }
     }
@@ -329,6 +334,17 @@ impl MainView {
                  typing in here (it just opened the chat), and the original app then \
                  erases your unsent text. With this on, an empty draft from the server \
                  never erases it; it is cleared when the message is sent from anywhere.",
+            ),
+            (
+                "naomi-local-transcription",
+                "Local offline voice transcription",
+                crate::app_settings::local_transcription(),
+                "Voice messages are turned into text right on this computer by the \
+                 speech recognizer of Telegram's mobile apps (tinyasr), not by Telegram's \
+                 servers: no Premium needed, the audio never leaves your device. Its \
+                 model (about 35 MB) is downloaded once at start. A voice message counts \
+                 as listened only once its text is ready. When off, Telegram's servers \
+                 transcribe it, as in the original app.",
             ),
         ];
         let mut content = div().flex().flex_col().child(div().flex_none().h(px(SKIP)));

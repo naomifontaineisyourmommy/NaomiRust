@@ -1,0 +1,20 @@
+[package]
+name = "tdr-speech"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Voice messages to text on this computer: tinyasr models, Ogg/Opus decoding"
+
+[dependencies]
+# The recognizer Telegram's mobile apps run on device (GPL-3.0-or-later, as we
+# are). Its model files are downloaded from the same commit (`models::COMMIT`):
+# bump both together.
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "5144cc9dc6251fc6f451d59f3431e1664ab07fc3" }
+opus-rs = "0.1.42"
+flate2 = "1.1"
+ureq = "3.5.1"
+tracing = "0.1.44"
+
+[lints]
+workspace = true

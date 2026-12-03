@@ -108,6 +108,22 @@ pub enum Command {
         peer: PeerKey,
         max_id: i32,
     },
+    /// A voice message's text (`Transcribes::load`): on this computer
+    /// (`transcribe`) or by the server (`messages.transcribeAudio`);
+    /// `refreshed` once its file reference was asked for again.
+    Transcribe {
+        peer: PeerKey,
+        msg_id: i32,
+        local: bool,
+        refreshed: bool,
+    },
+    /// A local transcription ended with text: kept, and the voice message
+    /// counts as listened.
+    TranscriptDone {
+        peer: PeerKey,
+        msg_id: i32,
+        text: String,
+    },
     /// Messages seen with their unread reactions (`markContentsRead`).
     ReadContents {
         peer: PeerKey,
@@ -264,6 +280,12 @@ pub enum Update {
     BotAnswered {
         peer: PeerKey,
         msg_id: i32,
+    },
+    /// How a voice message's transcription goes.
+    Transcript {
+        peer: PeerKey,
+        msg_id: i32,
+        state: TranscriptState,
     },
     /// A message could not be sent: its local copy goes.
     SendFailed {
@@ -2137,6 +2159,42 @@ fn pinned_what(store: &Storage, peer: PeerKey, id: i32) -> Pinned {
         Pinned::Text(format!("{}…", text.chars().take(LIMIT).collect::<String>()))
     } else {
         Pinned::Text(text)
+    }
+}
+
+/// What a transcription has so far.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TranscriptState {
+    /// The text so far, more to come (`Transcribes::Entry::pending`).
+    Partial(String),
+    Done(String),
+    Failed(String),
+}
+
+/// Server transcriptions waiting for `updateTranscribedAudio`: by id.
+static SERVER_TRANSCRIPTS: std::sync::LazyLock<std::sync::Mutex<HashMap<i64, (PeerKey, i32)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The voice message's file, from the cached message.
+fn voice_file(store: &Storage, peer: PeerKey, msg_id: i32) -> Option<tdr_data::media::FileLoc> {
+    let row = store.message(peer, msg_id).ok().flatten()?;
+    match tdr_data::media::of_message(&row.raw)? {
+        tdr_data::media::MediaView::Document { doc, .. } => Some(doc.file()),
+        _ => None,
+    }
+}
+
+/// tdesktop's texts for a failed server transcription.
+fn transcribe_error(e: &tdr_data::Error) -> String {
+    let s = e.to_string();
+    if s.contains("MSG_VOICE_TOO_LONG") {
+        "This voice message is too long to transcribe.".into()
+    } else if s.contains("PREMIUM") || s.contains("TRANSCRIPTION_FAILED") {
+        "Voice transcription needs Telegram Premium. Turn on Local offline voice \
+         transcription in NaomiRust Settings to do it on this computer."
+            .into()
+    } else {
+        format!("Couldn't transcribe: {s}")
     }
 }
 
@@ -4153,6 +4211,7 @@ fn send_history(
 
 fn changed(a: &Applied) -> bool {
     !a.pinned_messages.is_empty()
+        || !a.transcriptions.is_empty()
         || !a.new_messages.is_empty()
         || a.edited > 0
         || a.deleted > 0
@@ -4201,6 +4260,28 @@ async fn after_applied(
 ) -> anyhow::Result<()> {
     if !changed(applied) && !applied.filters_changed {
         return Ok(());
+    }
+    // Server transcriptions going on (`Transcribes::apply`).
+    for (id, pending, text) in &applied.transcriptions {
+        let found = if *pending {
+            SERVER_TRANSCRIPTS.lock().unwrap().get(id).copied()
+        } else {
+            SERVER_TRANSCRIPTS.lock().unwrap().remove(id)
+        };
+        if let Some((peer, msg_id)) = found {
+            if !*pending {
+                let _ = sync.save_transcript(peer, msg_id, text);
+            }
+            let _ = tx.send(Update::Transcript {
+                peer,
+                msg_id,
+                state: if *pending {
+                    TranscriptState::Partial(text.clone())
+                } else {
+                    TranscriptState::Done(text.clone())
+                },
+            });
+        }
     }
     for &peer in &applied.lost_tops {
         if let Err(e) = sync.load_dialog_entry(peer).await {
@@ -4720,6 +4801,127 @@ async fn run(
                         // A supergroup's admins for the badges by the names.
                         if load_admins(&mut sync, peer).await {
                             send_history(sync.store(), peer, &shown, None, &tx)?;
+                        }
+                    }
+                    Command::Transcribe {
+                        peer,
+                        msg_id,
+                        local,
+                        refreshed,
+                    } => {
+                        let send = |state| {
+                            let _ = tx.send(Update::Transcript {
+                                peer,
+                                msg_id,
+                                state,
+                            });
+                        };
+                        if let Some(text) = tdr_data::cached_transcript(sync.store(), peer, msg_id) {
+                            send(TranscriptState::Done(text));
+                            continue;
+                        }
+                        if refreshed && let Err(e) = sync.fetch_messages(peer, &[msg_id]).await {
+                            error!("transcription: {e}");
+                        }
+                        if local {
+                            let Some(loc) = voice_file(sync.store(), peer, msg_id) else {
+                                send(TranscriptState::Failed("No voice message here.".into()));
+                                continue;
+                            };
+                            let (client, tx, back) = (client.clone(), tx.clone(), self_tx.clone());
+                            tokio::spawn(async move {
+                                let bytes = match tdr_data::media::download(&client, &loc).await {
+                                    Ok(bytes) => bytes,
+                                    Err(e) if !refreshed && tdr_data::media::is_file_reference_error(&e) => {
+                                        let _ = back.send(Command::Transcribe {
+                                            peer,
+                                            msg_id,
+                                            local,
+                                            refreshed: true,
+                                        });
+                                        return;
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(Update::Transcript {
+                                            peer,
+                                            msg_id,
+                                            state: TranscriptState::Failed(format!("Couldn't download it: {e}")),
+                                        });
+                                        return;
+                                    }
+                                };
+                                crate::transcribe::start(bytes, move |event| {
+                                    use crate::transcribe::Event as E;
+                                    match event {
+                                        E::Partial(text) => {
+                                            let _ = tx.send(Update::Transcript {
+                                                peer,
+                                                msg_id,
+                                                state: TranscriptState::Partial(text),
+                                            });
+                                        }
+                                        E::Done(text) => {
+                                            let _ = back.send(Command::TranscriptDone { peer, msg_id, text });
+                                        }
+                                        E::Failed(e) => {
+                                            tracing::warn!("local transcription: {e}");
+                                            let _ = tx.send(Update::Transcript {
+                                                peer,
+                                                msg_id,
+                                                state: TranscriptState::Failed(format!("Couldn't transcribe: {e}")),
+                                            });
+                                        }
+                                    }
+                                });
+                            });
+                        } else {
+                            match sync.transcribe_audio(peer, msg_id).await {
+                                Ok((id, pending, text)) => {
+                                    if pending {
+                                        SERVER_TRANSCRIPTS.lock().unwrap().insert(id, (peer, msg_id));
+                                        send(TranscriptState::Partial(text));
+                                    } else {
+                                        let _ = sync.save_transcript(peer, msg_id, &text);
+                                        send(TranscriptState::Done(text));
+                                    }
+                                }
+                                Err(e) if !refreshed && tdr_data::media::is_file_reference_error(&e) => {
+                                    let _ = self_tx.send(Command::Transcribe {
+                                        peer,
+                                        msg_id,
+                                        local,
+                                        refreshed: true,
+                                    });
+                                }
+                                Err(e) => send(TranscriptState::Failed(transcribe_error(&e))),
+                            }
+                        }
+                    }
+                    Command::TranscriptDone { peer, msg_id, text } => {
+                        if let Err(e) = sync.save_transcript(peer, msg_id, &text) {
+                            error!("transcription: {e}");
+                        }
+                        let heard = !text.trim().is_empty();
+                        let _ = tx.send(Update::Transcript {
+                            peer,
+                            msg_id,
+                            state: TranscriptState::Done(text),
+                        });
+                        // Listened only once there is text: an incoming voice
+                        // message not played yet (`markContentsRead`).
+                        let unread = sync.store().message(peer, msg_id).ok().flatten().is_some_and(|m| {
+                            !m.out && describe::message_info(&m).media_unread
+                        });
+                        if heard && unread {
+                            match sync.read_message_contents(peer, &[msg_id]).await {
+                                Ok(_) => {
+                                    send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
+                                    if open == Some(peer) {
+                                        send_history(sync.store(), peer, &shown, None, &tx)?;
+                                    }
+                                }
+                                Err(e) => error!("read contents: {e}"),
+                            }
                         }
                     }
                     Command::ReadContents { peer, ids } => {
@@ -7192,6 +7394,30 @@ pub fn start_demo(
                     ))));
                     continue;
                 }
+                // The demo's voice messages: a made-up text, piece by piece.
+                Command::Transcribe { peer, msg_id, .. } => {
+                    let tx = up_tx.clone();
+                    std::thread::spawn(move || {
+                        let words = "Hi! I'm on my way, I'll be there in about ten minutes. \
+                                     Could you put the kettle on, please?";
+                        let all: Vec<&str> = words.split(' ').collect();
+                        for n in [5, 10] {
+                            std::thread::sleep(Duration::from_millis(900));
+                            let _ = tx.send(Update::Transcript {
+                                peer,
+                                msg_id,
+                                state: TranscriptState::Partial(all[..n].join(" ")),
+                            });
+                        }
+                        std::thread::sleep(Duration::from_millis(900));
+                        let _ = tx.send(Update::Transcript {
+                            peer,
+                            msg_id,
+                            state: TranscriptState::Done(words.into()),
+                        });
+                    });
+                    continue;
+                }
                 Command::ReadContents { peer, .. } => {
                     if let Some(d) = dialogs.iter_mut().find(|d| d.peer == peer) {
                         d.unread_reactions = 0;
@@ -7278,6 +7504,7 @@ pub fn start_demo(
                 | Command::WindowActive(_)
                 | Command::ViewMessages { .. }
                 | Command::ReadThread { .. }
+                | Command::TranscriptDone { .. }
                 | Command::LoadUserpic { .. }
                 | Command::FetchCustomEmoji(_)
                 | Command::FetchMedia(..)

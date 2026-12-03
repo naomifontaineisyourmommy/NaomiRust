@@ -54,6 +54,7 @@ mod send_flight;
 mod settings;
 mod skeleton;
 mod threads;
+mod transcripts;
 
 gpui::actions!(main_view, [Escape]);
 
@@ -855,6 +856,8 @@ pub struct MainView {
     list_wait: Instant,
     /// The sent text flying from the field into its bubble.
     send_flight: Option<send_flight::SendFlight>,
+    /// Voice messages' texts asked for in this session.
+    transcripts: HashMap<(PeerKey, i32), transcripts::Transcript>,
     /// Natural heights of the messages coming in (measured in their slots).
     reveal_heights: std::rc::Rc<std::cell::RefCell<HashMap<i32, f32>>>,
     /// Our messages shown before the server has them (local ids below 0)
@@ -1238,6 +1241,7 @@ impl MainView {
             stick_to_bottom: true,
             item_reveal: None,
             send_flight: None,
+            transcripts: HashMap::new(),
             reveal_heights: Default::default(),
             pending_sends: Vec::new(),
             next_local_id: -1,
@@ -2509,7 +2513,8 @@ impl MainView {
                             self.show_toast("Message doesn't exist.", None);
                         }
                     }
-                    let messages = self.merge_pending(peer, messages);
+                    let mut messages = self.merge_pending(peer, messages);
+                    self.apply_transcripts(&mut messages, true);
                     self.set_messages(messages);
                     // A short chat may not fill the view, so no scroll would ever ask for more.
                     if self.messages.len() < 20 {
@@ -2533,6 +2538,11 @@ impl MainView {
             }
             Update::Pinned { peer, list } => self.set_pinned(peer, list),
             Update::OpenUrl(url) => cx.open_url(&url),
+            Update::Transcript {
+                peer,
+                msg_id,
+                state,
+            } => self.transcript_came(peer, msg_id, state),
             Update::SendFailed { peer } => {
                 if let Some(at) = self.pending_sends.iter().position(|(p, ..)| *p == peer) {
                     let (_, item, _) = self.pending_sends.remove(at);
@@ -4619,6 +4629,15 @@ impl MainView {
         };
         let media_key = (pane.peer.unwrap_or(PeerKey::user(0)), item.id);
         self.media_ui.unread.set(item.media_unread);
+        self.media_ui
+            .transcript
+            .set(self.transcript_of(item.id).map(|t| {
+                (
+                    matches!(t.state, crate::bridge::TranscriptState::Done(_)) && t.shown,
+                    t.running().then_some(t.started),
+                )
+            }));
+        self.media_ui.item.set(Some(media_key));
         self.media_ui.skip_w.set(skip_w);
         let mut info_over: Option<media::InfoOver> = None;
         let mut media_h = 0.;
@@ -4871,18 +4890,42 @@ impl MainView {
         };
         let unwrapped = plan.as_ref().is_some_and(|p| p.unwrapped());
         let bubble_w = bubbleless_size.map_or(inner + 2. * pad_x, |(w, _)| w);
+        // The local recognizer at work: the dictation glow around the bubble.
+        let glow = if pane.live {
+            self.transcript_glow(item.id)
+        } else {
+            None
+        };
+        let glow_rim = glow.as_ref().map(|(_, rim)| *rim);
         let bubble = div()
             .relative()
             .flex_none()
             // `msgShadow` under the bubble and its rounded corners.
             .when(!crate::profile::off("shadows") && !unwrapped, |d| {
-                d.shadow(vec![gpui::BoxShadow {
+                let mut shadows = vec![gpui::BoxShadow {
                     color: c(shadow).into(),
                     offset: point(gpui::px(0.), px(MSG_SHADOW)),
                     blur_radius: gpui::px(0.),
                     spread_radius: gpui::px(0.),
-                }])
+                }];
+                if let Some((lights, _)) = &glow {
+                    shadows.extend(lights.iter().cloned());
+                }
+                d.shadow(shadows)
             })
+            .children(glow_rim.map(|rim| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .rounded_tl(tl)
+                    .rounded_tr(tr)
+                    .rounded_bl(bl)
+                    .rounded_br(br)
+                    .border(gpui::px(lg(1.5)))
+                    .border_color(rim)
+            }))
             .w(gpui::px(bubble_w))
             .when(!bubbleless, |d| {
                 d.px(gpui::px(pad_x)).py(gpui::px(pad_y)).bg(c(bg))
@@ -6947,6 +6990,7 @@ impl MainView {
                 self.step_item_reveal(window);
                 self.step_item_scroll(window);
                 self.step_send_flight(window);
+                self.step_transcripts();
                 self.scan_visible();
                 let view = cx.entity();
                 let weak = view.downgrade();

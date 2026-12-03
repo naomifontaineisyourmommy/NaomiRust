@@ -125,6 +125,81 @@ fn call_icon(call: &crate::bridge::CallLine) -> Icon {
     }
 }
 /// `msgWaveformBar`, `msgWaveformSkip`, `msgWaveformMin`, `msgWaveformMax`,
+/// `TranscribeButton`'s loading outline: a part of the rounded rectangle's
+/// edge, 2 px wide, turning around it and growing and shrinking
+/// (`InfiniteRadialAnimation`'s arc, drawn with a dash pattern there): small
+/// squares along the edge, every half device pixel.
+fn paint_outline_arc(
+    window: &mut Window,
+    bounds: gpui::Bounds<gpui::Pixels>,
+    radius: f32,
+    age: f32,
+    color: gpui::Rgba,
+) {
+    let (x0, y0) = (f32::from(bounds.left()), f32::from(bounds.top()));
+    let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let thick = lg(2.);
+    // The line runs along the middle of the stroke, inside the edge.
+    let (x0, y0, w, h) = (x0 + thick / 2., y0 + thick / 2., w - thick, h - thick);
+    let r = (radius - thick / 2.).clamp(0., w.min(h) / 2.);
+    let (sw, sh) = (w - 2. * r, h - 2. * r);
+    let arc = std::f32::consts::FRAC_PI_2 * r;
+    let total = 2. * (sw + sh) + 4. * arc;
+    // A point at `d` along the edge, clockwise from the top left's end.
+    let at = |d: f32| -> (f32, f32) {
+        let mut d = d.rem_euclid(total);
+        let corner = |cx: f32, cy: f32, from: f32, d: f32| {
+            let a = from + d / r.max(0.001);
+            (cx + r * a.cos(), cy + r * a.sin())
+        };
+        use std::f32::consts::PI;
+        if d < sw {
+            return (x0 + r + d, y0);
+        }
+        d -= sw;
+        if d < arc {
+            return corner(x0 + w - r, y0 + r, -PI / 2., d);
+        }
+        d -= arc;
+        if d < sh {
+            return (x0 + w, y0 + r + d);
+        }
+        d -= sh;
+        if d < arc {
+            return corner(x0 + w - r, y0 + h - r, 0., d);
+        }
+        d -= arc;
+        if d < sw {
+            return (x0 + w - r - d, y0 + h);
+        }
+        d -= sw;
+        if d < arc {
+            return corner(x0 + r, y0 + h - r, PI / 2., d);
+        }
+        d -= arc;
+        if d < sh {
+            return (x0, y0 + h - r - d);
+        }
+        d -= sh;
+        corner(x0 + r, y0 + r, PI, d)
+    };
+    let from = total * (age / 1.4).fract();
+    let length = total * (0.3 + 0.2 * (age * std::f32::consts::TAU / 2.2).sin());
+    let step = 0.5 / window.scale_factor();
+    let mut d = 0.;
+    while d < length {
+        let (x, y) = at(from + d);
+        window.paint_quad(gpui::fill(
+            gpui::Bounds::new(
+                gpui::point(gpui::px(x - thick / 2.), gpui::px(y - thick / 2.)),
+                gpui::size(gpui::px(thick), gpui::px(thick)),
+            ),
+            color,
+        ));
+        d += step;
+    }
+}
+
 /// `historyTranscribeSkip`, `historyTranscribeSize`, `historyTranscribeRadius`.
 const TRANSCRIBE_SKIP: f32 = 10.;
 const TRANSCRIBE_SIZE: (f32, f32) = (28., 22.);
@@ -235,6 +310,10 @@ pub(super) struct MediaUi {
     pub(super) unread: Cell<bool>,
     /// The message being drawn's time block (`skipBlockWidth`).
     pub(super) skip_w: Cell<f32>,
+    /// The message being drawn (its chat and id).
+    pub(super) item: Cell<Option<(PeerKey, i32)>>,
+    /// Its transcription: shown (the button collapses it), running since.
+    pub(super) transcript: Cell<Option<(bool, Option<Instant>)>>,
     /// Our profile photo's video: asked for, and what came.
     video_userpic_asked: Cell<bool>,
     video_userpic: RefCell<Option<(FileLoc, usize)>>,
@@ -2348,6 +2427,32 @@ impl MainView {
             let mut button_bg = c(file_fg);
             button_bg.a *= if out { 0.18 } else { 0.12 };
             let me = self.me.clone();
+            let item = self.media_ui.item.get();
+            let (shown, running) = self.media_ui.transcript.get().unwrap_or((false, None));
+            // `TranscribeButton::paint`: the outline runs around while the
+            // text is made (`historyTranscribeRadialAnimation`).
+            let waveform_fg = if out {
+                p.msg_waveform_out_active
+            } else {
+                p.msg_waveform_in_active
+            };
+            let outline = running.map(|since| {
+                crate::repaint::at(Instant::now() + std::time::Duration::from_millis(33));
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        paint_outline_arc(
+                            window,
+                            bounds,
+                            lg(TRANSCRIBE_RADIUS),
+                            since.elapsed().as_secs_f32(),
+                            c(waveform_fg),
+                        );
+                    },
+                )
+                .absolute()
+                .size_full()
+            });
             root = root.child(
                 div()
                     .id(gpui::SharedString::from(format!("transcribe-{}", doc.id)))
@@ -2364,11 +2469,22 @@ impl MainView {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .child(icon(Icon::Transcribe, file_fg, window))
+                    .relative()
+                    .children(outline)
+                    .child(icon(
+                        if shown {
+                            Icon::TranscribeHide
+                        } else {
+                            Icon::Transcribe
+                        },
+                        file_fg,
+                        window,
+                    ))
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
+                        let Some((peer, id)) = item else { return };
                         let _ = me.update(cx, |this, cx| {
-                            this.show_toast("Speech recognition is not here yet.", None);
+                            this.toggle_transcript(peer, id);
                             cx.notify();
                         });
                     }),
