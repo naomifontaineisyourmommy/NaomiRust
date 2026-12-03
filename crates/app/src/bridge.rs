@@ -287,6 +287,12 @@ pub enum Update {
         msg_id: i32,
         state: TranscriptState,
     },
+    /// The free transcriptions of the week (without Premium): how many are
+    /// left (when the server said) and until when; `left` 0 locks the button.
+    TranscribeTrials {
+        left: Option<i32>,
+        until: i64,
+    },
     /// A message could not be sent: its local copy goes.
     SendFailed {
         peer: PeerKey,
@@ -737,6 +743,18 @@ pub fn remove_account_files(paths: &Paths) {
 fn send_me(store: &Storage, tx: &mpsc::UnboundedSender<Update>) {
     if let Some(me) = me_info(store) {
         let _ = tx.send(Update::Me(me));
+    }
+    // The transcription lock known from before (it outlives restarts).
+    if let Some(until) = store
+        .meta_i64(tdr_data::TRANSCRIBE_TRIALS_OVER_KEY)
+        .ok()
+        .flatten()
+        .filter(|&u| u > chrono::Utc::now().timestamp())
+    {
+        let _ = tx.send(Update::TranscribeTrials {
+            left: Some(0),
+            until,
+        });
     }
 }
 
@@ -2181,6 +2199,43 @@ fn voice_file(store: &Storage, peer: PeerKey, msg_id: i32) -> Option<tdr_data::m
     match tdr_data::media::of_message(&row.raw)? {
         tdr_data::media::MediaView::Document { doc, .. } => Some(doc.file()),
         _ => None,
+    }
+}
+
+/// The seconds of a `FLOOD_WAIT_X` error.
+fn flood_seconds(e: &tdr_data::Error) -> Option<i64> {
+    let s = e.to_string();
+    let at = s.find("FLOOD_WAIT_")? + "FLOOD_WAIT_".len();
+    let digits: String = s[at..].chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// Our account has Telegram Premium.
+fn self_premium(store: &Storage) -> bool {
+    store
+        .meta_i64("self_id")
+        .ok()
+        .flatten()
+        .and_then(|id| store.peer(PeerKey::user(id)).ok().flatten())
+        .is_some_and(|p| describe::peer_info(&p).premium)
+}
+
+/// `lng_audio_transcribe_trials_over`, with our way around it.
+pub fn trials_over_text(until: i64) -> String {
+    format!(
+        "You have used all your free transcriptions this week. Wait until {} to use it \
+         again or subscribe to Telegram Premium now. Or turn on Local offline voice \
+         transcription in NaomiRust Settings: it works on this computer, without limits.",
+        trials_date(until)
+    )
+}
+
+/// `{date}` of the trial texts: "Dec 8 at 05:05".
+pub fn trials_date(until: i64) -> String {
+    use chrono::TimeZone;
+    match Local.timestamp_opt(until, 0).single() {
+        Some(t) => t.format("%b %-d at %H:%M").to_string(),
+        None => "next week".into(),
     }
 }
 
@@ -4876,14 +4931,36 @@ async fn run(
                             });
                         } else {
                             match sync.transcribe_audio(peer, msg_id).await {
-                                Ok((id, pending, text)) => {
-                                    if pending {
-                                        SERVER_TRANSCRIPTS.lock().unwrap().insert(id, (peer, msg_id));
-                                        send(TranscriptState::Partial(text));
-                                    } else {
-                                        let _ = sync.save_transcript(peer, msg_id, &text);
-                                        send(TranscriptState::Done(text));
+                                Ok(t) => {
+                                    // `ShowTrialTranscribesToast`; none left: locked
+                                    // until the week's refresh.
+                                    if let Some((left, until)) = t.trial {
+                                        let over = if left <= 0 { i64::from(until) } else { 0 };
+                                        let _ = sync.set_trials_over(over);
+                                        let _ = tx.send(Update::TranscribeTrials {
+                                            left: Some(left),
+                                            until: i64::from(until),
+                                        });
                                     }
+                                    if t.pending {
+                                        SERVER_TRANSCRIPTS.lock().unwrap().insert(t.id, (peer, msg_id));
+                                        send(TranscriptState::Partial(t.text));
+                                    } else {
+                                        let _ = sync.save_transcript(peer, msg_id, &t.text);
+                                        send(TranscriptState::Done(t.text));
+                                    }
+                                }
+                                // Without Premium, `FLOOD_WAIT_X` is the week's free
+                                // transcriptions used up: X seconds to their refresh.
+                                Err(e) if flood_seconds(&e).is_some() && !self_premium(sync.store()) => {
+                                    let until = chrono::Utc::now().timestamp()
+                                        + flood_seconds(&e).unwrap_or(0);
+                                    let _ = sync.set_trials_over(until);
+                                    let _ = tx.send(Update::TranscribeTrials {
+                                        left: Some(0),
+                                        until,
+                                    });
+                                    send(TranscriptState::Failed(trials_over_text(until)));
                                 }
                                 Err(e) if !refreshed && tdr_data::media::is_file_reference_error(&e) => {
                                     let _ = self_tx.send(Command::Transcribe {

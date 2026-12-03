@@ -858,6 +858,9 @@ pub struct MainView {
     send_flight: Option<send_flight::SendFlight>,
     /// Voice messages' texts asked for in this session.
     transcripts: HashMap<(PeerKey, i32), transcripts::Transcript>,
+    /// Until when the week's free server transcriptions are used up, when
+    /// that is known (the button's lock).
+    trials_over: Option<i64>,
     /// Natural heights of the messages coming in (measured in their slots).
     reveal_heights: std::rc::Rc<std::cell::RefCell<HashMap<i32, f32>>>,
     /// Our messages shown before the server has them (local ids below 0)
@@ -1242,6 +1245,7 @@ impl MainView {
             item_reveal: None,
             send_flight: None,
             transcripts: HashMap::new(),
+            trials_over: None,
             reveal_heights: Default::default(),
             pending_sends: Vec::new(),
             next_local_id: -1,
@@ -2543,6 +2547,7 @@ impl MainView {
                 msg_id,
                 state,
             } => self.transcript_came(peer, msg_id, state),
+            Update::TranscribeTrials { left, until } => self.trials_came(left, until),
             Update::SendFailed { peer } => {
                 if let Some(at) = self.pending_sends.iter().position(|(p, ..)| *p == peer) {
                     let (_, item, _) = self.pending_sends.remove(at);
@@ -4638,6 +4643,9 @@ impl MainView {
                 )
             }));
         self.media_ui.item.set(Some(media_key));
+        self.media_ui
+            .locked
+            .set(self.transcribe_locked(media_key.0));
         self.media_ui.skip_w.set(skip_w);
         let mut info_over: Option<media::InfoOver> = None;
         let mut media_h = 0.;

@@ -314,6 +314,8 @@ pub(super) struct MediaUi {
     pub(super) item: Cell<Option<(PeerKey, i32)>>,
     /// Its transcription: shown (the button collapses it), running since.
     pub(super) transcript: Cell<Option<(bool, Option<Instant>)>>,
+    /// Its button is locked (`TranscribeButton::hasLock`).
+    pub(super) locked: Cell<bool>,
     /// Our profile photo's video: asked for, and what came.
     video_userpic_asked: Cell<bool>,
     video_userpic: RefCell<Option<(FileLoc, usize)>>,
@@ -2480,6 +2482,19 @@ impl MainView {
                         file_fg,
                         window,
                     ))
+                    // `historyTranscribeLock` at `historyTranscribeLockPos`.
+                    .when(
+                        self.media_ui.locked.get() && !shown && running.is_none(),
+                        |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .left(scale::px(17.))
+                                    .top(scale::px(9.))
+                                    .child(icon(Icon::MiniLock, file_fg, window)),
+                            )
+                        },
+                    )
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         let Some((peer, id)) = item else { return };

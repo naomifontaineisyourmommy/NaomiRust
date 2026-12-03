@@ -38,12 +38,54 @@ const DOTS_STEP: Duration = Duration::from_millis(350);
 const GLOW_IN: f32 = 0.38;
 
 impl MainView {
+    /// `TranscribeButton::hasLock`, only when it is certain: the server
+    /// transcribes (not ours), no Premium, the week's free ones known to be
+    /// used up and their refresh still ahead, and not a supergroup (a boosted
+    /// one transcribes for free, `Transcribes::freeFor`, and its level is not
+    /// known here).
+    pub(super) fn transcribe_locked(&self, peer: PeerKey) -> bool {
+        if crate::app_settings::local_transcription() || self.reactions_ui.premium {
+            return false;
+        }
+        let supergroup = peer.kind == tdr_data::tdr_storage::PeerKind::Channel;
+        !supergroup
+            && self
+                .trials_over
+                .is_some_and(|until| until > chrono::Utc::now().timestamp())
+    }
+
+    /// `Update::TranscribeTrials`: none left locks the button until their
+    /// refresh; some left: `ShowTrialTranscribesToast`.
+    pub(super) fn trials_came(&mut self, left: Option<i32>, until: i64) {
+        match left {
+            Some(0) => self.trials_over = Some(until),
+            Some(n) => {
+                self.trials_over = None;
+                let date = crate::bridge::trials_date(until);
+                let text = if n == 1 {
+                    format!("You have 1 free transcription left until {date}.")
+                } else {
+                    format!("You have {n} free transcriptions left until {date}.")
+                };
+                self.show_toast(&text, None);
+            }
+            None => self.trials_over = None,
+        }
+    }
+
     /// The button: asks for the text, or shows / hides what came.
     pub(super) fn toggle_transcript(&mut self, peer: PeerKey, msg_id: i32) {
         let local = crate::app_settings::local_transcription();
+        let locked = self.transcribe_locked(peer);
         match self.transcripts.get_mut(&(peer, msg_id)) {
             Some(t) if t.running() => return,
             Some(t) if matches!(t.state, TranscriptState::Done(_)) => t.shown = !t.shown,
+            // Locked: the reason, nothing asked.
+            _ if locked => {
+                let until = self.trials_over.unwrap_or(0);
+                self.show_toast(&crate::bridge::trials_over_text(until), None);
+                return;
+            }
             _ => {
                 self.transcripts.insert(
                     (peer, msg_id),

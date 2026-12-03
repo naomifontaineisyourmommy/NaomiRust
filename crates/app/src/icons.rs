@@ -193,6 +193,8 @@ pub enum Icon {
     Transcribe,
     /// `historyTranscribeInHide` / `Out` (`chat/voice_to_text_collapse`).
     TranscribeHide,
+    /// `historyTranscribeLock` (`chat/mini_lock`).
+    MiniLock,
     /// `historyUnreadReactions` corner button (`history_unread_reaction`).
     HistoryUnreadReaction,
     /// `dialogsUnreadReaction` (`dialogs_chatlist_reaction-18x18`).
@@ -446,6 +448,7 @@ impl Icon {
             Icon::HistoryPin => Source::Png(icon_bytes!("history_pin")),
             Icon::Transcribe => Source::Png(icon_bytes!("chat__voice_to_text")),
             Icon::TranscribeHide => Source::Png(icon_bytes!("chat__voice_to_text_collapse")),
+            Icon::MiniLock => Source::Png(icon_bytes!("chat__mini_lock")),
             Icon::HistoryUnreadReaction => Source::Png(icon_bytes!("history_unread_reaction")),
             Icon::DialogsUnreadReaction => svg_bytes!("dialogs__dialogs_chatlist_reaction", 18, 18),
             Icon::StarLarge => Source::Png(icon_bytes!("settings__premium__star")),

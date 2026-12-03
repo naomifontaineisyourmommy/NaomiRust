@@ -2475,6 +2475,21 @@ fn pinned_key(peer: PeerKey) -> String {
     format!("pinned:{}:{}", peer.kind as i64, peer.id)
 }
 
+/// `meta`: until when this account has no free transcriptions left (it got
+/// `trial_remains_num` 0 or `FLOOD_WAIT_X` for one): the button's lock.
+pub const TRANSCRIBE_TRIALS_OVER_KEY: &str = "transcribe_trials_over";
+
+/// A server transcription's answer (`messages.transcribedAudio`).
+#[derive(Debug, Clone)]
+pub struct Transcribed {
+    pub id: i64,
+    /// The rest comes as `updateTranscribedAudio`.
+    pub pending: bool,
+    pub text: String,
+    /// Without Premium: free ones left and until when (`trial_remains_*`).
+    pub trial: Option<(i32, i32)>,
+}
+
 fn transcript_key(peer: PeerKey, id: i32) -> String {
     format!("transcript:{}:{}:{id}", peer.kind as i64, peer.id)
 }
@@ -2919,11 +2934,7 @@ impl Sync {
     /// `messages.transcribeAudio`: the server's text of a voice message
     /// (Premium, or a trial): its transcription id, still pending (the rest
     /// comes as `updateTranscribedAudio`), the text so far.
-    pub async fn transcribe_audio(
-        &mut self,
-        peer: PeerKey,
-        id: i32,
-    ) -> Result<(i64, bool, String)> {
+    pub async fn transcribe_audio(&mut self, peer: PeerKey, id: i32) -> Result<Transcribed> {
         let access_hash = self.store.access_hash(peer)?;
         let Some(input) = convert::input_peer(peer, access_hash) else {
             return Err(Error::Unsupported("transcription of this chat"));
@@ -2935,7 +2946,22 @@ impl Sync {
                 msg_id: id,
             })
             .await?;
-        Ok((t.transcription_id, t.pending, t.text))
+        Ok(Transcribed {
+            id: t.transcription_id,
+            pending: t.pending,
+            text: t.text,
+            trial: t
+                .trial_remains_num
+                .map(|n| (n, t.trial_remains_until_date.unwrap_or(0))),
+        })
+    }
+
+    /// Until when the free transcriptions of the week are used up (Unix
+    /// time; 0: not known to be): `TRANSCRIBE_TRIALS_OVER_KEY`.
+    pub fn set_trials_over(&mut self, until: i64) -> Result<()> {
+        self.store
+            .write(|w| w.set_meta_i64(TRANSCRIBE_TRIALS_OVER_KEY, until))?;
+        Ok(())
     }
 
     /// The first of the chat's messages with unseen reactions
