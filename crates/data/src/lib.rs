@@ -2490,13 +2490,14 @@ pub struct Transcribed {
     pub trial: Option<(i32, i32)>,
 }
 
-fn transcript_key(peer: PeerKey, id: i32) -> String {
-    format!("transcript:{}:{}:{id}", peer.kind as i64, peer.id)
+/// `variant`: who made it ("server", or "local:" and the languages heard).
+fn transcript_key(peer: PeerKey, id: i32, variant: &str) -> String {
+    format!("transcript:{}:{}:{id}:{variant}", peer.kind as i64, peer.id)
 }
 
 /// A voice message's text, once transcribed (here or by the server).
-pub fn cached_transcript(store: &Storage, peer: PeerKey, id: i32) -> Option<String> {
-    let raw = store.meta(&transcript_key(peer, id)).ok()??;
+pub fn cached_transcript(store: &Storage, peer: PeerKey, id: i32, variant: &str) -> Option<String> {
+    let raw = store.meta(&transcript_key(peer, id, variant)).ok()??;
     String::from_utf8(raw).ok()
 }
 
@@ -2925,8 +2926,14 @@ impl Sync {
     }
 
     /// Keeps a voice message's text for the next time it is asked for.
-    pub fn save_transcript(&mut self, peer: PeerKey, id: i32, text: &str) -> Result<()> {
-        let key = transcript_key(peer, id);
+    pub fn save_transcript(
+        &mut self,
+        peer: PeerKey,
+        id: i32,
+        variant: &str,
+        text: &str,
+    ) -> Result<()> {
+        let key = transcript_key(peer, id, variant);
         self.store.write(|w| w.set_meta(&key, text.as_bytes()))?;
         Ok(())
     }

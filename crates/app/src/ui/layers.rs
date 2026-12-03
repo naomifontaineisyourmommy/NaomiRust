@@ -81,6 +81,8 @@ pub(super) enum LayerBox {
     RemoveEmojiSet,
     /// "Send message as..." for a chat (`Ui::ChooseSendAsBox`).
     SendAs(tdr_data::tdr_storage::PeerKey),
+    /// "Local transcription languages" (`language_box`).
+    TranscriptionLanguages,
     /// Pin or unpin a message (`PinMessageBox`).
     Pin {
         peer: tdr_data::tdr_storage::PeerKey,
@@ -1033,6 +1035,7 @@ impl MainView {
                 LayerBox::EmojiSet => self.render_emoji_set_box(window, cx),
                 LayerBox::RemoveEmojiSet => self.render_remove_emoji_set(window, cx),
                 LayerBox::SendAs(peer) => self.render_send_as_box(peer, window, cx),
+                LayerBox::TranscriptionLanguages => self.render_language_box(window, cx),
                 LayerBox::Pin { peer, id, unpin } => {
                     self.render_pin_box(peer, id, unpin, window, cx)
                 }

@@ -41,6 +41,7 @@ mod emoji_preview;
 mod emoji_set_box;
 mod emoji_suggest_box;
 mod kira;
+mod language_box;
 mod layers;
 mod main_menu;
 mod media;
@@ -1001,6 +1002,8 @@ pub struct MainView {
     layers: layers::Layers,
     /// The login's country list, while open.
     country_box: Option<country_box::CountryBox>,
+    /// "Local transcription languages" while open.
+    language_box: Option<language_box::LanguageBox>,
     /// The window's width at the last frame (the layout follows it).
     window_w: f32,
     /// The last chat list of each folder: a folder opens at once with it.
@@ -1325,6 +1328,7 @@ impl MainView {
             draft_dirty_since: None,
             layers,
             country_box: None,
+            language_box: None,
             window_w: 0.,
             folder_lists: HashMap::new(),
             column_slide: None,

@@ -232,7 +232,9 @@ impl MainView {
         let appear = crate::anim::cubic_bezier((0.22, 0.61), (0.36, 1.), (age / GLOW_IN).min(1.));
         let turn = age * 1.6;
         let reach = crate::scale::lg(5.);
-        let alpha = if dark { 0.75 } else { 0.55 } * appear;
+        // Half as bright as the field's glow in the original (asked by the
+        // user; the smart dictation's field glow is to match).
+        let alpha = if dark { 0.375 } else { 0.275 } * appear;
         let shadows = colors
             .iter()
             .enumerate()
@@ -254,7 +256,7 @@ impl MainView {
             r: a.0 + (b.0 - a.0) * f,
             g: a.1 + (b.1 - a.1) * f,
             b: a.2 + (b.2 - a.2) * f,
-            a: 0.9 * appear,
+            a: 0.45 * appear,
         };
         Some((shadows, rim.into()))
     }

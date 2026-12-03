@@ -289,14 +289,15 @@ impl MainView {
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.release_buttons();
-                this.settings_row_clicked(id);
+                this.settings_row_clicked(id, cx);
                 cx.notify();
             }))
     }
 
     /// What a row opens or switches (most sections come later).
-    fn settings_row_clicked(&mut self, id: &'static str) {
+    fn settings_row_clicked(&mut self, id: &'static str, cx: &mut Context<Self>) {
         match id {
+            "naomi-transcription-langs" => self.open_language_box(cx),
             "settings-naomi" => self.show_settings_page(true),
             "naomi-highlight-mono" => {
                 crate::app_settings::set_highlight_mono(!crate::app_settings::highlight_mono());
@@ -354,6 +355,26 @@ impl MainView {
                     .tooltip(move |_, cx| gpui::AppContext::new(cx, |_| SettingTip(tip)).into()),
             );
         }
+        // The languages the local recognizer hears (opens their list).
+        let tip = "The languages your voice messages are recognized in on this \
+                   computer. Check only those you speak: with fewer the recognizer \
+                   can't take one language for a close one (Russian for Ukrainian). \
+                   The system's languages are checked at first. Languages of one \
+                   model go together; with several models' languages checked, the \
+                   model with most of them is used (it is downloaded when needed).";
+        content = content.child(
+            self.settings_row(
+                "naomi-transcription-langs",
+                Lead::None,
+                "Local transcription languages",
+                Some(super::language_box::chosen_names()),
+                None,
+                width,
+                window,
+                cx,
+            )
+            .tooltip(move |_, cx| gpui::AppContext::new(cx, |_| SettingTip(tip)).into()),
+        );
         content.child(div().flex_none().h(px(SKIP)))
     }
 

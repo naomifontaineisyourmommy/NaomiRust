@@ -2202,6 +2202,19 @@ fn voice_file(store: &Storage, peer: PeerKey, msg_id: i32) -> Option<tdr_data::m
     }
 }
 
+/// Who makes a transcription, as its cache knows it: the server, or this
+/// computer in these languages (another choice transcribes again).
+fn transcript_variant(local: bool) -> String {
+    if local {
+        format!(
+            "local:{}",
+            crate::app_settings::transcription_langs().join(",")
+        )
+    } else {
+        "server".into()
+    }
+}
+
 /// The seconds of a `FLOOD_WAIT_X` error.
 fn flood_seconds(e: &tdr_data::Error) -> Option<i64> {
     let s = e.to_string();
@@ -4325,7 +4338,7 @@ async fn after_applied(
         };
         if let Some((peer, msg_id)) = found {
             if !*pending {
-                let _ = sync.save_transcript(peer, msg_id, text);
+                let _ = sync.save_transcript(peer, msg_id, "server", text);
             }
             let _ = tx.send(Update::Transcript {
                 peer,
@@ -4871,7 +4884,12 @@ async fn run(
                                 state,
                             });
                         };
-                        if let Some(text) = tdr_data::cached_transcript(sync.store(), peer, msg_id) {
+                        if let Some(text) = tdr_data::cached_transcript(
+                            sync.store(),
+                            peer,
+                            msg_id,
+                            &transcript_variant(local),
+                        ) {
                             send(TranscriptState::Done(text));
                             continue;
                         }
@@ -4946,7 +4964,7 @@ async fn run(
                                         SERVER_TRANSCRIPTS.lock().unwrap().insert(t.id, (peer, msg_id));
                                         send(TranscriptState::Partial(t.text));
                                     } else {
-                                        let _ = sync.save_transcript(peer, msg_id, &t.text);
+                                        let _ = sync.save_transcript(peer, msg_id, "server", &t.text);
                                         send(TranscriptState::Done(t.text));
                                     }
                                 }
@@ -4975,7 +4993,7 @@ async fn run(
                         }
                     }
                     Command::TranscriptDone { peer, msg_id, text } => {
-                        if let Err(e) = sync.save_transcript(peer, msg_id, &text) {
+                        if let Err(e) = sync.save_transcript(peer, msg_id, &transcript_variant(true), &text) {
                             error!("transcription: {e}");
                         }
                         let heard = !text.trim().is_empty();

@@ -15,20 +15,40 @@ const BASE: &str = "https://raw.githubusercontent.com/dkaraush/tinyasr";
 /// Silero VAD, which every pack needs.
 pub const VAD: &str = "silero_vad.onnx";
 
-/// The packs and their languages (`models/*.tzf.gz`).
+/// The packs and their languages (`models/*.tzf.gz`: the name lists them).
 pub const PACKS: &[(&str, &[&str])] = &[
     ("en-ru-uk", &["en", "ru", "uk"]),
-    ("en-es-it-pt", &["es", "it", "pt"]),
+    ("en-es-it-pt", &["en", "es", "it", "pt"]),
     ("fr-de", &["fr", "de"]),
     ("uz", &["uz"]),
-    ("en-fa", &["fa"]),
-    ("en-km", &["km"]),
+    ("en-fa", &["en", "fa"]),
+    ("en-km", &["en", "km"]),
     ("ar", &["ar"]),
     ("id-ms", &["id", "ms"]),
     ("hi-mr-ur", &["hi", "mr", "ur"]),
     ("tr-az", &["tr", "az"]),
     ("zh", &["zh"]),
 ];
+
+/// The pack for the chosen languages (two-letter codes): the one with most
+/// of them (the earlier in the list on a tie), and those of them it has.
+pub fn pack_of(langs: &[String]) -> (&'static str, Vec<String>) {
+    let has = |pack: &[&str]| -> Vec<String> {
+        langs
+            .iter()
+            .filter(|l| pack.contains(&l.as_str()))
+            .cloned()
+            .collect()
+    };
+    let mut best = (PACKS[0].0, has(PACKS[0].1));
+    for (pack, pack_langs) in &PACKS[1..] {
+        let got = has(pack_langs);
+        if got.len() > best.1.len() {
+            best = (pack, got);
+        }
+    }
+    best
+}
 
 /// The pack for a language (two-letter code); English, Russian and
 /// Ukrainian otherwise.
@@ -140,5 +160,20 @@ mod tests {
         assert_eq!(pack_for("de-AT"), "fr-de");
         assert_eq!(pack_for("PT"), "en-es-it-pt");
         assert_eq!(pack_for("ja"), "en-ru-uk");
+    }
+
+    #[test]
+    fn packs_of_chosen_languages() {
+        let langs = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(pack_of(&langs(&["ru"])), ("en-ru-uk", langs(&["ru"])));
+        assert_eq!(
+            pack_of(&langs(&["en", "es"])),
+            ("en-es-it-pt", langs(&["en", "es"]))
+        );
+        assert_eq!(pack_of(&langs(&["ru", "de"])), ("en-ru-uk", langs(&["ru"])));
+        assert_eq!(
+            pack_of(&langs(&["fr", "de", "ru"])),
+            ("fr-de", langs(&["fr", "de"]))
+        );
     }
 }

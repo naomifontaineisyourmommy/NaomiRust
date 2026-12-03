@@ -12,7 +12,6 @@ use std::path::Path;
 /// A loaded pack with Silero VAD.
 pub struct Engine {
     models: tinyasr::Models,
-    langs: Vec<String>,
 }
 
 impl Engine {
@@ -28,25 +27,31 @@ impl Engine {
         })
         .map_err(|e| format!("{pack}: {e}"))?;
         models.set_threads(threads.max(1));
-        let langs = models.langs().into_iter().map(str::to_string).collect();
-        Ok(Engine { models, langs })
+        Ok(Engine { models })
     }
 
     /// The text of a voice message (Ogg/Opus bytes); empty when nothing was
-    /// said. `progress(text so far)` after each piece.
-    pub fn transcribe(&self, ogg: &[u8], progress: &mut dyn FnMut(&str)) -> Result<String, String> {
+    /// said. `langs`: the ones it may be in (with several the recognizer
+    /// picks for each piece; none: all of the pack's). `progress(text so
+    /// far)` after each piece.
+    pub fn transcribe(
+        &self,
+        ogg: &[u8],
+        langs: &[&str],
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
         let audio = ogg::decode(ogg)?;
-        self.transcribe_samples(&audio, progress)
+        self.transcribe_samples(&audio, langs, progress)
     }
 
     /// The text of 16 kHz mono samples.
     pub fn transcribe_samples(
         &self,
         audio: &[f32],
+        langs: &[&str],
         progress: &mut dyn FnMut(&str),
     ) -> Result<String, String> {
-        let langs: Vec<&str> = self.langs.iter().map(String::as_str).collect();
-        let run = tinyasr::Transcription::new(&self.models, audio, &langs, tinyasr::DEFAULT_BEAM);
+        let run = tinyasr::Transcription::new(&self.models, audio, langs, tinyasr::DEFAULT_BEAM);
         let mut text = String::new();
         for words in run {
             for w in words {

@@ -14,23 +14,40 @@ fn dir() -> std::path::PathBuf {
     crate::data_dir().join("speech")
 }
 
-/// The pack for the user's languages (`emoji_suggest::languages`: the
-/// system's and the keyboard layouts'), the first that is not English;
-/// English, Russian and Ukrainian otherwise.
-pub fn pack() -> &'static str {
-    static PACK: OnceLock<&'static str> = OnceLock::new();
-    PACK.get_or_init(|| {
-        crate::emoji_suggest::languages()
-            .iter()
-            .filter(|l| !l.starts_with("en"))
-            .map(|l| models::pack_for(l))
-            .next()
-            .unwrap_or("en-ru-uk")
-    })
+/// The recognizer's languages: code, English name, own name
+/// ("Local transcription languages").
+pub const LANGUAGES: &[(&str, &str, &str)] = &[
+    ("en", "English", "English"),
+    ("ru", "Russian", "Русский"),
+    ("uk", "Ukrainian", "Українська"),
+    ("es", "Spanish", "Español"),
+    ("it", "Italian", "Italiano"),
+    ("pt", "Portuguese", "Português"),
+    ("fr", "French", "Français"),
+    ("de", "German", "Deutsch"),
+    ("tr", "Turkish", "Türkçe"),
+    ("az", "Azerbaijani", "Azərbaycan"),
+    ("uz", "Uzbek", "Oʻzbek"),
+    ("ar", "Arabic", "العربية"),
+    ("fa", "Persian", "فارسی"),
+    ("hi", "Hindi", "हिन्दी"),
+    ("mr", "Marathi", "मराठी"),
+    ("ur", "Urdu", "اردو"),
+    ("id", "Indonesian", "Bahasa Indonesia"),
+    ("ms", "Malay", "Bahasa Melayu"),
+    ("km", "Khmer", "ខ្មែរ"),
+    ("zh", "Chinese", "中文"),
+];
+
+/// The pack for the chosen languages and those of them it has: only they
+/// are heard (with Russian alone, a Russian voice message never comes out
+/// Ukrainian, which the pack's three languages let happen).
+fn chosen() -> (&'static str, Vec<String>) {
+    models::pack_of(&crate::app_settings::transcription_langs())
 }
 
 fn files() -> Vec<String> {
-    vec![models::pack_file(pack()), models::VAD.to_string()]
+    vec![models::pack_file(chosen().0), models::VAD.to_string()]
 }
 
 /// One download at a time: the start's and a transcription's wait for it.
@@ -41,8 +58,8 @@ fn ensure() -> Result<(), String> {
     models::ensure(&dir(), &files(), &mut |_, _| {})
 }
 
-/// At start: the models that are missing (or older than our library) are
-/// downloaded in the background.
+/// At start (and when the languages change): the models that are missing
+/// (or older than our library) are downloaded in the background.
 pub fn prefetch() {
     if !crate::app_settings::local_transcription() {
         return;
@@ -80,15 +97,20 @@ fn worker() -> &'static Mutex<Sender<Job>> {
         let _ = std::thread::Builder::new()
             .name("transcription".into())
             .spawn(move || {
-                let mut engine: Option<Arc<Engine>> = None;
+                // The loaded pack (another one when the languages change).
+                let mut engine: Option<(&'static str, Arc<Engine>)> = None;
                 while let Ok(mut job) = rx.recv() {
+                    let (pack, langs) = chosen();
                     let ready = match &engine {
-                        Some(e) => Ok(e.clone()),
-                        None => ensure().and_then(|()| {
-                            let threads =
-                                std::thread::available_parallelism().map_or(1, |n| n.get());
-                            Engine::load(&dir(), pack(), threads).map(Arc::new)
-                        }),
+                        Some((p, e)) if *p == pack => Ok(e.clone()),
+                        _ => {
+                            engine = None;
+                            ensure().and_then(|()| {
+                                let threads =
+                                    std::thread::available_parallelism().map_or(1, |n| n.get());
+                                Engine::load(&dir(), pack, threads).map(Arc::new)
+                            })
+                        }
                     };
                     let e = match ready {
                         Ok(e) => e,
@@ -97,9 +119,10 @@ fn worker() -> &'static Mutex<Sender<Job>> {
                             continue;
                         }
                     };
-                    engine = Some(e.clone());
+                    engine = Some((pack, e.clone()));
+                    let langs: Vec<&str> = langs.iter().map(String::as_str).collect();
                     let report = &mut job.report;
-                    let result = e.transcribe(&job.ogg, &mut |text| {
+                    let result = e.transcribe(&job.ogg, &langs, &mut |text| {
                         report(Event::Partial(text.to_string()));
                     });
                     (job.report)(match result {

@@ -1304,7 +1304,7 @@ async fn probe_transcribe() -> Result<()> {
     );
     let started = std::time::Instant::now();
     let text = engine
-        .transcribe_samples(&audio, &mut |_| {})
+        .transcribe_samples(&audio, &["ru"], &mut |_| {})
         .map_err(|e| anyhow::anyhow!(e))?;
     println!(
         "transcribed in {:.2} s: {} words, {} characters",
