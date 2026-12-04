@@ -441,7 +441,9 @@ impl MainView {
 
     /// The buttons of message `msg_id` beside its bubble (`bubble` wide and
     /// high; `at_left` for bubbles on the right, `near` when a round button
-    /// already stands at the right): drawn over the messages around it.
+    /// already stands at the right; `round`: the right edge of a round
+    /// video's button and the round's height): drawn over the messages around it.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_corner(
         &self,
         peer: Option<PeerKey>,
@@ -449,6 +451,7 @@ impl MainView {
         bubble: (f32, f32),
         at_left: bool,
         near: bool,
+        round: Option<(f32, f32)>,
         view: &WeakEntity<Self>,
     ) -> Vec<AnyElement> {
         let Some(peer) = peer else {
@@ -460,11 +463,14 @@ impl MainView {
             .map(|c| (c, false))
             .chain(ui.current.as_ref().map(|c| (c, true)))
             .filter(|(c, _)| c.peer == peer && c.msg_id == msg_id)
-            .map(|(c, current)| self.render_one_corner(c, current, bubble, at_left, near, view))
+            .map(|(c, current)| {
+                self.render_one_corner(c, current, bubble, at_left, near, round, view)
+            })
             .collect()
     }
 
     /// `Manager::paintButton`.
+    #[allow(clippy::too_many_arguments)]
     fn render_one_corner(
         &self,
         corner: &Corner,
@@ -472,17 +478,20 @@ impl MainView {
         (bubble_w, bubble_h): (f32, f32),
         at_left: bool,
         near: bool,
+        round: Option<(f32, f32)>,
         view: &WeakEntity<Self>,
     ) -> AnyElement {
         let p = self.palette();
         let (peer, msg_id) = (corner.peer, corner.msg_id);
         let (w, h) = (lg(SIZE.0), lg(SIZE.1));
-        let cx = if at_left {
+        let cx = if let Some((right, _)) = round {
+            right - w / 2.
+        } else if at_left {
             -lg(CENTER.0)
         } else {
             bubble_w + if near { 0. } else { lg(CENTER.0) }
         };
-        let cy = bubble_h + lg(CENTER.1);
+        let cy = round.map_or(bubble_h, |(_, round_h)| round_h) + lg(CENTER.1);
         let added = corner.added();
         let ratio = if corner.expanded_added > 0. {
             (added / corner.expanded_added).clamp(0., 1.)

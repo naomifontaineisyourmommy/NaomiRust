@@ -4772,6 +4772,24 @@ impl MainView {
                 }
                 _ => false,
             };
+        // `Gif::draw` for a round video (`isUnwrapped`), in the round's
+        // coordinates: on the left the info's right edge is put "at some
+        // arbitrary point" (`infoWidth - normalFont->height` past the round),
+        // so the info starts under its right edge; up to `maxRight`.
+        let is_round = matches!(plan, Some(media::Plan::Round(_)));
+        let media_left = lg(MSG_SIDE) + if with_userpic { lg(MSG_PHOTO_SKIP) } else { 0. };
+        let round_max_right = if with_userpic {
+            chat_width - lg(MSG_SIDE) - lg(MSG_MARGIN_FAR)
+        } else {
+            chat_width - 2. * lg(MSG_SIDE)
+        } - media_left;
+        let round_fit_right = if with_userpic {
+            round_max_right
+        } else {
+            chat_width - media_left
+        };
+        let round_info_right = (is_round && !right_side)
+            .then(|| (media_sticker_w + info_w - text_font.height).min(round_max_right));
         let hover_row = pane.live && info_over.is_some();
         let info_pill = info_over.filter(|_| show_pill).map(|kind| {
             let pill = media::render_info_pill(&info_line, kind, p, window).absolute();
@@ -4787,6 +4805,17 @@ impl MainView {
                         ))
                 }
                 // `UnwrappedMedia::calculateFullRight`: beside the sticker.
+                // A round's: `msgDateImgDelta` over its bottom, right-aligned
+                // at `round_info_right` (at the round's edge on the right).
+                media::InfoOver::Background if is_round => {
+                    let pill = pill.bottom(gpui::px(reactions_h + lg(media::DATE_IMG_DELTA)));
+                    match round_info_right {
+                        Some(right) => pill.left(gpui::px(
+                            right - info_w - 2. * lg(media::DATE_IMG_PADDING.0),
+                        )),
+                        None => pill.right(gpui::px(0.)),
+                    }
+                }
                 media::InfoOver::Background => {
                     let pill = pill.bottom(gpui::px(reactions_h));
                     if right_side {
@@ -4909,7 +4938,8 @@ impl MainView {
         } else {
             None
         };
-        let glow_rim = glow.as_ref().map(|(_, rim)| *rim);
+        // A round video draws its own circular glow (`render_round`).
+        let glow_rim = glow.as_ref().map(|(_, rim)| *rim).filter(|_| !unwrapped);
         let bubble = div()
             .relative()
             .flex_none()
@@ -5205,7 +5235,28 @@ impl MainView {
                 }));
             (panel, panel_w)
         });
+        // `Gif::draw` for a round video: the action beside the info's right edge;
+        // when it does not fit there it goes over the round, above the info.
+        let mut round_lift = 0.;
+        let round_action_left = round_info_right.map(|full_right| {
+            let size = lg(FAST_SHARE_SIZE);
+            let left = full_right + lg(FAST_SHARE_LEFT);
+            if left + size > round_fit_right {
+                let delta = lg(media::DATE_IMG_DELTA);
+                round_lift = delta + 2. * lg(media::DATE_IMG_PADDING.1) + date_font.height;
+                full_right - size - delta
+            } else {
+                left
+            }
+        });
+        if is_round {
+            // From the round's bottom, over the reactions under it.
+            round_lift += reactions_h;
+        }
         let action_left = (unwrapped_side && !right_side).then(|| {
+            if let Some(left) = round_action_left {
+                return left;
+            }
             let info_full =
                 lg(MSG_REPLY_PADDING_LEFT) + info_w + 2. * lg(media::DATE_IMG_PADDING.0);
             let full_right = media_sticker_w + info_full;
@@ -5236,7 +5287,7 @@ impl MainView {
             let button = if right_side {
                 button
                     .left(gpui::px(-size))
-                    .bottom(gpui::px(reactions_h + delta))
+                    .bottom(gpui::px(round_lift + delta))
             } else {
                 let skip = ((bubble_h - size) / 2.).clamp(0., lg(FAST_SHARE_BOTTOM));
                 button
@@ -5244,7 +5295,7 @@ impl MainView {
                         action_left.unwrap_or(media_sticker_w + lg(FAST_SHARE_LEFT)),
                     ))
                     .bottom(gpui::px(
-                        skip + action_h.map_or(0., |h| h + delta).max(delta),
+                        round_lift + skip + action_h.map_or(0., |h| h + delta).max(delta),
                     ))
             };
             button.child(self.render_round_transcribe(window))
@@ -5272,7 +5323,7 @@ impl MainView {
             div()
                 .id(SharedString::from(format!("fast-comments-{}", item.id)))
                 .absolute()
-                .bottom(gpui::px(skip))
+                .bottom(gpui::px(round_lift + skip))
                 .when(right_side, |d| d.left(side))
                 .when(!right_side, |d| match action_left {
                     Some(x) => d.left(gpui::px(x)),
@@ -5318,7 +5369,7 @@ impl MainView {
                 div()
                     .id(SharedString::from(format!("fast-share-{}", item.id)))
                     .absolute()
-                    .bottom(gpui::px(skip))
+                    .bottom(gpui::px(round_lift + skip))
                     .when(right_side, |d| d.left(side))
                     .when(!right_side, |d| match action_left {
                         Some(x) => d.left(gpui::px(x)),
@@ -5342,7 +5393,7 @@ impl MainView {
             div()
                 .id(SharedString::from(format!("go-to-original-{}", item.id)))
                 .absolute()
-                .bottom(gpui::px(skip))
+                .bottom(gpui::px(round_lift + skip))
                 .when(right_side, |d| d.left(side))
                 .when(!right_side, |d| match action_left {
                     Some(x) => d.left(gpui::px(x)),
@@ -5400,12 +5451,20 @@ impl MainView {
         let menu_view = view.clone();
         let live = pane.live;
         // The reaction button at the bubble's corner (`reactionButtonParameters`).
+        // `Gif::reactionButtonCenterOverride`: a round's button stands left of
+        // its info (`3 * msgDateImgPadding.x` before the info's text), at the
+        // round's bottom.
+        let round_corner = is_round.then(|| {
+            let right = round_info_right.unwrap_or(media_sticker_w);
+            (right - info_w - 4. * lg(media::DATE_IMG_PADDING.0), media_h)
+        });
         let corner = self.render_corner(
             pane.peer.filter(|_| live),
             item.id,
             (inner + 2. * pad_x, bubble_h),
             right_side,
             original.is_some() || post.is_some(),
+            round_corner,
             view,
         );
         let (move_view, leave_view) = (view.clone(), view.clone());
