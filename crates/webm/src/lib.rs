@@ -10,7 +10,7 @@ mod mkv;
 mod mp4;
 
 #[cfg(windows)]
-pub use mp4::{Reader, Source, VideoFrame};
+pub use mp4::{Reader, Source, VideoFrame, audio};
 
 pub use mkv::{Block, Video, demux};
 

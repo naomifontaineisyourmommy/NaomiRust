@@ -65,3 +65,45 @@ impl Engine {
         Ok(text)
     }
 }
+
+/// Samples at `rate` brought to the recognizer's 16 kHz: each output sample
+/// averages the input it covers (a box low-pass, enough for speech), then
+/// linear between neighbours when upsampling.
+pub fn resample_16k(samples: &[f32], rate: u32) -> Vec<f32> {
+    const OUT: f64 = 16_000.;
+    if rate == 0 || samples.is_empty() {
+        return Vec::new();
+    }
+    if rate == 16_000 {
+        return samples.to_vec();
+    }
+    let step = rate as f64 / OUT;
+    let count = (samples.len() as f64 / step).floor() as usize;
+    let last = samples.len() - 1;
+    (0..count)
+        .map(|i| {
+            let from = i as f64 * step;
+            if step <= 1. {
+                let at = from.floor() as usize;
+                let f = (from - at as f64) as f32;
+                let (a, b) = (samples[at.min(last)], samples[(at + 1).min(last)]);
+                a + (b - a) * f
+            } else {
+                let (a, b) = (from as usize, ((from + step) as usize).min(samples.len()));
+                let part = &samples[a.min(last)..b.max(a + 1).min(samples.len())];
+                part.iter().sum::<f32>() / part.len().max(1) as f32
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn resample_lengths() {
+        let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.01).sin()).collect();
+        assert_eq!(super::resample_16k(&tone, 48_000).len(), 16_000);
+        assert_eq!(super::resample_16k(&tone[..44_100], 44_100).len(), 16_000);
+        assert_eq!(super::resample_16k(&tone[..8_000], 8_000).len(), 16_000);
+    }
+}

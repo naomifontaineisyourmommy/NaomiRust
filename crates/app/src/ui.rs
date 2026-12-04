@@ -4518,6 +4518,7 @@ impl MainView {
         } else {
             text_w + 2. * pad_x
         };
+        self.media_ui.avail.set(max_text + 2. * pad_x);
         let enforced = media_in_bubble.and_then(|p| {
             self.media_bubble_width(p, max_text + 2. * pad_x, caption_w, min_for_media)
         });
@@ -4926,17 +4927,14 @@ impl MainView {
                 d.shadow(shadows)
             })
             .children(glow_rim.map(|rim| {
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .rounded_tl(tl)
-                    .rounded_tr(tr)
-                    .rounded_bl(bl)
-                    .rounded_br(br)
-                    .border(gpui::px(lg(1.5)))
-                    .border_color(rim)
+                let corners = gpui::Corners {
+                    top_left: tl,
+                    top_right: tr,
+                    bottom_left: bl,
+                    bottom_right: br,
+                };
+                let tail = (!next_attached && !bubbleless && !comments_root).then_some(right_side);
+                transcripts::glow_rim(rim, corners, tail)
             }))
             .w(gpui::px(bubble_w))
             .when(!bubbleless, |d| {
@@ -5217,6 +5215,40 @@ impl MainView {
             full_right.max(panel_right) + lg(FAST_SHARE_LEFT)
         });
         let side_panel = side_panel.map(|(panel, _)| panel);
+        // `Gif::paintTranscribe` for a round video: on the right side just
+        // left of the circle at its bottom; else after the time, above the
+        // share (or comments) button when there is one.
+        let round_transcribe = matches!(plan, Some(media::Plan::Round(_))).then(|| {
+            let size = lg(FAST_SHARE_SIZE);
+            let delta = lg(media::DATE_IMG_DELTA);
+            let action_h = if let Some(small) = &right_comments {
+                Some(if small.is_some() {
+                    size + lg(FAST_SHARE_BOTTOM) + scale::font(FONT_SIZE).height
+                } else {
+                    size
+                })
+            } else if original.is_some() || post.is_some() {
+                Some(size)
+            } else {
+                None
+            };
+            let button = div().absolute();
+            let button = if right_side {
+                button
+                    .left(gpui::px(-size))
+                    .bottom(gpui::px(reactions_h + delta))
+            } else {
+                let skip = ((bubble_h - size) / 2.).clamp(0., lg(FAST_SHARE_BOTTOM));
+                button
+                    .left(gpui::px(
+                        action_left.unwrap_or(media_sticker_w + lg(FAST_SHARE_LEFT)),
+                    ))
+                    .bottom(gpui::px(
+                        skip + action_h.map_or(0., |h| h + delta).max(delta),
+                    ))
+            };
+            button.child(self.render_round_transcribe(window))
+        });
         let right_comments_button = right_comments.map(|small| {
             let size = lg(FAST_SHARE_SIZE);
             let font = scale::font(FONT_SIZE);
@@ -5392,6 +5424,7 @@ impl MainView {
             .children(go_to)
             .children(share)
             .children(right_comments_button)
+            .children(round_transcribe)
             .children(code_pill)
             .children(corner)
             .when(live, |d| {

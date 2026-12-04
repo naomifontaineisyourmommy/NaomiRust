@@ -122,9 +122,14 @@ fn worker() -> &'static Mutex<Sender<Job>> {
                     engine = Some((pack, e.clone()));
                     let langs: Vec<&str> = langs.iter().map(String::as_str).collect();
                     let report = &mut job.report;
-                    let result = e.transcribe(&job.ogg, &langs, &mut |text| {
-                        report(Event::Partial(text.to_string()));
-                    });
+                    let mut progress = |text: &str| report(Event::Partial(text.to_string()));
+                    // Voice messages are Ogg/Opus, round videos MP4 with AAC.
+                    let result = if job.ogg.starts_with(b"OggS") {
+                        e.transcribe(&job.ogg, &langs, &mut progress)
+                    } else {
+                        video_audio(&job.ogg)
+                            .and_then(|audio| e.transcribe_samples(&audio, &langs, &mut progress))
+                    };
                     (job.report)(match result {
                         Ok(text) => Event::Done(text),
                         Err(e) => Event::Failed(e),
@@ -135,8 +140,22 @@ fn worker() -> &'static Mutex<Sender<Job>> {
     })
 }
 
-/// Transcribes a voice message (Ogg/Opus) on the worker; `report` is called
-/// from it.
+/// A round video's sound at 16 kHz.
+fn video_audio(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    #[cfg(windows)]
+    {
+        let (samples, rate) = tdr_webm::audio(bytes).map_err(|e| format!("sound: {e}"))?;
+        Ok(tdr_speech::resample_16k(&samples, rate))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bytes;
+        Err("no video sound decoder here".into())
+    }
+}
+
+/// Transcribes a voice message (Ogg/Opus) or a round video (MP4) on the
+/// worker; `report` is called from it.
 pub fn start(ogg: Vec<u8>, report: impl FnMut(Event) + Send + 'static) {
     let job = Job {
         ogg,

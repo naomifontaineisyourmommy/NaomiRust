@@ -126,7 +126,8 @@ async fn main() -> Result<()> {
         ["probe", "login"] => probe_login().await,
         ["probe", "media"] => probe_media().await,
         ["probe", "download-speed"] => probe_download_speed().await,
-        ["probe", "transcribe"] => probe_transcribe().await,
+        ["probe", "transcribe"] => probe_transcribe(false).await,
+        ["probe", "transcribe", "round"] => probe_transcribe(true).await,
         ["logout"] => logout().await,
         ["selftest", "reconnect"] => selftest_reconnect().await,
         ["selftest", "unknown-key"] => selftest_unknown_key().await,
@@ -1239,7 +1240,7 @@ async fn probe_download_speed() -> Result<()> {
 /// Downloads the speech models and transcribes Saved Messages' newest voice
 /// message on this computer (timings, word and character counts, language
 /// only: never the text).
-async fn probe_transcribe() -> Result<()> {
+async fn probe_transcribe(round: bool) -> Result<()> {
     use tdr_data::media::{DocKind, MediaView as V, of_message};
     let dir = data_dir().join("speech");
     let pack = tdr_speech::models::pack_for("ru");
@@ -1269,49 +1270,74 @@ async fn probe_transcribe() -> Result<()> {
     let self_id = store.meta_i64("self_id")?.unwrap_or(0);
     let mut peers = vec![tdr_data::tdr_storage::PeerKey::user(self_id)];
     peers.extend(store.dialogs(0, 60)?.iter().map(|d| d.dialog.peer));
-    let mut voice = None;
+    // A voice message, or up to three round videos (one may be silent).
+    let wanted = if round {
+        DocKind::Round
+    } else {
+        DocKind::Voice
+    };
+    let limit = if round { 3 } else { 1 };
+    let mut found = Vec::new();
     for peer in peers {
         let history = store.history(peer, 300)?;
-        voice = history
-            .messages
-            .iter()
-            .find_map(|m| match of_message(&m.raw)? {
-                V::Document { doc, .. } if doc.kind == DocKind::Voice => Some((peer, m.id)),
-                _ => None,
-            });
-        if voice.is_some() {
+        found.extend(
+            history
+                .messages
+                .iter()
+                .filter_map(|m| match of_message(&m.raw)? {
+                    V::Document { doc, .. } if doc.kind == wanted => Some((peer, m.id)),
+                    _ => None,
+                }),
+        );
+        if found.len() >= limit {
             break;
         }
     }
-    let Some((peer, id)) = voice else {
-        println!("no voice messages");
+    found.truncate(limit);
+    if found.is_empty() {
+        println!(
+            "no {} messages",
+            if round { "round video" } else { "voice" }
+        );
         return Ok(());
-    };
+    }
     let mut sync = Sync::new(client.clone(), open_cache()?)?;
-    sync.fetch_messages(peer, &[id]).await?;
-    let row = open_cache()?.message(peer, id)?.context("message")?;
-    let Some(V::Document { doc, .. }) = of_message(&row.raw) else {
-        bail!("no document");
-    };
-    let bytes = tdr_data::media::download(&client, &doc.file()).await?;
-    let started = std::time::Instant::now();
-    let audio = tdr_speech::ogg::decode(&bytes).map_err(|e| anyhow::anyhow!(e))?;
-    let seconds = audio.len() as f64 / 16000.;
-    println!(
-        "{} bytes, {seconds:.1} s of audio, decoded in {:.2} s",
-        bytes.len(),
-        started.elapsed().as_secs_f64()
-    );
-    let started = std::time::Instant::now();
-    let text = engine
-        .transcribe_samples(&audio, &["ru"], &mut |_| {})
-        .map_err(|e| anyhow::anyhow!(e))?;
-    println!(
-        "transcribed in {:.2} s: {} words, {} characters",
-        started.elapsed().as_secs_f64(),
-        text.split_whitespace().count(),
-        text.chars().count()
-    );
+    for (peer, id) in found {
+        sync.fetch_messages(peer, &[id]).await?;
+        let row = open_cache()?.message(peer, id)?.context("message")?;
+        let Some(V::Document { doc, .. }) = of_message(&row.raw) else {
+            bail!("no document");
+        };
+        let bytes = tdr_data::media::download(&client, &doc.file()).await?;
+        let started = std::time::Instant::now();
+        let audio = if round {
+            let (samples, rate) = tdr_webm::audio(&bytes)?;
+            let peak = samples.iter().fold(0f32, |m, s| m.max(s.abs()));
+            println!(
+                "sound: {} samples at {rate} Hz, peak {peak:.3}",
+                samples.len()
+            );
+            tdr_speech::resample_16k(&samples, rate)
+        } else {
+            tdr_speech::ogg::decode(&bytes).map_err(|e| anyhow::anyhow!(e))?
+        };
+        let seconds = audio.len() as f64 / 16000.;
+        println!(
+            "{} bytes, {seconds:.1} s of audio, decoded in {:.2} s",
+            bytes.len(),
+            started.elapsed().as_secs_f64()
+        );
+        let started = std::time::Instant::now();
+        let text = engine
+            .transcribe_samples(&audio, &["ru"], &mut |_| {})
+            .map_err(|e| anyhow::anyhow!(e))?;
+        println!(
+            "transcribed in {:.2} s: {} words, {} characters",
+            started.elapsed().as_secs_f64(),
+            text.split_whitespace().count(),
+            text.chars().count()
+        );
+    }
     Ok(())
 }
 

@@ -1877,7 +1877,9 @@ fn pinned_items(store: &Storage, peer: PeerKey, rows: &[MessageRow]) -> Vec<Pinn
         .map(|m| {
             let (media, service, info) = message_content(store, m, is_channel);
             let full = row_text(m, &info);
-            let first = full.lines().next().unwrap_or("").to_string();
+            // `TextUtilities::SingleLine`: the whole text, its line breaks
+            // as spaces (cut by the bar's width).
+            let first = full.replace(['\n', '\r'], " ").trim().to_string();
             let image = tdr_data::media::of_message(&m.raw)
                 .as_ref()
                 .and_then(|v| preview_images(v, (peer, m.id)).into_iter().next());
@@ -6201,6 +6203,16 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
         "",
         Some(V::Document {
             doc: video(522, DocKind::Round, 240, 240, 12., 900_000),
+            spoiler: false,
+        }),
+        None,
+    );
+    // An own round video too (its transcribe button sits left of it).
+    push(
+        true,
+        "",
+        Some(V::Document {
+            doc: video(523, DocKind::Round, 240, 240, 9., 640_000),
             spoiler: false,
         }),
         None,

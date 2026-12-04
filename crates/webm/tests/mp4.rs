@@ -88,3 +88,14 @@ fn reads_mp4_while_it_downloads() {
     thread.join().unwrap();
     assert!((25..=31).contains(&frames), "{frames} frames");
 }
+
+#[cfg(windows)]
+#[test]
+fn reads_mp4_sound_or_reports_none() {
+    let bytes = include_bytes!("data/test.mp4");
+    // The test clip may have no sound track: then an error, never a panic.
+    if let Ok((samples, rate)) = tdr_webm::audio(bytes) {
+        assert!(rate > 0);
+        eprintln!("{} samples at {rate} Hz", samples.len());
+    }
+}

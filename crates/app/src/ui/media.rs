@@ -310,6 +310,8 @@ pub(super) struct MediaUi {
     pub(super) unread: Cell<bool>,
     /// The message being drawn's time block (`skipBlockWidth`).
     pub(super) skip_w: Cell<f32>,
+    /// The width the message being drawn may take.
+    pub(super) avail: Cell<f32>,
     /// The message being drawn (its chat and id).
     pub(super) item: Cell<Option<(PeerKey, i32)>>,
     /// Its transcription: shown (the button collapses it), running since.
@@ -1072,6 +1074,10 @@ impl MainView {
                 } else {
                     doc.clone()
                 }),
+                // `Document` with `_transcribedRound`: a round video whose
+                // transcription shows is drawn like a voice message (a round
+                // has no caption, so any text is the transcription).
+                DocKind::Round if !item.text.is_empty() => Plan::File(doc.clone()),
                 DocKind::Round => Plan::Round(doc.clone()),
                 DocKind::Sticker => {
                     // `Sticker::Size`: its dimensions within 224 x 224.
@@ -1207,7 +1213,7 @@ impl MainView {
                 let left = lg(layout.padding[0]) + lg(layout.thumb) + lg(layout.thumb_skip);
                 let status = text_width(window, &file_status(doc), FONT, FontWeight::NORMAL);
                 let mut w = lg(FILE_MIN_WIDTH).max(left + status + lg(layout.padding[2]));
-                if doc.kind == DocKind::Voice {
+                if matches!(doc.kind, DocKind::Voice | DocKind::Round) {
                     w = w.max(
                         WAVE_SAMPLES as f32 * (lg(WAVE_BAR) + lg(WAVE_SKIP))
                             + lg(layout.padding[0])
@@ -1380,7 +1386,12 @@ impl MainView {
         let line_h = scale::font(FONT).height;
         let pads = lg(PAD[0]) + lg(PAD[2]);
         match plan {
-            Plan::Photo(photo) => photo_height(photo.dimensions(), w, caption_w),
+            Plan::Photo(photo) => photo_height(
+                photo.dimensions(),
+                w,
+                self.media_ui.avail.get().max(w),
+                caption_w,
+            ),
             Plan::Video(doc) => {
                 let (vw, vh) = video_size(doc);
                 let (_, h) = media_size((vw, vh), w);
@@ -1479,7 +1490,7 @@ impl MainView {
                     h -= scale::font(DATE_FONT).height;
                 }
                 if let Some(p) = photo {
-                    h += lg(MEDIA_IN_BUBBLE_SKIP) + photo_height(p.dimensions(), inner, 0.);
+                    h += lg(MEDIA_IN_BUBBLE_SKIP) + photo_height(p.dimensions(), inner, inner, 0.);
                 }
                 page_box_padding((top, bottom)).1 + h + page_box_padding((top, bottom)).3
             }
@@ -1957,10 +1968,20 @@ impl MainView {
                     window,
                 ))
         });
+        let glow = self
+            .media_ui
+            .item
+            .get()
+            .and_then(|(_, id)| self.transcript_glow(id));
         div()
             .relative()
             .size(gpui::px(side))
+            .rounded_full()
+            .when_some(glow.as_ref(), |d, (lights, _)| d.shadow(lights.clone()))
             .child(picture)
+            .children(glow.map(|(_, rim)| {
+                super::transcripts::glow_rim(rim, Corners::all(gpui::px(side / 2.)), None)
+            }))
             .children(radial)
             .child(
                 date_pill(
@@ -1973,6 +1994,70 @@ impl MainView {
                 .top_auto()
                 .bottom(gpui::px(0.)),
             )
+            .into_any_element()
+    }
+
+    /// `TranscribeButton` of a round video (`roundview`): a service circle
+    /// as big as the share button with `historyFastTranscribeIcon`, the lock
+    /// at `historyFastTranscribeLockPos`, the arc running while the text is
+    /// made.
+    pub(super) fn render_round_transcribe(&self, window: &Window) -> AnyElement {
+        let p = self.palette();
+        let size = lg(super::FAST_SHARE_SIZE);
+        let me = self.me.clone();
+        let item = self.media_ui.item.get();
+        let (_, running) = self.media_ui.transcript.get().unwrap_or((false, None));
+        let fg = p.msg_service_fg;
+        let arc = running.map(|since| {
+            crate::repaint::at(Instant::now() + std::time::Duration::from_millis(33));
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    paint_outline_arc(
+                        window,
+                        bounds,
+                        size / 2.,
+                        since.elapsed().as_secs_f32(),
+                        c(fg),
+                    );
+                },
+            )
+            .absolute()
+            .size_full()
+        });
+        let locked = self.media_ui.locked.get() && running.is_none();
+        div()
+            .id(gpui::SharedString::from(format!(
+                "round-transcribe-{}",
+                item.map_or(0, |(_, id)| id)
+            )))
+            .relative()
+            .size(gpui::px(size))
+            .rounded_full()
+            .bg(c(p.msg_service_bg))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .child(icon(Icon::Transcribe, fg, window))
+            .children(arc)
+            .when(locked, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(scale::px(18.))
+                        .top(scale::px(13.))
+                        .child(icon(Icon::MiniLock, fg, window)),
+                )
+            })
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| {
+                let Some((peer, id)) = item else { return };
+                let _ = me.update(cx, |this, cx| {
+                    this.toggle_transcript(peer, id);
+                    cx.notify();
+                });
+            })
             .into_any_element()
     }
 
@@ -2326,7 +2411,9 @@ impl MainView {
                 // `isSongWithCover`: music with a thumbnail shows it in the
                 // circle (`DrawThumbnailAsSongCover`, darkened by
                 // `songCoverOverlayFg`) with `historyFileThumbPlay` over it.
-                _ if doc.kind == DocKind::Audio && doc.thumb().is_some() => {
+                _ if (doc.kind == DocKind::Audio && doc.thumb().is_some())
+                    || doc.kind == DocKind::Round =>
+                {
                     let loc = doc.thumb().map(|t| doc.thumb_file(t));
                     let stripped = doc
                         .stripped
@@ -2405,7 +2492,7 @@ impl MainView {
                 );
             }
         }
-        if doc.kind == DocKind::Voice {
+        if matches!(doc.kind, DocKind::Voice | DocKind::Round) {
             let active = if out {
                 p.msg_waveform_out_active
             } else {
@@ -2416,7 +2503,11 @@ impl MainView {
             } else {
                 p.msg_waveform_in_inactive
             };
-            let waveform = doc.waveform.clone();
+            let waveform = if doc.kind == DocKind::Round {
+                round_waveform(doc.id)
+            } else {
+                doc.waveform.clone()
+            };
             // `TranscribeButton` after the waveform (`historyTranscribeSkip`),
             // as tall as its top line.
             let transcribe_w = lg(TRANSCRIBE_SKIP + TRANSCRIBE_SIZE.0);
@@ -2545,7 +2636,8 @@ impl MainView {
         };
         // `isUnreadMedia`: a voice message not listened to has a dot after its
         // status (`mediaUnreadSize` at `mediaUnreadSkip`, `mediaUnreadTop`).
-        let dot = (doc.kind == DocKind::Voice && self.media_ui.unread.get()).then(|| {
+        let voice = matches!(doc.kind, DocKind::Voice | DocKind::Round);
+        let dot = (voice && self.media_ui.unread.get()).then(|| {
             let status_w = text_width(window, &status, FONT, FontWeight::NORMAL).ceil();
             div()
                 .absolute()
@@ -2869,7 +2961,7 @@ impl MainView {
                 .map(|p| p.dimensions())
                 .or_else(|| page.document.as_ref().map(|d| (d.w.max(1), d.h.max(1))));
             photo.map(|dims| {
-                let h = photo_height(dims, inner, 0.);
+                let h = photo_height(dims, inner, inner, 0.);
                 (inner, h)
             })
         });
@@ -3448,7 +3540,7 @@ impl MainView {
             }
         }
         if let Some(photo) = photo {
-            let (pw, ph) = (inner, photo_height(photo.dimensions(), inner, 0.));
+            let (pw, ph) = (inner, photo_height(photo.dimensions(), inner, inner, 0.));
             boxed = boxed.child(
                 div()
                     .absolute()
@@ -3876,6 +3968,28 @@ fn paint_timestamp_mark(
 }
 
 /// `PaintWaveform`: the bars of a voice message, played part `progress`.
+/// `FillWaveform`: a transcribed round video has no waveform, it gets a
+/// random one (random once per document here too, the same every frame).
+fn round_waveform(id: i64) -> Vec<u8> {
+    let mut seed = id as u64 ^ 0x9e37_79b9_7f4a_7c15;
+    let mut next = move || {
+        // splitmix64
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) & 0xff) as u8
+    };
+    let mut wave = vec![0u8; WAVE_SAMPLES];
+    for i in (1..WAVE_SAMPLES).step_by(2) {
+        let (low, high) = (next(), next());
+        let peak = high % 31;
+        wave[i - 1] = peak.saturating_sub(low % 3 + 2);
+        wave[i] = peak;
+    }
+    wave
+}
+
 fn paint_waveform(
     window: &mut Window,
     bounds: Bounds<Pixels>,
@@ -3971,10 +4085,24 @@ fn photo_media_size(desired: (f32, f32), width: f32, max_width: f32) -> (f32, f3
 }
 
 /// `Photo::countCurrentSize` in a bubble `w` wide (the caption may widen it).
-fn photo_height(dims: (i32, i32), w: f32, _caption_w: f32) -> f32 {
+/// `avail`: the width the message may take (`countCurrentSize`'s
+/// `newWidth`): the picture's height comes from it, then the bubble's width
+/// `w` (its caption may widen it) shows more of it when little would be cut
+/// (`adjustHeightForLessCrop`: a phone screenshot under a caption is tall).
+fn photo_height(dims: (i32, i32), w: f32, avail: f32, caption_w: f32) -> f32 {
     let desired = photo_desired(dims);
-    let (_, h) = photo_media_size(desired, w, lg(MAX_MEDIA_SIZE));
-    adjust_for_less_crop(desired, (w, h.max(lg(MIN_PHOTO_SIZE))))
+    let original = (dims.0 as f32, dims.1 as f32);
+    // `countOptimalSize`'s `maxWidth` and `minHeight`.
+    let max_width = desired
+        .0
+        .max(lg(PHOTO_BUBBLE_MIN_WIDTH))
+        .max(desired.1)
+        .max(caption_w.min(lg(super::MSG_MAX_WIDTH)))
+        .min(lg(super::MSG_MAX_WIDTH));
+    let min_height = adjust_for_less_crop(original, (max_width, desired.1.max(lg(MIN_PHOTO_SIZE))));
+    let (_, h) = photo_media_size(desired, avail, max_width);
+    let h = adjust_for_less_crop(original, (w, h.max(lg(MIN_PHOTO_SIZE))));
+    if w >= max_width { h.min(min_height) } else { h }
 }
 
 /// `adjustHeightForLessCrop`: as tall as the picture at that width when
@@ -4450,7 +4578,7 @@ fn file_status(doc: &DocRef) -> String {
     match doc.kind {
         // Not downloaded (we never download voice messages first): the
         // duration and the size (`FormatDurationAndSizeText`).
-        DocKind::Voice | DocKind::Audio => {
+        DocKind::Voice | DocKind::Audio | DocKind::Round => {
             format!("{}, {}", format_duration(duration), format_size(doc.size))
         }
         _ => format_size(doc.size),

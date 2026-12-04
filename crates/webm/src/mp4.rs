@@ -363,3 +363,66 @@ impl Reader {
         }
     }
 }
+
+/// The sound of a video (a round video message's AAC track) as mono float
+/// samples and their rate, decoded by Media Foundation.
+pub fn audio(bytes: &[u8]) -> Result<(Vec<f32>, u32), Error> {
+    const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        crate::mf::startup();
+        let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).map_err(err)?;
+        stream
+            .Write(bytes.as_ptr().cast(), bytes.len() as u32, None)
+            .ok()
+            .map_err(err)?;
+        stream.Seek(0, STREAM_SEEK_SET, None).map_err(err)?;
+        let byte_stream = MFCreateMFByteStreamOnStream(&stream).map_err(err)?;
+        let reader = MFCreateSourceReaderFromByteStream(&byte_stream, None).map_err(err)?;
+        reader
+            .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
+            .map_err(err)?;
+        reader.SetStreamSelection(AUDIO, true).map_err(err)?;
+        let t = MFCreateMediaType().map_err(err)?;
+        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+            .map_err(err)?;
+        t.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)
+            .map_err(err)?;
+        reader.SetCurrentMediaType(AUDIO, None, &t).map_err(err)?;
+        let current = reader.GetCurrentMediaType(AUDIO).map_err(err)?;
+        let channels = current
+            .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
+            .map_err(err)?
+            .max(1) as usize;
+        let rate = current
+            .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
+            .map_err(err)?;
+        let mut samples = Vec::new();
+        loop {
+            let mut flags = 0u32;
+            let mut sample: Option<IMFSample> = None;
+            reader
+                .ReadSample(AUDIO, 0, None, Some(&mut flags), None, Some(&mut sample))
+                .map_err(err)?;
+            if let Some(sample) = sample {
+                let buffer = sample.ConvertToContiguousBuffer().map_err(err)?;
+                let mut data = std::ptr::null_mut();
+                let mut length = 0u32;
+                buffer
+                    .Lock(&mut data, None, Some(&mut length))
+                    .map_err(err)?;
+                let floats = std::slice::from_raw_parts(data as *const f32, length as usize / 4);
+                samples.extend(
+                    floats
+                        .chunks_exact(channels)
+                        .map(|frame| frame.iter().sum::<f32>() / channels as f32),
+                );
+                buffer.Unlock().map_err(err)?;
+            }
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                break;
+            }
+        }
+        Ok((samples, rate))
+    }
+}

@@ -352,8 +352,13 @@
   `media.rs`). The settings are `app_settings::local_transcription` and
   `transcription_langs` (`ui/language_box.rs`; the pack is `models::pack_of`,
   only the checked languages are passed; the cache key holds them). Research:
-  `docs/research/`. `tdr probe transcribe` times a real voice message
-  (counts only).
+  `docs/research/`. `tdr probe transcribe [round]` times a real voice message
+  (or round videos; counts only). Round videos: the sound is
+  `tdr_webm::audio` + `tdr_speech::resample_16k`, the button
+  `render_round_transcribe` (placed in `render_message`), the glow on the
+  circle in `render_round`; with text a round is `Plan::File` drawn like a
+  voice message (`round_waveform`). The glow's rim is `transcripts::glow_rim`
+  (fades out towards the tail's corner).
 - Bot buttons: `BotButton.color`/`icon` (`keyboardButtonStyle`),
   `bot_keyboard::button_label`. Invoices are `Plan::Card` with `boxed: false`.
 - The pinned bar follows the message at the list's bottom edge
