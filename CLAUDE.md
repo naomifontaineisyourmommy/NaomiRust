@@ -167,6 +167,13 @@
   chat list narrowed to userpics. Demo: Telegram Tips has comments, Design Team is a
   forum. A thread's rows outlive the cache (a busy group's cache is reset by
   `channelDifferenceTooLong`); deletions leave via `forget_in_thread`.
+  `TDR_THREAD_LOG=1` logs thread history updates and data-loop commands slower
+  than 300 ms (ids, counts, times); `tdr probe post <channel> <from> <to>` prints
+  posts' album/comments fields.
+- The data loop runs commands one by one: a request nothing waits for (views)
+  goes to a `tokio::spawn` task that sends its answer back as a command, and a
+  network error must never leave the loop through `?` (it ends the data thread;
+  `Sync::run` retries differences, only 401 goes up).
 - Markdown typed by hand is applied on send by `markdown.rs` (tdesktop's
   `getTextWithAppliedMarkdown`), called from `text_input`'s `enter`; the field keeps
   the raw text. Animated switches: forum open/close (`MainView::forum_hiding`,

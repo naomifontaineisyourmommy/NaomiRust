@@ -741,6 +741,15 @@ impl Engine {
         self.requesting = false;
         self.deadline = Some(now + GAP_TIMEOUT);
     }
+
+    /// A channel difference failed for now (a server or connection error,
+    /// `channelDifferenceFail`): asked again after the gap timeout.
+    pub fn channel_difference_failed(&mut self, channel_id: i64, now: Instant) {
+        if let Some(c) = self.channels.get_mut(&channel_id) {
+            c.requesting = false;
+            c.deadline = Some(now + GAP_TIMEOUT);
+        }
+    }
 }
 
 /// Applies pending entries that continue `*pts` (in arrival order) and drops the ones

@@ -33,6 +33,12 @@ pub enum Command {
         peer: PeerKey,
         ids: Vec<i32>,
     },
+    /// The answer to `ViewMessages` (the data loop's own command).
+    ViewsLoaded {
+        peer: PeerKey,
+        ids: Vec<i32>,
+        answer: Box<tdr_data::tdr_tl::enums::messages::MessageViews>,
+    },
     /// A thread (comments, a forum topic) read up to `max_id`
     /// (`RepliesList::readTill`).
     ReadThread {
@@ -463,6 +469,10 @@ pub enum Update {
         focus: Option<i32>,
         /// A thread of the chat (a topic, a post's comments): its root.
         thread: Option<i32>,
+    },
+    /// A post's comments could not be opened: the UI goes back to the channel.
+    CommentsFailed {
+        channel: PeerKey,
     },
     /// How many messages a thread has (its header: "12 comments", "5 messages").
     ThreadCount {
@@ -4682,6 +4692,11 @@ async fn run(
                     Command::ReopenChat(peer) => (Command::OpenChat(peer), true),
                     cmd => (cmd, false),
                 };
+                let timing = crate::profile::thread_log().then(|| {
+                    let name = format!("{cmd:?}");
+                    let name = name.split(['(', ' ', '{']).next().unwrap_or("").to_string();
+                    (name, std::time::Instant::now())
+                });
                 match cmd {
                     Command::Refresh => {
                         if let Some(previous) = open.take() {
@@ -4750,10 +4765,36 @@ async fn run(
                                 };
                                 send_history(sync.store(), group, &shown, None, &tx)?;
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                let _ = tx.send(Update::CommentsFailed { channel });
+                            }
                             Err(e) => {
                                 error!("discussion: {e}");
-                                let _ = tx.send(Update::Toast("Comments are not available.".into()));
+                                if crate::profile::thread_log() {
+                                    let cached = sync.store().message(channel, post).ok().flatten();
+                                    eprintln!(
+                                        "[thread] discussion failed: channel={channel:?} post={post} cached={} open={:?}",
+                                        cached.is_some(),
+                                        open
+                                    );
+                                }
+                                // `showRepliesForMessage`'s fail: a toast for the
+                                // known errors only (a post whose discussion copy is
+                                // gone answers MSG_ID_INVALID in tdesktop too).
+                                let error = e.to_string();
+                                let toast = if error.contains("CHANNEL_PRIVATE")
+                                    || error.contains("USER_BANNED_IN_CHANNEL")
+                                {
+                                    Some("Sorry, this group is not accessible.")
+                                } else if error.contains("MSG_ID_INVALID") {
+                                    Some("Message doesn't exist.")
+                                } else {
+                                    None
+                                };
+                                if let Some(text) = toast {
+                                    let _ = tx.send(Update::Toast(text.into()));
+                                }
+                                let _ = tx.send(Update::CommentsFailed { channel });
                             }
                         }
                     }
@@ -4835,14 +4876,36 @@ async fn run(
                         online.window_active = active;
                         online.update(&mut sync, false).await;
                     }
-                    Command::ViewMessages { peer, ids } => match sync.message_views(peer, ids).await {
-                        Ok(applied) => {
-                            if applied.edited > 0 && open == Some(peer) {
-                                send_history(sync.store(), peer, &shown, None, &tx)?;
-                            }
+                    // Asked for in a task: a slow answer (the server's -500s took
+                    // ten seconds) held every command after it, scrolled-to
+                    // history included.
+                    Command::ViewMessages { peer, ids } => {
+                        if let Some(input) = sync.input_peer(peer) {
+                            let (client, back) = (client.clone(), self_tx.clone());
+                            tokio::spawn(async move {
+                                match tdr_data::fetch_message_views(&client, input, ids.clone()).await {
+                                    Ok(answer) => {
+                                        let _ = back.send(Command::ViewsLoaded {
+                                            peer,
+                                            ids,
+                                            answer: Box::new(answer),
+                                        });
+                                    }
+                                    Err(e) => error!("views: {e}"),
+                                }
+                            });
                         }
-                        Err(e) => error!("views: {e}"),
-                    },
+                    }
+                    Command::ViewsLoaded { peer, ids, answer } => {
+                        match sync.apply_message_views(peer, &ids, *answer) {
+                            Ok(applied) => {
+                                if applied.edited > 0 && open == Some(peer) {
+                                    send_history(sync.store(), peer, &shown, None, &tx)?;
+                                }
+                            }
+                            Err(e) => error!("views: {e}"),
+                        }
+                    }
                     Command::ReadThread { peer, root, max_id } => {
                         if let Err(e) = sync.read_discussion(peer, root, max_id).await {
                             error!("read thread: {e}");
@@ -5534,7 +5597,15 @@ async fn run(
                                 match sync.replies_page(peer, *root, oldest, WINDOW_PAGE).await {
                                     Ok((page, _)) => {
                                         *older_done = page.is_empty();
+                                        let before = rows.len();
+                                        let got = page.len();
                                         rows.extend(page.into_iter().filter(|m| oldest == 0 || m.id < oldest));
+                                        if crate::profile::thread_log() {
+                                            eprintln!(
+                                                "[thread] older page: oldest={oldest} got={got} added={}",
+                                                rows.len() - before
+                                            );
+                                        }
                                     }
                                     Err(e) => error!("thread: {e}"),
                                 }
@@ -5565,7 +5636,11 @@ async fn run(
                             send_history(sync.store(), peer, &shown, None, &tx)?;
                         }
                     },
-                    Command::LoadOlder(_) => {}
+                    Command::LoadOlder(peer) => {
+                        if crate::profile::thread_log() {
+                            eprintln!("[thread] load older ignored: {peer:?} open={open:?}");
+                        }
+                    }
                     Command::LoadNewer(peer) if open == Some(peer) => {
                         if let Shown::Window {
                             rows, newer_done, ..
@@ -5999,6 +6074,11 @@ async fn run(
                         });
                     }
                 }
+                if let Some((name, at)) = timing
+                    && at.elapsed() > Duration::from_millis(300)
+                {
+                    eprintln!("[thread] slow command {name}: {} ms", at.elapsed().as_millis());
+                }
             }
             Some((peer, photo_id, bytes)) = pics_rx.recv() => {
                 loading.remove(&photo_id);
@@ -6039,7 +6119,11 @@ async fn run(
                 }
             }
             event = sync.wait_event(Duration::from_secs(5)) => {
+                let at = std::time::Instant::now();
                 let applied = sync.process(event).await?;
+                if crate::profile::thread_log() && at.elapsed() > Duration::from_millis(300) {
+                    eprintln!("[thread] slow update processing: {} ms", at.elapsed().as_millis());
+                }
                 sync_clock(&client);
                 if applied.filters_changed {
                     match sync.dialog_filters().await {
@@ -8180,6 +8264,7 @@ pub fn start_demo(
                 | Command::Read { .. }
                 | Command::WindowActive(_)
                 | Command::ViewMessages { .. }
+                | Command::ViewsLoaded { .. }
                 | Command::ReadThread { .. }
                 | Command::TranscriptDone { .. }
                 | Command::LoadUserpic { .. }

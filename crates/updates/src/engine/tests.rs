@@ -250,6 +250,23 @@ fn channels_have_their_own_pts() {
 }
 
 #[test]
+fn failed_channel_difference_is_asked_again() {
+    let mut e = Engine::new(Some(state(10, 0, 0)), [(777, 100)]);
+    let now = t0();
+    e.feed(short(channel_delete(777, 103, 1)), now);
+    let ask = [Action::GetChannelDifference {
+        channel_id: 777,
+        pts: 100,
+    }];
+    assert_eq!(e.poll(now + GAP_TIMEOUT).actions, ask);
+    // In flight: not asked twice.
+    assert!(e.poll(now + GAP_TIMEOUT * 2).actions.is_empty());
+    e.channel_difference_failed(777, now + GAP_TIMEOUT * 2);
+    assert!(e.poll(now + GAP_TIMEOUT * 2).actions.is_empty());
+    assert_eq!(e.poll(now + GAP_TIMEOUT * 3).actions, ask);
+}
+
+#[test]
 fn qts_sequence() {
     let mut e = Engine::new(Some(state(10, 3, 0)), []);
     let now = t0();

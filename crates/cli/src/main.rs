@@ -120,6 +120,11 @@ async fn main() -> Result<()> {
         ["probe", "entities"] => probe_entities(),
         ["probe", "bank-card", number] => probe_bank_card(number).await,
         ["probe", "folders"] => probe_folders().await,
+        ["probe", "post", channel, from, to] => probe_post(
+            channel.parse().context("channel id")?,
+            from.parse().context("from id")?,
+            to.parse().context("to id")?,
+        ),
         ["probe", "emoji"] => probe_emoji().await,
         ["probe", "emoji-speed"] => probe_emoji_speed().await,
         ["probe", "saved-emoji", dir] => probe_saved_emoji(dir).await,
@@ -1614,6 +1619,43 @@ fn probe_live(engine: &tdr_speech::Engine, audio: &[f32], codes: &[&str]) {
         100. * busy / (audio.len() as f64 / 16_000.),
         finish,
     );
+}
+
+/// A channel's cached posts by id: album, comments and forward fields only
+/// (never their text).
+fn probe_post(channel: i64, from: i32, to: i32) -> Result<()> {
+    let store = Storage::open_reader(cache_path())?;
+    let peer = PeerKey::channel(channel);
+    for id in from..=to {
+        let Some(row) = store.message(peer, id)? else {
+            continue;
+        };
+        let Some((layer, bytes)) = &row.raw else {
+            println!("{id}: no blob");
+            continue;
+        };
+        let Some(enums::Message::Message(m)) = tdr_tl::from_stored::<enums::Message>(*layer, bytes)
+        else {
+            println!("{id}: not a message (layer {layer})");
+            continue;
+        };
+        let kind = |d: String| d.split(['(', ' ', '{']).next().unwrap_or("").to_string();
+        let replies = m.replies.map(|enums::MessageReplies::MessageReplies(r)| {
+            format!(
+                "comments={} n={} channel={:?}",
+                r.comments, r.replies, r.channel_id
+            )
+        });
+        println!(
+            "{id}: layer={layer} grouped={:?} media={:?} fwd={} post={} replies={:?}",
+            m.grouped_id,
+            m.media.map(|x| kind(format!("{x:?}"))),
+            m.fwd_from.is_some(),
+            m.post,
+            replies
+        );
+    }
+    Ok(())
 }
 
 async fn probe_folders() -> Result<()> {

@@ -143,6 +143,21 @@ impl From<tdr_storage::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// `messages.getMessagesViews` (`ViewsManager`): posts seen, their counters back.
+pub async fn fetch_message_views(
+    client: &Client,
+    peer: enums::InputPeer,
+    ids: Vec<i32>,
+) -> Result<enums::messages::MessageViews> {
+    Ok(client
+        .invoke(&functions::messages::GetMessagesViews {
+            peer,
+            id: ids,
+            increment: true,
+        })
+        .await?)
+}
+
 /// What a sync step changed.
 #[derive(Debug, Default)]
 pub struct Applied {
@@ -2078,9 +2093,24 @@ impl Sync {
         let mut applied = self.commit(out)?;
         while let Some(action) = (!actions.is_empty()).then(|| actions.remove(0)) {
             let next = match action {
-                Action::GetDifference => self.get_difference().await?,
+                Action::GetDifference => self.get_difference().await,
                 Action::GetChannelDifference { channel_id, pts } => {
-                    self.get_channel_difference(channel_id, pts).await?
+                    self.get_channel_difference(channel_id, pts).await
+                }
+            };
+            // A server error (-500 "No workers running"), a flood wait or a lost
+            // connection is asked again after the gap timeout, as tdesktop's
+            // `differenceFail`/`channelDifferenceFail`: it used to end the data
+            // loop (the open chat then never loaded again). Only a dead session
+            // goes up.
+            let next = match next {
+                Ok(next) => next,
+                Err(Error::Api(ApiError::Rpc(e))) if e.code == 401 => {
+                    return Err(Error::Api(ApiError::Rpc(e)));
+                }
+                Err(e) => {
+                    warn!("{action:?}: {e}; asked again later");
+                    continue;
                 }
             };
             for a in &next.actions {
@@ -2100,8 +2130,13 @@ impl Sync {
             debug!("service notifications chat: {e}");
         }
         // After `differenceTooLong` the cached chat list is stale: reload it.
-        if self.reload_if_stale().await? {
-            applied.reloaded = true;
+        match self.reload_if_stale().await {
+            Ok(reloaded) => applied.reloaded |= reloaded,
+            Err(Error::Api(ApiError::Rpc(e))) if e.code == 401 => {
+                return Err(Error::Api(ApiError::Rpc(e)));
+            }
+            // Still stale: tried again after the next difference.
+            Err(e) => warn!("chat list reload: {e}"),
         }
         self.apply_drafts(&mut applied)?;
         Ok(applied)
@@ -2161,7 +2196,11 @@ impl Sync {
                 self.engine.forget_channel(channel_id);
                 Ok(Output::default())
             }
-            Err(e) => Err(e.into()),
+            Err(e) => {
+                self.engine
+                    .channel_difference_failed(channel_id, Instant::now());
+                Err(e.into())
+            }
         }
     }
 
@@ -2286,6 +2325,12 @@ fn apply_item(
             messages,
         } => {
             let peer = PeerKey::channel(*channel_id);
+            if std::env::var_os("TDR_THREAD_LOG").is_some() {
+                eprintln!(
+                    "[thread] cache reset of {peer:?}: {} messages kept",
+                    messages.len()
+                );
+            }
             w.delete_all_messages(peer)?;
             for row in messages.iter().filter_map(convert::message_row) {
                 w.put_message(&row)?;
@@ -3163,14 +3208,19 @@ impl Sync {
         let Some(input) = convert::input_peer(peer, access_hash) else {
             return Ok(Applied::default());
         };
-        let enums::messages::MessageViews::MessageViews(answer) = self
-            .client
-            .invoke(&functions::messages::GetMessagesViews {
-                peer: input,
-                id: ids.clone(),
-                increment: true,
-            })
-            .await?;
+        let answer = fetch_message_views(&self.client, input, ids.clone()).await?;
+        self.apply_message_views(peer, &ids, answer)
+    }
+
+    /// The answer of [`fetch_message_views`] (asked for outside the data
+    /// loop, so a slow server never holds it) written to the cache.
+    pub fn apply_message_views(
+        &mut self,
+        peer: PeerKey,
+        ids: &[i32],
+        answer: enums::messages::MessageViews,
+    ) -> Result<Applied> {
+        let enums::messages::MessageViews::MessageViews(answer) = answer;
         self.store_loaded(&[], &answer.users, &answer.chats)?;
         let mut applied = Applied::default();
         self.store.write(|w| {

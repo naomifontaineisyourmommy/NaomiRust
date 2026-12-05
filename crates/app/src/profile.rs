@@ -76,3 +76,10 @@ pub fn off(part: &str) -> bool {
         .iter()
         .any(|p| p == part)
 }
+
+/// `TDR_THREAD_LOG=1`: threads' history updates on stderr (counts and ids only).
+pub fn thread_log() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("TDR_THREAD_LOG").is_some());
+    *ON
+}

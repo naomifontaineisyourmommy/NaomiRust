@@ -1597,8 +1597,16 @@ impl MainView {
     /// The header's back arrow (or Esc): the previous chat slides back in from the
     /// left, where it was, and this one leaves to the right.
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.step_back(true, cx) {
+            window.focus(&self.input.focus_handle(cx));
+        }
+    }
+
+    /// The previous pane again (`tell_data`: the data side goes back too; not
+    /// when it never left, as for comments that failed to open).
+    fn step_back(&mut self, tell_data: bool, cx: &mut Context<Self>) -> bool {
         let Some(previous) = self.back_stack.pop() else {
-            return;
+            return false;
         };
         self.save_draft(cx);
         let closing = self.take_current_pane(cx);
@@ -1614,10 +1622,12 @@ impl MainView {
         }
         self.restore_draft(peer, cx);
         // The data side gives back the same history: the list keeps its position.
-        let _ = self.commands.send(Command::Back);
+        if tell_data {
+            let _ = self.commands.send(Command::Back);
+        }
         self.reveal_in_list(peer);
-        window.focus(&self.input.focus_handle(cx));
         cx.notify();
+        true
     }
 
     /// The open chat at its newest messages again (from a window around an older one).
@@ -2499,6 +2509,15 @@ impl MainView {
                     self.start_opening(peer);
                 }
             }
+            Update::CommentsFailed { channel } => {
+                let opening = self.thread.as_ref().is_some_and(|t| {
+                    t.root.is_none() && matches!(t.kind, threads::ThreadKind::Comments)
+                });
+                if opening && self.back_stack.last().is_some_and(|p| p.peer == channel) {
+                    self.thread = None;
+                    self.step_back(false, cx);
+                }
+            }
             Update::ThreadCount { peer, root, count } => {
                 if self.selected == Some(peer)
                     && let Some(t) = &mut self.thread
@@ -2526,6 +2545,7 @@ impl MainView {
                 thread,
             } => {
                 // A thread's history goes to the thread view, the chat's to the chat.
+                let view_root = self.thread.as_ref().map(|t| t.root);
                 let ours = match (&mut self.thread, thread) {
                     (None, None) => true,
                     (Some(t), Some(root)) if t.root.is_none_or(|r| r == root) => {
@@ -2534,6 +2554,13 @@ impl MainView {
                     }
                     _ => false,
                 };
+                if crate::profile::thread_log() {
+                    eprintln!(
+                        "[thread] history peer={peer:?} thread={thread:?} view={view_root:?}                          selected={} ours={ours} n={} complete={complete} newer={newer}",
+                        self.selected == Some(peer),
+                        messages.len()
+                    );
+                }
                 if self.selected == Some(peer) && ours {
                     self.history_complete = complete;
                     self.loading_older = false;
@@ -2574,6 +2601,9 @@ impl MainView {
                 }
             }
             Update::ChatInfo(item) => {
+                if crate::profile::thread_log() {
+                    eprintln!("[thread] chat info peer={:?}", item.peer);
+                }
                 self.extra_chats.insert(item.peer, *item);
             }
             Update::Pinned { peer, list } => self.set_pinned(peer, list),
@@ -3033,6 +3063,9 @@ impl MainView {
     fn load_older(&mut self) {
         if self.loading_older || self.history_complete || self.messages.is_empty() {
             return;
+        }
+        if crate::profile::thread_log() {
+            eprintln!("[thread] load older sent: n={}", self.messages.len());
         }
         if let Some(peer) = self.selected {
             self.loading_older = true;
