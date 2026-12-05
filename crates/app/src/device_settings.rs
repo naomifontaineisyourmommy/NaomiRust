@@ -2,8 +2,10 @@
 //! `captureDeviceId`, `cameraDeviceId`): `key=value` lines in
 //! `data/devices.txt` (`devices-demo.txt` for the demo). A missing or empty id
 //! is `tdr_devices::DEFAULT_ID`, the system's default device. Also the
-//! record button's type (`recordVideoMessages`) and whether the Play Once
-//! tip was seen (`ttlVoiceClickTooltipHidden`).
+//! record button's type (`recordVideoMessages`), whether the Play Once
+//! tip was seen (`ttlVoiceClickTooltipHidden`) and the other `readPref`
+//! values of `Core::Settings` ([`pref`]: the AI tooltips, the AI apply
+//! hotkey and its style).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +22,9 @@ static RECORD_VIDEO: AtomicBool = AtomicBool::new(false);
 static TTL_TIP_HIDDEN: AtomicBool = AtomicBool::new(false);
 const RECORD_VIDEO_KEY: &str = "record_video_messages";
 const TTL_TIP_KEY: &str = "ttl_voice_tip_hidden";
+/// Other `key=value` prefs, kept as they are.
+static PREFS: Mutex<std::collections::BTreeMap<String, String>> =
+    Mutex::new(std::collections::BTreeMap::new());
 
 fn slot(kind: Kind) -> usize {
     match kind {
@@ -57,6 +62,11 @@ pub fn load(demo: bool) {
             RECORD_VIDEO.store(value.trim() == "1", Ordering::Relaxed);
         } else if key.trim() == TTL_TIP_KEY {
             TTL_TIP_HIDDEN.store(value.trim() == "1", Ordering::Relaxed);
+        } else if !key.trim().is_empty() {
+            PREFS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.trim().to_string(), value.trim().to_string());
         }
     }
 }
@@ -99,6 +109,35 @@ pub fn set_ttl_tip_hidden() {
     save();
 }
 
+/// A `Core::Settings` pref (`readPref`), empty when unset.
+pub fn pref(key: &str) -> String {
+    PREFS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// A boolean pref (`readPref<bool>`).
+pub fn flag(key: &str) -> bool {
+    pref(key) == "1"
+}
+
+/// `writePref`: an empty value removes it.
+pub fn set_pref(key: &str, value: &str) {
+    {
+        let mut prefs = PREFS.lock().unwrap_or_else(|e| e.into_inner());
+        let value = value.replace(['\r', '\n'], "");
+        if value.is_empty() {
+            prefs.remove(key);
+        } else {
+            prefs.insert(key.to_string(), value);
+        }
+    }
+    save();
+}
+
 fn save() {
     let mut text = {
         let ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -119,6 +158,9 @@ fn save() {
         u8::from(record_video()),
         u8::from(ttl_tip_hidden())
     ));
+    for (key, value) in PREFS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        text.push_str(&format!("{key}={value}\n"));
+    }
     if let Err(e) = tdr_api::write_atomic(&path(), text.as_bytes()) {
         tracing::error!("devices: {e}");
     }

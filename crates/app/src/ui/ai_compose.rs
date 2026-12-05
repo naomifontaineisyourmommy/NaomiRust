@@ -30,6 +30,8 @@ use crate::rich_text::{Kind, TextColors, TextEntity};
 use crate::scale::{self, lg, px};
 use crate::text_input::{Submit, Tag, TagSpan, TextInput};
 
+mod tones;
+
 /// `boxWideWidth`; the title (`boxTitlePosition`, `boxTitleHeight`).
 const BOX_WIDTH: f32 = 364.;
 const TITLE_HEIGHT: f32 = 48.;
@@ -56,6 +58,8 @@ const STYLE_LABEL_TOP: f32 = 30.;
 const ACTIVE_ALPHA: f32 = 0.1;
 /// `aiComposeCard*`.
 const CARD_RADIUS: f32 = 22.;
+/// `aiComposeAuthorLabelTop`.
+const AUTHOR_TOP: f32 = 8.;
 const CARD_PADDING: [f32; 4] = [12., 16., 16., 16.];
 const SECTION_SKIP: f32 = 12.;
 /// `aiComposeCardTitle` (`defaultSubsectionTitle`: 14 px semibold, 22 px high).
@@ -260,7 +264,23 @@ pub(super) struct AiUi {
     /// "Cocoon" was opened at (its particles).
     cocoon_since: Option<Instant>,
     cocoon_logo: Option<Arc<RenderImage>>,
+    /// The first-time tooltip over the AI button (`AiTooltipManager`) and
+    /// the button's place in the window.
+    tip: super::important_tooltip::Tip,
+    button_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<gpui::Pixels>>>>,
+    /// "Choose Style" under the styles (`SetupStyleTooltip`), the styles'
+    /// and the box's places.
+    style_tip: super::important_tooltip::Tip,
+    style_tip_once: bool,
+    styles_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<gpui::Pixels>>>>,
+    editor_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<gpui::Pixels>>>>,
+    /// The style's menu, delete, preview and hotkey (`tones`).
+    boxes: tones::TonesUi,
 }
+
+/// `Core::Settings` prefs of the tooltips.
+const TOOLTIP_HIDDEN_PREF: &str = "ai_compose_tooltip_hidden";
+const STYLE_TOOLTIP_HIDDEN_PREF: &str = "ai_compose_style_tooltip_hidden";
 
 /// `ComposeAiContent`.
 pub(super) struct Editor {
@@ -301,6 +321,8 @@ struct LanguagePick {
 
 /// `CreateAiToneBox`.
 struct NewStyle {
+    /// "Edit Style" (`EditAiToneBox`): the style changed.
+    editing: Option<Tone>,
     name: Entity<TextInput>,
     prompt: Entity<TextInput>,
     emoji: i64,
@@ -542,6 +564,7 @@ impl MainView {
         if again {
             self.ai_request(cx);
         }
+        self.ai_demo_start();
         cx.notify();
     }
 
@@ -588,6 +611,7 @@ impl MainView {
 
     /// The AI button's click: the field's text with its formatting.
     fn open_ai_from_field(&mut self, cx: &mut Context<Self>) {
+        self.ai_tooltip_hide_and_remember();
         let input = self.input.read(cx);
         let text = input.text();
         let entities = crate::text_input::out_entities(&text, &input.tags());
@@ -643,6 +667,9 @@ impl MainView {
     ) {
         if self.live_styling_serial() == Some(serial) {
             self.live_composed(serial, result.map(|r| r.text), cx);
+            return;
+        }
+        if self.ai_in_place_composed(serial, &result, cx) {
             return;
         }
         let Some(e) = &mut self.ai.editor else {
@@ -706,6 +733,11 @@ impl MainView {
             return;
         }
         e.style = Some(key);
+        // `ComposeTooltipManager`: a chosen style hides "Choose Style" for good.
+        crate::device_settings::set_pref(STYLE_TOOLTIP_HIDDEN_PREF, "1");
+        self.ai
+            .style_tip
+            .toggle(false, &super::important_tooltip::RECORD);
         self.ai_request(cx);
     }
 
@@ -812,10 +844,16 @@ impl MainView {
             self.ai_ensure();
         }
         let shown = lines && !self.ai.tones.is_empty() && !self.record.active();
+        // `ComposeTooltipManager::updateVisibility`.
+        let tip = shown && !crate::device_settings::flag(TOOLTIP_HIDDEN_PREF);
+        self.ai
+            .tip
+            .toggle(tip, &super::important_tooltip::AI_COMPOSE);
         if !shown {
             self.ai.button_shown = None;
             return None;
         }
+        let bounds_cell = self.ai.button_bounds.clone();
         let started = *self.ai.button_shown.get_or_insert_with(Instant::now);
         let progress = (started.elapsed().as_secs_f32() / STARS_DURATION.as_secs_f32()).min(1.);
         if progress < 1. {
@@ -860,7 +898,146 @@ impl MainView {
                 |this, _, cx| this.open_ai_from_field(cx),
             )
             .child(star(Icon::AiStar1, star1))
-            .child(star(Icon::AiStar2, star2)),
+            .child(star(Icon::AiStar2, star2))
+            .child(
+                canvas(move |b, _, _| bounds_cell.set(Some(b)), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            ),
+        )
+    }
+
+    /// "Choose Style" under the styles, centered in the box.
+    fn render_style_tooltip(&self, window: &Window) -> Option<AnyElement> {
+        use super::important_tooltip as tt;
+        let wrap = self.ai.styles_bounds.get()?;
+        let frame = self.ai.editor_bounds.get()?;
+        let p = self.palette();
+        let fg = Hsla::from(c(p.toast_fg));
+        let (lines, label_w) =
+            tt::nice_lines(window, "Choose Style", tt::LABEL_FONT, lg(tt::LABEL_MAX));
+        let line_h = f32::from(scale::font(tt::LABEL_FONT).line_height());
+        let pad = lg(tt::RECORD.padding);
+        let w = label_w + 2. * pad;
+        let h = lines.len() as f32 * line_h + 2. * pad;
+        let content = div()
+            .pl(gpui::px(pad))
+            .pt(gpui::px(pad))
+            .child(tt::label(lines, tt::LABEL_FONT, fg))
+            .into_any_element();
+        let (box_x, box_w) = (f32::from(frame.origin.x), f32::from(frame.size.width));
+        let (wx, wy) = (f32::from(wrap.origin.x), f32::from(wrap.origin.y));
+        let (ww, wh) = (f32::from(wrap.size.width), f32::from(wrap.size.height));
+        let arrow = lg(tt::RECORD.arrow);
+        let skip = lg(TABS_BOTTOM);
+        let position = move |tw: f32, _th: f32| {
+            let left = (wx - box_x + (ww - tw) / 2.).min(box_w - tw).max(0.);
+            (
+                (box_x + left).round(),
+                (wy + wh - arrow - skip / 2.).round(),
+            )
+        };
+        tt::render(
+            &tt::RECORD,
+            &self.ai.style_tip,
+            tt::Placement {
+                area: wrap,
+                parent: frame,
+                side: tt::Side::Bottom,
+                left: false,
+                position: Some(Box::new(position)),
+            },
+            content,
+            (w, h),
+            p.toast_bg,
+            window,
+        )
+    }
+
+    /// `ComposeTooltipManager::hideAndRemember`.
+    fn ai_tooltip_hide_and_remember(&mut self) {
+        if !crate::device_settings::flag(TOOLTIP_HIDDEN_PREF) {
+            crate::device_settings::set_pref(TOOLTIP_HIDDEN_PREF, "1");
+        }
+        self.ai
+            .tip
+            .toggle(false, &super::important_tooltip::AI_COMPOSE);
+    }
+
+    /// The AI button's first tooltip ("Rewrite, translate, or correct your
+    /// text using AI." with a cross), over the button (`pointAt` of the
+    /// button grown by `historyAiComposeTooltipSkip`).
+    pub(super) fn render_ai_tooltip(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use super::important_tooltip as tt;
+        let button = self.ai.button_bounds.get()?;
+        let parent = self.record.composer.get()?;
+        let p = self.palette();
+        let fg = Hsla::from(c(p.toast_fg));
+        let (lines, label_w) = tt::nice_lines(
+            window,
+            "Rewrite, translate, or correct your text using AI.",
+            tt::LABEL_FONT,
+            lg(tt::LABEL_MAX),
+        );
+        let line_h = f32::from(scale::font(tt::LABEL_FONT).line_height());
+        let [pl, pt, _, pb] = tt::WITH_CLOSE_PADDING.map(lg);
+        let hide_w = lg(tt::HIDE_WIDTH);
+        let w = pl + label_w + hide_w;
+        let h = pt + lines.len() as f32 * line_h + pb;
+        let content = div()
+            .relative()
+            .w(gpui::px(w))
+            .h(gpui::px(h))
+            .child(
+                div()
+                    .absolute()
+                    .left(gpui::px(pl))
+                    .top(gpui::px(pt))
+                    .child(tt::label(lines, tt::LABEL_FONT, fg)),
+            )
+            .child(
+                div()
+                    .id("ai-tooltip-hide")
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .w(gpui::px(hide_w))
+                    .h(gpui::px(h))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(Icon::VideoTooltip, p.toast_fg, window))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ai_tooltip_hide_and_remember();
+                        cx.notify();
+                    })),
+            )
+            .into_any_element();
+        let skip = lg(8.);
+        let area = Bounds::new(
+            point(button.origin.x, button.origin.y - gpui::px(skip)),
+            size(button.size.width, button.size.height + gpui::px(2. * skip)),
+        );
+        tt::render(
+            &tt::AI_COMPOSE,
+            &self.ai.tip,
+            tt::Placement {
+                area,
+                parent,
+                side: tt::Side::Top,
+                left: true,
+                position: None,
+            },
+            content,
+            (w, h),
+            p.toast_bg,
+            window,
         )
     }
 
@@ -881,6 +1058,12 @@ impl MainView {
         let flooded = e.flooded;
         let has_result = e.has_result();
         let has_style = e.tone(&self.ai.tones).is_some();
+        // `setAuthorId`: a ready Style result names the style's author.
+        let author = e
+            .tone(&self.ai.tones)
+            .filter(|t| t.author_id != 0 && !t.author_name.is_empty())
+            .filter(|_| mode == Mode::Style && card == Card::Ready)
+            .map(|t| (t.author_id, t.author_name.clone()));
         let width = lg(BOX_WIDTH);
         let inner = width - 2. * lg(MARGIN);
 
@@ -940,6 +1123,38 @@ impl MainView {
         let tabs = self.render_ai_modes(mode, inner, window, cx);
         let styles = (mode == Mode::Style).then(|| self.render_ai_styles(inner, window, cx));
         let card_el = self.render_ai_card(inner, window, cx);
+        let author_el = author.map(|(id, name)| {
+            let font = scale::font(12.);
+            let over = self.hovered_button("ai-author");
+            div()
+                .flex_none()
+                .pt(px(AUTHOR_TOP))
+                .flex()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(font.size)
+                .line_height(font.line_height())
+                .text_color(c(p.window_sub_text_fg))
+                .child("Style by ")
+                .child(
+                    div()
+                        .id("ai-author")
+                        .cursor_pointer()
+                        .text_color(c(p.window_active_text_fg))
+                        .when(over, |d| d.underline())
+                        .child(name)
+                        .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                            this.set_button_hover("ai-author", *h);
+                            cx.notify();
+                        }))
+                        // tdesktop shows the profile; profiles come later, the
+                        // chat opens (as mentions in messages do).
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.layers.close_box();
+                            this.go_to_original(PeerKey::user(id), None, window, cx);
+                        })),
+                )
+        });
 
         // The body scrolls when the window is too low.
         let window_h = f32::from(window.viewport_size().height) - lg(super::TITLE_HEIGHT);
@@ -965,10 +1180,28 @@ impl MainView {
             .overflow_y_scroll()
             .track_scroll(&scroll)
             .px(px(MARGIN))
-            .child(card_el);
+            .child(card_el)
+            .children(author_el);
 
         let buttons =
             self.render_ai_buttons(mode, has_result, has_style, flooded, loading, window, cx);
+
+        // `SetupStyleTooltip`: shown in Style mode until a style is chosen
+        // once; the first time without the animation.
+        let want = mode == Mode::Style && !crate::device_settings::flag(STYLE_TOOLTIP_HIDDEN_PREF);
+        if want != self.ai.style_tip.visible() {
+            if want && !self.ai.style_tip_once {
+                self.ai.style_tip_once = true;
+                self.ai.style_tip.toggle_fast(true);
+            } else {
+                self.ai
+                    .style_tip
+                    .toggle(want, &super::important_tooltip::RECORD);
+            }
+        }
+        let style_tooltip = self.render_style_tooltip(window);
+        let (styles_cell, box_cell) =
+            (self.ai.styles_bounds.clone(), self.ai.editor_bounds.clone());
 
         div()
             .id("layer-box")
@@ -991,13 +1224,29 @@ impl MainView {
             )
             .children(styles.map(|s| {
                 div()
+                    .relative()
                     .flex_none()
                     .px(px(MARGIN))
                     .pb(px(TABS_BOTTOM))
                     .child(s)
+                    .child(
+                        canvas(move |b, _, _| styles_cell.set(Some(b)), |_, _, _, _| {})
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                    )
             }))
             .child(body)
             .child(buttons)
+            .child(
+                canvas(move |b, _, _| box_cell.set(Some(b)), |_, _, _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            )
+            .children(style_tooltip)
             .child(
                 div()
                     .absolute()
@@ -1240,7 +1489,17 @@ impl MainView {
                         this.release_buttons();
                         on_pick(this, i, cx);
                         cx.notify();
-                    })),
+                    }))
+                    // The editor's custom styles have a menu.
+                    .when(id == "ai-style", |d| {
+                        d.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                                this.open_style_menu(i, e.position);
+                                cx.notify();
+                            }),
+                        )
+                    }),
             );
         }
         let p_bg = p.box_bg;
@@ -2165,6 +2424,11 @@ impl MainView {
     // ----- New Style -----
 
     fn open_new_style(&mut self, cx: &mut Context<Self>) {
+        self.open_style_box(None, cx);
+    }
+
+    /// "New Style", or "Edit Style" filled with the style's fields.
+    fn open_style_box(&mut self, editing: Option<Tone>, cx: &mut Context<Self>) {
         let palette = self.palette();
         let name = cx.new(|cx| {
             let mut field = TextInput::new("Style Name (for example, \"Pirate\")", palette, cx);
@@ -2184,12 +2448,20 @@ impl MainView {
             .detach();
         cx.observe(&prompt, |_: &mut Self, _, cx| cx.notify())
             .detach();
+        if let Some(tone) = &editing {
+            name.update(cx, |f, cx| f.set_text(tone.title.clone(), cx));
+            prompt.update(cx, |f, cx| f.set_text(tone.prompt.clone(), cx));
+        }
         self.ensure_emoji_sets();
+        let (emoji, author) = editing
+            .as_ref()
+            .map_or((0, false), |t| (t.emoji_id, t.author_id != 0));
         self.ai.new_style = Some(NewStyle {
+            editing,
             name,
             prompt,
-            emoji: 0,
-            author: false,
+            emoji,
+            author,
             pending: false,
             focus_pending: true,
             icons_scroll: gpui::ScrollHandle::new(),
@@ -2223,6 +2495,16 @@ impl MainView {
             return;
         }
         s.pending = true;
+        if let Some(tone) = s.editing.clone() {
+            let _ = self.commands.send(Command::AiUpdateTone {
+                tone,
+                title: name.chars().take(12).collect(),
+                prompt: prompt.chars().take(1024).collect(),
+                emoji_id: s.emoji,
+                display_author: s.author,
+            });
+            return;
+        }
         let _ = self.commands.send(Command::AiCreateTone {
             title: name.chars().take(12).collect(),
             prompt: prompt.chars().take(1024).collect(),
@@ -2244,7 +2526,7 @@ impl MainView {
                 if !self.ai.tones.iter().any(|t| t.key() == tone.key()) {
                     self.ai.tones.push(tone.clone());
                 }
-                self.show_toast(&format!("{} Style Created!", tone.title), None);
+                self.show_tone_toast(&tone, true);
                 if let Some(e) = &mut self.ai.editor
                     && e.mode == Mode::Style
                 {
@@ -2315,6 +2597,7 @@ impl MainView {
             s.author,
             s.pending,
         );
+        let editing = s.editing.clone();
         let width = lg(BOX_WIDTH);
         let title_font = scale::font(16.);
         // The icon: a circle with the chosen emoji or the placeholder.
@@ -2377,7 +2660,11 @@ impl MainView {
                     .line_height(title_font.line_height())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(p.box_title_fg))
-                    .child("New Style"),
+                    .child(if editing.is_some() {
+                        "Edit Style"
+                    } else {
+                        "New Style"
+                    }),
             )
             .child(icon_button)
             .child(self.ai_tone_field(&name, 44., cx))
@@ -2391,11 +2678,32 @@ impl MainView {
                     .pt(px(AUTHOR_MARGIN.0))
                     .pb(px(AUTHOR_MARGIN.1))
                     .child(check),
-            );
+            )
+            // `aiToneDeleteButton` under the check while editing.
+            .children(editing.map(|tone| {
+                let w = width - 2. * lg(MARGIN);
+                div()
+                    .flex_none()
+                    .px(px(MARGIN))
+                    .pt(px(8.))
+                    .child(self.ai_wide_button(
+                        "ai-tone-delete",
+                        "Delete Style",
+                        true,
+                        w,
+                        cx,
+                        move |this, _| this.ai_ask_delete_tone(tone.clone()),
+                    ))
+            }));
         let [bl, bt, br, bb] = BUTTON_PADDING;
         let bw = width - lg(bl) - lg(br);
         let h = lg(42.);
         let id = "ai-tone-create";
+        let s_editing = self
+            .ai
+            .new_style
+            .as_ref()
+            .is_some_and(|s| s.editing.is_some());
         let over = self.hovered_button(id);
         let font = scale::font(13.);
         let create = div()
@@ -2422,7 +2730,13 @@ impl MainView {
                     .text_size(font.size)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(p.active_button_fg))
-                    .child(if pending { "…" } else { "Create" }),
+                    .child(if pending {
+                        "…"
+                    } else if s_editing {
+                        "Save"
+                    } else {
+                        "Create"
+                    }),
             )
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 this.set_button_hover(id, *hovered);
@@ -2963,10 +3277,14 @@ impl MainView {
                         | LayerBox::AiNewStyle
                         | LayerBox::AiToneIcon
                         | LayerBox::Cocoon
+                        | LayerBox::AiDeleteTone
+                        | LayerBox::AiHotkey
+                        | LayerBox::AiPreviewTone
                 )
             )
         };
         if !ai(self.layers.current()) && !ai(self.layers.drawn()) {
+            self.ai_tones_settled();
             self.ai.editor = None;
             self.ai.language = None;
             self.ai.new_style = None;

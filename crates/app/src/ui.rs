@@ -44,6 +44,7 @@ mod emoji_panel;
 mod emoji_preview;
 mod emoji_set_box;
 mod emoji_suggest_box;
+mod important_tooltip;
 mod kira;
 mod layers;
 mod live_effects;
@@ -2138,6 +2139,7 @@ impl MainView {
         if !self.dragging() {
             return None;
         }
+
         let view = cx.entity().downgrade();
         let cursor = if self.column_drag.is_some() {
             gpui::CursorStyle::ResizeLeftRight
@@ -2667,6 +2669,10 @@ impl MainView {
             Update::AiComposed { serial, result } => self.ai_composed(serial, result, cx),
             Update::AiTones(tones) => self.ai_tones_updated(tones, cx),
             Update::AiToneCreated(result) => self.ai_tone_created(result, cx),
+            Update::AiToneUpdated(result) => self.ai_tone_updated(result, cx),
+            Update::AiToneResolved { slug, result } => self.ai_tone_resolved(slug, result, cx),
+            Update::AiToneExample { serial, result } => self.ai_tone_example(serial, result, cx),
+            Update::AiToneSaved(result) => self.ai_tone_saved(result, cx),
             Update::PhoneResolved { phone, user } => self.phone_resolved(&phone, user),
             Update::BankCard { number, data } => self.bank_card_resolved(&number, data),
             Update::Resolved { peer, msg_id } => {
@@ -7485,6 +7491,12 @@ impl MainView {
             .text_color(c(p.window_fg))
             // On the root: with nothing focused, GPUI dispatches keys to the root only.
             .on_action(cx.listener(Self::escape))
+            // The AI apply hotkey (and its recorder) before the field sees the keys.
+            .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
+                if this.ai_hotkey_key(e, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &crate::text_input::Copy, _, cx| {
                 this.copy_selected_text(cx);
             }))

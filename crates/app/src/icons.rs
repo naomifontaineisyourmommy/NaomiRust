@@ -124,9 +124,11 @@ pub enum Icon {
     MenuSearchCheck,
     AiStyleTone,
     MenuStats,
-    /// The style's context menu (see docs/BACKLOG.md).
-    #[allow(dead_code)]
     MenuShare,
+    /// `menuIconShortcut`.
+    MenuShortcut,
+    /// `importantTooltipHide`'s cross (`calls/video_tooltip`).
+    VideoTooltip,
     /// `aiComposeSendButton`'s round send arrow.
     InputSendRound,
     AiStar1,
@@ -427,6 +429,8 @@ impl Icon {
             Icon::AiStyleTone => svg_bytes!("chat__ai_style_tone", 48, 48),
             Icon::MenuStats => Source::Png(icon_bytes!("menu__stats")),
             Icon::MenuShare => Source::Png(icon_bytes!("menu__share")),
+            Icon::MenuShortcut => Source::Png(icon_bytes!("menu__shortcut")),
+            Icon::VideoTooltip => Source::Png(icon_bytes!("calls__video_tooltip")),
             Icon::InputSendRound => Source::Png(icon_bytes!("chat__input_send_round")),
             Icon::MenuShareOff => svg_bytes!("menu__share_off", 24, 24),
             Icon::AiStar1 => svg_bytes!("chat__ai_star1", 20, 20),

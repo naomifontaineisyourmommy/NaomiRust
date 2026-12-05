@@ -34,7 +34,7 @@ const BOX_MARGIN_TOP: f32 = 10.;
 /// it and the name, `defaultVerticalListSkip`.
 const LEAVE_USERPIC: f32 = 48.;
 const LEAVE_TITLE_SKIP: f32 = 12.;
-const LIST_SKIP: f32 = 6.;
+pub(super) const LIST_SKIP: f32 = 6.;
 const BUTTON_PADDING: [f32; 4] = [6., 10., 10., 10.];
 const BUTTON_HEIGHT: f32 = 34.;
 /// `defaultBoxButton`: `width: -30px` (text plus 30), `textTop`, 14 px semibold.
@@ -102,6 +102,12 @@ pub(super) enum LayerBox {
     AiToneIcon,
     /// "Cocoon" (`AboutCocoonBox`), over the AI Editor.
     Cocoon,
+    /// "Delete Style" / "Remove Style" (`ConfirmDeleteAiTone`).
+    AiDeleteTone,
+    /// The apply hotkey's recorder (ours: tdesktop opens Shortcuts).
+    AiHotkey,
+    /// A style by its link (`PreviewAiToneBox`).
+    AiPreviewTone,
     /// Pin or unpin a message (`PinMessageBox`).
     Pin {
         peer: tdr_data::tdr_storage::PeerKey,
@@ -288,7 +294,13 @@ impl Layers {
         }
         if matches!(
             self.layer,
-            Some(LayerBox::AiLanguage | LayerBox::AiNewStyle | LayerBox::Cocoon)
+            Some(
+                LayerBox::AiLanguage
+                    | LayerBox::AiNewStyle
+                    | LayerBox::Cocoon
+                    | LayerBox::AiDeleteTone
+                    | LayerBox::AiHotkey
+            )
         ) && self.ai_editor_open
         {
             self.start(Action::ShowLayer(LayerBox::AiCompose));
@@ -1174,6 +1186,9 @@ impl MainView {
                 LayerBox::AiNewStyle => self.render_ai_new_style(window, cx),
                 LayerBox::AiToneIcon => self.render_ai_tone_icon(window, cx),
                 LayerBox::Cocoon => self.render_cocoon(window, cx),
+                LayerBox::AiDeleteTone => self.render_ai_delete_tone(window, cx),
+                LayerBox::AiHotkey => self.render_ai_hotkey(window, cx),
+                LayerBox::AiPreviewTone => self.render_ai_preview_tone(window, cx),
                 LayerBox::Pin { peer, id, unpin } => {
                     self.render_pin_box(peer, id, unpin, window, cx)
                 }

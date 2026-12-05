@@ -108,6 +108,36 @@ enum LocalLink {
     },
     /// `t.me/addemoji/<name>`: an emoji set's box.
     EmojiSet(String),
+    /// `t.me/addstyle/<slug>`: an AI style's preview (`PreviewAiToneBox`).
+    AiStyle(String),
+}
+
+/// `addstyle`'s slug in its original case (`[a-zA-Z0-9._]+`).
+fn style_slug(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    let at = if let Some(query) = lower.strip_prefix("tg://addstyle?") {
+        let offset = url.len() - query.len();
+        query.find("slug=")? + offset + "slug=".len()
+    } else {
+        let marker = "/addstyle/";
+        let rest = lower
+            .strip_prefix("https://")
+            .or_else(|| lower.strip_prefix("http://"))
+            .unwrap_or(&lower);
+        let rest = rest.strip_prefix("www.").unwrap_or(rest);
+        if !["t.me", "telegram.me", "telegram.dog"]
+            .iter()
+            .any(|host| rest.starts_with(&format!("{host}{marker}")))
+        {
+            return None;
+        }
+        lower.find(marker)? + marker.len()
+    };
+    let slug: String = url[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_')
+        .collect();
+    (!slug.is_empty()).then_some(slug)
 }
 
 fn is_username(s: &str) -> bool {
@@ -117,6 +147,9 @@ fn is_username(s: &str) -> bool {
 }
 
 fn local_link(url: &str) -> Option<LocalLink> {
+    if let Some(slug) = style_slug(url) {
+        return Some(LocalLink::AiStyle(slug));
+    }
     let lower = url.to_ascii_lowercase();
     if let Some(query) = lower.strip_prefix("tg://addemoji?") {
         return query
@@ -173,6 +206,7 @@ const RESERVED: &[&str] = &[
     "joinchat",
     "addstickers",
     "addemoji",
+    "addstyle",
     "addtheme",
     "addlist",
     "share",
@@ -742,6 +776,7 @@ impl MainView {
             Some(LocalLink::EmojiSet(name)) => {
                 self.open_emoji_set_box(tdr_data::emoji_sets::SetRef::ShortName(name));
             }
+            Some(LocalLink::AiStyle(slug)) => self.open_ai_tone_preview(slug),
             None => {
                 let has_scheme = url.split_once(':').is_some_and(|(scheme, _)| {
                     !scheme.is_empty()
@@ -764,6 +799,19 @@ impl MainView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn style_links_keep_their_case() {
+        assert_eq!(
+            local_link("https://t.me/addstyle/PirAte_1?x=1"),
+            Some(LocalLink::AiStyle("PirAte_1".into()))
+        );
+        assert_eq!(
+            local_link("tg://addstyle?slug=Zen.2&foo"),
+            Some(LocalLink::AiStyle("Zen.2".into()))
+        );
+        assert_eq!(local_link("https://example.com/addstyle/x"), None);
+    }
 
     #[test]
     fn telegram_links_open_inside() {

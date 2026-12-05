@@ -2027,9 +2027,10 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let ai = self.render_ai_button(AI_BUTTON, window, cx);
+        let tooltip = self.render_ai_tooltip(window, cx);
         let input = self.input.read(cx);
         if input.shown_lines() < 3 || !input.has_text() {
-            return Vec::new();
+            return tooltip.into_iter().collect();
         }
         let p = self.palette();
         let colors = (p.history_compose_icon_fg, p.history_compose_icon_fg_over);
@@ -2054,6 +2055,7 @@ impl MainView {
                 .child(expand)
                 .into_any_element(),
         ];
+        extras.extend(tooltip);
         if let Some(ai) = ai {
             extras.push(
                 div()

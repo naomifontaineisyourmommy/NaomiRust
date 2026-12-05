@@ -7,7 +7,8 @@
 //! gap. The frames are mirrored (as tdesktop's `mirrorYUV420P`), and the
 //! newest one is kept for the preview.
 //!
-//! Ours: no "TELEGRAM" mark in the corner (`drawLogoOnYUV420P`), AAC at
+//! Outside the circle every encoded frame gets tdesktop's overlay
+//! (`round_overlay`, `drawLogoOnYUV420P`) with our name added. Ours: AAC at
 //! 96 kbps (the lowest Media Foundation's encoder takes). The demo films a
 //! made-up picture (it never films the user).
 
@@ -77,6 +78,7 @@ impl RoundRecorder {
             paused: paused.clone(),
             heard: heard.clone(),
             path,
+            scale: crate::scale::get(),
         };
         let _ = std::thread::Builder::new()
             .name("round video".into())
@@ -142,6 +144,8 @@ struct Worker {
     paused: Arc<AtomicBool>,
     heard: Arc<AtomicU64>,
     path: PathBuf,
+    /// The interface scale (the corner text's size).
+    scale: f32,
 }
 
 /// The camera, or the demo's made-up one.
@@ -183,6 +187,7 @@ impl Worker {
                 None
             }
         };
+        let mut overlay = crate::round_overlay::Overlay::new(self.scale);
         let mut skipped = 0;
         let mut last_video: Option<i64> = None;
         let frame_us = 1_000_000 / i64::from(FPS);
@@ -249,7 +254,7 @@ impl Worker {
                 *next += Duration::from_millis(1000 / u64::from(FPS));
                 frame = Some(demo_frame(started.elapsed().as_secs_f32()));
             }
-            let Some(bgra) = frame else {
+            let Some(mut bgra) = frame else {
                 continue;
             };
             if self.paused.load(Ordering::Relaxed) {
@@ -271,6 +276,8 @@ impl Worker {
             if time >= (MAX_MS * 1000) as i64 {
                 continue;
             }
+            // The preview is a circle: the overlay never shows there.
+            overlay.apply(&mut bgra);
             if let Some(w) = &mut writer
                 && let Err(e) = w.video(&bgra, time)
             {

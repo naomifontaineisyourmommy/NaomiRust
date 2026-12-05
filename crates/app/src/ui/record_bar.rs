@@ -349,7 +349,7 @@ pub(super) struct RecordUi {
     press: Option<Instant>,
     rec: Option<Rec>,
     /// The composer's bounds in the window, as last painted.
-    composer: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) composer: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The send button's voice <-> round switch: when, and to round.
     pub(super) switch: Option<(Instant, bool)>,
     /// The live text over the bar (voice recordings with "Transcribe while

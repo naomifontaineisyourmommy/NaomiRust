@@ -990,6 +990,10 @@ impl MainView {
             MenuAction::LivePick(base, variant) => self.live_pick(Some((base, variant))),
             MenuAction::LiveEnhance => self.live_enhance(None, cx),
             MenuAction::LiveAllStyles => self.live_all_styles(cx),
+            MenuAction::AiSetHotkey => self.ai_open_hotkey(),
+            MenuAction::AiBindTone(slug) => self.ai_toggle_bind(&slug),
+            MenuAction::AiEditTone(key) => self.open_edit_style(&key, cx),
+            MenuAction::AiDeleteTone(key) => self.ai_ask_delete(&key),
             MenuAction::LiveTone(key) => {
                 let tone = self
                     .ai

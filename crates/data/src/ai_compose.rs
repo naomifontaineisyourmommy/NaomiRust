@@ -21,10 +21,21 @@ pub struct Tone {
     pub prompt: String,
     pub installs: i32,
     pub author_id: i64,
+    /// The author's short name, when the server sent the user.
+    pub author_name: String,
     pub creator: bool,
     /// One of the server's own styles, named by `default_type`.
     pub is_default: bool,
     pub default_type: String,
+    /// `example_english`: the first example of the preview box.
+    pub example: Option<Example>,
+}
+
+/// `AiComposeToneExample`: a text before and after the style.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Example {
+    pub from: (String, Vec<OutEntity>),
+    pub to: (String, Vec<OutEntity>),
 }
 
 impl Tone {
@@ -54,7 +65,12 @@ impl Tone {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToneRef {
     Default(String),
-    Custom { id: i64, access_hash: i64 },
+    Custom {
+        id: i64,
+        access_hash: i64,
+    },
+    /// The style bound to the apply hotkey, by its link's name.
+    Slug(String),
 }
 
 impl ToneRef {
@@ -70,6 +86,11 @@ impl ToneRef {
                     id: *id,
                     access_hash: *access_hash,
                 })
+            }
+            Self::Slug(slug) => {
+                enums::InputAiComposeTone::Slug(Box::new(types::InputAiComposeToneSlug {
+                    slug: slug.clone(),
+                }))
             }
         }
     }
@@ -203,6 +224,52 @@ pub async fn compose(client: &Client, request: &Request) -> Result<Composed> {
     })
 }
 
+fn text_of(text: &enums::TextWithEntities) -> (String, Vec<OutEntity>) {
+    let enums::TextWithEntities::TextWithEntities(t) = text;
+    (t.text.clone(), out_entities(&t.entities))
+}
+
+fn example_of(example: &enums::AiComposeToneExample) -> Example {
+    let enums::AiComposeToneExample::AiComposeToneExample(e) = example;
+    Example {
+        from: text_of(&e.from),
+        to: text_of(&e.to),
+    }
+}
+
+/// `UserData::shortName`: the first name, else the last one.
+fn short_names(users: &[enums::User]) -> std::collections::HashMap<i64, String> {
+    users
+        .iter()
+        .filter_map(|u| match u {
+            enums::User::User(u) => {
+                let first = u.first_name.clone().unwrap_or_default();
+                let name = if first.is_empty() {
+                    u.last_name.clone().unwrap_or_default()
+                } else {
+                    first
+                };
+                Some((u.id, name))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn tones_of(tones: &[enums::AiComposeTone], users: &[enums::User]) -> Vec<Tone> {
+    let names = short_names(users);
+    tones
+        .iter()
+        .map(|t| {
+            let mut tone = tone_of(t);
+            if let Some(name) = names.get(&tone.author_id) {
+                tone.author_name = name.clone();
+            }
+            tone
+        })
+        .collect()
+}
+
 fn tone_of(tone: &enums::AiComposeTone) -> Tone {
     match tone {
         enums::AiComposeTone::Default(t) => Tone {
@@ -222,6 +289,7 @@ fn tone_of(tone: &enums::AiComposeTone) -> Tone {
             installs: t.installs_count.unwrap_or(0),
             author_id: t.author_id.unwrap_or(0),
             creator: t.creator,
+            example: t.example_english.as_ref().map(example_of),
             ..Default::default()
         },
     }
@@ -235,7 +303,7 @@ pub async fn tones(client: &Client, hash: i64) -> Result<Option<(i64, Vec<Tone>)
         .await?;
     Ok(match result {
         enums::aicompose::Tones::NotModified => None,
-        enums::aicompose::Tones::Tones(t) => Some((t.hash, t.tones.iter().map(tone_of).collect())),
+        enums::aicompose::Tones::Tones(t) => Some((t.hash, tones_of(&t.tones, &t.users))),
     })
 }
 
@@ -256,6 +324,63 @@ pub async fn create_tone(
         })
         .await?;
     Ok(tone_of(&tone))
+}
+
+/// `AiComposeTones::resolve`: a style by its link (`t.me/addstyle/<slug>`),
+/// `None` when there is none.
+pub async fn resolve(client: &Client, slug: &str) -> Result<Option<Tone>> {
+    let result: enums::aicompose::Tones = client
+        .invoke(&functions::aicompose::GetTone {
+            tone: ToneRef::Slug(slug.to_string()).input(),
+        })
+        .await?;
+    Ok(match result {
+        enums::aicompose::Tones::Tones(t) => tones_of(&t.tones, &t.users).into_iter().next(),
+        enums::aicompose::Tones::NotModified => None,
+    })
+}
+
+/// `AiComposeTones::getToneExample`: the example number `num`.
+pub async fn example(client: &Client, tone: &Tone, num: i32) -> Result<Example> {
+    let example: enums::AiComposeToneExample = client
+        .invoke(&functions::aicompose::GetToneExample {
+            tone: tone.as_ref().input(),
+            num,
+        })
+        .await?;
+    Ok(example_of(&example))
+}
+
+/// `AiComposeTones::save`: adds another's style to ours.
+pub async fn save_tone(client: &Client, tone: &Tone) -> Result<()> {
+    let _: bool = client
+        .invoke(&functions::aicompose::SaveTone {
+            tone: tone.as_ref().input(),
+            unsave: false,
+        })
+        .await?;
+    Ok(())
+}
+
+/// `AiComposeTones::update` ("Edit Style").
+pub async fn update_tone(
+    client: &Client,
+    tone: &Tone,
+    title: &str,
+    prompt: &str,
+    emoji_id: i64,
+    display_author: bool,
+) -> Result<Tone> {
+    let updated: enums::AiComposeTone = client
+        .invoke(&functions::aicompose::UpdateTone {
+            tone: tone.as_ref().input(),
+            display_author: Some(display_author),
+            emoji_id: Some(emoji_id),
+            title: Some(title.to_string()),
+            prompt: Some(prompt.to_string()),
+        })
+        .await?;
+    Ok(tone_of(&updated))
 }
 
 /// `AiComposeTones::remove`: deletes our own style, or removes another's

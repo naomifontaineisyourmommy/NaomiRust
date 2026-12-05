@@ -872,6 +872,11 @@ impl TextInput {
         !self.redo.is_empty()
     }
 
+    /// The selected bytes (empty at the caret).
+    pub fn selection(&self) -> Range<usize> {
+        self.selected_range.clone()
+    }
+
     pub fn has_selection(&self) -> bool {
         !self.selected_range.is_empty()
     }

@@ -38,6 +38,8 @@ mod repaint;
 mod rich_text;
 mod root;
 mod round;
+mod round_logo;
+mod round_overlay;
 mod scale;
 mod speech;
 mod spoiler;

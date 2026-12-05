@@ -423,3 +423,15 @@
   `Target::Live`. Menu items can carry a custom emoji (`Entry::with_emoji`).
   The round's local copy plays the recorded file (`MediaUi.uploading` poster) and
   its upload radial's cross cancels the send (`cancel_upload`).
+- GPUI: an `absolute()` child without `top`/`left` stays at its place in the flow
+  (after its siblings), not at the parent's corner: always give it `top_0().left_0()`
+  (the upload cross was unclickable because of this).
+- Style menus and boxes of the AI Editor: `ui/ai_compose/tones.rs` (right click on a
+  custom style, `LayerBox::AiDeleteTone/AiHotkey/AiPreviewTone`, edit = New Style with
+  `editing`, `t.me/addstyle/<slug>` previews, the apply hotkey through the root's
+  `capture_key_down`). Tooltips are `ui/important_tooltip.rs` (`ImportantTooltip`).
+  Small prefs without their own setting live in `device_settings::pref/set_pref`.
+  Demo: `--addstyle=pirate` opens a preview; the demo has Alice's "Pirate" style.
+- Round videos get tdesktop's frame overlay plus our NAOMIRUST arc when encoded
+  (`round_overlay.rs`, logo frames `round_logo.rs`); check with the ignored test
+  `round_overlay::tests::sample_png` (`ROUND_OVERLAY_PNG`).

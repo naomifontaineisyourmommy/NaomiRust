@@ -726,7 +726,11 @@ impl MainView {
         Some(
             div()
                 .id(gpui::SharedString::from(format!("upload-cancel-{msg_id}")))
+                // Without a place an absolute child stands after the
+                // circle in the flow, under it.
                 .absolute()
+                .top_0()
+                .left_0()
                 .size_full()
                 .rounded_full()
                 .cursor_pointer()

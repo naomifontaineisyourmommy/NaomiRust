@@ -144,12 +144,12 @@
   «Enhance» (без стилей `aicompose` и «All Styles»). Перестройка текста
   (`LiveTextRebuild`) рисуется оттенками глифов и полосами света поверх
   текста, а не через маску-слой с градиентом.
-- AI Editor (`ComposeAiBox`): контекстное меню стиля (горячая клавиша,
-  «Edit», «Share», «Delete» — `Command::AiRemoveTone` уже есть), подсказка
-  над вкладкой стиля, подпись «Style by …», окно предпросмотра чужого стиля
-  по ссылке, вкладка с промптом, звезда Premium на кнопке AI и подсказка
-  при первом показе кнопки. Значок нового стиля выбирается из наборов
-  панели эмодзи, а не из списка `TopicIcon` tdesktop.
+- AI Editor (`ComposeAiBox`): вкладка с промптом. Значок нового стиля
+  выбирается из наборов панели эмодзи, а не из списка `TopicIcon` tdesktop.
+  «Share Style» копирует ссылку `t.me/addstyle/…` (нет окна «Поделиться» —
+  `FastShareLink`); «Set apply hotkey…» открывает маленькое окно записи
+  сочетания вместо раздела Settings → Shortcuts (его нет). Тост «Style
+  deleted./removed.» без значка корзины (у наших тостов только Lottie-значки).
 - Анимации звёзд: у строк «Telegram Premium» и «My Stars» в Настройках и у
   звезды в обложке раздела Premium (`Ui::Premium::ColoredMiniStars`,
   `Ui::Premium::BubbleStar`/`TopBar` — сейчас звёзды неподвижны).

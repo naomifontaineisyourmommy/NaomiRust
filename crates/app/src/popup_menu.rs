@@ -148,6 +148,12 @@ pub enum MenuAction {
     LiveAllStyles,
     /// The live text in a style (its key).
     LiveTone(String),
+    /// A style's menu (`ai_compose::tones`): "Set apply hotkey…", "Apply
+    /// with {keys}" (its slug), "Edit Style" and delete / remove (its key).
+    AiSetHotkey,
+    AiBindTone(String),
+    AiEditTone(String),
+    AiDeleteTone(String),
     /// The tray menu's first item: show or hide the window.
     TrayShow,
     TrayHide,

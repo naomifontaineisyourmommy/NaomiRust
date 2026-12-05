@@ -151,10 +151,26 @@ pub enum Command {
         emoji_id: i64,
         display_author: bool,
     },
-    /// Deletes our style or removes another's (`AiComposeTones::remove`);
-    /// sent by the style's context menu (see docs/BACKLOG.md).
-    #[allow(dead_code)]
+    /// Deletes our style or removes another's (`AiComposeTones::remove`).
     AiRemoveTone(tdr_data::ai_compose::Tone),
+    /// "Edit Style" (`AiComposeTones::update`): `Update::AiToneUpdated`.
+    AiUpdateTone {
+        tone: tdr_data::ai_compose::Tone,
+        title: String,
+        prompt: String,
+        emoji_id: i64,
+        display_author: bool,
+    },
+    /// A style by its link (`t.me/addstyle/<slug>`): `Update::AiToneResolved`.
+    AiResolveTone(String),
+    /// The preview's example `num` (`getToneExample`): `Update::AiToneExample`.
+    AiToneExample {
+        serial: u64,
+        tone: tdr_data::ai_compose::Tone,
+        num: i32,
+    },
+    /// "Add Style" (`AiComposeTones::save`): `Update::AiToneSaved`.
+    AiSaveTone(tdr_data::ai_compose::Tone),
     /// The user saw the open chat's messages up to `max_id`: mark them read.
     Read {
         peer: PeerKey,
@@ -504,6 +520,19 @@ pub enum Update {
     AiTones(Vec<tdr_data::ai_compose::Tone>),
     /// "New Style" made a style, or failed with this error.
     AiToneCreated(Result<tdr_data::ai_compose::Tone, String>),
+    /// "Edit Style" saved, or the error's type.
+    AiToneUpdated(Result<tdr_data::ai_compose::Tone, String>),
+    /// A style link's style (`None`: deleted or invalid), or the error's type.
+    AiToneResolved {
+        slug: String,
+        result: Result<Option<tdr_data::ai_compose::Tone>, String>,
+    },
+    AiToneExample {
+        serial: u64,
+        result: Result<tdr_data::ai_compose::Example, String>,
+    },
+    /// "Add Style" done (the style), or the error's type.
+    AiToneSaved(Result<tdr_data::ai_compose::Tone, String>),
     /// Who has this phone number: `None` when it is not on Telegram.
     PhoneResolved {
         phone: String,
@@ -5897,6 +5926,58 @@ async fn run(
                             let _ = back.send(Command::AiTones);
                         });
                     }
+                    Command::AiUpdateTone {
+                        tone,
+                        title,
+                        prompt,
+                        emoji_id,
+                        display_author,
+                    } => {
+                        let (client, tx, back) = (client.clone(), tx.clone(), self_tx.clone());
+                        tokio::spawn(async move {
+                            let result = tdr_data::ai_compose::update_tone(
+                                &client,
+                                &tone,
+                                &title,
+                                &prompt,
+                                emoji_id,
+                                display_author,
+                            )
+                            .await
+                            .map_err(rpc_error_type);
+                            let _ = tx.send(Update::AiToneUpdated(result));
+                            let _ = back.send(Command::AiTones);
+                        });
+                    }
+                    Command::AiResolveTone(slug) => {
+                        let (client, tx) = (client.clone(), tx.clone());
+                        tokio::spawn(async move {
+                            let result = tdr_data::ai_compose::resolve(&client, &slug)
+                                .await
+                                .map_err(rpc_error_type);
+                            let _ = tx.send(Update::AiToneResolved { slug, result });
+                        });
+                    }
+                    Command::AiToneExample { serial, tone, num } => {
+                        let (client, tx) = (client.clone(), tx.clone());
+                        tokio::spawn(async move {
+                            let result = tdr_data::ai_compose::example(&client, &tone, num)
+                                .await
+                                .map_err(rpc_error_type);
+                            let _ = tx.send(Update::AiToneExample { serial, result });
+                        });
+                    }
+                    Command::AiSaveTone(tone) => {
+                        let (client, tx, back) = (client.clone(), tx.clone(), self_tx.clone());
+                        tokio::spawn(async move {
+                            let result = tdr_data::ai_compose::save_tone(&client, &tone)
+                                .await
+                                .map(|()| tone)
+                                .map_err(rpc_error_type);
+                            let _ = tx.send(Update::AiToneSaved(result));
+                            let _ = back.send(Command::AiTones);
+                        });
+                    }
                 }
             }
             Some((peer, photo_id, bytes)) = pics_rx.recv() => {
@@ -6354,6 +6435,45 @@ fn demo_ai_tones(own: &[tdr_data::ai_compose::Tone]) -> Vec<tdr_data::ai_compose
         })
         .chain(own.iter().cloned())
         .collect()
+}
+
+/// The demo's style of another user ("Pirate" by Alice, `t.me/addstyle/pirate`).
+fn demo_pirate_tone() -> tdr_data::ai_compose::Tone {
+    tdr_data::ai_compose::Tone {
+        id: 7100,
+        access_hash: 1,
+        slug: "pirate".into(),
+        title: "Pirate".into(),
+        emoji_id: DEMO_CUSTOM_EMOJI[3 % DEMO_CUSTOM_EMOJI.len()].0,
+        installs: 1284,
+        author_id: 1,
+        author_name: "Alice".into(),
+        example: Some(demo_pirate_example(0)),
+        ..Default::default()
+    }
+}
+
+/// The preview's examples of the demo style.
+fn demo_pirate_example(num: i32) -> tdr_data::ai_compose::Example {
+    let pairs = [
+        (
+            "Hi! Are we still meeting tomorrow at 10?",
+            "Ahoy, matey! Be we still droppin' anchor together on the morrow at ten bells?",
+        ),
+        (
+            "Sorry, I'll be a bit late today.",
+            "Beggin' yer pardon, the winds be against me — I'll reach port a wee bit late today!",
+        ),
+        (
+            "Thanks for the help with the project!",
+            "Many thanks for helpin' hoist the sails on this here voyage, ye fine sea dog!",
+        ),
+    ];
+    let (from, to) = pairs[num.rem_euclid(pairs.len() as i32) as usize];
+    tdr_data::ai_compose::Example {
+        from: (from.into(), Vec::new()),
+        to: (to.into(), Vec::new()),
+    }
 }
 
 /// The demo's AI: proofreading marks a made-up change, a translation and a
@@ -7161,7 +7281,8 @@ pub fn start_demo(
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
     let self_cmd = cmd_tx.downgrade();
     let mut demo_cancelled: HashSet<String> = HashSet::new();
-    let mut demo_tones: Vec<tdr_data::ai_compose::Tone> = Vec::new();
+    // Another's style saved earlier (its author shows under the result).
+    let mut demo_tones: Vec<tdr_data::ai_compose::Tone> = vec![demo_pirate_tone()];
     let (up_tx, up_rx) = mpsc::unbounded_channel();
     // Reactions changed by clicks: (chat, message) to what it shows now.
     let mut demo_reacted: HashMap<(i64, i32), Option<MessageReactions>> = HashMap::new();
@@ -8470,6 +8591,61 @@ pub fn start_demo(
                 }
                 Command::AiRemoveTone(tone) => {
                     demo_tones.retain(|t| t.id != tone.id);
+                    let _ = up_tx.send(Update::AiTones(demo_ai_tones(&demo_tones)));
+                }
+                Command::AiUpdateTone {
+                    tone,
+                    title,
+                    prompt,
+                    emoji_id,
+                    display_author,
+                } => {
+                    // The demo has no user of its own to link to.
+                    let _ = display_author;
+                    let updated = tdr_data::ai_compose::Tone {
+                        title,
+                        prompt,
+                        emoji_id,
+                        ..tone
+                    };
+                    for t in &mut demo_tones {
+                        if t.id == updated.id {
+                            *t = updated.clone();
+                        }
+                    }
+                    let _ = up_tx.send(Update::AiToneUpdated(Ok(updated)));
+                    let _ = up_tx.send(Update::AiTones(demo_ai_tones(&demo_tones)));
+                }
+                Command::AiResolveTone(slug) => {
+                    let found = demo_tones
+                        .iter()
+                        .find(|t| t.slug == slug)
+                        .cloned()
+                        .or_else(|| (slug == "pirate").then(demo_pirate_tone));
+                    let tx = up_tx.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(400));
+                        let _ = tx.send(Update::AiToneResolved {
+                            slug,
+                            result: Ok(found),
+                        });
+                    });
+                }
+                Command::AiToneExample { serial, num, .. } => {
+                    let tx = up_tx.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(1500));
+                        let _ = tx.send(Update::AiToneExample {
+                            serial,
+                            result: Ok(demo_pirate_example(num)),
+                        });
+                    });
+                }
+                Command::AiSaveTone(tone) => {
+                    if !demo_tones.iter().any(|t| t.id == tone.id) {
+                        demo_tones.push(tone.clone());
+                    }
+                    let _ = up_tx.send(Update::AiToneSaved(Ok(tone)));
                     let _ = up_tx.send(Update::AiTones(demo_ai_tones(&demo_tones)));
                 }
             }

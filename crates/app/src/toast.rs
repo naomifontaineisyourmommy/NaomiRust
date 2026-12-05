@@ -52,6 +52,10 @@ pub struct Toast {
     /// A wide toast's link (`mediaviewTextLinkFg`): it opens Telegram
     /// Premium (`ShowPremiumPromoToast`, the trial toasts' filter).
     link: Option<std::ops::Range<usize>>,
+    /// `Toast::Config::title`: a semibold line over the text.
+    title: Option<SharedString>,
+    /// `MakeCustomEmojiToastIcon`: a custom emoji at the left.
+    emoji: Option<i64>,
 }
 
 impl Toast {
@@ -64,6 +68,24 @@ impl Toast {
             wide: false,
             bold: Vec::new(),
             link: None,
+            title: None,
+            emoji: None,
+        }
+    }
+
+    /// A title over the text with a custom emoji at the left
+    /// (`ShowToneToast`: `aiComposeToneToastIconSize`, 4 s).
+    pub fn titled(
+        title: impl Into<SharedString>,
+        text: impl Into<SharedString>,
+        emoji: Option<i64>,
+        duration_ms: f32,
+    ) -> Self {
+        Self {
+            title: Some(title.into()),
+            emoji: emoji.filter(|&id| id != 0),
+            duration_ms,
+            ..Self::new(text, None)
         }
     }
 
@@ -218,6 +240,16 @@ pub fn render(
                 .into_any_element(),
         );
     }
+    if let Some(title) = &toast.title {
+        return Some(render_titled(
+            toast,
+            title,
+            p,
+            (left, top, area_width, area_height),
+            level,
+            window,
+        ));
+    }
     let icon = toast
         .icon
         .and_then(|i| icon_frames(i, p.toast_fg, window.scale_factor()));
@@ -291,6 +323,113 @@ pub fn render(
             )
             .into_any_element(),
     )
+}
+
+/// `aiComposeToneToastIconSize` / `aiComposeToneToastIconPadding`.
+const EMOJI_SIZE: f32 = 32.;
+const EMOJI_PADDING: [f32; 4] = [12., 6., 12., 6.];
+
+/// A toast with a title line (semibold) over its text, and a custom emoji.
+fn render_titled(
+    toast: &Toast,
+    title: &SharedString,
+    p: &Palette,
+    (left, top, area_width, area_height): (f32, f32, f32, f32),
+    level: f32,
+    window: &mut Window,
+) -> AnyElement {
+    let f = scale::font(FONT_SIZE);
+    let [pl, pt, pr, pb] = PADDING.map(lg);
+    let left_pad = if toast.emoji.is_some() {
+        lg(EMOJI_PADDING[0]) + lg(EMOJI_SIZE) + lg(EMOJI_PADDING[2])
+    } else {
+        pl
+    };
+    let bold_w = {
+        let run = TextRun {
+            len: title.len(),
+            font: gpui::Font {
+                weight: FontWeight::SEMIBOLD,
+                ..font("Open Sans")
+            },
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        f32::from(
+            window
+                .text_system()
+                .layout_line(title, f.size, &[run], None)
+                .width,
+        )
+    };
+    let text_w = bold_w.max(text_width(window, &toast.text)).ceil();
+    let width = (left_pad + text_w + pr)
+        .min(lg(MAX_WIDTH))
+        .min(area_width - 2. * lg(MARGIN))
+        .max(0.);
+    let line_h = f32::from(f.line_height());
+    let height =
+        (pt + 2. * line_h + pb).max(lg(EMOJI_PADDING[1]) + lg(EMOJI_SIZE) + lg(EMOJI_PADDING[3]));
+    let x = left + ((area_width - width) / 2.).floor();
+    let y = top + ((area_height - height) / 2.).floor();
+    let fg = gpui::Hsla::from(gpui::rgba(p.toast_fg.rgba()));
+    let emoji = toast.emoji.map(|id| {
+        let side = lg(EMOJI_SIZE);
+        let device = scale::device(EMOJI_SIZE).max(1.) as u32;
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                crate::custom_emoji::paint(id, bounds.origin, device, fg, window);
+            },
+        )
+        .absolute()
+        .left(px(EMOJI_PADDING[0]))
+        .top(gpui::px(((height - side) / 2.).floor()))
+        .w(gpui::px(side))
+        .h(gpui::px(side))
+    });
+    let mut bold_fg = fg;
+    bold_fg.a = (bold_fg.a - 1. / 512.).max(0.);
+    window.request_animation_frame();
+    div()
+        .absolute()
+        .left(gpui::px(x))
+        .top(gpui::px(y))
+        .w(gpui::px(width))
+        .h(gpui::px(height))
+        .opacity(level)
+        .rounded(px(RADIUS))
+        .bg(gpui::rgba(p.toast_bg.rgba()))
+        .text_color(fg)
+        .text_size(f.size)
+        .line_height(f.line_height())
+        .font_weight(FontWeight::NORMAL)
+        .children(emoji)
+        .child(
+            div()
+                .absolute()
+                .left(gpui::px(left_pad))
+                .top(gpui::px(((height - 2. * line_h) / 2.).floor()))
+                .w(gpui::px((width - left_pad - pr).max(0.)))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h(f.line_height())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(bold_fg)
+                        .child(crate::one_line::one_line(title.to_string())),
+                )
+                .child(
+                    div()
+                        .h(f.line_height())
+                        .child(crate::one_line::one_line(toast.text.to_string())),
+                ),
+        )
+        .into_any_element()
 }
 
 /// A wide toast's lines; with bold parts or a link, one styled text (bold in

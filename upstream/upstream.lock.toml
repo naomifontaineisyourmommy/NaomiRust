@@ -4207,3 +4207,38 @@ sha256 = "cde501112d2436690e9e70ffc20c44afa6d7fb993f8cb9f1d35d4f6153421b4d"
 path = "assets/tdesktop-icons/chat__input_send_round@3x.png"
 upstream = "Telegram/Resources/icons/chat/input_send_round@3x.png"
 sha256 = "23e044be62e4555b211df32afc1cd64ffbd10c278276f74e1b00139f0284bf11"
+
+[[vendored]]
+path = "assets/tdesktop-icons/calls__video_tooltip.png"
+upstream = "Telegram/Resources/icons/calls/video_tooltip.png"
+sha256 = "ff967ffbadc4ed08ebf28b6df3d3d10c5d79bcee0722f2839f5945a6da5e0caa"
+
+[[vendored]]
+path = "assets/tdesktop-icons/menu__shortcut.png"
+upstream = "Telegram/Resources/icons/menu/shortcut.png"
+sha256 = "df046a55a6553480255a1149b4cafe2a80de5a6a231337b4fbef6998f345a5de"
+
+[[vendored]]
+path = "assets/tdesktop-icons/calls__video_tooltip@2x.png"
+upstream = "Telegram/Resources/icons/calls/video_tooltip@2x.png"
+sha256 = "3a26a9e5b020b6bc47ea2fe2c99e97e914ac96e29ec8dd39127716b289a6f40c"
+
+[[vendored]]
+path = "assets/tdesktop-icons/menu__shortcut@2x.png"
+upstream = "Telegram/Resources/icons/menu/shortcut@2x.png"
+sha256 = "669e43581d2bca608c6199d2b9f22d826b1fa0f7e8b01147782db2ecc9c25fbb"
+
+[[vendored]]
+path = "assets/tdesktop-icons/calls__video_tooltip@3x.png"
+upstream = "Telegram/Resources/icons/calls/video_tooltip@3x.png"
+sha256 = "bbfca4a658432de697ad7e75f21c04f886508d626a53d387a38d7c6fcd89741d"
+
+[[vendored]]
+path = "assets/tdesktop-icons/menu__shortcut@3x.png"
+upstream = "Telegram/Resources/icons/menu/shortcut@3x.png"
+sha256 = "bb1d3096d3f7b01d54a0e8c8972df5bd9cf0498a55fc4358582951fcc2593c6e"
+
+[[vendored]]
+path = "assets/tdesktop-icons/chat__refresh.svg"
+upstream = "Telegram/Resources/icons/chat/refresh.svg"
+sha256 = "ba5e8f16fc8892ea9e60ca4564c44be73fcca7dd1f6bb48b40a99da90c432383"
