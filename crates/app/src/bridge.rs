@@ -4147,6 +4147,19 @@ fn absorb_into_thread(shown: &mut Shown, peer: PeerKey, new: &[MessageRow]) {
     rows.sort_by_key(|m| std::cmp::Reverse(m.id));
 }
 
+/// Messages the server deleted leave an open thread (its rows are kept even
+/// when the cache loses them, see `send_history`).
+fn forget_in_thread(shown: &mut Shown, deleted: &[(PeerKey, i32)]) -> bool {
+    let Shown::Thread { rows, roots, .. } = shown else {
+        return false;
+    };
+    let before = rows.len() + roots.len();
+    let gone = |m: &MessageRow| deleted.contains(&(m.peer, m.id));
+    rows.retain(|m| !gone(m));
+    roots.retain(|m| !gone(m));
+    rows.len() + roots.len() != before
+}
+
 /// A forum's topics as its list shows them (`Dialogs::Ui::PaintRow` of a topic):
 /// the last message's sender and text, its time, the unread count.
 /// A forum's badge in the chat list (`History::chatListBadgesState`): its
@@ -4316,8 +4329,14 @@ fn send_history(
             older_done,
             roots,
         } => {
-            // Edited and deleted ones as the cache has them now.
-            let fresh = |r: &MessageRow| store.message(r.peer, r.id).ok().flatten();
+            // Edited ones as the cache has them now. A row the cache lost stays:
+            // a busy discussion group's cache is reset by a too long difference
+            // (`channelDifferenceTooLong`), which wiped the whole thread while
+            // scrolling; deleted messages leave through `forget_in_thread`.
+            let fresh = |r: &MessageRow| match store.message(r.peer, r.id) {
+                Ok(Some(row)) => Some(row),
+                _ => Some(r.clone()),
+            };
             let rows: Vec<MessageRow> = rows.iter().filter_map(fresh).collect();
             let mut messages = Vec::new();
             if *older_done {
@@ -4458,6 +4477,7 @@ async fn after_applied(
     send_draft_changes(applied, tx);
     if let Some(peer) = open {
         absorb_into_thread(shown, peer, &applied.new_messages);
+        forget_in_thread(shown, &applied.deleted_channel_messages);
         let touched = applied.new_messages.iter().any(|m| m.peer == peer)
             || applied.edited + applied.deleted > 0
             || applied.marks_changed;

@@ -88,7 +88,7 @@ impl MainView {
                         || matches!(&t.state, TranscriptState::Done(text) if text.trim().is_empty())) =>
             {
                 crate::transcribe::stop((peer, msg_id));
-                self.transcripts.remove(&(peer, msg_id));
+                self.forget_transcript((peer, msg_id));
             }
             Some(t) if t.running() => return,
             Some(t) if matches!(t.state, TranscriptState::Done(_)) => t.shown = !t.shown,
@@ -127,12 +127,10 @@ impl MainView {
             return;
         };
         match state {
-            TranscriptState::Stopped => {
-                self.transcripts.remove(&(peer, msg_id));
-            }
+            TranscriptState::Stopped => self.forget_transcript((peer, msg_id)),
             // `ShowDictationSettings`.
             TranscriptState::Unavailable => {
-                self.transcripts.remove(&(peer, msg_id));
+                self.forget_transcript((peer, msg_id));
                 self.open_transcription_box();
             }
             state => t.state = state,
@@ -162,9 +160,29 @@ impl MainView {
             if self.transcripts.get(&key).is_some_and(|t| t.local) {
                 crate::transcribe::stop(key);
             }
-            self.transcripts.remove(&key);
+            self.forget_transcript(key);
         }
         self.refresh_transcripts();
+    }
+
+    /// `Transcribes::forget`: the message gets its own text back (the
+    /// shown list holds the transcription in it, and a later transcription
+    /// would take that for the caption and repeat it).
+    fn forget_transcript(&mut self, key: (PeerKey, i32)) {
+        let Some(t) = self.transcripts.remove(&key) else {
+            return;
+        };
+        if self.selected != Some(key.0) {
+            return;
+        }
+        if let Some((text, entities)) = t.caption {
+            let mut list = self.messages.clone();
+            if let Some(item) = list.iter_mut().find(|m| m.id == key.1) {
+                item.text = text;
+                item.entities = entities;
+                self.update_list(list);
+            }
+        }
     }
 
     /// The round videos among the open chat's messages.

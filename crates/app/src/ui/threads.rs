@@ -17,7 +17,7 @@ use super::{
     c, text_width,
 };
 use crate::anim::ease_out_circ;
-use crate::bridge::{Command, TopicItem};
+use crate::bridge::{Command, Compose, DialogItem, TopicItem};
 use crate::icons::{Icon, icon};
 use crate::one_line::one_line;
 use crate::scale::{self, lg, px};
@@ -115,6 +115,25 @@ impl MainView {
                 forward: true,
                 start: Instant::now(),
             });
+        }
+        // The group's own entry comes with the first page (`Update::ChatInfo`);
+        // until then the channel's stands in, so the chat area never falls back
+        // to "Select a chat" in between.
+        if self.chat_item(group).is_none()
+            && let Some(channel) = self.chat_item(channel).cloned()
+        {
+            let placeholder = DialogItem {
+                peer: group,
+                kind: tdr_data::describe::PeerKind::Group,
+                unread: 0,
+                unread_reactions: 0,
+                draft: None,
+                compose: Compose::Field,
+                rights: Default::default(),
+                reactions: None,
+                ..channel
+            };
+            self.extra_chats.insert(group, placeholder);
         }
         self.reset_for_thread(group);
         self.thread = Some(ThreadView {

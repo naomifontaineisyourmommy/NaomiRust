@@ -1773,14 +1773,13 @@ impl TextInput {
         } else {
             p.history_compose_area_fg
         };
-        // Qt's selection under the field's text: the accent at a quarter.
-        let select_bg = Color((p.window_bg_active.rgba() & 0xffff_ff00) | 0x40);
+        // `InputField::applyPaletteColors`: Qt's highlight colors.
         TextColors {
             fg,
             link: p.window_active_text_fg,
             mono: p.msg_in_mono_fg,
-            select_bg,
-            select_fg: fg,
+            select_bg: p.msg_in_bg_selected,
+            select_fg: p.history_text_in_fg_selected,
             select_link: p.window_active_text_fg,
             select_mono: p.msg_in_mono_fg,
             spoiler: p.msg_in_date_fg,
@@ -1789,6 +1788,7 @@ impl TextInput {
             dark: std::ptr::eq(p, tdr_theme::palette(true)),
             syntax: [fg; 8],
             copy_hint: false,
+            full_width_selection: false,
         }
     }
 }

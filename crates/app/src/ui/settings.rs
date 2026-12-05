@@ -785,6 +785,7 @@ impl MainView {
             dark: self.dark,
             syntax: [fg; 8],
             copy_hint: false,
+            full_width_selection: false,
         };
         let view = cx.entity().downgrade();
         let handler_layout = layout.clone();

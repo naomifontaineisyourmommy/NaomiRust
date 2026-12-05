@@ -1815,31 +1815,41 @@ impl MainView {
         } else {
             p.history_compose_icon_fg
         };
+        // `EmojiButton::paintEvent` in whole device pixels: the icon in the
+        // middle, the circle inside it a quarter of its size from each side.
+        let s = scale::get();
+        let device = |v: f32| scale::device(v);
         let (icon_w, icon_h) = (
-            crate::icons::icon_width(Icon::InputSmile, window),
-            crate::icons::icon_height(Icon::InputSmile, window),
+            (crate::icons::icon_width(Icon::InputSmile, window) * s).round(),
+            (crate::icons::icon_height(Icon::InputSmile, window) * s).round(),
         );
+        let icon_x = ((device(COMPOSE_BUTTON_WIDTH) - icon_w) / 2.).floor();
+        let icon_y = ((device(COMPOSE_BUTTON_HEIGHT) - icon_h) / 2.).floor();
+        let (skip_x, skip_y) = ((icon_w / 4.).floor(), (icon_h / 4.).floor());
+        let size = (icon_w - 2. * skip_x) / s;
+        let (circle_x, circle_y) = ((icon_x + skip_x) / s, (icon_y + skip_y) / s);
         let circle = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
-                let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                let left = f32::from(bounds.left()) + ((w - icon_w) / 2.).floor() + icon_w / 4.;
-                let top = f32::from(bounds.top()) + ((h - icon_h) / 2.).floor() + icon_h / 4.;
-                let size = icon_w / 2.;
                 let at = gpui::Bounds::new(
-                    point(gpui::px(left), gpui::px(top)),
+                    point(
+                        bounds.left() + gpui::px(circle_x),
+                        bounds.top() + gpui::px(circle_y),
+                    ),
                     gpui::size(gpui::px(size), gpui::px(size)),
                 );
                 paint_arc(at, size, 1.5, (0., 5760.), line, window);
             },
         )
         .absolute()
+        .top_0()
+        .left_0()
         .size_full();
         self.icon_button(
             "compose-emoji",
             Icon::InputSmile,
             (COMPOSE_BUTTON_WIDTH, COMPOSE_BUTTON_HEIGHT),
-            None,
+            Some((icon_x / s, icon_y / s)),
             (COMPOSE_RIPPLE, 40.),
             if docked {
                 (p.window_bg_active, p.window_bg_active)

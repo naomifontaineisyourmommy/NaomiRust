@@ -165,7 +165,8 @@
   `MainView::thread` in the UI (`ui/threads.rs`); `Update::History.thread` says
   whose history it is. Forums open their topics list (`MainView::forum`) beside the
   chat list narrowed to userpics. Demo: Telegram Tips has comments, Design Team is a
-  forum.
+  forum. A thread's rows outlive the cache (a busy group's cache is reset by
+  `channelDifferenceTooLong`); deletions leave via `forget_in_thread`.
 - Markdown typed by hand is applied on send by `markdown.rs` (tdesktop's
   `getTextWithAppliedMarkdown`), called from `text_input`'s `enter`; the field keeps
   the raw text. Animated switches: forum open/close (`MainView::forum_hiding`,

@@ -150,6 +150,10 @@ pub struct Applied {
     pub new_messages: Vec<MessageRow>,
     pub edited: usize,
     pub deleted: usize,
+    /// Messages of channels and supergroups deleted by the server
+    /// (`updateDeleteChannelMessages`): an open thread drops them, while a
+    /// row missing from the cache after a reset stays.
+    pub deleted_channel_messages: Vec<(PeerKey, i32)>,
     /// The chat list was reloaded from scratch.
     pub reloaded: bool,
     /// Read marks or mute settings changed (check marks, badges).
@@ -188,6 +192,8 @@ impl Applied {
         self.lost_tops.extend(other.lost_tops);
         self.transcriptions.extend(other.transcriptions);
         self.deleted += other.deleted;
+        self.deleted_channel_messages
+            .extend(other.deleted_channel_messages);
         self.reloaded |= other.reloaded;
         self.marks_changed |= other.marks_changed;
         self.pinned_changed |= other.pinned_changed;
@@ -2581,6 +2587,9 @@ fn apply_update(
             let peer = PeerKey::channel(x.channel_id);
             w.delete_messages(peer, &x.messages)?;
             applied.deleted += x.messages.len();
+            applied
+                .deleted_channel_messages
+                .extend(x.messages.iter().map(|&id| (peer, id)));
             if !w.fix_deleted_top(peer)? {
                 applied.lost_tops.push(peer);
             }

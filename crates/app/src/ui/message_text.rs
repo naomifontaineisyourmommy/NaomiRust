@@ -370,6 +370,7 @@ impl MainView {
                 dark: self.dark,
                 syntax,
                 copy_hint: true,
+                full_width_selection: true,
             }
         } else {
             TextColors {
@@ -390,6 +391,7 @@ impl MainView {
                 dark: self.dark,
                 syntax,
                 copy_hint: true,
+                full_width_selection: true,
             }
         }
     }

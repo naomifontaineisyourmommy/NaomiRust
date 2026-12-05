@@ -259,7 +259,10 @@ pub fn render(
         0.
     };
     let left_pad = if icon.is_some() { icon_full } else { pl };
-    let natural = left_pad + text_width(window, &toast.text).ceil() + pr;
+    // A pixel more than measured: the layout snaps the text's box to device
+    // pixels, and a box a fraction narrower than the line cuts its last
+    // letter into an ellipsis.
+    let natural = left_pad + text_width(window, &toast.text).ceil() + 1. + pr;
     let width = natural
         .min(lg(MAX_WIDTH))
         .min(area_width - 2. * lg(MARGIN))
@@ -364,7 +367,7 @@ fn render_titled(
                 .width,
         )
     };
-    let text_w = bold_w.max(text_width(window, &toast.text)).ceil();
+    let text_w = bold_w.max(text_width(window, &toast.text)).ceil() + 1.;
     let width = (left_pad + text_w + pr)
         .min(lg(MAX_WIDTH))
         .min(area_width - 2. * lg(MARGIN))

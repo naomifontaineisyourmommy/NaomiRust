@@ -1276,6 +1276,10 @@ pub struct TextColors {
     pub syntax: [Color; 8],
     /// Code blocks say "click to copy" (messages; not the message field).
     pub copy_hint: bool,
+    /// A selection going on below fills its line to the end
+    /// (`fullWidthSelection`, messages); else, as Qt's `QTextEdit`, it covers
+    /// the line's text and a space for its line break.
+    pub full_width_selection: bool,
 }
 
 fn hsla(color: Color) -> Hsla {
@@ -1968,8 +1972,13 @@ impl RichText {
                 let from = s.start.max(range.start);
                 let till = s.end.min(range.end);
                 let till_end = s.end > range.end && range.end < text_len && s.start <= range.end;
-                let span = if till_end {
+                let span = if till_end && colors.full_width_selection {
                     Some((x_of(from.min(range.end)), px(line.avail)))
+                } else if till_end {
+                    let end = shaped.as_ref().map_or(px(0.), |s| s.width);
+                    // Open Sans' space: 532 / 2048 of the size.
+                    let space = f.size * (532. / 2048.);
+                    Some((x_of(from.min(range.end)).min(end), end + space))
                 } else if from < till {
                     Some((x_of(from), x_of(till)))
                 } else {

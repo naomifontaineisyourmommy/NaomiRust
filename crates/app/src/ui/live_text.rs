@@ -393,6 +393,7 @@ impl MainView {
             dark,
             syntax: [fg; 8],
             copy_hint: false,
+            full_width_selection: false,
         };
         let (mut state, _) = self.text_state(key);
         // The replaced or swept-away text over the new one.
