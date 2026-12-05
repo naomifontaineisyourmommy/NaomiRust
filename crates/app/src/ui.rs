@@ -7206,6 +7206,8 @@ impl MainView {
                 let has_text = !self.input.read(cx).is_empty();
                 let record_els = self.render_record(window, cx);
                 let field_extras = self.render_field_extras(self.chat_width(window), window, cx);
+                let listening = self.record.listening();
+                let mut send_button = Some(self.render_send(has_text || listening, window, cx));
                 let reply_bar = self.render_reply_bar(window, cx);
                 let reply_keyboard =
                     self.render_reply_keyboard(self.chat_width(window), window, cx);
@@ -7275,9 +7277,12 @@ impl MainView {
                             }))
                             .child(self.render_emoji(window, cx)),
                     )
-                    .child(self.render_send(has_text || self.record.listening(), window, cx))
+                    .when(!listening, |d| d.child(send_button.take().expect("send")))
                     .children(field_extras)
-                    .children(record_els);
+                    .children(record_els)
+                    // `VoiceRecordBar` spans the whole width under the raised
+                    // send button: while listening the button sends.
+                    .children(send_button);
                 let live = div()
                     .flex_1()
                     .min_w(px(0.))
