@@ -32,7 +32,7 @@ pub fn drop_replaced(window: &mut Window) {
     }
 }
 
-fn replaced(image: Arc<RenderImage>) {
+pub(crate) fn replaced(image: Arc<RenderImage>) {
     SHOWN_BEFORE.with(|s| s.borrow_mut().push(image));
 }
 

@@ -3859,6 +3859,16 @@ upstream = "Telegram/Resources/icons/settings/premium/tags@3x.png"
 sha256 = "50a80d66149ac7e1c94b3ab1adacd5326be05a113551d294b3b0c17536be853c"
 
 [[vendored]]
+path = "assets/tdesktop-icons/settings__premium__checklist.svg"
+upstream = "Telegram/Resources/icons/settings/premium/checklist.svg"
+sha256 = "74423a750d46e26d1eb93852746b5d15589bc73fb41f399222004e2fc22c9806"
+
+[[vendored]]
+path = "assets/tdesktop-icons/settings__premium__peer_colors.svg"
+upstream = "Telegram/Resources/icons/settings/premium/peer_colors.svg"
+sha256 = "2960b11e560d64cc5fa168fda9ce09504501abc45d6e96234c685ebdf7dcd106"
+
+[[vendored]]
 path = "assets/tdesktop-icons/settings__premium__rich.svg"
 upstream = "Telegram/Resources/icons/settings/premium/rich.svg"
 sha256 = "b184b90aa7bf1e7bd44b25f8c777510517364142f02118945bbc6fa32c543b59"

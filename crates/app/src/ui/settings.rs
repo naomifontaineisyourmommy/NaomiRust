@@ -214,17 +214,30 @@ impl MainView {
                 .items_center()
                 .child(Self::toggle_view(p, on, over))
         });
+        // `CreateRightLabel`: cut to the room after the text and a space.
         let label_el = label.map(|l| {
+            let space = text_width(window, "a a", ROW_FONT, FontWeight::NORMAL)
+                - text_width(window, "aa", ROW_FONT, FontWeight::NORMAL);
+            let room = width
+                - lg(text_left)
+                - lg(ROW_RIGHT)
+                - text_width(window, text, ROW_FONT, FontWeight::NORMAL)
+                - space;
+            let label_w = text_width(window, &l, ROW_FONT, FontWeight::NORMAL)
+                .ceil()
+                .min(room.max(0.));
             div()
                 .absolute()
                 .right(px(ROW_RIGHT))
                 .top(px(ROW_TEXT_TOP))
                 .h(px(20.))
+                .w(gpui::px(label_w))
                 .flex()
                 .items_center()
                 .text_size(font.size)
+                .line_height(font.line_height())
                 .text_color(c(p.window_active_text_fg))
-                .child(l)
+                .child(one_line(l))
         });
         let w = width;
         div()
@@ -302,6 +315,9 @@ impl MainView {
             "settings-devices" => self.open_settings_page(Page::Calls),
             "settings-premium" => self.open_settings_page(Page::Premium),
             "calls-transcription" => self.open_transcription_box(),
+            "calls-output" => self.open_device_box(tdr_devices::Kind::Playback),
+            "calls-input" => self.open_device_box(tdr_devices::Kind::Capture),
+            "calls-camera" => self.open_device_box(tdr_devices::Kind::Camera),
             "speech-live-text" => {
                 crate::speech::set_live_text(!crate::speech::box_state().live_text);
             }
@@ -1139,6 +1155,7 @@ impl MainView {
             .id("settings-section")
             .occlude()
             .size_full()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(c(p.window_bg))
@@ -1196,6 +1213,9 @@ impl MainView {
             .bg(c(p.box_bg))
             .rounded(px(BOX_RADIUS))
             .shadow(box_shadow())
+            // The Premium cover and button slide with the page: never past the
+            // layer's edges (the shadow is painted outside the clip).
+            .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .relative()
             .child(top_bar)

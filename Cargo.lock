@@ -5682,6 +5682,7 @@ dependencies = [
  "smallvec",
  "tdr-api",
  "tdr-data",
+ "tdr-devices",
  "tdr-emoji",
  "tdr-lottie",
  "tdr-prism",
@@ -5708,6 +5709,7 @@ dependencies = [
  "tdr-api",
  "tdr-crypto",
  "tdr-data",
+ "tdr-devices",
  "tdr-lottie",
  "tdr-mtproto",
  "tdr-speech",
@@ -5742,6 +5744,15 @@ dependencies = [
  "tdr-updates",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "tdr-devices"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
 ]
 
 [[package]]

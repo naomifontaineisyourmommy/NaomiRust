@@ -202,7 +202,7 @@ impl MainView {
     }
 
     /// The box's title row.
-    fn box_title(&self, text: &'static str) -> gpui::Div {
+    pub(super) fn box_title(&self, text: &'static str) -> gpui::Div {
         let p = self.palette();
         let font = scale::font(16.);
         div()
@@ -1185,7 +1185,7 @@ impl MainView {
 
 /// An element id made from a string, kept for the whole run (one per language
 /// row and button: a few dozen at most).
-fn static_id(id: String) -> &'static str {
+pub(super) fn static_id(id: String) -> &'static str {
     static IDS: std::sync::Mutex<Option<std::collections::HashSet<&'static str>>> =
         std::sync::Mutex::new(None);
     let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());

@@ -127,6 +127,7 @@ async fn main() -> Result<()> {
         ["probe", "media"] => probe_media().await,
         ["probe", "download-speed"] => probe_download_speed().await,
         ["probe", "cache-layers"] => probe_cache_layers(),
+        ["probe", "devices"] => probe_devices(),
         ["probe", "transcribe"] => probe_transcribe(false).await,
         ["probe", "transcribe", "round"] => probe_transcribe(true).await,
         ["logout"] => logout().await,
@@ -1234,6 +1235,67 @@ async fn probe_download_speed() -> Result<()> {
         "{mb:.1} MB in parallel: {many:.2} s ({:.2} MB/s), {} bytes",
         mb / many,
         bytes.len()
+    );
+    Ok(())
+}
+
+/// Speakers, microphones and cameras as Settings lists them, then 3 s of the
+/// default microphone's level and of the default camera's frames (levels,
+/// frame counts and sizes only).
+fn probe_devices() -> Result<()> {
+    use tdr_devices::{Camera, DEFAULT_ID, Kind, LevelTester, devices};
+    for kind in [Kind::Playback, Kind::Capture, Kind::Camera] {
+        let started = std::time::Instant::now();
+        let list = devices(kind);
+        println!(
+            "{kind:?}: {} devices in {} ms, default {}",
+            list.len(),
+            started.elapsed().as_millis(),
+            if tdr_devices::default_id(kind).is_some() {
+                "known"
+            } else {
+                "none"
+            }
+        );
+        for d in list {
+            println!(
+                "  {}{}",
+                d.name,
+                if d.inactive { " (inactive)" } else { "" }
+            );
+        }
+    }
+    let mut inputs = vec![(DEFAULT_ID.to_string(), "default".to_string())];
+    inputs.extend(
+        devices(Kind::Capture)
+            .into_iter()
+            .filter(|d| !d.inactive)
+            .map(|d| (d.id, d.name)),
+    );
+    for (id, name) in inputs {
+        let tester = LevelTester::start(&id);
+        let mut max = 0f32;
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            max = max.max(tester.take_level());
+        }
+        println!("microphone {name}: max level {max:.4} over 2 s");
+    }
+    let camera = Camera::start(DEFAULT_ID, false, Box::new(|| {}));
+    let (mut frames, mut size) = (0, (0, 0));
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(8) && !camera.ended() {
+        if let Some(f) = camera.take_frame() {
+            frames += 1;
+            size = (f.width, f.height);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    println!(
+        "camera: {frames} frames of {}x{}{}",
+        size.0,
+        size.1,
+        if camera.ended() { ", ended" } else { "" }
     );
     Ok(())
 }

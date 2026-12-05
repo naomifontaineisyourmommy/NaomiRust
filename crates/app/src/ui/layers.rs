@@ -83,6 +83,8 @@ pub(super) enum LayerBox {
     SendAs(tdr_data::tdr_storage::PeerKey),
     /// "Transcription" (`DictationBox`, `ui/dictation.rs`).
     Transcription,
+    /// `ChooseMediaDeviceBox` of a kind (`ui/devices.rs`).
+    ChooseDevice(tdr_devices::Kind),
     /// "Private by Design" (`DictationInfoBox`), over the Transcription box.
     DictationInfo,
     /// "Delete the downloaded speech models?", over the Transcription box.
@@ -1085,6 +1087,7 @@ impl MainView {
                 LayerBox::RemoveEmojiSet => self.render_remove_emoji_set(window, cx),
                 LayerBox::SendAs(peer) => self.render_send_as_box(peer, window, cx),
                 LayerBox::Transcription => self.render_transcription_box(window, cx),
+                LayerBox::ChooseDevice(kind) => self.render_device_box(kind, window, cx),
                 LayerBox::DictationInfo => self.render_dictation_info(window, cx),
                 LayerBox::DeleteSpeechModels => self.render_delete_speech_models(window, cx),
                 LayerBox::Pin { peer, id, unpin } => {

@@ -37,6 +37,7 @@ mod calls_settings;
 mod chrome;
 mod corner_reaction;
 mod country_box;
+mod devices;
 mod dictation;
 mod emoji_panel;
 mod emoji_preview;
@@ -1055,6 +1056,8 @@ pub struct MainView {
     connection: chrome::Connection,
     /// The icon button under the mouse, and press ripples of buttons.
     button_hovered: Option<SharedString>,
+    /// "Speakers and Camera"'s devices (`ui/devices.rs`).
+    devices: devices::DevicesUi,
     button_ripples: Vec<chrome::ButtonRipple>,
     /// Inline bot buttons waiting for the bot's answer (chat, message, row,
     /// column), since when (`ReplyKeyboard`'s `requestId`).
@@ -1368,6 +1371,7 @@ impl MainView {
             active_folder: 0,
             connection: chrome::Connection::new(),
             button_hovered: None,
+            devices: Default::default(),
             button_ripples: Vec::new(),
             bot_loading: HashMap::new(),
             bot_button_bounds: Default::default(),

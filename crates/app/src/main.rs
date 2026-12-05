@@ -15,6 +15,7 @@ mod app_settings;
 mod bridge;
 mod clipboard;
 mod custom_emoji;
+mod device_settings;
 mod emoji;
 mod emoji_font;
 mod emoji_suggest;
@@ -213,6 +214,7 @@ fn main() {
 
     let demo = std::env::args().any(|a| a == "--demo");
     app_settings::load(demo);
+    device_settings::load(demo);
     // On-device speech models and choices (`speech`).
     speech::init(demo);
     // Rendered emoji are cached on disk; the demo keeps its own cache (its fake

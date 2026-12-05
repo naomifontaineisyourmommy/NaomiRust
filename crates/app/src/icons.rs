@@ -154,6 +154,8 @@ pub enum Icon {
     PremiumDouble,
     PremiumTags,
     PremiumRich,
+    PremiumChecklist,
+    PremiumPeerColors,
     PremiumArrow,
     // `Window::ConnectionState`: the box's round ends and their shadow (the body
     // between them is drawn).
@@ -419,6 +421,8 @@ impl Icon {
             Icon::PremiumDouble => Source::Png(icon_bytes!("settings__premium__double")),
             Icon::PremiumTags => Source::Png(icon_bytes!("settings__premium__tags")),
             Icon::PremiumRich => svg_bytes!("settings__premium__rich", 24, 24),
+            Icon::PremiumChecklist => svg_bytes!("settings__premium__checklist", 24, 24),
+            Icon::PremiumPeerColors => svg_bytes!("settings__premium__peer_colors", 24, 24),
             Icon::PremiumArrow => Source::Png(icon_bytes!("settings__premium__arrow")),
             Icon::ConnectingLeft => Source::Png(icon_bytes!("connecting_left")),
             Icon::ConnectingRight => Source::Png(icon_bytes!("connecting_right")),

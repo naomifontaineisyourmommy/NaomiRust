@@ -1,7 +1,7 @@
 //! "Telegram Premium" (`Settings::Premium`): a stub of the section. Its
 //! cover (`Ui::Premium::TopBar` with `defaultPremiumCover`: the star, the
 //! title and the text, shrinking into the top bar as the page scrolls), the
-//! features in `FallbackOrder` with their gradient icons
+//! features in the server's order with their gradient icons
 //! (`AddSummaryPremium`), and the pinned subscribe button. Nothing is bought
 //! or loaded: the rows and the button do nothing yet. Every place that offers
 //! Premium opens this section (`MainView::show_premium`), never
@@ -64,7 +64,9 @@ const BUTTON_RADIUS: f32 = 6.;
 /// `kMinAcceptableContrast`.
 const MIN_CONTRAST: f32 = 4.5;
 
-/// `EntryMap` in `FallbackOrder`: key, icon, title, about.
+/// `EntryMap` in the order the server's `premium_promo_order` gives today
+/// (tdesktop's `FallbackOrder` lacks the newer rows), with the texts of the
+/// current cloud language pack: key, icon, title, about.
 const FEATURES: &[(&str, FeatureIcon, &str, &str)] = &[
     (
         "stories",
@@ -83,6 +85,13 @@ const FEATURES: &[(&str, FeatureIcon, &str, &str)] = &[
         FeatureIcon::One(Icon::PremiumDouble),
         "Doubled Limits",
         "Up to 1000 channels, 30 folders, 10 pins, 20 public links, 4 accounts and more.",
+    ),
+    (
+        "business",
+        FeatureIcon::One(Icon::PremiumMarket),
+        "Telegram Business",
+        "Upgrade your account with business features such as location, opening hours and \
+         quick replies.",
     ),
     (
         "last_seen",
@@ -127,6 +136,12 @@ const FEATURES: &[(&str, FeatureIcon, &str, &str)] = &[
         "Organize your Saved Messages with tags for quicker access.",
     ),
     (
+        "peer_colors",
+        FeatureIcon::One(Icon::PremiumPeerColors),
+        "Name and Profile Colors",
+        "Choose a color and logo for your profile and replies to your messages.",
+    ),
+    (
         "wallpapers",
         FeatureIcon::One(Icon::SettingsPhoto),
         "Wallpapers for Both Sides",
@@ -143,7 +158,7 @@ const FEATURES: &[(&str, FeatureIcon, &str, &str)] = &[
         "message_privacy",
         FeatureIcon::One(Icon::PremiumPrivacy),
         "Message Privacy",
-        "Restrict people you don't know from sending you messages.",
+        "Limit messages from strangers or charge for incoming messages.",
     ),
     (
         "advanced_chat_management",
@@ -175,14 +190,7 @@ const FEATURES: &[(&str, FeatureIcon, &str, &str)] = &[
         "premium_stickers",
         FeatureIcon::One(Icon::SettingsStickers),
         "Premium Stickers",
-        "Exclusive enlarged stickers featuring additional effects, updated monthly.",
-    ),
-    (
-        "business",
-        FeatureIcon::One(Icon::PremiumMarket),
-        "Telegram Business",
-        "Upgrade your account with business features such as location, opening hours and \
-         quick replies.",
+        "Exclusive enlarged stickers featuring additional effects, updated regularly.",
     ),
     (
         "effects",
@@ -199,8 +207,14 @@ const FEATURES: &[(&str, FeatureIcon, &str, &str)] = &[
     (
         "rich_formatting",
         FeatureIcon::One(Icon::PremiumRich),
-        "Rich Formatting",
-        "Add headers, tables, lists, AI and inline media to messages.",
+        "Formatting Tools",
+        "Add headers, tables, inline media and AI content to messages.",
+    ),
+    (
+        "todo",
+        FeatureIcon::One(Icon::PremiumChecklist),
+        "Checklists",
+        "Plan, assign, and complete tasks - seamlessly and efficiently.",
     ),
 ];
 

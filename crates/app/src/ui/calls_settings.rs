@@ -1,11 +1,14 @@
 //! "Speakers and Camera" (`Settings::Calls`, `BuildCallsSectionContent`): the
 //! devices, the microphone's level, the calls' own devices, the camera and the
-//! other settings. Only "Transcription" works so far (it opens the
-//! Transcription box); the devices and toggles are shown as tdesktop shows
-//! them by default (listed in docs/BACKLOG.md).
+//! other settings. The devices are chosen in `ChooseMediaDeviceBox`, the
+//! microphone's level and the camera's picture show (`ui/devices.rs`);
+//! "Transcription" opens the Transcription box. The calls' own devices and
+//! the toggles are shown as tdesktop shows them by default (docs/BACKLOG.md).
 
 use gpui::{Context, FontWeight, ParentElement, Styled, Window, div};
+use tdr_devices::Kind;
 
+use super::devices::LEVEL_LINES;
 use super::settings::{Lead, SKIP};
 use super::{MainView, c, text_width};
 use crate::icons::Icon;
@@ -16,7 +19,6 @@ const LEVEL_PADDING: [f32; 4] = [22., 10., 20., 10.];
 const LEVEL_HEIGHT: f32 = 18.;
 const LEVEL_LINE: f32 = 3.;
 const LEVEL_SPACING: f32 = 5.;
-const LEVEL_LINES: usize = 44;
 /// `settingsButton.padding` (left, top), `settingsPremiumNewBadgePadding`.
 const BUTTON_TEXT: (f32, f32) = (60., 10.);
 const BADGE_PADDING: [f32; 4] = [4., 1., 4., 1.];
@@ -25,8 +27,9 @@ const BADGE_PADDING: [f32; 4] = [4., 1., 4., 1.];
 const TRANSCRIPTION_BADGE_UNTIL: (i32, u32, u32) = (2027, 2, 3);
 
 impl MainView {
-    /// `Ui::LevelMeter` with nothing heard (`defaultLevelMeter`: 44 lines).
-    fn level_meter(&self, width: f32) -> gpui::Div {
+    /// `Ui::LevelMeter` (`defaultLevelMeter`: 44 lines, the first `lit` of
+    /// them active).
+    fn level_meter(&self, width: f32, lit: usize) -> gpui::Div {
         let p = self.palette();
         let [l, t, r, b] = LEVEL_PADDING;
         let total = LEVEL_LINES as f32 * LEVEL_LINE + (LEVEL_LINES - 1) as f32 * LEVEL_SPACING;
@@ -42,7 +45,11 @@ impl MainView {
                     .w(px(LEVEL_LINE))
                     .h(px(LEVEL_HEIGHT))
                     .rounded(px(LEVEL_LINE / 2.))
-                    .bg(c(p.media_player_inactive_fg)),
+                    .bg(c(if i < lit {
+                        p.media_player_active_fg
+                    } else {
+                        p.media_player_inactive_fg
+                    })),
             );
         }
         div()
@@ -95,23 +102,15 @@ impl MainView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        self.devices_shown(cx);
         let skip = || div().flex_none().h(px(SKIP));
         let row = |this: &Self,
                    id: &'static str,
                    text: &'static str,
-                   label: Option<&str>,
+                   label: Option<String>,
                    toggle: Option<bool>,
                    cx: &mut Context<Self>| {
-            this.settings_row(
-                id,
-                Lead::None,
-                text,
-                label.map(str::to_string),
-                toggle,
-                width,
-                window,
-                cx,
-            )
+            this.settings_row(id, Lead::None, text, label, toggle, width, window, cx)
         };
         let mut content = div()
             .flex()
@@ -123,7 +122,7 @@ impl MainView {
                 self,
                 "calls-output",
                 "Output device",
-                Some("Default"),
+                Some(self.device_label(Kind::Playback)),
                 None,
                 cx,
             ))
@@ -136,11 +135,11 @@ impl MainView {
                 self,
                 "calls-input",
                 "Input device",
-                Some("Default"),
+                Some(self.device_label(Kind::Capture)),
                 None,
                 cx,
             ))
-            .child(self.level_meter(width))
+            .child(self.level_meter(width, self.level_lit()))
             // `BuildCallDevicesSection`.
             .child(skip())
             .child(self.settings_divider())
@@ -153,20 +152,25 @@ impl MainView {
                 None,
                 Some(true),
                 cx,
-            ))
-            // `BuildCameraSection`.
-            .child(skip())
-            .child(self.settings_divider())
-            .child(skip())
-            .child(self.subsection_title("Camera"))
-            .child(row(
-                self,
-                "calls-camera",
-                "Input device",
-                Some("Default"),
-                None,
-                cx,
-            ))
+            ));
+        // `BuildCameraSection`: only with a camera.
+        if self.has_camera() {
+            content = content
+                .child(skip())
+                .child(self.settings_divider())
+                .child(skip())
+                .child(self.subsection_title("Camera"))
+                .child(row(
+                    self,
+                    "calls-camera",
+                    "Input device",
+                    Some(self.device_label(Kind::Camera)),
+                    None,
+                    cx,
+                ))
+                .children(self.camera_preview(width));
+        }
+        content = content
             // `BuildOtherSection`.
             .child(skip())
             .child(self.settings_divider())

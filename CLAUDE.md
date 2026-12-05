@@ -379,3 +379,10 @@
 - The pinned bar follows the message at the list's bottom edge
   (`MainView::scan_visible` -> `track_pinned`); `show_message` scrolls to a
   message with the animation (GPUI patch 7 gives bounds above the top).
+- Media devices: `tdr-devices` (lists, `LevelTester`, `Camera`; slow COM calls,
+  never on the UI thread), the choices `device_settings` (`data/devices.txt`),
+  the UI `ui/devices.rs` (enumerated every 2 s while "Speakers and Camera" is
+  drawn, stopped when it isn't; `LayerBox::ChooseDevice`). The demo's devices,
+  level and picture are made up: never film or hear the user in demo checks.
+  `tdr probe devices` lists devices and times the mic level and camera
+  (names, counts and sizes only).
