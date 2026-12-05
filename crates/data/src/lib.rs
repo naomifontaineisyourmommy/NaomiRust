@@ -1488,13 +1488,14 @@ impl Sync {
             .map(|p| describe::peer_info(&p).premium)
             .unwrap_or(false);
         let mut row = self.store.message(peer, msg_id)?;
-        // Cached without its blob (a compact update before the fix) or of
-        // another layer: asked for again first, else nothing is sent.
-        if row.as_ref().is_some_and(|r| {
-            r.raw
-                .as_ref()
-                .is_none_or(|(layer, _)| *layer != tdr_tl::LAYER)
-        }) {
+        // Cached without its blob (a compact update before the fix) or with
+        // one this layer can't read: asked for again first, else nothing is sent.
+        let readable = |r: &tdr_storage::MessageRow| {
+            r.raw.as_ref().is_some_and(|(layer, bytes)| {
+                tdr_tl::from_stored::<enums::Message>(*layer, bytes).is_some()
+            })
+        };
+        if row.as_ref().is_some_and(|r| !readable(r)) {
             self.fetch_messages(peer, &[msg_id]).await?;
             row = self.store.message(peer, msg_id)?;
         }
@@ -1504,12 +1505,7 @@ impl Sync {
         let Some((layer, bytes)) = &row.raw else {
             return Ok(Applied::default());
         };
-        if *layer != tdr_tl::LAYER {
-            return Ok(Applied::default());
-        }
-        let Ok(mut message) = <enums::Message as tdr_tl::Deserializable>::from_bytes(
-            &tdr_tl::Bytes::copy_from_slice(bytes),
-        ) else {
+        let Some(mut message) = tdr_tl::from_stored::<enums::Message>(*layer, bytes) else {
             return Ok(Applied::default());
         };
         let slot = match &mut message {
@@ -1742,12 +1738,7 @@ const FILTERS_META: &str = "dialog_filters";
 pub fn cached_dialog_filters(store: &Storage) -> Option<Vec<filters::FilterEntry>> {
     let blob = store.meta(FILTERS_META).ok().flatten()?;
     let layer = i32::from_le_bytes(blob.get(..4)?.try_into().ok()?);
-    if layer != tdr_tl::LAYER {
-        return None;
-    }
-    let answer =
-        enums::messages::DialogFilters::from_bytes(&tdr_tl::Bytes::copy_from_slice(&blob[4..]))
-            .ok()?;
+    let answer = tdr_tl::from_stored::<enums::messages::DialogFilters>(layer, &blob[4..])?;
     Some(filter_entries(&answer))
 }
 
@@ -2055,12 +2046,7 @@ fn patch_message(
     let Some((layer, bytes)) = &row.raw else {
         return Ok(false);
     };
-    if *layer != tdr_tl::LAYER {
-        return Ok(false);
-    }
-    let Ok(mut message) =
-        <enums::Message as Deserializable>::from_bytes(&tdr_tl::Bytes::copy_from_slice(bytes))
-    else {
+    let Some(mut message) = tdr_tl::from_stored::<enums::Message>(*layer, bytes) else {
         return Ok(false);
     };
     if !f(&mut message) {
@@ -2529,12 +2515,13 @@ fn topic_of(topic: &enums::ForumTopic, now: i32) -> Option<Topic> {
 }
 
 /// The forum's topics as the server last listed them (its first page),
-/// `None` when never loaded or of another layer.
+/// `None` when never loaded or unreadable by this layer.
 pub fn cached_topics(store: &Storage, peer: PeerKey) -> Option<Vec<Topic>> {
     let raw = store.meta(&topics_key(peer)).ok()??;
-    if raw.len() < 4 || i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != tdr_tl::LAYER {
+    if raw.len() < 4 {
         return None;
     }
+    let layer = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i32);
@@ -2545,7 +2532,7 @@ pub fn cached_topics(store: &Storage, peer: PeerKey) -> Option<Vec<Topic>> {
         at += 4;
         let bytes = raw.get(at..at + len)?;
         at += len;
-        let topic = enums::ForumTopic::from_bytes(&tdr_tl::Bytes::copy_from_slice(bytes)).ok()?;
+        let topic = tdr_tl::from_stored::<enums::ForumTopic>(layer, bytes)?;
         out.extend(topic_of(&topic, now));
     }
     Some(out)
@@ -2586,10 +2573,8 @@ pub fn cached_wallpaper(
     if raw.len() < 4 {
         return Some(None);
     }
-    if i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != tdr_tl::LAYER {
-        return None;
-    }
-    let tl = enums::WallPaper::from_bytes(&tdr_tl::Bytes::copy_from_slice(&raw[4..])).ok()?;
+    let layer = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let tl = tdr_tl::from_stored::<enums::WallPaper>(layer, &raw[4..])?;
     let Some(wallpaper) = describe::wallpaper(&tl) else {
         return Some(None);
     };

@@ -669,9 +669,7 @@ impl Forward {
 
 pub(crate) fn parse<T: Deserializable>(raw: &Option<(i32, Vec<u8>)>) -> Option<T> {
     let (layer, bytes) = raw.as_ref()?;
-    (*layer == tdr_tl::LAYER)
-        .then(|| T::from_bytes(&tdr_tl::Bytes::copy_from_slice(bytes)).ok())
-        .flatten()
+    tdr_tl::from_stored(*layer, bytes)
 }
 
 /// The cached user object of a peer row.
@@ -1515,10 +1513,17 @@ mod tests {
             ttl_seconds: None,
         };
         assert_eq!(super::media(&media.into()), Some(Media::VoiceMessage));
-        // Rows from another layer are not parsed.
-        let mut stale = row_with(service_into_message());
-        stale.raw.as_mut().unwrap().0 -= 1;
-        assert_eq!(message_info(&stale), MessageInfo::default());
+        // Rows of an older layer are read with this one's schema; rows of a
+        // newer layer, or that this schema can't read whole, are not parsed.
+        let mut older = row_with(service_into_message());
+        older.raw.as_mut().unwrap().0 -= 3;
+        assert_ne!(message_info(&older), MessageInfo::default());
+        let mut newer = row_with(service_into_message());
+        newer.raw.as_mut().unwrap().0 += 1;
+        assert_eq!(message_info(&newer), MessageInfo::default());
+        let mut longer = row_with(service_into_message());
+        longer.raw.as_mut().unwrap().1.extend_from_slice(&[0; 4]);
+        assert_eq!(message_info(&longer), MessageInfo::default());
     }
 
     fn service_into_message() -> enums::Message {

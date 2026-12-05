@@ -107,13 +107,10 @@ pub fn encode<T: Serializable>(value: &T) -> Vec<u8> {
     blob
 }
 
-/// A stored TL object, if it was stored by this layer.
+/// A stored TL object, if this layer can read it (`tdr_tl::from_stored`).
 pub fn decode<T: Deserializable>(blob: &[u8]) -> Option<T> {
     let layer = i32::from_le_bytes(blob.get(..4)?.try_into().ok()?);
-    if layer != tdr_tl::LAYER {
-        return None;
-    }
-    T::from_bytes(&tdr_tl::Bytes::copy_from_slice(&blob[4..])).ok()
+    tdr_tl::from_stored(layer, &blob[4..])
 }
 
 /// `messages.getCustomEmojiDocuments`.

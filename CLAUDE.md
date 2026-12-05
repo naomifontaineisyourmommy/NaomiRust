@@ -19,7 +19,10 @@
   network and storage glue lives in `tdr-data`. Its test checks that every sequenced
   `Update` in the schema is classified — extend `classify` when a new layer adds one.
 - Cache rows store our own columns plus the TL blob tagged with its layer, so schema
-  updates never break the cache. Don't print cached message texts or chat names in
+  updates never break the cache. Read blobs only through `tdr_tl::from_stored`
+  (older layers are read with the current schema when every byte is understood):
+  never compare the tag with `tdr_tl::LAYER`, or a layer update hides every cached
+  message's media. `tdr probe cache-layers` counts blobs per layer and how many read. Don't print cached message texts or chat names in
   tool output: they are the user's private data.
 - Run clippy as `cargo clippy --workspace --all-targets -- -D warnings`: setting
   `RUSTFLAGS=-D warnings` locally changes every dependency's fingerprint and rebuilds

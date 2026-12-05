@@ -16,6 +16,22 @@ include!(concat!(env!("OUT_DIR"), "/api.rs"));
 /// TL layer of `schema/api.tl`; sent in `invokeWithLayer`.
 pub const LAYER: i32 = include!(concat!(env!("OUT_DIR"), "/layer.rs"));
 
+/// A TL object stored with its `layer` (the cache's blobs): this layer's or an
+/// older one, read with this layer's schema when every byte of it is
+/// understood. A constructor keeps its id only while its layout stays readable
+/// (a later layer that adds `flags.N?true` fields keeps the id; any other change
+/// gives a new one), so an unknown id or bytes left over reject the blob. Blobs
+/// of a newer layer (an older build reading a newer cache) are never read.
+pub fn from_stored<T: Deserializable>(layer: i32, bytes: &[u8]) -> Option<T> {
+    if layer > LAYER {
+        return None;
+    }
+    let bytes = Bytes::copy_from_slice(bytes);
+    let mut reader = Reader::new(&bytes);
+    let value = T::deserialize(&mut reader).ok()?;
+    (reader.remaining() == 0).then_some(value)
+}
+
 /// MTProto service types (`schema/mtproto.tl`). Definitions with the polymorphic
 /// `Object` type (`rpc_result`, `msg_container`, `gzip_packed`) are handled by hand
 /// in the transport layer.

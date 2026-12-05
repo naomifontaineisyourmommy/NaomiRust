@@ -118,16 +118,15 @@ pub fn chat_row(chat: &enums::Chat) -> Option<PeerRow> {
 /// An incoming message that mentions us, not read yet (`mentioned` and
 /// `media_unread`).
 pub fn unread_mention(row: &MessageRow) -> bool {
-    use tdr_tl::Deserializable;
     let Some((layer, bytes)) = &row.raw else {
         return false;
     };
-    if row.out || *layer != tdr_tl::LAYER {
+    if row.out {
         return false;
     }
     matches!(
-        enums::Message::from_bytes(&tdr_tl::Bytes::copy_from_slice(bytes)),
-        Ok(enums::Message::Message(m)) if m.mentioned && m.media_unread
+        tdr_tl::from_stored(*layer, bytes),
+        Some(enums::Message::Message(m)) if m.mentioned && m.media_unread
     )
 }
 

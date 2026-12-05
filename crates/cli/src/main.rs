@@ -126,6 +126,7 @@ async fn main() -> Result<()> {
         ["probe", "login"] => probe_login().await,
         ["probe", "media"] => probe_media().await,
         ["probe", "download-speed"] => probe_download_speed().await,
+        ["probe", "cache-layers"] => probe_cache_layers(),
         ["probe", "transcribe"] => probe_transcribe(false).await,
         ["probe", "transcribe", "round"] => probe_transcribe(true).await,
         ["logout"] => logout().await,
@@ -1234,6 +1235,37 @@ async fn probe_download_speed() -> Result<()> {
         mb / many,
         bytes.len()
     );
+    Ok(())
+}
+
+/// Cached messages of the first 200 chats by the layer of their blobs, and
+/// how many of them this layer reads (`tdr_tl::from_stored`) and finds media
+/// in (counts only).
+fn probe_cache_layers() -> Result<()> {
+    let store = open_cache()?;
+    let mut layers = std::collections::BTreeMap::<i32, (usize, usize, usize)>::new();
+    let mut no_blob = 0;
+    for d in store.dialogs(0, 200)? {
+        for m in store.history(d.dialog.peer, 1000)?.messages {
+            let Some((layer, bytes)) = &m.raw else {
+                no_blob += 1;
+                continue;
+            };
+            let e = layers.entry(*layer).or_default();
+            e.0 += 1;
+            if tdr_tl::from_stored::<tdr_tl::enums::Message>(*layer, bytes).is_some() {
+                e.1 += 1;
+            }
+            if tdr_data::describe::message_info(&m).media.is_some() {
+                e.2 += 1;
+            }
+        }
+    }
+    println!("this layer: {}", tdr_tl::LAYER);
+    for (layer, (all, read, media)) in layers {
+        println!("layer {layer}: {all} messages, {read} read, {media} with media");
+    }
+    println!("{no_blob} without a blob");
     Ok(())
 }
 
