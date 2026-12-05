@@ -8,12 +8,13 @@ description = "Voice messages to text on this computer: tinyasr models, Ogg/Opus
 
 [dependencies]
 # The recognizer Telegram's mobile apps run on device (GPL-3.0-or-later, as we
-# are). Its model files are downloaded from the same commit (`models::COMMIT`):
-# bump both together.
-tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "5144cc9dc6251fc6f451d59f3431e1664ab07fc3" }
+# are). Its model files come from Telegram's servers
+# (`messages.getTranscriptionModels`, asked with `library_version`).
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "e034289132667fa8e87dd8d474a4dc59d447b2dc" }
+# Spoken language identification, as tdesktop pins it (`prepare.py`).
+tinylid = { git = "https://github.com/dkaraush/tinylid", rev = "dc720ee2289ff0cbf5959a888294be1b928ac072" }
 opus-rs = "0.1.42"
 flate2 = "1.1"
-ureq = "3.5.1"
 tracing = "0.1.44"
 
 [lints]

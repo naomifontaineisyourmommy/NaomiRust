@@ -143,6 +143,7 @@ fn unresolved_gap_requests_difference_after_timeout() {
 
     // The difference brings us to pts 15; the held-back 16 then applies, 15 is a duplicate.
     let diff: eu::Difference = tu::Difference {
+        topics: None,
         new_messages: vec![],
         new_encrypted_messages: vec![],
         other_updates: vec![delete(14, 4)],
@@ -168,6 +169,7 @@ fn unresolved_gap_requests_difference_after_timeout() {
 fn difference_slices_continue() {
     let mut e = engine(10);
     let slice: eu::Difference = tu::DifferenceSlice {
+        topics: None,
         new_messages: vec![],
         new_encrypted_messages: vec![],
         other_updates: vec![],
@@ -226,6 +228,7 @@ fn channels_have_their_own_pts() {
     assert_eq!(e.state().pts, 10, "common pts untouched");
 
     let diff: eu::ChannelDifference = tu::ChannelDifference {
+        topics: None,
         r#final: true,
         pts: 103,
         timeout: None,

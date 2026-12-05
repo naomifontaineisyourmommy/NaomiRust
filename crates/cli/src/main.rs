@@ -1237,35 +1237,77 @@ async fn probe_download_speed() -> Result<()> {
     Ok(())
 }
 
-/// Downloads the speech models and transcribes Saved Messages' newest voice
-/// message on this computer (timings, word and character counts, language
-/// only: never the text).
-async fn probe_transcribe(round: bool) -> Result<()> {
-    use tdr_data::media::{DocKind, MediaView as V, of_message};
-    let dir = data_dir().join("speech");
-    let pack = tdr_speech::models::pack_for("ru");
-    let names = vec![
-        tdr_speech::models::pack_file(pack),
-        tdr_speech::models::VAD.to_string(),
-    ];
-    let started = std::time::Instant::now();
+/// A listed speech model in `dir` (`data/speech-probe`, apart from the app's
+/// store): downloaded and gunzipped once.
+async fn probe_model(
+    client: &tdr_api::Client,
+    model: &tdr_data::speech_models::ListedModel,
+    dir: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    use std::io::{Read, Write};
+    let path = dir.join(tdr_speech::rules::model_file_name(&model.codes));
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+        return Ok(path);
+    }
+    let download = path.with_extension("download");
     let mut last = 0;
-    tdr_speech::models::ensure(&dir, &names, &mut |name, bytes| {
+    let mut progress = |bytes: i64| {
         if bytes >= last + 8 * 1024 * 1024 {
             last = bytes;
-            println!("{name}: {} MB", bytes / 1048576);
+            println!("{} MB", bytes / 1048576);
         }
-    })
-    .map_err(|e| anyhow::anyhow!(e))?;
-    println!("models ready in {:.1} s", started.elapsed().as_secs_f64());
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let started = std::time::Instant::now();
-    let engine = tdr_speech::Engine::load(&dir, pack, threads).map_err(|e| anyhow::anyhow!(e))?;
-    println!(
-        "loaded in {:.2} s ({threads} threads)",
-        started.elapsed().as_secs_f64()
-    );
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    tdr_data::speech_models::download_model(client, model, &download, &mut progress, &cancel)
+        .await?;
+    let bytes = std::fs::read(&download)?;
+    let unpacked = if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut out = Vec::new();
+        flate2::read::MultiGzDecoder::new(bytes.as_slice()).read_to_end(&mut out)?;
+        out
+    } else {
+        bytes
+    };
+    std::fs::File::create(&path)?.write_all(&unpacked)?;
+    let _ = std::fs::remove_file(&download);
+    Ok(path)
+}
+
+/// Downloads the Russian model and the VAD from the server's list
+/// (`messages.getTranscriptionModels`) and transcribes Saved Messages' newest
+/// voice message on this computer (timings, word and character counts only:
+/// never the text).
+async fn probe_transcribe(round: bool) -> Result<()> {
+    use tdr_data::media::{DocKind, MediaView as V, of_message};
+    use tdr_speech::rules::{EntryKind, kind_of, set_key};
     let client = logged_in()?;
+    let dir = data_dir().join("speech-probe");
+    std::fs::create_dir_all(&dir)?;
+    let (_, list) =
+        tdr_data::speech_models::transcription_models(&client, tdr_speech::library_version())
+            .await?;
+    let listed = tdr_data::speech_models::listed_models(&list);
+    println!("{} models listed", listed.len());
+    let find = |kind: EntryKind, code: Option<&str>| {
+        listed.iter().find(|m| {
+            kind_of(&set_key(&m.codes)) == kind
+                && code.is_none_or(|c| m.codes.iter().any(|x| x == c))
+        })
+    };
+    let model = find(EntryKind::Recognizer, Some("ru")).context("no model for ru")?;
+    let vad = find(EntryKind::Vad, None).context("no VAD")?;
+    let started = std::time::Instant::now();
+    let model_path = probe_model(&client, model, &dir).await?;
+    let vad_path = probe_model(&client, vad, &dir).await?;
+    println!("models ready in {:.1} s", started.elapsed().as_secs_f64());
+    let started = std::time::Instant::now();
+    let engine =
+        tdr_speech::Engine::load(&model_path, &vad_path).map_err(|e| anyhow::anyhow!(e))?;
+    println!(
+        "loaded in {:.2} s ({} threads)",
+        started.elapsed().as_secs_f64(),
+        tdr_speech::threads()
+    );
     let store = open_cache()?;
     let self_id = store.meta_i64("self_id")?.unwrap_or(0);
     let mut peers = vec![tdr_data::tdr_storage::PeerKey::user(self_id)];
@@ -1329,7 +1371,7 @@ async fn probe_transcribe(round: bool) -> Result<()> {
         );
         let started = std::time::Instant::now();
         let text = engine
-            .transcribe_samples(&audio, &["ru"], &mut |_| {})
+            .transcribe_samples(&audio, &["ru"], &mut |_| {}, &|| false)
             .map_err(|e| anyhow::anyhow!(e))?;
         println!(
             "transcribed in {:.2} s: {} words, {} characters",

@@ -279,6 +279,35 @@ impl MainView {
     }
 
     /// Settings' "⋮" menu (`Settings::Main::fillTopBarMenu`), its top right at `at`.
+    /// `ShowVariants` (Transcription box): the variants, the chosen one with
+    /// `mediaPlayerMenuCheck` as its icon; the menu's top right at `at`.
+    pub(super) fn open_speech_variants_menu(
+        &mut self,
+        at: Point<Pixels>,
+        base: String,
+        current: String,
+        variants: Vec<(String, String)>,
+    ) {
+        let entries = variants
+            .into_iter()
+            .map(|(code, name)| Entry::Action {
+                label: name.into(),
+                icon: (code == current).then_some(Icon::PlayerCheck),
+                action: MenuAction::SpeechVariant(base.clone(), code),
+                attention: false,
+                check: None,
+                shortcut: None,
+                submenu: None,
+            })
+            .collect();
+        self.text_ui.menu = Some(OpenMenu {
+            menu: PopupMenu::new(entries, true, at).top_right_origin(),
+            tag: MenuTag::Other,
+            phone_author: None,
+            strip: None,
+        });
+    }
+
     pub(super) fn open_settings_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         let accounts = self.accounts.read(cx);
         let mut entries = Vec::new();
@@ -934,6 +963,7 @@ impl MainView {
             MenuAction::ChatLeave(peer) => {
                 self.layers.show_layer(super::layers::LayerBox::Leave(peer));
             }
+            MenuAction::SpeechVariant(base, code) => crate::speech::set_variant(&base, &code),
             MenuAction::TogglePhoneSpoiler => {
                 let hidden = self
                     .accounts

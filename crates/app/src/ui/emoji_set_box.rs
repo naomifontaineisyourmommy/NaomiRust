@@ -460,7 +460,7 @@ impl MainView {
                     this.emoji_set_removing = Some((r.clone(), title.clone()));
                     this.layers.show_layer(LayerBox::RemoveEmojiSet);
                 } else if premium_set && !premium {
-                    this.show_toast("Subscribe to Telegram Premium to unlock this emoji.", None);
+                    this.show_premium();
                 } else {
                     let _ = this.commands.send(Command::ToggleEmojiSet {
                         set: r.clone(),

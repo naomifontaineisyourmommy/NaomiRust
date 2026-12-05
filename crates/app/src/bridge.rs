@@ -2189,6 +2189,10 @@ pub enum TranscriptState {
     Partial(String),
     Done(String),
     Failed(String),
+    /// A local one was stopped (another took its place, or the button).
+    Stopped,
+    /// No local model may be used: the Transcription box opens.
+    Unavailable,
 }
 
 /// Server transcriptions waiting for `updateTranscribedAudio`: by id.
@@ -2205,16 +2209,9 @@ fn voice_file(store: &Storage, peer: PeerKey, msg_id: i32) -> Option<tdr_data::m
 }
 
 /// Who makes a transcription, as its cache knows it: the server, or this
-/// computer in these languages (another choice transcribes again).
+/// computer.
 fn transcript_variant(local: bool) -> String {
-    if local {
-        format!(
-            "local:{}",
-            crate::app_settings::transcription_langs().join(",")
-        )
-    } else {
-        "server".into()
-    }
+    if local { "local:2" } else { "server" }.into()
 }
 
 /// The seconds of a `FLOOD_WAIT_X` error.
@@ -2235,14 +2232,14 @@ fn self_premium(store: &Storage) -> bool {
         .is_some_and(|p| describe::peer_info(&p).premium)
 }
 
-/// `lng_audio_transcribe_trials_over`, with our way around it.
-pub fn trials_over_text(until: i64) -> String {
-    format!(
-        "You have used all your free transcriptions this week. Wait until {} to use it \
-         again or subscribe to Telegram Premium now. Or turn on Local offline voice \
-         transcription in NaomiRust Settings: it works on this computer, without limits.",
-        trials_date(until)
-    )
+/// `lng_audio_transcribe_trials_over`: the text, its bold date and its link
+/// ("Telegram Premium").
+pub fn trials_over_text(until: i64) -> (String, std::ops::Range<usize>, &'static str) {
+    const LINK: &str = "Telegram Premium";
+    let date = trials_date(until);
+    let head = "You have used all your free transcriptions this week. Wait until ";
+    let text = format!("{head}{date} to use it again or subscribe to {LINK} now.");
+    (text, head.len()..head.len() + date.len(), LINK)
 }
 
 /// `{date}` of the trial texts: "Dec 8 at 05:05".
@@ -2254,17 +2251,13 @@ pub fn trials_date(until: i64) -> String {
     }
 }
 
-/// tdesktop's texts for a failed server transcription.
+/// tdesktop's texts for a failed server transcription
+/// (`lng_audio_transcribe_long`, `lng_attach_failed`).
 fn transcribe_error(e: &tdr_data::Error) -> String {
-    let s = e.to_string();
-    if s.contains("MSG_VOICE_TOO_LONG") {
-        "This voice message is too long to transcribe.".into()
-    } else if s.contains("PREMIUM") || s.contains("TRANSCRIPTION_FAILED") {
-        "Voice transcription needs Telegram Premium. Turn on Local offline voice \
-         transcription in NaomiRust Settings to do it on this computer."
-            .into()
+    if e.to_string().contains("MSG_VOICE_TOO_LONG") {
+        "This voice message is too long.".into()
     } else {
-        format!("Couldn't transcribe: {s}")
+        "Failed".into()
     }
 }
 
@@ -3180,6 +3173,8 @@ const DIALOGS_STEP: usize = 100;
 const HISTORY: usize = 60;
 
 pub struct Paths {
+    /// The account's number (`accounts.rs`).
+    pub account: u32,
     pub session: PathBuf,
     pub cache: PathBuf,
     /// The file cache (userpics, media).
@@ -3677,6 +3672,7 @@ pub fn start(
                 .enable_all()
                 .build()
                 .expect("tokio runtime");
+            let account = paths.account;
             rt.block_on(async move {
                 if let Err(e) = run(config, paths, (cmd_rx, self_tx), up_tx.clone(), pics_tx).await
                 {
@@ -3684,6 +3680,7 @@ pub fn start(
                     let _ = up_tx.send(Update::Fatal(format!("{e:#}")));
                 }
             });
+            crate::speech::detach(account);
         })
         .expect("spawn data thread");
     (cmd_tx, up_rx)
@@ -4477,6 +4474,8 @@ async fn run(
     send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
     send_draft_changes(&applied, &tx);
     send_me(sync.store(), &tx);
+    // On-device speech models come through the active account's client.
+    crate::speech::attach(paths.account, client.clone(), self_premium(sync.store()));
     // The folders, and more addresses of the DCs for the next connections.
     match sync.dialog_filters().await {
         Ok(list) => {
@@ -4925,8 +4924,11 @@ async fn run(
                                         return;
                                     }
                                 };
-                                crate::transcribe::start(bytes, move |event| {
+                                crate::transcribe::start((peer, msg_id), bytes, move |event| {
                                     use crate::transcribe::Event as E;
+                                    let send = |state| {
+                                        let _ = tx.send(Update::Transcript { peer, msg_id, state });
+                                    };
                                     match event {
                                         E::Partial(text) => {
                                             let _ = tx.send(Update::Transcript {
@@ -4940,12 +4942,13 @@ async fn run(
                                         }
                                         E::Failed(e) => {
                                             tracing::warn!("local transcription: {e}");
-                                            let _ = tx.send(Update::Transcript {
-                                                peer,
-                                                msg_id,
-                                                state: TranscriptState::Failed(format!("Couldn't transcribe: {e}")),
-                                            });
+                                            send(TranscriptState::Failed(format!("Couldn't transcribe: {e}")));
                                         }
+                                        E::TooLong => send(TranscriptState::Failed(
+                                            "This voice message is too long.".into(),
+                                        )),
+                                        E::Stopped => send(TranscriptState::Stopped),
+                                        E::Unavailable => send(TranscriptState::Unavailable),
                                     }
                                 });
                             });
@@ -4980,7 +4983,7 @@ async fn run(
                                         left: Some(0),
                                         until,
                                     });
-                                    send(TranscriptState::Failed(trials_over_text(until)));
+                                    send(TranscriptState::Failed("Failed".into()));
                                 }
                                 Err(e) if !refreshed && tdr_data::media::is_file_reference_error(&e) => {
                                     let _ = self_tx.send(Command::Transcribe {

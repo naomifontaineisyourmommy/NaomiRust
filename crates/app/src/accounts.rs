@@ -95,6 +95,7 @@ pub fn account_dir(base: &Path, id: u32) -> PathBuf {
 pub fn paths(base: &Path, id: u32) -> bridge::Paths {
     let dir = account_dir(base, id);
     bridge::Paths {
+        account: id,
         session: dir.join("session.bin"),
         cache: dir.join("cache.sqlite"),
         files: dir.join("files"),
@@ -182,6 +183,7 @@ impl Accounts {
         if registry.ids.len() < 2 {
             registry.menu_accounts = false;
         }
+        crate::speech::set_active(registry.active);
         this.registry = registry;
         this
     }
@@ -231,6 +233,7 @@ impl Accounts {
                             dc_id,
                         });
                     }
+                    crate::speech::set_premium(id, me.premium);
                     slot.me = Some(me.clone());
                     cx.notify();
                 }
@@ -318,6 +321,7 @@ impl Accounts {
     }
 
     fn save(&self) {
+        crate::speech::set_active(self.registry.active);
         if !self.demo {
             self.registry.save(&self.base);
         }

@@ -7,7 +7,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
 };
 
-use super::layers::{BOX_RADIUS, TITLE_FONT, box_shadow};
+use super::layers::{BOX_RADIUS, Page, TITLE_FONT, box_shadow};
 use super::{MainView, TITLE_HEIGHT, c, text_width};
 use crate::icons::{self, Icon, icon, icon_width};
 use crate::one_line::one_line;
@@ -46,7 +46,7 @@ const TOGGLE_SKIP: f32 = 20.;
 const ROW_FONT: f32 = 14.;
 /// `boxDividerHeight`, `defaultVerticalListSkip`.
 const DIVIDER: f32 = 8.;
-const SKIP: f32 = 6.;
+pub(super) const SKIP: f32 = 6.;
 /// `settingsScalePadding`, `settingsScale.seekSize`, the slider's line.
 const SCALE_PADDING: [f32; 4] = [60., 7., 22., 4.];
 const SEEK: f32 = 15.;
@@ -56,7 +56,7 @@ const STAR_SIZE: f32 = 15.;
 
 /// What a row shows on its left.
 #[derive(Clone, Copy)]
-enum Lead {
+pub(super) enum Lead {
     /// `settingsButtonNoIcon`: the text at 22, padding (22, 10, 22, 8).
     None,
     Icon(Icon),
@@ -100,7 +100,7 @@ impl MainView {
 
     /// `Ui::BoxContentDivider`: `boxDividerBg` with the `box_divider_top` and
     /// `box_divider_bottom` shades (5 px strips; their coverage is drawn as rows).
-    fn settings_divider(&self) -> gpui::Div {
+    pub(super) fn settings_divider(&self) -> gpui::Div {
         const TOP: [u8; 5] = [15, 8, 3, 0, 0];
         const BOTTOM: [u8; 5] = [0, 0, 0, 0, 3];
         let p = self.palette();
@@ -141,7 +141,7 @@ impl MainView {
     /// A `SettingsButton` (`settingsButton`): the icon, the text, a label or a toggle
     /// on the right. The sections come later: a click only ripples.
     #[allow(clippy::too_many_arguments)]
-    fn settings_row(
+    pub(super) fn settings_row(
         &self,
         id: &'static str,
         lead: Lead,
@@ -296,20 +296,21 @@ impl MainView {
 
     /// What a row opens or switches (most sections come later).
     fn settings_row_clicked(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        let _ = cx;
         match id {
-            "naomi-transcription-langs" => self.open_language_box(cx),
-            "settings-naomi" => self.show_settings_page(true),
+            "settings-naomi" => self.open_settings_page(Page::Naomi),
+            "settings-devices" => self.open_settings_page(Page::Calls),
+            "settings-premium" => self.open_settings_page(Page::Premium),
+            "calls-transcription" => self.open_transcription_box(),
+            "speech-live-text" => {
+                crate::speech::set_live_text(!crate::speech::box_state().live_text);
+            }
             "naomi-highlight-mono" => {
                 crate::app_settings::set_highlight_mono(!crate::app_settings::highlight_mono());
             }
             "naomi-keep-drafts" => {
                 crate::app_settings::set_keep_local_drafts(
                     !crate::app_settings::keep_local_drafts(),
-                );
-            }
-            "naomi-local-transcription" => {
-                crate::app_settings::set_local_transcription(
-                    !crate::app_settings::local_transcription(),
                 );
             }
             _ => {}
@@ -336,17 +337,6 @@ impl MainView {
                  erases your unsent text. With this on, an empty draft from the server \
                  never erases it; it is cleared when the message is sent from anywhere.",
             ),
-            (
-                "naomi-local-transcription",
-                "Local offline voice transcription",
-                crate::app_settings::local_transcription(),
-                "Voice messages are turned into text right on this computer by the \
-                 speech recognizer of Telegram's mobile apps (tinyasr), not by Telegram's \
-                 servers: no Premium needed, the audio never leaves your device. Its \
-                 model (about 35 MB) is downloaded once at start. A voice message counts \
-                 as listened only once its text is ready. When off, Telegram's servers \
-                 transcribe it, as in the original app.",
-            ),
         ];
         let mut content = div().flex().flex_col().child(div().flex_none().h(px(SKIP)));
         for (id, text, on, tip) in rows {
@@ -355,43 +345,79 @@ impl MainView {
                     .tooltip(move |_, cx| gpui::AppContext::new(cx, |_| SettingTip(tip)).into()),
             );
         }
-        // The languages the local recognizer hears (opens their list).
-        let tip = "The languages your voice messages are recognized in on this \
-                   computer. Check only those you speak: with fewer the recognizer \
-                   can't take one language for a close one (Russian for Ukrainian). \
-                   The system's languages are checked at first. Languages of one \
-                   model go together; with several models' languages checked, the \
-                   model with most of them is used (it is downloaded when needed).";
-        content = content.child(
-            self.settings_row(
-                "naomi-transcription-langs",
-                Lead::None,
-                "Local transcription languages",
-                Some(super::language_box::chosen_names()),
-                None,
-                width,
-                window,
-                cx,
-            )
-            .tooltip(move |_, cx| gpui::AppContext::new(cx, |_| SettingTip(tip)).into()),
-        );
         content.child(div().flex_none().h(px(SKIP)))
     }
 
-    /// Settings' main page or our page, the page switch sliding (the new page
-    /// from the right, the old one leaving to the left and fading, the height
-    /// following: `Info::WrapWidget::showAnimated`).
+    /// A page's content, `width` wide.
+    fn page_content(
+        &self,
+        page: Page,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        match page {
+            Page::Main => self.settings_content(width, window, cx),
+            Page::Naomi => self.naomi_content(width, window, cx),
+            Page::Calls => self.calls_content(width, window, cx),
+            Page::Premium => self.premium_content(width, window, cx),
+        }
+    }
+
+    /// A page's title in the top bar.
+    fn page_title(page: Page) -> &'static str {
+        match page {
+            Page::Main => "Settings",
+            Page::Naomi => "NaomiRust Settings",
+            Page::Calls => "Speakers and Camera",
+            Page::Premium => "Telegram Premium",
+        }
+    }
+
+    /// The slide between two pages going on: the page left, forward, and the
+    /// eased progress.
+    pub(super) fn page_slide_state(&self) -> Option<(Page, bool, f32)> {
+        let (start, from, forward) = self
+            .layers
+            .page_slide
+            .get()
+            .filter(|(start, ..)| start.elapsed() < PAGE_SLIDE)?;
+        let t = start.elapsed().as_secs_f32() / PAGE_SLIDE.as_secs_f32();
+        Some((from, forward, crate::anim::ease_out_circ(t.clamp(0., 1.))))
+    }
+
+    /// Where a page is during the slide: its left and its opacity (`None`:
+    /// not shown).
+    pub(super) fn page_place(&self, page: Page, width: f32) -> Option<(f32, f32)> {
+        let current = self.layers.page();
+        match self.page_slide_state() {
+            None => (page == current).then_some((0., 1.)),
+            Some((from, forward, p)) => {
+                let dir = if forward { 1. } else { -1. };
+                if page == current {
+                    Some((dir * width * (1. - p), 1.))
+                } else if page == from {
+                    Some((-dir * width * PAGE_SLIDE_SHIFT * p, 1. - p))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// The page shown, the page switch sliding (the new page from the right,
+    /// the old one leaving to the left and fading, the height following:
+    /// `Info::WrapWidget::showAnimated`).
     fn settings_pages(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
-        let naomi = self.layers.naomi_page.get();
+        let current = self.layers.page();
         let heights = self.layers.page_heights.clone();
-        let measured = |content: gpui::Div, naomi: bool| {
+        let measured = |content: gpui::Div, page: Page| {
             let heights = heights.clone();
             content.relative().child(
                 gpui::canvas(
                     move |bounds, _, _| {
-                        let (main, ours) = heights.get();
                         let h = f32::from(bounds.size.height);
-                        heights.set(if naomi { (main, h) } else { (h, ours) });
+                        heights.borrow_mut().insert(page, h);
                     },
                     |_, _, _, _| {},
                 )
@@ -401,75 +427,86 @@ impl MainView {
                 .size_full(),
             )
         };
-        let page = |this: &Self, naomi: bool, cx: &mut Context<Self>| {
-            let content = if naomi {
-                this.naomi_content(width, window, cx)
-            } else {
-                this.settings_content(width, window, cx)
-            };
-            measured(content, naomi)
+        let page = |this: &Self, page: Page, cx: &mut Context<Self>| {
+            measured(this.page_content(page, width, window, cx), page)
         };
-        let slide = self
-            .layers
-            .page_slide
-            .get()
-            .filter(|(start, _)| start.elapsed() < PAGE_SLIDE);
-        let Some((start, _)) = slide else {
+        let Some((from, _, p)) = self.page_slide_state() else {
             self.layers.page_slide.set(None);
-            return page(self, naomi, cx);
+            return page(self, current, cx);
         };
         window.request_animation_frame();
-        let t = start.elapsed().as_secs_f32() / PAGE_SLIDE.as_secs_f32();
-        let p = crate::anim::ease_out_circ(t.clamp(0., 1.));
-        let (main_h, ours_h) = self.layers.page_heights.get();
-        let (from_h, to_h) = if naomi {
-            (main_h, ours_h)
-        } else {
-            (ours_h, main_h)
+        let (from_h, to_h) = {
+            let heights = self.layers.page_heights.borrow();
+            (
+                heights.get(&from).copied().unwrap_or(0.),
+                heights.get(&current).copied().unwrap_or(0.),
+            )
         };
         let h = if from_h > 0. && to_h > 0. {
             from_h + (to_h - from_h) * p
         } else {
             to_h.max(from_h)
         };
-        // Forward: the new page comes from the right; back: from the left.
-        let dir = if naomi { 1. } else { -1. };
-        div()
+        let mut d = div()
             .relative()
             .overflow_hidden()
             .w(gpui::px(width))
-            .h(gpui::px(h))
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left(gpui::px(-dir * width * PAGE_SLIDE_SHIFT * p))
-                    .w(gpui::px(width))
-                    .opacity(1. - p)
-                    .child(page(self, !naomi, cx)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left(gpui::px(dir * width * (1. - p)))
-                    .w(gpui::px(width))
-                    .child(page(self, naomi, cx)),
-            )
+            .h(gpui::px(h));
+        for shown in [from, current] {
+            if let Some((left, opacity)) = self.page_place(shown, width) {
+                d = d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(gpui::px(left))
+                        .w(gpui::px(width))
+                        .opacity(opacity)
+                        .child(page(self, shown, cx)),
+                );
+            }
+        }
+        d
     }
 
-    /// Opens our page or goes back to the main one, sliding.
-    fn show_settings_page(&mut self, naomi: bool) {
-        if self.layers.naomi_page.get() == naomi {
-            return;
-        }
-        self.layers.naomi_page.set(naomi);
+    fn start_page_slide(&mut self, from: Page, forward: bool) {
         self.layers
             .page_slide
-            .set(Some((std::time::Instant::now(), naomi)));
+            .set(Some((std::time::Instant::now(), from, forward)));
         self.layers
             .settings_scroll
             .set_offset(gpui::point(px(0.), px(0.)));
+    }
+
+    /// Opens a page of Settings over the one shown, sliding.
+    pub(super) fn open_settings_page(&mut self, page: Page) {
+        let from = self.layers.page();
+        if from == page {
+            return;
+        }
+        self.layers.pages.borrow_mut().push(page);
+        self.start_page_slide(from, true);
+    }
+
+    /// Back to the page before, or Settings closes (`showBackFromStack`).
+    pub(super) fn settings_back(&mut self) {
+        if !self.layers.can_go_back() {
+            self.layers.hide_all();
+            return;
+        }
+        let from = self.layers.pages.borrow_mut().pop().unwrap_or(Page::Main);
+        self.start_page_slide(from, false);
+    }
+
+    /// `Settings::ShowPremium`: the Telegram Premium section, over Settings
+    /// when they are open, else Settings opened at it (never the preview box).
+    pub(super) fn show_premium(&mut self) {
+        self.layers.close_box();
+        if self.layers.settings_shown() {
+            self.open_settings_page(Page::Premium);
+        } else {
+            self.layers.show_special(super::layers::Special::Settings);
+            *self.layers.pages.borrow_mut() = vec![Page::Premium];
+        }
     }
 
     /// `SetupInterfaceScale`'s slider: the scale in use, among 50 %..300 % in 5 %
@@ -888,7 +925,8 @@ impl MainView {
     ) -> AnyElement {
         let p = self.palette();
         self.layers.settings_width.set(width);
-        let naomi = self.layers.naomi_page.get();
+        let page = self.layers.page();
+        let main = page == Page::Main;
         let content = self.settings_pages(width, window, cx);
         let (box_left, box_top, ..) = {
             let size = window.viewport_size();
@@ -899,7 +937,7 @@ impl MainView {
         };
         let buttons = div()
             .flex()
-            .when(!naomi, |d| {
+            .when(main, |d| {
                 d.child(self.top_bar_button(
                     "settings-search",
                     Icon::TopBarSearch,
@@ -910,7 +948,7 @@ impl MainView {
                     |_, _, _| {},
                 ))
             })
-            .when(!naomi, |d| {
+            .when(main, |d| {
                 d.child(self.top_bar_button(
                     "settings-menu",
                     Icon::MenuDots,
@@ -941,23 +979,35 @@ impl MainView {
             ));
         let _ = p;
         self.layers.settings_left.set(box_left);
-        let back = naomi.then(|| {
+        let back = self.layers.can_go_back().then(|| {
             self.top_bar_button(
-                "settings-naomi-back",
+                "settings-page-back",
                 Icon::Back,
                 56.,
                 16.,
                 window,
                 cx,
-                |this, _, _| this.show_settings_page(false),
+                |this, _, _| this.settings_back(),
             )
         });
-        let title = if naomi {
-            "NaomiRust Settings"
-        } else {
-            "Settings"
+        // Under the Premium cover the top bar keeps the page it came from.
+        let bar_page = match (page, self.page_slide_state()) {
+            (Page::Premium, Some((from, ..))) => from,
+            _ => page,
         };
-        self.info_layer_frame(width, max_h, (title, back), buttons, content, cx)
+        let extra = FrameExtra {
+            overlay: self.premium_cover(width, false, window, cx),
+            bottom: self.premium_subscribe(width, window, cx),
+        };
+        self.info_layer_frame(
+            width,
+            max_h,
+            (Self::page_title(bar_page), back),
+            buttons,
+            content,
+            extra,
+            cx,
+        )
     }
 
     /// The scrolled content of Settings with its `ScrollArea` bar: shown when the
@@ -1009,8 +1059,13 @@ impl MainView {
         let p = self.palette();
         self.layers.settings_left.set(left);
         self.layers.settings_width.set(width);
-        let naomi = self.layers.naomi_page.get();
+        let page = self.layers.page();
+        let main = page == Page::Main;
         let content = self.settings_pages(width, window, cx);
+        let bar_page = match (page, self.page_slide_state()) {
+            (Page::Premium, Some((from, ..))) => from,
+            _ => page,
+        };
         let title_font = scale::font(SECTION_TITLE_FONT);
         let back_y = ((SECTION_TOP_BAR - icons::style_size(Icon::Back).1) / 2.).floor();
         let top_bar = div()
@@ -1027,13 +1082,7 @@ impl MainView {
                 (p.box_title_close_fg, p.box_title_close_fg_over),
                 window,
                 cx,
-                |this, _, _| {
-                    if this.layers.naomi_page.get() {
-                        this.show_settings_page(false);
-                    } else {
-                        this.layers.hide_all();
-                    }
-                },
+                |this, _, _| this.settings_back(),
             ))
             .child(
                 div()
@@ -1047,11 +1096,7 @@ impl MainView {
                     .line_height(title_font.line_height())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(p.window_bold_fg))
-                    .child(if naomi {
-                        "NaomiRust Settings"
-                    } else {
-                        "Settings"
-                    }),
+                    .child(Self::page_title(bar_page)),
             )
             .child(
                 div()
@@ -1059,7 +1104,7 @@ impl MainView {
                     .top_0()
                     .right_0()
                     .flex()
-                    .when(naomi, |d| d.invisible())
+                    .when(!main, |d| d.invisible())
                     .child(self.icon_button(
                         "settings-section-search",
                         Icon::TopBarSearch,
@@ -1098,14 +1143,18 @@ impl MainView {
             .flex_col()
             .bg(c(p.window_bg))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .relative()
             .child(top_bar)
             .child(div().flex_none().h(gpui::px(lg(1.))).bg(c(p.shadow_fg)))
             .child(self.settings_scroll_area(content, true, cx))
+            .children(self.premium_subscribe(width, window, cx))
+            .children(self.premium_cover(width, true, window, cx))
             .into_any_element()
     }
 
     /// `Info::LayerWidget` / `Settings::LayerWidget`: the rounded box with the top
     /// bar ("Settings", the buttons on the right) over the scrolled content.
+    #[allow(clippy::too_many_arguments)]
     fn info_layer_frame(
         &self,
         width: f32,
@@ -1113,6 +1162,7 @@ impl MainView {
         (title, back): (&'static str, Option<gpui::Stateful<gpui::Div>>),
         buttons: gpui::Div,
         content: gpui::Div,
+        extra: FrameExtra,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette();
@@ -1147,9 +1197,12 @@ impl MainView {
             .rounded(px(BOX_RADIUS))
             .shadow(box_shadow())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .relative()
             .child(top_bar)
             .child(self.settings_scroll_area(content, false, cx))
+            .children(extra.bottom)
             .child(div().flex_none().h(px(BOX_RADIUS)))
+            .children(extra.overlay)
             .into_any_element()
     }
 
@@ -1247,7 +1300,15 @@ impl MainView {
             cx,
             |this, _, _| this.layers.hide_all(),
         ));
-        self.info_layer_frame(width, max_h, ("Settings", None), buttons, content, cx)
+        self.info_layer_frame(
+            width,
+            max_h,
+            ("Settings", None),
+            buttons,
+            content,
+            FrameExtra::default(),
+            cx,
+        )
     }
 
     /// A `Ui::Checkbox` with `settingsCheckbox` (rows with `settingsCheckboxPadding`):
@@ -1665,6 +1726,14 @@ impl gpui::Render for SettingTip {
             .text_color(c(p.tooltip_fg))
             .child(self.0)
     }
+}
+
+/// What a page adds to the layer's frame: the Premium cover over its top and
+/// the pinned subscribe button under the content.
+#[derive(Default)]
+struct FrameExtra {
+    overlay: Option<AnyElement>,
+    bottom: Option<AnyElement>,
 }
 
 /// `slideDuration` and how far the old page moves aside.

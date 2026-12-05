@@ -120,6 +120,41 @@ pub enum Icon {
     AiStar1,
     AiStar2,
     Expand,
+    /// Transcription's microphone (`settingsIconDictation`).
+    Dictation,
+    /// `menuIconDownload`.
+    MenuDownload,
+    /// The "›" after links like "Learn More" (`textMoreIconEmoji`).
+    MoreArrow,
+    /// `infoStarsUnderstood`'s hand.
+    Understood,
+    /// `messagePrivacyLock`: a radio button that needs Premium.
+    RightsLock,
+    /// The info box's microphone (`settingsDictationArt`).
+    RecordFilled,
+    /// Telegram Premium's feature icons (`settingsPremiumIcon*`) and the
+    /// rows' arrow (`settingsPremiumArrow`).
+    SettingsChat,
+    SettingsStickers,
+    SettingsEmoji,
+    SettingsPhoto,
+    SettingsStories,
+    PremiumChannelsOff,
+    PremiumStatus,
+    PremiumLike,
+    PremiumPlay,
+    PremiumSpeed,
+    PremiumVoice,
+    PremiumFiles,
+    PremiumTranslations,
+    PremiumLastSeen,
+    PremiumPrivacy,
+    PremiumMarket,
+    PremiumEffects,
+    PremiumDouble,
+    PremiumTags,
+    PremiumRich,
+    PremiumArrow,
     // `Window::ConnectionState`: the box's round ends and their shadow (the body
     // between them is drawn).
     ConnectingLeft,
@@ -356,6 +391,35 @@ impl Icon {
             Icon::AiStar1 => svg_bytes!("chat__ai_star1", 20, 20),
             Icon::AiStar2 => svg_bytes!("chat__ai_star2", 20, 20),
             Icon::Expand => svg_bytes!("menu__rich__expand", 20, 20),
+            Icon::Dictation => Source::Png(icon_bytes!("voice_lock__input_mic_s")),
+            Icon::MenuDownload => Source::Png(icon_bytes!("menu__download")),
+            Icon::MoreArrow => Source::Png(icon_bytes!("dialogs__dialogs_topic_arrow")),
+            Icon::Understood => svg_bytes!("limits__filled_understood", 20, 20),
+            Icon::RightsLock => Source::Png(icon_bytes!("info__info_rights_lock")),
+            Icon::RecordFilled => Source::Png(icon_bytes!("chat__input_record_filled")),
+            Icon::SettingsChat => Source::Png(icon_bytes!("settings__chat")),
+            Icon::SettingsStickers => Source::Png(icon_bytes!("settings__stickers")),
+            Icon::SettingsEmoji => Source::Png(icon_bytes!("settings__emoji")),
+            Icon::SettingsPhoto => Source::Png(icon_bytes!("settings__photo")),
+            Icon::SettingsStories => Source::Png(icon_bytes!("settings__stories")),
+            Icon::PremiumChannelsOff => Source::Png(icon_bytes!("settings__premium__channels_off")),
+            Icon::PremiumStatus => Source::Png(icon_bytes!("settings__premium__status")),
+            Icon::PremiumLike => Source::Png(icon_bytes!("settings__premium__like")),
+            Icon::PremiumPlay => Source::Png(icon_bytes!("settings__premium__play")),
+            Icon::PremiumSpeed => Source::Png(icon_bytes!("settings__premium__speed")),
+            Icon::PremiumVoice => Source::Png(icon_bytes!("settings__premium__voice")),
+            Icon::PremiumFiles => Source::Png(icon_bytes!("settings__premium__files")),
+            Icon::PremiumTranslations => {
+                Source::Png(icon_bytes!("settings__premium__translations"))
+            }
+            Icon::PremiumLastSeen => Source::Png(icon_bytes!("settings__premium__lastseen")),
+            Icon::PremiumPrivacy => Source::Png(icon_bytes!("settings__premium__privacy")),
+            Icon::PremiumMarket => Source::Png(icon_bytes!("settings__premium__market")),
+            Icon::PremiumEffects => Source::Png(icon_bytes!("settings__premium__effects")),
+            Icon::PremiumDouble => Source::Png(icon_bytes!("settings__premium__double")),
+            Icon::PremiumTags => Source::Png(icon_bytes!("settings__premium__tags")),
+            Icon::PremiumRich => svg_bytes!("settings__premium__rich", 24, 24),
+            Icon::PremiumArrow => Source::Png(icon_bytes!("settings__premium__arrow")),
             Icon::ConnectingLeft => Source::Png(icon_bytes!("connecting_left")),
             Icon::ConnectingRight => Source::Png(icon_bytes!("connecting_right")),
             Icon::ConnectingLeftShadow => Source::Png(icon_bytes!("connecting_left_shadow")),
@@ -771,9 +835,26 @@ pub fn stretched(icon: Icon, color: Color, window: &Window) -> gpui::Img {
 /// (`Ui::Premium::ColorizedSvg`): Telegram Premium's star (`ButtonGradientStops`),
 /// or the Stars' one (`CreditsIconGradientStops`). `size` is in style pixels.
 pub fn premium_star(colors: &[(f32, Color)], size: f32, window: &Window) -> Div {
+    let scale = window.scale_factor();
+    let (image, side, pad) = premium_star_image(colors, size, scale);
+    div().flex_none().relative().size(px(side)).child(
+        img(image)
+            .absolute()
+            .left(px(-pad))
+            .top(px(-pad))
+            .size(px(side + 2. * pad)),
+    )
+}
+
+/// [`premium_star`]'s image: the image, the star's logical side and the
+/// transparent border around it (logical pixels).
+pub fn premium_star_image(
+    colors: &[(f32, Color)],
+    size: f32,
+    scale: f32,
+) -> (Arc<RenderImage>, f32, f32) {
     type Stars = HashMap<(u32, Vec<u32>), Arc<RenderImage>>;
     static CACHE: LazyLock<Mutex<Stars>> = LazyLock::new(Default::default);
-    let scale = window.scale_factor();
     let device = crate::scale::device(size).max(1.);
     let key = (
         device.to_bits(),
@@ -824,15 +905,7 @@ pub fn premium_star(colors: &[(f32, Color)], size: f32, window: &Window) -> Div 
         CACHE.lock().unwrap().insert(key, image.clone());
         image
     });
-    let pad = PAD as f32 / scale;
-    let side = device / scale;
-    div().flex_none().relative().size(px(side)).child(
-        img(image)
-            .absolute()
-            .left(px(-pad))
-            .top(px(-pad))
-            .size(px(side + 2. * pad)),
-    )
+    (image, device / scale, PAD as f32 / scale)
 }
 
 /// A forum topic's icon (`ForumTopicIconFrame`): the colored bubble of its
@@ -1196,4 +1269,89 @@ pub fn tag_shape_images(
     let images = (cut(0, left), cut(left, w));
     TAGS.lock().unwrap().insert(key, images.clone());
     images
+}
+
+/// A linear gradient from `start` to `end` (fractions of the size) through
+/// `stops`, `w` x `h` device pixels (`QLinearGradient` fills: the Premium
+/// cover and its subscribe button). The last few are kept.
+pub fn gradient_image(
+    w: u32,
+    h: u32,
+    start: (f32, f32),
+    end: (f32, f32),
+    stops: &[(f32, Color)],
+) -> Arc<RenderImage> {
+    type Key = (u32, u32, [u32; 4], Vec<(u32, u32)>);
+    type Cache = Vec<(Key, Arc<RenderImage>)>;
+    static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
+    let (w, h) = (w.max(1), h.max(1));
+    let key: Key = (
+        w,
+        h,
+        [
+            start.0.to_bits(),
+            start.1.to_bits(),
+            end.0.to_bits(),
+            end.1.to_bits(),
+        ],
+        stops
+            .iter()
+            .map(|(at, c)| (at.to_bits(), c.rgba()))
+            .collect(),
+    );
+    if let Some((_, image)) = CACHE.lock().unwrap().iter().find(|(k, _)| *k == key) {
+        return image.clone();
+    }
+    let mut out = image::RgbaImage::new(w, h);
+    if let Some(mut pixmap) = resvg::tiny_skia::Pixmap::new(w, h) {
+        let color = |c: Color| {
+            let v = c.rgba();
+            resvg::tiny_skia::Color::from_rgba8(
+                (v >> 24) as u8,
+                (v >> 16) as u8,
+                (v >> 8) as u8,
+                v as u8,
+            )
+        };
+        let shader = resvg::tiny_skia::LinearGradient::new(
+            resvg::tiny_skia::Point::from_xy(start.0 * w as f32, start.1 * h as f32),
+            resvg::tiny_skia::Point::from_xy(end.0 * w as f32, end.1 * h as f32),
+            stops
+                .iter()
+                .map(|(at, c)| resvg::tiny_skia::GradientStop::new(*at, color(*c)))
+                .collect(),
+            resvg::tiny_skia::SpreadMode::Pad,
+            resvg::tiny_skia::Transform::identity(),
+        );
+        if let Some(shader) = shader {
+            let paint = resvg::tiny_skia::Paint {
+                shader,
+                ..Default::default()
+            };
+            pixmap.fill_rect(
+                resvg::tiny_skia::Rect::from_xywh(0., 0., w as f32, h as f32).unwrap(),
+                &paint,
+                resvg::tiny_skia::Transform::identity(),
+                None,
+            );
+        }
+        for (i, px) in pixmap.pixels().iter().enumerate() {
+            let c = px.demultiply();
+            // GPUI expects BGRA.
+            out.put_pixel(
+                i as u32 % w,
+                i as u32 / w,
+                image::Rgba([c.blue(), c.green(), c.red(), c.alpha()]),
+            );
+        }
+    }
+    let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+        out
+    )]));
+    let mut cache = CACHE.lock().unwrap();
+    if cache.len() >= 8 {
+        cache.remove(0);
+    }
+    cache.push((key, image.clone()));
+    image
 }

@@ -81,14 +81,30 @@ pub(super) enum LayerBox {
     RemoveEmojiSet,
     /// "Send message as..." for a chat (`Ui::ChooseSendAsBox`).
     SendAs(tdr_data::tdr_storage::PeerKey),
-    /// "Local transcription languages" (`language_box`).
-    TranscriptionLanguages,
+    /// "Transcription" (`DictationBox`, `ui/dictation.rs`).
+    Transcription,
+    /// "Private by Design" (`DictationInfoBox`), over the Transcription box.
+    DictationInfo,
+    /// "Delete the downloaded speech models?", over the Transcription box.
+    DeleteSpeechModels,
     /// Pin or unpin a message (`PinMessageBox`).
     Pin {
         peer: tdr_data::tdr_storage::PeerKey,
         id: i32,
         unpin: bool,
     },
+}
+
+/// A page of Settings (`Settings::Type`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) enum Page {
+    Main,
+    /// "NaomiRust Settings" (our own section).
+    Naomi,
+    /// "Speakers and Camera" (`Settings::Calls`).
+    Calls,
+    /// "Telegram Premium" (`Settings::Premium`, its own top bar).
+    Premium,
 }
 
 /// `LayerStackWidget::BackgroundWidget::Action`.
@@ -116,12 +132,13 @@ pub(super) struct Layers {
     /// The link under the mouse in a label: (label, link index).
     pub link_hover: Option<(&'static str, usize)>,
     pub settings_scroll: gpui::ScrollHandle,
-    /// Settings shows the "NaomiRust Settings" page (our own section), the
-    /// slide to or from it (`Info::WrapWidget`'s `showAnimated`), and the
-    /// pages' heights at their last frames.
-    pub naomi_page: std::cell::Cell<bool>,
-    pub page_slide: std::cell::Cell<Option<(std::time::Instant, bool)>>,
-    pub page_heights: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
+    /// The pages Settings went through (`Info::WrapWidget`'s stack; the last
+    /// is shown, back goes to the one before), the slide between two pages
+    /// (start, the page left, forward), and the pages' heights at their last
+    /// frames.
+    pub pages: std::cell::RefCell<Vec<Page>>,
+    pub page_slide: std::cell::Cell<Option<(std::time::Instant, Page, bool)>>,
+    pub page_heights: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<Page, f32>>>,
     /// Where the Settings rows start in the window (for their ripples), and their width.
     pub settings_left: std::cell::Cell<f32>,
     pub settings_width: std::cell::Cell<f32>,
@@ -214,9 +231,25 @@ impl Layers {
     pub fn show_special(&mut self, special: Special) {
         if self.special != Some(special) {
             self.settings_scroll = gpui::ScrollHandle::new();
-            self.naomi_page.set(false);
+            *self.pages.borrow_mut() = vec![Page::Main];
+            self.page_slide.set(None);
         }
         self.start(Action::ShowSpecial(special));
+    }
+
+    /// The page Settings shows.
+    pub fn page(&self) -> Page {
+        self.pages.borrow().last().copied().unwrap_or(Page::Main)
+    }
+
+    /// A page before this one to go back to.
+    pub fn can_go_back(&self) -> bool {
+        self.pages.borrow().len() > 1
+    }
+
+    /// Settings shown or not.
+    pub fn settings_shown(&self) -> bool {
+        self.special == Some(Special::Settings)
     }
 
     pub fn show_layer(&mut self, layer: LayerBox) {
@@ -226,8 +259,24 @@ impl Layers {
         self.start(Action::ShowLayer(layer));
     }
 
+    /// Closes the box; a box shown over the Transcription box goes back to it
+    /// (the layer stack keeps one box here).
     pub fn hide_layer(&mut self) {
+        if matches!(
+            self.layer,
+            Some(LayerBox::DictationInfo | LayerBox::DeleteSpeechModels)
+        ) {
+            self.start(Action::ShowLayer(LayerBox::Transcription));
+            return;
+        }
         self.start(Action::HideLayer);
+    }
+
+    /// The box goes, whichever it is (Settings stay).
+    pub fn close_box(&mut self) {
+        if self.layer.is_some() {
+            self.start(Action::HideLayer);
+        }
     }
 
     pub fn hide_all(&mut self) {
@@ -1035,7 +1084,9 @@ impl MainView {
                 LayerBox::EmojiSet => self.render_emoji_set_box(window, cx),
                 LayerBox::RemoveEmojiSet => self.render_remove_emoji_set(window, cx),
                 LayerBox::SendAs(peer) => self.render_send_as_box(peer, window, cx),
-                LayerBox::TranscriptionLanguages => self.render_language_box(window, cx),
+                LayerBox::Transcription => self.render_transcription_box(window, cx),
+                LayerBox::DictationInfo => self.render_dictation_info(window, cx),
+                LayerBox::DeleteSpeechModels => self.render_delete_speech_models(window, cx),
                 LayerBox::Pin { peer, id, unpin } => {
                     self.render_pin_box(peer, id, unpin, window, cx)
                 }

@@ -295,9 +295,11 @@
   the view). New tdesktop icons: add them to `upstream/upstream.lock.toml`
   (path, upstream path, sha256) and `assets/tdesktop-icons`.
 - Our own settings: `app_settings.rs` (`data/naomirust.txt`, demo `naomirust-demo.txt`),
-  shown under "NaomiRust Settings" (`Layers::naomi_page`, `naomi_content`, each row
-  with a tooltip `SettingTip`; pages slide in `settings_pages`). Demo:
-  `--settings` / `--settings=naomi` open Settings / that page. The drafts fix is
+  shown under "NaomiRust Settings" (`Page::Naomi`, `naomi_content`, each row
+  with a tooltip `SettingTip`). Settings pages are a stack (`Layers::pages`,
+  `layers::Page`: Main, Naomi, Calls, Premium), opened by `open_settings_page`
+  and sliding in `settings_pages`. Demo: `--settings` /
+  `--settings=naomi|calls|premium` open Settings / that page. The drafts fix is
   switched through `tdr_data::KEEP_LOCAL_DRAFTS`.
 - `one_line` takes its parent's width: inside a flex row give it a width.
 - Unwrapped media (stickers, round videos) draw no name; their forward and reply
@@ -343,15 +345,20 @@
   `meta` (`tdr_data::cached_topics`, shown by the cache reader's
   `CacheJob::Forum`).
 - Voice transcription: `tdr-speech` (tinyasr, the recognizer of Telegram's
-  mobile apps, pinned by commit with its models from the same commit:
-  `models::COMMIT`; Ogg/Opus through `opus-rs`), `transcribe.rs` (models in
-  `data/speech`, fetched at start, one worker), the bridge's
-  `Command::Transcribe` (local, or `messages.transcribeAudio`) and
-  `Update::Transcript`; the UI is `ui/transcripts.rs` (the text stands in the
-  item's text before its caption, the bubble glow, the button outline in
-  `media.rs`). The settings are `app_settings::local_transcription` and
-  `transcription_langs` (`ui/language_box.rs`; the pack is `models::pack_of`,
-  only the checked languages are passed; the cache key holds them). Research:
+  mobile apps, pinned by commit; `rules`/`routing` port tdesktop 7.5.1's
+  `speech/`; Ogg/Opus through `opus-rs`), `speech.rs` (tdesktop's catalog,
+  store and prefs: models listed by `messages.getTranscriptionModels`
+  through `tdr_data::speech_models`, downloaded to `data/speech`; the box's
+  state `speech::box_state`; `voice_on_device` decides local or cloud),
+  `transcribe.rs` (one worker), the bridge's `Command::Transcribe` (local, or
+  `messages.transcribeAudio`) and `Update::Transcript`; the UI is
+  `ui/transcripts.rs` (the text stands in the item's text before its caption,
+  the bubble glow, the button outline in `media.rs`). Settings: "Speakers and
+  Camera" (`ui/calls_settings.rs`, only Transcription works) opens the
+  Transcription box (`ui/dictation.rs`: `DictationBox`, its info box with the
+  animated header, the delete confirmation; `LayerBox::Transcription`). Ours:
+  "On device" is the default even with Premium, round videos are transcribed
+  locally too, the glow. Demo: `--transcription`. Research:
   `docs/research/`. `tdr probe transcribe [round]` times a real voice message
   (or round videos; counts only). Round videos: the sound is
   `tdr_webm::audio` + `tdr_speech::resample_16k`, the button
@@ -359,6 +366,11 @@
   circle in `render_round`; with text a round is `Plan::File` drawn like a
   voice message (`round_waveform`). The glow's rim is `transcripts::glow_rim`
   (fades out towards the tail's corner).
+- Telegram Premium is a stub section (`ui/premium.rs`: the collapsing top bar
+  `premium_cover`, the feature rows, the subscribe button, nothing bought).
+  Every offer of Premium calls `MainView::show_premium` (never tdesktop's
+  `ShowPremiumPreviewBox`); toasts with a "Telegram Premium" link are
+  `show_premium_toast` (`toast::Toast::rich`).
 - Bot buttons: `BotButton.color`/`icon` (`keyboardButtonStyle`),
   `bot_keyboard::button_label`. Invoices are `Plan::Card` with `boxed: false`.
 - The pinned bar follows the message at the list's bottom edge

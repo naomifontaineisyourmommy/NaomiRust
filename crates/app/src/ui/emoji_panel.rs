@@ -741,7 +741,7 @@ impl MainView {
         let info = crate::custom_emoji::info(id);
         let free = info.as_ref().is_some_and(|i| i.free);
         if self.custom_emoji_locked(cx) && !free {
-            self.show_toast("Subscribe to Telegram Premium to unlock this emoji.", None);
+            self.show_premium();
             return;
         }
         let alt = info
@@ -781,7 +781,7 @@ impl MainView {
                 });
             }
             SetButton::Unlock => {
-                self.show_toast("Subscribe to Telegram Premium to unlock this emoji.", None);
+                self.show_premium();
             }
         }
     }

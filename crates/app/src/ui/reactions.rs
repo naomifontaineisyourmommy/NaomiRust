@@ -521,7 +521,8 @@ impl MainView {
     }
 
     /// `Window::ShowReactPremiumError`: tags need Premium, so do custom
-    /// emoji reactions out of channels (a toast in place of the Premium box).
+    /// emoji reactions out of channels (Telegram Premium in place of
+    /// `ShowPremiumPreviewBox`).
     pub(super) fn react_premium_error(
         &mut self,
         msg_id: i32,
@@ -532,10 +533,7 @@ impl MainView {
             return false;
         }
         if tags {
-            self.show_long_toast(
-                "Tags for Messages. Organize your Saved Messages with tags for quicker access.",
-                4000.,
-            );
+            self.show_premium();
             return true;
         }
         let item = self.messages.iter().find(|m| m.id == msg_id);
@@ -549,10 +547,7 @@ impl MainView {
         if chosen || broadcast || !matches!(key, ReactionKey::Custom(_)) {
             return false;
         }
-        self.show_long_toast(
-            "Infinite Reactions. React with thousands of emoji \u{2014} with multiple reactions per message.",
-            4000.,
-        );
+        self.show_premium();
         true
     }
 

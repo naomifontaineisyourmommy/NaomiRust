@@ -570,6 +570,20 @@ impl MainView {
         self.text_ui.toast = Some(Toast::wide(text.to_string(), duration_ms));
     }
 
+    /// A wide toast whose `link` (a part of `text`) opens Telegram Premium
+    /// (`ShowPremiumPromoToast`); `bold` parts are semibold.
+    pub(super) fn show_premium_toast(
+        &mut self,
+        text: &str,
+        bold: Option<std::ops::Range<usize>>,
+        link: &str,
+        duration_ms: f32,
+    ) {
+        let link = text.rfind(link).map(|at| at..at + link.len());
+        let bold = bold.into_iter().collect();
+        self.text_ui.toast = Some(Toast::rich(text.to_string(), bold, link, duration_ms));
+    }
+
     /// Ctrl+C with selected message text. `false` when nothing is selected.
     pub(super) fn copy_selected_text(&mut self, cx: &mut App) -> bool {
         let Some(s) = &self.text_ui.selection else {

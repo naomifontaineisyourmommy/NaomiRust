@@ -3,7 +3,7 @@
 //! message text (it stands in the message's text, before its caption), the
 //! button's running outline while it is made, and with the local recognizer
 //! the dictation glow around the bubble (`DictationGlow`'s gradient fallback)
-//! with "Local offline voice transcription...." until the text comes. Round
+//! with "Transcribing...." until the text comes. Round
 //! videos get it too: the glow around the circle, then, with the first words,
 //! the look of a voice message (`Document`'s `_transcribedRound`).
 
@@ -46,7 +46,7 @@ impl MainView {
     /// one transcribes for free, `Transcribes::freeFor`, and its level is not
     /// known here).
     pub(super) fn transcribe_locked(&self, peer: PeerKey) -> bool {
-        if crate::app_settings::local_transcription() || self.reactions_ui.premium {
+        if crate::speech::voice_on_device() || self.reactions_ui.premium {
             return false;
         }
         let supergroup = peer.kind == tdr_data::tdr_storage::PeerKind::Channel;
@@ -77,15 +77,26 @@ impl MainView {
 
     /// The button: asks for the text, or shows / hides what came.
     pub(super) fn toggle_transcript(&mut self, peer: PeerKey, msg_id: i32) {
-        let local = crate::app_settings::local_transcription();
+        let local = crate::speech::voice_on_device();
         let locked = self.transcribe_locked(peer);
         match self.transcripts.get_mut(&(peer, msg_id)) {
+            // A local one going on, or one that heard nothing, is forgotten
+            // (`Transcribes::toggle`).
+            Some(t)
+                if t.local
+                    && (t.running()
+                        || matches!(&t.state, TranscriptState::Done(text) if text.trim().is_empty())) =>
+            {
+                crate::transcribe::stop((peer, msg_id));
+                self.transcripts.remove(&(peer, msg_id));
+            }
             Some(t) if t.running() => return,
             Some(t) if matches!(t.state, TranscriptState::Done(_)) => t.shown = !t.shown,
             // Locked: the reason, nothing asked.
             _ if locked => {
                 let until = self.trials_over.unwrap_or(0);
-                self.show_toast(&crate::bridge::trials_over_text(until), None);
+                let (text, date, link) = crate::bridge::trials_over_text(until);
+                self.show_premium_toast(&text, Some(date), link, 4000.);
                 return;
             }
             _ => {
@@ -115,7 +126,17 @@ impl MainView {
         let Some(t) = self.transcripts.get_mut(&(peer, msg_id)) else {
             return;
         };
-        t.state = state;
+        match state {
+            TranscriptState::Stopped => {
+                self.transcripts.remove(&(peer, msg_id));
+            }
+            // `ShowDictationSettings`.
+            TranscriptState::Unavailable => {
+                self.transcripts.remove(&(peer, msg_id));
+                self.open_transcription_box();
+            }
+            state => t.state = state,
+        }
         if self.selected == Some(peer) {
             self.refresh_transcripts();
         }
@@ -124,6 +145,44 @@ impl MainView {
     /// The transcription of a message of the open chat.
     pub(super) fn transcript_of(&self, msg_id: i32) -> Option<&Transcript> {
         self.transcripts.get(&(self.selected?, msg_id))
+    }
+
+    /// `Transcribes::setOnDevice`: texts made the other way are forgotten
+    /// (round videos keep theirs).
+    pub(super) fn transcription_route_changed(&mut self) {
+        let on_device = crate::speech::voice_on_device();
+        let rounds = self.round_messages();
+        let forgotten: Vec<_> = self
+            .transcripts
+            .iter()
+            .filter(|(k, t)| t.local != on_device && !rounds.contains(k))
+            .map(|(k, _)| *k)
+            .collect();
+        for key in forgotten {
+            if self.transcripts.get(&key).is_some_and(|t| t.local) {
+                crate::transcribe::stop(key);
+            }
+            self.transcripts.remove(&key);
+        }
+        self.refresh_transcripts();
+    }
+
+    /// The round videos among the open chat's messages.
+    fn round_messages(&self) -> Vec<(PeerKey, i32)> {
+        let Some(peer) = self.selected else {
+            return Vec::new();
+        };
+        self.messages
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.media_view.as_deref(),
+                    Some(tdr_data::media::MediaView::Document { doc, .. })
+                        if doc.kind == tdr_data::media::DocKind::Round
+                )
+            })
+            .map(|item| (peer, item.id))
+            .collect()
     }
 
     /// The messages as the list shows them, transcriptions put in their text
@@ -150,42 +209,52 @@ impl MainView {
                 Some(tdr_data::media::MediaView::Document { doc, .. })
                     if doc.kind == tdr_data::media::DocKind::Round
             );
+            // Notes about the text are italic (`tr::italic`).
+            let mut italic = false;
             let shown = match &t.state {
                 _ if !t.shown => None,
+                TranscriptState::Stopped | TranscriptState::Unavailable => None,
                 TranscriptState::Partial(text) if round && text.is_empty() => None,
                 TranscriptState::Done(text) if text.trim().is_empty() => {
-                    Some("No speech recognized.".to_string())
+                    italic = true;
+                    Some("No words recognized.".to_string())
                 }
                 TranscriptState::Done(text) => Some(text.clone()),
-                TranscriptState::Failed(e) => Some(e.clone()),
+                TranscriptState::Failed(e) => {
+                    italic = true;
+                    Some(e.clone())
+                }
                 TranscriptState::Partial(text) => {
                     let n = 1 + (t.started.elapsed().as_millis() / DOTS_STEP.as_millis()) % 4;
                     let dots = ".".repeat(n as usize);
                     Some(if !text.is_empty() {
                         format!("{text} {dots}")
-                    } else if t.local {
-                        format!("Local offline voice transcription{dots}")
                     } else {
                         format!("Transcribing{dots}")
                     })
                 }
             };
+            let note = |text: &str| {
+                italic.then_some(TextEntity {
+                    range: 0..text.len(),
+                    kind: crate::rich_text::Kind::Italic,
+                })
+            };
             match shown {
                 Some(text) if caption.is_empty() => {
+                    item.entities = note(&text).into_iter().collect();
                     item.text = text;
-                    item.entities = Vec::new();
                 }
                 Some(text) => {
                     let head = format!("{text}\n\n");
                     let shift = head.len();
+                    let mut list: Vec<_> = note(&text).into_iter().collect();
+                    list.extend(entities.into_iter().map(|mut e| {
+                        e.range = e.range.start + shift..e.range.end + shift;
+                        e
+                    }));
                     item.text = head + &caption;
-                    item.entities = entities
-                        .into_iter()
-                        .map(|mut e| {
-                            e.range = e.range.start + shift..e.range.end + shift;
-                            e
-                        })
-                        .collect();
+                    item.entities = list;
                 }
                 None => {
                     item.text = caption;

@@ -205,17 +205,24 @@ impl MainView {
                         }
                         // `SetupSendAsButton`'s `done`: Premium first.
                         if locked {
-                            this.show_toast(
-                                "Subscribe to Telegram Premium to be able to comment on behalf                                  of your channels.",
-                                None,
+                            // `ShowPremiumPromoToast` (twice the default
+                            // duration), its bold link opens Premium.
+                            const LINK: &str = "Telegram Premium";
+                            let text = format!(
+                                "Subscribe to {LINK} to be able to comment on behalf of your \
+                                 channels in group chats."
                             );
+                            let at = text.find(LINK).unwrap_or(0);
+                            this.show_premium_toast(&text, Some(at..at + LINK.len()), LINK, 3000.);
                             cx.notify();
                             return;
                         }
                         if let Some((_, c)) = this.send_as.get_mut(&peer) {
                             *c = key;
                         }
-                        let _ = this.commands.send(Command::SaveSendAs { peer, chosen: key });
+                        let _ = this
+                            .commands
+                            .send(Command::SaveSendAs { peer, chosen: key });
                         this.layers.hide_layer();
                         cx.notify();
                     })),

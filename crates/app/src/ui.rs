@@ -33,21 +33,23 @@ pub(crate) use chrome::paint_radial;
 
 mod archive;
 mod bot_keyboard;
+mod calls_settings;
 mod chrome;
 mod corner_reaction;
 mod country_box;
+mod dictation;
 mod emoji_panel;
 mod emoji_preview;
 mod emoji_set_box;
 mod emoji_suggest_box;
 mod kira;
-mod language_box;
 mod layers;
 mod main_menu;
 mod media;
 mod menus;
 mod message_text;
 mod pinned_bar;
+mod premium;
 mod reactions;
 mod reactions_panel;
 mod send_as_box;
@@ -1003,7 +1005,8 @@ pub struct MainView {
     /// The login's country list, while open.
     country_box: Option<country_box::CountryBox>,
     /// "Local transcription languages" while open.
-    language_box: Option<language_box::LanguageBox>,
+    /// The Transcription box (`ui/dictation.rs`).
+    dictation: dictation::DictationUi,
     /// The window's width at the last frame (the layout follows it).
     window_w: f32,
     /// The last chat list of each folder: a folder opens at once with it.
@@ -1227,12 +1230,22 @@ impl MainView {
         if accounts.read(cx).is_demo() && std::env::args().any(|a| a == "--about") {
             layers.show_layer(layers::LayerBox::About);
         }
-        // `--demo --settings[=naomi]`: Settings at once (its page too).
+        // `--demo --settings[=naomi|calls|premium]`: Settings at once (that
+        // page too); `--transcription`: the Transcription box.
         if accounts.read(cx).is_demo()
             && let Some(arg) = std::env::args().find(|a| a.starts_with("--settings"))
         {
             layers.show_special(layers::Special::Settings);
-            layers.naomi_page.set(arg == "--settings=naomi");
+            let page = match arg.as_str() {
+                "--settings=naomi" => Some(layers::Page::Naomi),
+                "--settings=calls" => Some(layers::Page::Calls),
+                "--settings=premium" => Some(layers::Page::Premium),
+                _ => None,
+            };
+            layers.pages.borrow_mut().extend(page);
+        }
+        if accounts.read(cx).is_demo() && std::env::args().any(|a| a == "--transcription") {
+            layers.show_layer(layers::LayerBox::Transcription);
         }
 
         Self {
@@ -1328,7 +1341,7 @@ impl MainView {
             draft_dirty_since: None,
             layers,
             country_box: None,
-            language_box: None,
+            dictation: Default::default(),
             window_w: 0.,
             folder_lists: HashMap::new(),
             column_slide: None,
@@ -7444,6 +7457,7 @@ impl MainView {
             .children(self.text_ui.toast.as_ref().and_then(|t| {
                 let size = window.viewport_size();
                 let title = lg(TITLE_HEIGHT);
+                let view = cx.entity().downgrade();
                 crate::toast::render(
                     t,
                     p,
@@ -7451,6 +7465,12 @@ impl MainView {
                     title,
                     f32::from(size.width),
                     f32::from(size.height) - title,
+                    move |_, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.show_premium();
+                            cx.notify();
+                        });
+                    },
                     window,
                 )
             }))

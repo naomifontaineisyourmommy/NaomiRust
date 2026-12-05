@@ -19,6 +19,7 @@ pub mod login;
 pub mod media;
 pub mod reactions;
 pub mod rich;
+pub mod speech_models;
 
 use std::time::{Duration, Instant};
 
@@ -111,6 +112,8 @@ pub enum Error {
     Storage(tdr_storage::Error),
     /// Something the client does not handle yet.
     Unsupported(&'static str),
+    /// A file could not be written or read.
+    Io(std::io::Error),
 }
 
 impl std::fmt::Display for Error {
@@ -119,6 +122,7 @@ impl std::fmt::Display for Error {
             Self::Api(e) => write!(f, "{e}"),
             Self::Storage(e) => write!(f, "cache: {e}"),
             Self::Unsupported(what) => write!(f, "not supported yet: {what}"),
+            Self::Io(e) => write!(f, "file: {e}"),
         }
     }
 }
@@ -621,6 +625,7 @@ impl Sync {
         let answer = self
             .client
             .invoke(&functions::channels::JoinChannel {
+                for_news: false,
                 channel: types::InputChannel {
                     channel_id: peer.id,
                     access_hash,
@@ -3206,6 +3211,8 @@ impl Sync {
             .invoke(&functions::messages::GetForumTopics {
                 peer: input,
                 q: None,
+                icon_emoji_id: None,
+                closed: None,
                 offset_date: 0,
                 offset_id: 0,
                 offset_topic: 0,

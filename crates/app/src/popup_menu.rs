@@ -137,6 +137,8 @@ pub enum MenuAction {
     AddAccount,
     EditProfile,
     LogOut,
+    /// A speech model's variant chosen in the Transcription box (base, code).
+    SpeechVariant(String, String),
     /// The tray menu's first item: show or hide the window.
     TrayShow,
     TrayHide,

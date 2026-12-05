@@ -5790,8 +5790,8 @@ dependencies = [
  "flate2",
  "opus-rs",
  "tinyasr",
+ "tinylid",
  "tracing",
- "ureq",
 ]
 
 [[package]]
@@ -6010,7 +6010,12 @@ dependencies = [
 [[package]]
 name = "tinyasr"
 version = "0.1.0"
-source = "git+https://github.com/dkaraush/tinyasr?rev=5144cc9dc6251fc6f451d59f3431e1664ab07fc3#5144cc9dc6251fc6f451d59f3431e1664ab07fc3"
+source = "git+https://github.com/dkaraush/tinyasr?rev=e034289132667fa8e87dd8d474a4dc59d447b2dc#e034289132667fa8e87dd8d474a4dc59d447b2dc"
+
+[[package]]
+name = "tinylid"
+version = "0.1.0"
+source = "git+https://github.com/dkaraush/tinylid?rev=dc720ee2289ff0cbf5959a888294be1b928ac072#dc720ee2289ff0cbf5959a888294be1b928ac072"
 
 [[package]]
 name = "tinystr"

@@ -35,6 +35,7 @@ mod repaint;
 mod rich_text;
 mod root;
 mod scale;
+mod speech;
 mod spoiler;
 mod stream;
 mod text_input;
@@ -212,10 +213,8 @@ fn main() {
 
     let demo = std::env::args().any(|a| a == "--demo");
     app_settings::load(demo);
-    // The voice recognizer's models, once (`transcribe`).
-    if !demo {
-        transcribe::prefetch();
-    }
+    // On-device speech models and choices (`speech`).
+    speech::init(demo);
     // Rendered emoji are cached on disk; the demo keeps its own cache (its fake
     // emoji, and a demo may run beside the app).
     let cache_dir = data_dir().join(if demo { "cache-demo" } else { "cache" });

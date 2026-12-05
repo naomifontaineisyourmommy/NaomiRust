@@ -1,94 +1,44 @@
-//! Local offline voice transcription (NaomiRust's, `app_settings::
-//! local_transcription`): the recognizer's files in `data/speech`, fetched at
-//! start when missing (`tdr_speech::models::ensure`), and one worker thread
-//! that turns voice messages into text, one at a time (the recognizer takes
-//! every core it is given).
+//! Voice messages transcribed on this computer (tdesktop's
+//! `Speech::Transcriber`, run by `Api::Transcribes::transcribeLocally`): one
+//! worker thread decodes the sound to 16 kHz, and `speech::transcribe`
+//! identifies the language, picks the model and runs it. One transcription
+//! at a time: a new one stops the one going on (`transcribeLocally` forgets
+//! the previous), and the button stops a running one.
+//!
+//! Round videos are transcribed here too (NaomiRust's: tdesktop sends them to
+//! the server).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use tdr_speech::{Engine, models};
+use tdr_data::tdr_storage::PeerKey;
 
-/// Where the models are kept (shared by every account).
-fn dir() -> std::path::PathBuf {
-    crate::data_dir().join("speech")
-}
-
-/// The recognizer's languages: code, English name, own name
-/// ("Local transcription languages").
-pub const LANGUAGES: &[(&str, &str, &str)] = &[
-    ("en", "English", "English"),
-    ("ru", "Russian", "Русский"),
-    ("uk", "Ukrainian", "Українська"),
-    ("es", "Spanish", "Español"),
-    ("it", "Italian", "Italiano"),
-    ("pt", "Portuguese", "Português"),
-    ("fr", "French", "Français"),
-    ("de", "German", "Deutsch"),
-    ("tr", "Turkish", "Türkçe"),
-    ("az", "Azerbaijani", "Azərbaycan"),
-    ("uz", "Uzbek", "Oʻzbek"),
-    ("ar", "Arabic", "العربية"),
-    ("fa", "Persian", "فارسی"),
-    ("hi", "Hindi", "हिन्दी"),
-    ("mr", "Marathi", "मराठी"),
-    ("ur", "Urdu", "اردو"),
-    ("id", "Indonesian", "Bahasa Indonesia"),
-    ("ms", "Malay", "Bahasa Melayu"),
-    ("km", "Khmer", "ខ្មែរ"),
-    ("zh", "Chinese", "中文"),
-];
-
-/// The pack for the chosen languages and those of them it has: only they
-/// are heard (with Russian alone, a Russian voice message never comes out
-/// Ukrainian, which the pack's three languages let happen).
-fn chosen() -> (&'static str, Vec<String>) {
-    models::pack_of(&crate::app_settings::transcription_langs())
-}
-
-fn files() -> Vec<String> {
-    vec![models::pack_file(chosen().0), models::VAD.to_string()]
-}
-
-/// One download at a time: the start's and a transcription's wait for it.
-static DOWNLOAD: Mutex<()> = Mutex::new(());
-
-fn ensure() -> Result<(), String> {
-    let _one = DOWNLOAD.lock().unwrap_or_else(|e| e.into_inner());
-    models::ensure(&dir(), &files(), &mut |_, _| {})
-}
-
-/// At start (and when the languages change): the models that are missing
-/// (or older than our library) are downloaded in the background.
-pub fn prefetch() {
-    if !crate::app_settings::local_transcription() {
-        return;
-    }
-    let names = files();
-    if names.iter().all(|n| models::ready(&dir(), n)) {
-        return;
-    }
-    let _ = std::thread::Builder::new()
-        .name("speech models".into())
-        .spawn(|| {
-            if let Err(e) = ensure() {
-                tracing::warn!("speech models: {e}");
-            }
-        });
-}
+use crate::speech::Outcome;
 
 /// What a transcription reports.
 pub enum Event {
     /// The text so far (pieces come one after another).
     Partial(String),
     Done(String),
+    /// No model may be used here: the Transcription box opens
+    /// (`ShowDictationSettings`).
+    Unavailable,
+    TooLong,
     Failed(String),
+    /// Another one took its place, or the button stopped it.
+    Stopped,
 }
 
 struct Job {
-    ogg: Vec<u8>,
+    bytes: Vec<u8>,
+    stop: Arc<AtomicBool>,
     report: Box<dyn FnMut(Event) + Send>,
 }
+
+/// The message being transcribed and its stop flag.
+type Current = Option<((PeerKey, i32), Arc<AtomicBool>)>;
+static CURRENT: Mutex<Current> = Mutex::new(None);
 
 fn worker() -> &'static Mutex<Sender<Job>> {
     static WORKER: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
@@ -97,42 +47,39 @@ fn worker() -> &'static Mutex<Sender<Job>> {
         let _ = std::thread::Builder::new()
             .name("transcription".into())
             .spawn(move || {
-                // The loaded pack (another one when the languages change).
-                let mut engine: Option<(&'static str, Arc<Engine>)> = None;
                 while let Ok(mut job) = rx.recv() {
-                    let (pack, langs) = chosen();
-                    let ready = match &engine {
-                        Some((p, e)) if *p == pack => Ok(e.clone()),
-                        _ => {
-                            engine = None;
-                            ensure().and_then(|()| {
-                                let threads =
-                                    std::thread::available_parallelism().map_or(1, |n| n.get());
-                                Engine::load(&dir(), pack, threads).map(Arc::new)
-                            })
-                        }
+                    let stop = job.stop.clone();
+                    if stop.load(Ordering::Relaxed) {
+                        (job.report)(Event::Stopped);
+                        continue;
+                    }
+                    // Voice messages are Ogg/Opus, round videos MP4 with AAC.
+                    let audio = if job.bytes.starts_with(b"OggS") {
+                        tdr_speech::ogg::decode(&job.bytes)
+                    } else {
+                        video_audio(&job.bytes)
                     };
-                    let e = match ready {
-                        Ok(e) => e,
+                    job.bytes = Vec::new();
+                    let audio = match audio {
+                        Ok(audio) => audio,
                         Err(e) => {
                             (job.report)(Event::Failed(e));
                             continue;
                         }
                     };
-                    engine = Some((pack, e.clone()));
-                    let langs: Vec<&str> = langs.iter().map(String::as_str).collect();
                     let report = &mut job.report;
                     let mut progress = |text: &str| report(Event::Partial(text.to_string()));
-                    // Voice messages are Ogg/Opus, round videos MP4 with AAC.
-                    let result = if job.ogg.starts_with(b"OggS") {
-                        e.transcribe(&job.ogg, &langs, &mut progress)
+                    let stopped = || stop.load(Ordering::Relaxed);
+                    let outcome = crate::speech::transcribe(&audio, &mut progress, &stopped);
+                    (job.report)(if stop.load(Ordering::Relaxed) {
+                        Event::Stopped
                     } else {
-                        video_audio(&job.ogg)
-                            .and_then(|audio| e.transcribe_samples(&audio, &langs, &mut progress))
-                    };
-                    (job.report)(match result {
-                        Ok(text) => Event::Done(text),
-                        Err(e) => Event::Failed(e),
+                        match outcome {
+                            Outcome::Done(text) => Event::Done(text),
+                            Outcome::Unavailable => Event::Unavailable,
+                            Outcome::TooLong => Event::TooLong,
+                            Outcome::Failed(e) => Event::Failed(e),
+                        }
                     });
                 }
             });
@@ -155,13 +102,32 @@ fn video_audio(bytes: &[u8]) -> Result<Vec<f32>, String> {
 }
 
 /// Transcribes a voice message (Ogg/Opus) or a round video (MP4) on the
-/// worker; `report` is called from it.
-pub fn start(ogg: Vec<u8>, report: impl FnMut(Event) + Send + 'static) {
+/// worker, stopping the one going on; `report` is called from it.
+pub fn start(message: (PeerKey, i32), bytes: Vec<u8>, report: impl FnMut(Event) + Send + 'static) {
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Some((_, previous)) = CURRENT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace((message, stop.clone()))
+    {
+        previous.store(true, Ordering::Relaxed);
+    }
     let job = Job {
-        ogg,
+        bytes,
+        stop,
         report: Box::new(report),
     };
     if let Err(mut e) = worker().lock().unwrap_or_else(|e| e.into_inner()).send(job) {
         (e.0.report)(Event::Failed("the transcription thread is gone".into()));
+    }
+}
+
+/// The button stopped a running transcription (`Transcribes::forget`).
+pub fn stop(message: (PeerKey, i32)) {
+    let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    if current.as_ref().is_some_and(|(m, _)| *m == message)
+        && let Some((_, flag)) = current.take()
+    {
+        flag.store(true, Ordering::Relaxed);
     }
 }

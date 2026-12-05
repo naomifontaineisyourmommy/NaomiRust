@@ -47,6 +47,11 @@ pub struct Toast {
     duration_ms: f32,
     /// `boxWideWidth` wide, its lines wrapped.
     wide: bool,
+    /// Bold ranges of a wide toast's text.
+    bold: Vec<std::ops::Range<usize>>,
+    /// A wide toast's link (`mediaviewTextLinkFg`): it opens Telegram
+    /// Premium (`ShowPremiumPromoToast`, the trial toasts' filter).
+    link: Option<std::ops::Range<usize>>,
 }
 
 impl Toast {
@@ -57,6 +62,8 @@ impl Toast {
             shown: Instant::now(),
             duration_ms: DURATION_MS,
             wide: false,
+            bold: Vec::new(),
+            link: None,
         }
     }
 
@@ -66,6 +73,20 @@ impl Toast {
             duration_ms,
             wide: true,
             ..Self::new(text, None)
+        }
+    }
+
+    /// A wide toast with bold parts and a link (byte ranges of `text`).
+    pub fn rich(
+        text: impl Into<SharedString>,
+        bold: Vec<std::ops::Range<usize>>,
+        link: Option<std::ops::Range<usize>>,
+        duration_ms: f32,
+    ) -> Self {
+        Self {
+            bold,
+            link,
+            ..Self::wide(text, duration_ms)
         }
     }
 
@@ -146,7 +167,9 @@ fn text_width(window: &Window, text: &str) -> f32 {
 }
 
 /// The toast over an area `area_width` x `area_height` at (`left`, `top`): its
-/// middle (`Widget::updateGeometry` with no slide side).
+/// middle (`Widget::updateGeometry` with no slide side). `on_link` runs when
+/// its link is clicked.
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     toast: &Toast,
     p: &Palette,
@@ -154,6 +177,7 @@ pub fn render(
     top: f32,
     area_width: f32,
     area_height: f32,
+    on_link: impl Fn(&mut Window, &mut gpui::App) + 'static,
     window: &mut Window,
 ) -> Option<AnyElement> {
     let level = toast.level()?;
@@ -189,12 +213,7 @@ pub fn render(
                         .font_weight(FontWeight::NORMAL)
                         .flex()
                         .flex_col()
-                        .children(
-                            toast
-                                .text
-                                .split('\n')
-                                .map(|line| div().w_full().child(line.to_string())),
-                        ),
+                        .children(wide_text(toast, p, on_link)),
                 )
                 .into_any_element(),
         );
@@ -272,4 +291,62 @@ pub fn render(
             )
             .into_any_element(),
     )
+}
+
+/// A wide toast's lines; with bold parts or a link, one styled text (bold in
+/// a color off by 1/512 of alpha: GPUI keeps a run's font while its color
+/// stays, see `rich_text::separate_fonts`).
+fn wide_text(
+    toast: &Toast,
+    p: &Palette,
+    on_link: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> Vec<AnyElement> {
+    if toast.bold.is_empty() && toast.link.is_none() {
+        return toast
+            .text
+            .split('\n')
+            .map(|line| div().w_full().child(line.to_string()).into_any_element())
+            .collect();
+    }
+    let mut bold_fg = gpui::Hsla::from(gpui::rgba(p.toast_fg.rgba()));
+    bold_fg.a = (bold_fg.a - 1. / 512.).max(0.);
+    let link_fg = gpui::Hsla::from(gpui::rgba(p.mediaview_text_link_fg.rgba()));
+    let inside = |b: &std::ops::Range<usize>, r: &std::ops::Range<usize>| {
+        b.start <= r.start && r.end <= b.end
+    };
+    let mut highlights: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = toast
+        .bold
+        .iter()
+        .filter(|b| toast.link.as_ref().is_none_or(|l| !inside(b, l)))
+        .map(|r| {
+            (
+                r.clone(),
+                gpui::HighlightStyle {
+                    color: Some(bold_fg),
+                    font_weight: Some(FontWeight::SEMIBOLD),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    if let Some(r) = &toast.link {
+        let bold = toast.bold.iter().any(|b| inside(b, r));
+        highlights.push((
+            r.clone(),
+            gpui::HighlightStyle {
+                color: Some(link_fg),
+                font_weight: bold.then_some(FontWeight::SEMIBOLD),
+                ..Default::default()
+            },
+        ));
+    }
+    highlights.sort_by_key(|(r, _)| r.start);
+    let styled = gpui::StyledText::new(toast.text.clone()).with_highlights(highlights);
+    let text = match toast.link.clone() {
+        Some(link) => gpui::InteractiveText::new("toast-text", styled)
+            .on_click(vec![link], move |_, window, cx| on_link(window, cx))
+            .into_any_element(),
+        None => styled.into_any_element(),
+    };
+    vec![div().w_full().child(text).into_any_element()]
 }
