@@ -215,7 +215,7 @@ pub(crate) fn paint_radial(
 
 /// Paints an arc like `QPainter::drawArc` (angles in 1/16 degrees, counterclockwise
 /// from 3 o'clock) in a `size` square at `bounds`' top left, with round caps.
-fn paint_arc(
+pub(crate) fn paint_arc(
     bounds: gpui::Bounds<Pixels>,
     size: f32,
     thickness: f32,
@@ -1899,6 +1899,51 @@ impl MainView {
         } else {
             (Icon::InputRecord, record_color, Icon::Send, send_color)
         };
+        // The record icon is a lottie (`voice_to_video.tgs`): its first frame,
+        // or the switch playing (`SendButton::setState`).
+        let record_layer = |opacity: f32| -> AnyElement {
+            let round = crate::device_settings::record_video();
+            let (to_round, frame) = match self.record.switch {
+                Some((at, to)) => {
+                    let f = (at.elapsed().as_secs_f32() * 1000.
+                        / super::record_bar::SWITCH_FRAME_MS) as usize;
+                    (to, f)
+                }
+                None => (!round, 0),
+            };
+            match super::record_bar::record_icon_frames(
+                to_round,
+                record_color,
+                window.scale_factor(),
+            ) {
+                Some((image, count, side)) => {
+                    if self.record.switch.is_some() && frame + 1 < count {
+                        window.request_animation_frame();
+                    }
+                    div()
+                        .absolute()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .opacity(opacity)
+                        .child(super::record_bar::frame_element(
+                            image,
+                            frame.min(count - 1),
+                            side,
+                        ))
+                        .into_any_element()
+                }
+                None => layer(Icon::InputRecord, record_color, opacity, 1.).into_any_element(),
+            }
+        };
+        let layer_of = |glyph: Icon, color: Color, opacity: f32| -> AnyElement {
+            if glyph == Icon::InputRecord {
+                record_layer(opacity)
+            } else {
+                layer(glyph, color, opacity, 1.).into_any_element()
+            }
+        };
         let ripple = div()
             .absolute()
             .left(px(COMPOSE_RIPPLE.0))
@@ -1913,8 +1958,8 @@ impl MainView {
             .h(px(COMPOSE_BUTTON_HEIGHT))
             .cursor_pointer()
             .child(ripple)
-            .when(t < 1., |d| d.child(layer(was_icon, was_color, 1. - t, 1.)))
-            .child(layer(now_icon, now_color, t, 1.))
+            .when(t < 1., |d| d.child(layer_of(was_icon, was_color, 1. - t)))
+            .child(layer_of(now_icon, now_color, t))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if *hovered {
                     this.button_hovered = Some("compose-send".into());
@@ -1933,6 +1978,12 @@ impl MainView {
                     window.prevent_default();
                     cx.stop_propagation();
                     this.press_button("compose-send".into(), (0., 0.));
+                    // An empty field records (`VoiceRecordBar`'s start timer);
+                    // the window takes the keys (Enter, Esc) meanwhile.
+                    if !this.input.read(cx).has_text() && !this.record.active() {
+                        window.focus(&this.focus);
+                        this.record_press(cx);
+                    }
                     cx.notify();
                 }),
             )
@@ -1948,8 +1999,8 @@ impl MainView {
                 cx.listener(|this, _, window, cx| {
                     use gpui::Focusable;
                     this.release_buttons();
-                    // Recording voice messages comes later.
-                    if this.input.read(cx).has_text() {
+                    if this.record_send_clicked(cx) {
+                    } else if this.input.read(cx).has_text() {
                         let focus = this.input.focus_handle(cx);
                         window.focus(&focus);
                         window.dispatch_action(Box::new(crate::text_input::Enter), cx);

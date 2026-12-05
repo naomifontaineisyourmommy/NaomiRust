@@ -11,7 +11,7 @@
 //! Nothing here panics on a device's error. The calls are slow (COM, driver
 //! queries): never make them on the UI thread.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(windows)]
@@ -19,6 +19,8 @@ mod win;
 
 /// `kDefaultDeviceId`: the system's default device, whichever it is now.
 pub const DEFAULT_ID: &str = "default";
+/// The rate of recorded and played samples (`Player::kDefaultFrequency`).
+pub const PLAY_RATE: u32 = 48_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -95,6 +97,126 @@ impl LevelTester {
 }
 
 impl Drop for LevelTester {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Records a microphone (`DEFAULT_ID` follows the system's default) as
+/// 48 kHz mono on its own thread until dropped; `on_samples` gets every
+/// packet there. A device that goes away is opened again when it is back
+/// (or the default one meanwhile).
+pub struct Recorder {
+    stop: Arc<AtomicBool>,
+}
+
+/// Gets recorded samples on the recording thread.
+pub type OnSamples = Box<dyn FnMut(&[f32]) + Send>;
+
+impl Recorder {
+    pub fn start(id: &str, on_samples: OnSamples) -> Recorder {
+        let stop = Arc::new(AtomicBool::new(false));
+        #[cfg(windows)]
+        {
+            let (stop, id) = (stop.clone(), id.to_string());
+            let mut on_samples = on_samples;
+            let _ = std::thread::Builder::new()
+                .name("recorder".into())
+                .spawn(move || win::record(&id, &stop, &mut *on_samples));
+        }
+        #[cfg(not(windows))]
+        let _ = (id, on_samples);
+        Recorder { stop }
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct PlayerShared {
+    position: AtomicUsize,
+    paused: AtomicBool,
+    ended: AtomicBool,
+}
+
+/// Plays 48 kHz mono samples on speakers (`DEFAULT_ID`: the system's
+/// default) on its own thread until the end or until dropped.
+pub struct Player {
+    stop: Arc<AtomicBool>,
+    shared: Arc<PlayerShared>,
+    len: usize,
+}
+
+impl Player {
+    pub fn start(id: &str, audio: Arc<Vec<f32>>, from: usize) -> Player {
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(PlayerShared::default());
+        shared
+            .position
+            .store(from.min(audio.len()), Ordering::Relaxed);
+        let len = audio.len();
+        #[cfg(windows)]
+        {
+            let (stop, played, id) = (stop.clone(), shared.clone(), id.to_string());
+            let spawned = std::thread::Builder::new()
+                .name("player".into())
+                .spawn(move || {
+                    if let Err(e) = win::play(&id, &audio, &played.position, &played.paused, &stop)
+                    {
+                        tracing::info!("player: {e}");
+                    }
+                    played.ended.store(true, Ordering::Relaxed);
+                });
+            if spawned.is_err() {
+                shared.ended.store(true, Ordering::Relaxed);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (id, audio);
+            shared.ended.store(true, Ordering::Relaxed);
+        }
+        Player { stop, shared, len }
+    }
+
+    /// The sample being played.
+    pub fn position(&self) -> usize {
+        self.shared.position.load(Ordering::Relaxed)
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn seek(&self, position: usize) {
+        self.shared
+            .position
+            .store(position.min(self.len), Ordering::Relaxed);
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.shared.paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn paused(&self) -> bool {
+        self.shared.paused.load(Ordering::Relaxed)
+    }
+
+    /// Played to the end (or failed).
+    pub fn ended(&self) -> bool {
+        self.shared.ended.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Player {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
     }

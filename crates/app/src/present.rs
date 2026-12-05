@@ -76,6 +76,40 @@ fn system_format(_kind: FormatKind) -> Option<String> {
     None
 }
 
+/// `QLocale().decimalPoint()`: the regional settings' decimal separator.
+pub fn decimal_point() -> &'static str {
+    static POINT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SDECIMAL};
+            let mut buffer = [0u16; 8];
+            // SAFETY: a null locale name is the user default; the buffer is ours.
+            let n = unsafe {
+                GetLocaleInfoEx(
+                    windows::core::PCWSTR::null(),
+                    LOCALE_SDECIMAL,
+                    Some(&mut buffer),
+                )
+            };
+            if n > 1 {
+                return String::from_utf16_lossy(&buffer[..n as usize - 1]);
+            }
+        }
+        ".".into()
+    });
+    &POINT
+}
+
+/// `Ui::FormatDurationText`: "m:ss", "h:mm:ss" from an hour.
+pub fn duration_text(seconds: u64) -> String {
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
 /// A Windows date/time picture ("M/d/yyyy", "HH:mm", "dd.MM.yy", 'quoted' text) as a
 /// `chrono` format.
 fn windows_to_chrono(picture: &str) -> String {

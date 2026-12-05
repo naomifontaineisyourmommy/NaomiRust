@@ -1,0 +1,1015 @@
+//! The live text over the record bar (tdesktop's `VoiceLiveText`): once a
+//! voice recording is locked with "Transcribe while recording" on, a panel
+//! above the bar shows what the recognizer hears. While recording: the
+//! settings gear, the language pill (its menu picks the language) and "Send"
+//! (sends the text instead of the voice message); the field glows along its
+//! inner edge with the voice. Paused: "Enhance" (`messages.composeMessageWithAI`
+//! in the `voice` tone) with its styles arrow, "Restore Original" after it,
+//! and the send arrow in the field's corner.
+//!
+//! Ours: the glow is the transcription glow's three colors flowing (faint),
+//! not the accent color; the text doesn't morph between versions, can't be
+//! trimmed with the waveform or edited by a click (see `docs/BACKLOG.md`).
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AnyElement, Bounds, Context, Edges, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, Point, StatefulInteractiveElement, Styled, Window, canvas, div, point,
+    prelude::FluentBuilder,
+};
+use tdr_data::tdr_storage::PeerKey;
+use tdr_theme::Color;
+
+use super::{MainView, c};
+use crate::bridge::Command;
+use crate::icons::{Icon, icon};
+use crate::live::{Live, State};
+use crate::popup_menu::{Entry, MenuAction, PopupMenu};
+use crate::rich_text::TextColors;
+use crate::scale::{self, lg, px};
+
+/// `kMaxLines`.
+const MAX_LINES: f32 = 6.;
+/// `kAppearDuration` (the panel fades in and rises; tdesktop also scales it
+/// from 0.94).
+const APPEAR: Duration = Duration::from_millis(210);
+/// `kHeightDuration`.
+const HEIGHT: Duration = Duration::from_millis(320);
+/// `kPillDuration`: the glow goes and comes back with a pause.
+const PILL: Duration = Duration::from_millis(140);
+/// `kStyleMinBusy`, `kStyleTimeout`.
+const STYLE_MIN_BUSY: Duration = Duration::from_millis(900);
+const STYLE_TIMEOUT: Duration = Duration::from_secs(25);
+/// `historyRecordLiveSkip`, `historyRecordLiveButtonSkip`.
+const SKIP: f32 = 12.;
+const BUTTON_SKIP: f32 = 8.;
+/// `historyRecordLiveSettings`: 34 x 34; the pills are as high.
+const ROW: f32 = 34.;
+/// `defaultRecordBarLive.radius`.
+const RADIUS: f32 = 12.;
+/// `historyAttach` with the send icon (`historySendSize`).
+const FIELD_SEND: (f32, f32) = (44., 46.);
+/// The record bar's height and the send button's width (`record_bar`).
+const BAR_H: f32 = 46.;
+const TRAILING: f32 = 48. + 1.;
+/// `historyTextStyle`.
+const TEXT_SIZE: f32 = 13.;
+/// `kGlowRest`, `kGlowSteps`.
+const GLOW_REST: f32 = 0.35;
+const GLOW_STEPS: usize = 4;
+/// The faint glow's strongest line (like the transcription glow's rim).
+const GLOW_ALPHA: f32 = 0.28;
+/// The text's cache key.
+const TEXT_KEY_ID: i32 = i32::MIN + 11;
+
+static SERIAL: AtomicU64 = AtomicU64::new(1);
+
+/// The panel's state, kept while the recording goes.
+pub(super) struct LivePanel {
+    pub(super) live: Live,
+    locked: bool,
+    paused: bool,
+    appeared: Option<Instant>,
+    /// When the glow last turned on (`true`) or off.
+    glow_switch: Option<(Instant, bool)>,
+    /// The voice's level (0..=1), for the glow.
+    pub(super) level: f32,
+    /// The words of earlier pieces (before a pause).
+    kept: String,
+    /// The text replaced by "Enhance" (or kept as the head of a new piece).
+    fixed: Option<String>,
+    original: Option<String>,
+    /// A running "Enhance": its serial and when it was asked.
+    styling: Option<(u64, Instant)>,
+    /// Its answer, shown once `STYLE_MIN_BUSY` passed.
+    styled: Option<(String, String)>,
+    /// The field's height animating (from, to, since).
+    height: (f32, f32, Option<Instant>),
+}
+
+impl LivePanel {
+    pub(super) fn new(live: Live) -> LivePanel {
+        LivePanel {
+            live,
+            locked: false,
+            paused: false,
+            appeared: None,
+            glow_switch: None,
+            level: 0.,
+            kept: String::new(),
+            fixed: None,
+            original: None,
+            styling: None,
+            styled: None,
+            height: (0., 0., None),
+        }
+    }
+
+    /// `lockRecognizer`: recognition starts and the panel may show.
+    pub(super) fn lock(&mut self) {
+        if !self.locked {
+            self.locked = true;
+            self.live.lock();
+        }
+    }
+
+    /// `VoiceLiveText::pause`.
+    pub(super) fn pause(&mut self) {
+        if self.paused {
+            return;
+        }
+        self.live.stop();
+        self.paused = true;
+        self.glow_switch = Some((Instant::now(), false));
+    }
+
+    /// `VoiceLiveText::resume`: what was said stays, a new piece goes on.
+    pub(super) fn resume(&mut self) {
+        if !self.paused {
+            return;
+        }
+        self.kept = self.shown();
+        self.fixed = None;
+        self.original = None;
+        self.styling = None;
+        self.styled = None;
+        self.paused = false;
+        self.live.resume();
+        self.glow_switch = Some((Instant::now(), true));
+    }
+
+    /// `composed`: the kept words, then the current piece's.
+    pub(super) fn shown(&self) -> String {
+        if let Some(fixed) = &self.fixed {
+            return fixed.clone();
+        }
+        let text = self.live.text();
+        let join = self.live.units().first().is_some_and(|u| u.join);
+        let mut out = self.kept.clone();
+        if !out.is_empty() && !text.is_empty() && !join && !out.ends_with(char::is_whitespace) {
+            out.push(' ');
+        }
+        out.push_str(&text);
+        out
+    }
+
+    /// `refresh`'s visibility: shown with a model on disk while there is text
+    /// or it is listening.
+    fn visible(&self) -> bool {
+        if !self.locked || !self.live.downloaded() {
+            return false;
+        }
+        let content =
+            self.fixed.is_some() || !self.kept.is_empty() || !self.live.units().is_empty();
+        content || (!self.paused && self.live.state() == State::Listening)
+    }
+
+    /// The glow's strength (`_glow` times its fade).
+    fn glow(&self) -> f32 {
+        let on = match self.glow_switch {
+            Some((at, on)) => {
+                let t = (at.elapsed().as_secs_f32() / PILL.as_secs_f32()).min(1.);
+                if on { t } else { 1. - t }
+            }
+            None => 1.,
+        };
+        (GLOW_REST + (1. - GLOW_REST) * self.level) * on
+    }
+
+    /// The field's height now, moving towards `to` (`currentExtent`).
+    fn height_to(&mut self, to: f32) -> f32 {
+        let (from, current_to, since) = self.height;
+        let now = self.current_height();
+        if current_to == 0. {
+            self.height = (to, to, None);
+            return to;
+        }
+        if (current_to - to).abs() > 0.1 {
+            self.height = (now, to, Some(Instant::now()));
+        } else if since.is_none() {
+            self.height = (from, to, None);
+        }
+        self.current_height()
+    }
+
+    fn current_height(&self) -> f32 {
+        let (from, to, since) = self.height;
+        match since {
+            Some(at) if at.elapsed() < HEIGHT => {
+                let t = at.elapsed().as_secs_f32() / HEIGHT.as_secs_f32();
+                // `anim::easeOutCubic`.
+                let t = 1. - (1. - t).powi(3);
+                from + (to - from) * t
+            }
+            _ => to,
+        }
+    }
+
+    fn animating(&self) -> bool {
+        self.appeared.is_some_and(|a| a.elapsed() < APPEAR)
+            || self.height.2.is_some_and(|a| a.elapsed() < HEIGHT)
+            || self.glow_switch.is_some_and(|(a, _)| a.elapsed() < PILL)
+    }
+}
+
+/// The three colors of the transcription glow flowing into each other.
+fn glow_color(dark: bool, at: f32) -> gpui::Rgba {
+    let colors: [(f32, f32, f32); 3] = if dark {
+        [(0.12, 0.40, 1.00), (0.22, 0.86, 1.00), (0.43, 0.33, 1.00)]
+    } else {
+        [(0.18, 0.77, 0.78), (0.24, 0.79, 0.63), (0.31, 0.70, 0.94)]
+    };
+    let phase = (at * 1.6 / std::f32::consts::TAU).fract() * 3.;
+    let (i, f) = (phase.floor() as usize % 3, phase.fract());
+    let (a, b) = (colors[i], colors[(i + 1) % 3]);
+    gpui::Rgba {
+        r: a.0 + (b.0 - a.0) * f,
+        g: a.1 + (b.1 - a.1) * f,
+        b: a.2 + (b.2 - a.2) * f,
+        a: 1.,
+    }
+}
+
+impl MainView {
+    /// `VoiceLiveText::place` + `paintEvent`: the panel in the composer's
+    /// coordinates, its bottom `SKIP` over the bar.
+    pub(super) fn render_live_text(
+        &mut self,
+        composer_w: f32,
+        show: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let p = self.palette();
+        let dark = self.dark;
+        let peer = self.selected?;
+        let panel = self.record.live.as_mut()?;
+        if !panel.visible() || show <= 0. {
+            return None;
+        }
+        let appeared = *panel.appeared.get_or_insert_with(Instant::now);
+        let appear = {
+            let t = (appeared.elapsed().as_secs_f32() / APPEAR.as_secs_f32()).min(1.);
+            // `anim::sineInOut`.
+            -((std::f32::consts::PI * t).cos() - 1.) / 2.
+        };
+        let paused = panel.paused;
+        let shown = panel.shown();
+        let has_text = !shown.trim().is_empty();
+        let styling = panel.styling.is_some();
+        // A finished "Enhance" waits for `STYLE_MIN_BUSY`.
+        if let Some((_, asked)) = panel.styling
+            && asked.elapsed() >= STYLE_MIN_BUSY
+            && let Some((text, source)) = panel.styled.take()
+        {
+            if panel.original.is_none() {
+                panel.original = Some(source);
+            }
+            panel.fixed = Some(text);
+            panel.styling = None;
+        }
+        let shown = panel.shown();
+        let language = if panel.live.language().is_empty() {
+            "Detecting…".to_string()
+        } else {
+            let base = panel.live.language();
+            let variants = crate::speech::box_state()
+                .rows
+                .iter()
+                .find(|r| r.base == base)
+                .map_or(0, |r| r.variants.len());
+            if variants > 1 {
+                crate::speech::variant_name(&panel.live.variant())
+            } else {
+                crate::speech::language_name(&base)
+            }
+        };
+        let width = composer_w - lg(TRAILING) - 2. * lg(SKIP);
+        if width < lg(100.) {
+            return None;
+        }
+        let f = scale::font(TEXT_SIZE);
+        let line = f.height;
+        let padding = ((lg(BAR_H) - line) / 2.).floor();
+        let field_send = (lg(FIELD_SEND.0), lg(FIELD_SEND.1));
+        let inner = width - lg(SKIP) - if paused { field_send.0 } else { lg(SKIP) };
+        let (text, fg) = if shown.is_empty() {
+            ("Listening…".to_string(), p.window_sub_text_fg)
+        } else {
+            (shown.clone(), p.history_compose_area_fg)
+        };
+        let key = (peer, TEXT_KEY_ID);
+        let measured = self.rich_measured_sized(key, &text, &[], TEXT_SIZE, window);
+        let layout = self.rich_layout(key, &measured, inner.max(1.), (0., 0.));
+        let text_h = layout.height.max(line);
+        let content = text_h.min(MAX_LINES * line);
+        let mut field_h = content + 2. * padding;
+        if paused {
+            field_h = field_h.max(field_send.1);
+        }
+        let panel = self.record.live.as_mut()?;
+        let field_h = panel.height_to(field_h);
+        let scroll = (text_h - (field_h - 2. * padding)).max(0.);
+        let glow = panel.glow();
+        let original = panel.original.is_some();
+        let animating = panel.animating();
+        if animating {
+            crate::repaint::after_ms(16);
+        }
+        let row = lg(ROW);
+        let rise = crate::anim::mix(lg(SKIP), 0., appear);
+        let total_h = row + lg(SKIP) + field_h;
+        let bottom = lg(BAR_H) + lg(SKIP) - rise;
+        let colors = TextColors {
+            fg,
+            link: fg,
+            mono: fg,
+            select_bg: p.msg_in_bg_selected,
+            select_fg: fg,
+            select_link: fg,
+            select_mono: fg,
+            spoiler: fg,
+            select_spoiler: fg,
+            quote: fg,
+            dark,
+            syntax: [fg; 8],
+            copy_hint: false,
+        };
+        let (state, _) = self.text_state(key);
+        let text_el = crate::rich_text::view(
+            gpui::SharedString::from("live-text"),
+            layout,
+            colors,
+            state,
+            false,
+            |_, _, _| {},
+        );
+        // The field: its background, the glow inside its edge, the text.
+        let glow_el = (glow > 0.01 && !crate::profile::off("shadows")).then(|| {
+            let started = appeared;
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let color = glow_color(dark, started.elapsed().as_secs_f32());
+                    let line = lg(1.);
+                    for i in 0..GLOW_STEPS {
+                        let inset = gpui::px(line * i as f32);
+                        let alpha = GLOW_ALPHA * glow * (GLOW_STEPS - i) as f32 / GLOW_STEPS as f32;
+                        let r = Bounds::new(
+                            bounds.origin + point(inset, inset),
+                            gpui::size(
+                                bounds.size.width - inset * 2.,
+                                bounds.size.height - inset * 2.,
+                            ),
+                        );
+                        window.paint_quad(gpui::quad(
+                            r,
+                            gpui::px((lg(RADIUS) - line * i as f32).max(0.)),
+                            gpui::transparent_black(),
+                            Edges::all(gpui::px(line)),
+                            gpui::Rgba { a: alpha, ..color },
+                            gpui::BorderStyle::Solid,
+                        ));
+                    }
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        });
+        if glow > 0.01 && !paused {
+            // The colors flow on (and the level moves the glow).
+            crate::repaint::after_ms(33);
+        }
+        let field = div()
+            .id("live-text-field")
+            .absolute()
+            .left_0()
+            .top(gpui::px(row + lg(SKIP)))
+            .w(gpui::px(width))
+            .h(gpui::px(field_h))
+            .rounded(gpui::px(lg(RADIUS)))
+            .bg(c(p.history_compose_area_bg))
+            .shadow(vec![gpui::BoxShadow {
+                color: gpui::hsla(0., 0., 0., 0.08),
+                offset: point(gpui::px(0.), gpui::px(lg(1.))),
+                blur_radius: gpui::px(lg(4.)),
+                spread_radius: gpui::px(0.),
+            }])
+            .children(glow_el)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(SKIP))
+                    .top(gpui::px(padding))
+                    .w(gpui::px(inner))
+                    .h(gpui::px((field_h - 2. * padding).max(0.)))
+                    .overflow_hidden()
+                    .child(div().relative().top(gpui::px(-scroll)).child(text_el)),
+            )
+            .when(paused && has_text, |d| {
+                d.child(if styling {
+                    self.render_live_loading(field_send)
+                } else {
+                    div()
+                        .absolute()
+                        .right_0()
+                        .bottom_0()
+                        .child(self.icon_button(
+                            "live-text-send",
+                            Icon::Send,
+                            FIELD_SEND,
+                            None,
+                            ((0., 1.), FIELD_SEND.0),
+                            (p.history_send_icon_fg, p.history_send_icon_fg_over),
+                            window,
+                            cx,
+                            |this, _, cx| this.live_send_text(cx),
+                        ))
+                        .into_any_element()
+                })
+            });
+        // The row: the gear, then the language and Send, or Enhance.
+        let gear = div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .size(px(ROW))
+            .rounded_full()
+            .bg(c(p.history_compose_area_bg))
+            .child(self.icon_button(
+                "live-text-settings",
+                Icon::MenuSettings,
+                (ROW, ROW),
+                None,
+                ((0., 0.), ROW),
+                (p.history_compose_icon_fg, p.history_compose_icon_fg_over),
+                window,
+                cx,
+                |this, _, cx| {
+                    this.open_transcription_box();
+                    cx.notify();
+                },
+            ));
+        let left = lg(ROW) + lg(BUTTON_SKIP);
+        let pills = if paused {
+            self.render_live_enhance_row(
+                has_text || original || styling,
+                original && !styling,
+                window,
+                cx,
+            )
+        } else {
+            self.render_live_language_row(&language, has_text, width - left, window, cx)
+        };
+        Some(
+            div()
+                .id("live-text")
+                .absolute()
+                .left(px(SKIP))
+                .bottom(gpui::px(bottom))
+                .w(gpui::px(width))
+                .h(gpui::px(total_h))
+                .opacity(appear * show)
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .child(gear)
+                .child(
+                    div()
+                        .absolute()
+                        .left(gpui::px(left))
+                        .top_0()
+                        .h(px(ROW))
+                        .flex()
+                        .children(pills),
+                )
+                .child(field)
+                .into_any_element(),
+        )
+    }
+
+    /// The spinner in place of the send arrow while enhancing
+    /// (`historyRecordLiveLoading`).
+    fn render_live_loading(&self, (w, h): (f32, f32)) -> AnyElement {
+        let p = self.palette();
+        let size = h / 2.;
+        let started = self
+            .record
+            .live
+            .as_ref()
+            .and_then(|l| l.styling.map(|(_, at)| at))
+            .unwrap_or_else(Instant::now);
+        crate::repaint::after_ms(16);
+        div()
+            .absolute()
+            .right_0()
+            .bottom_0()
+            .w(gpui::px(w))
+            .h(gpui::px(h))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let at = Bounds::new(
+                            bounds.origin
+                                + point(
+                                    (bounds.size.width - gpui::px(size)) / 2.,
+                                    (bounds.size.height - gpui::px(size)) / 2.,
+                                ),
+                            gpui::size(gpui::px(size), gpui::px(size)),
+                        );
+                        super::chrome::paint_radial(
+                            at,
+                            size,
+                            lg(2.),
+                            started.elapsed().as_secs_f32() * 1000.,
+                            p.history_send_icon_fg,
+                            window,
+                        );
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element()
+    }
+
+    /// A pill of the row (`RoundButton` with `historyRecordLiveLanguage`):
+    /// its icon at the left, the text, more after it.
+    #[allow(clippy::too_many_arguments)]
+    fn live_pill(
+        &self,
+        id: &'static str,
+        glyphs: &[Icon],
+        icon_top: f32,
+        text: &str,
+        fg: Color,
+        icon_fg: Color,
+        corners: (bool, bool),
+        trailing: Option<AnyElement>,
+        window: &Window,
+    ) -> gpui::Stateful<gpui::Div> {
+        let p = self.palette();
+        let f = scale::font(TEXT_SIZE);
+        let icon_w = if glyphs.is_empty() { 0. } else { lg(24.) };
+        let mut layers = div().relative().flex_none().w(gpui::px(icon_w)).h(px(ROW));
+        for glyph in glyphs {
+            layers = layers.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(icon_top))
+                    .w(gpui::px(icon_w))
+                    .flex()
+                    .justify_center()
+                    .child(icon(*glyph, icon_fg, window)),
+            );
+        }
+        let r = gpui::px(lg(ROW) / 2.);
+        let zero = gpui::px(0.);
+        div()
+            .id(id)
+            .flex_none()
+            .h(px(ROW))
+            .flex()
+            .items_center()
+            .pl(px(if glyphs.is_empty() { 12. } else { 8. }))
+            .pr(px(if text.is_empty() { 4. } else { 12. }))
+            .rounded_tl(if corners.0 { r } else { zero })
+            .rounded_bl(if corners.0 { r } else { zero })
+            .rounded_tr(if corners.1 { r } else { zero })
+            .rounded_br(if corners.1 { r } else { zero })
+            .bg(c(p.history_compose_area_bg))
+            .hover(|s| s.bg(c(p.history_compose_button_bg_over)))
+            .cursor_pointer()
+            .when(!glyphs.is_empty(), |d| d.child(layers))
+            .when(!text.is_empty(), |d| {
+                d.child(
+                    div()
+                        .pl(px(if glyphs.is_empty() { 0. } else { 4. }))
+                        .text_size(f.size)
+                        .line_height(f.line_height())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(fg))
+                        .whitespace_nowrap()
+                        .child(text.to_string()),
+                )
+            })
+            .children(trailing)
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+    }
+
+    /// While recording: the language (its menu) and "Send" (`setRowText`).
+    fn render_live_language_row(
+        &mut self,
+        language: &str,
+        has_text: bool,
+        available: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let p = self.palette();
+        let f = scale::font(TEXT_SIZE);
+        let semibold = gpui::FontWeight::SEMIBOLD;
+        let pill_w = |text: &str, window: &Window| {
+            lg(8.)
+                + lg(24.)
+                + lg(4.)
+                + super::text_width(window, text, TEXT_SIZE, semibold)
+                + lg(12.)
+        };
+        let send_w = lg(BUTTON_SKIP) + pill_w("Send", window);
+        let chevron_w = lg(16.);
+        // Too narrow: the chevron and "Send"'s text go, then the name is cut.
+        let mut chevron = true;
+        let mut send_text = "Send";
+        let mut name = language.to_string();
+        let need = |name: &str, chevron: bool, send: bool, window: &Window| {
+            pill_w(name, window)
+                + if chevron { chevron_w } else { 0. }
+                + if send && has_text { send_w } else { 0. }
+        };
+        if need(&name, chevron, true, window) > available {
+            chevron = false;
+            send_text = "";
+        }
+        while name.chars().count() > 1
+            && need(&name, chevron, !send_text.is_empty(), window) > available
+        {
+            name.pop();
+            name = format!("{}…", name.trim_end_matches('…').trim_end());
+            if name.chars().count() <= 2 {
+                break;
+            }
+        }
+        let _ = f;
+        let chevron_el = chevron.then(|| {
+            div()
+                .flex_none()
+                .relative()
+                .left(px(-2.))
+                .top(px(-1.))
+                .child(icon(
+                    Icon::ExpandArrowSmall,
+                    p.history_compose_area_fg,
+                    window,
+                ))
+                .into_any_element()
+        });
+        let language_pill = self
+            .live_pill(
+                "live-text-language",
+                &[Icon::SettingsLanguage],
+                5.,
+                &name,
+                p.history_compose_area_fg,
+                p.history_compose_icon_fg,
+                (true, true),
+                chevron_el,
+                window,
+            )
+            .on_click(cx.listener(|this, e: &gpui::ClickEvent, _, cx| {
+                this.open_live_language_menu(e.position());
+                cx.notify();
+            }));
+        let mut out = vec![language_pill.into_any_element()];
+        if has_text {
+            out.push(
+                self.live_pill(
+                    "live-text-send-text",
+                    &[Icon::MenuChatBubble],
+                    5.,
+                    send_text,
+                    p.history_send_icon_fg,
+                    p.history_send_icon_fg,
+                    (true, true),
+                    None,
+                    window,
+                )
+                .ml(px(BUTTON_SKIP))
+                .on_click(cx.listener(|this, _, _, cx| this.live_send_text(cx)))
+                .into_any_element(),
+            );
+        }
+        out
+    }
+
+    /// Paused: "Enhance" with the styles arrow, "Restore Original".
+    fn render_live_enhance_row(
+        &mut self,
+        enhance: bool,
+        reset: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        if !enhance {
+            return Vec::new();
+        }
+        let p = self.palette();
+        let styling = self
+            .record
+            .live
+            .as_ref()
+            .is_some_and(|l| l.styling.is_some());
+        let label = if styling { "Enhancing…" } else { "Enhance" };
+        let left = self
+            .live_pill(
+                "live-text-enhance",
+                &[Icon::AiLetters, Icon::AiStar1, Icon::AiStar2],
+                7.,
+                label,
+                p.history_compose_area_fg,
+                p.history_compose_icon_fg,
+                (true, false),
+                None,
+                window,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.live_enhance(cx)));
+        let right = div()
+            .id("live-text-styles")
+            .flex_none()
+            .w(px(ROW))
+            .h(px(ROW))
+            .rounded_tr(gpui::px(lg(ROW) / 2.))
+            .rounded_br(gpui::px(lg(ROW) / 2.))
+            .bg(c(p.history_compose_area_bg))
+            .hover(|s| s.bg(c(p.history_compose_button_bg_over)))
+            .cursor_pointer()
+            .child(div().absolute().left(px(5.)).top(px(5.)).child(icon(
+                Icon::ExpandArrowSmall,
+                p.history_compose_area_fg,
+                window,
+            )))
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(|this, e: &gpui::ClickEvent, _, cx| {
+                this.open_live_styles_menu(e.position());
+                cx.notify();
+            }));
+        let mut out = vec![left.into_any_element(), right.into_any_element()];
+        if reset {
+            out.push(
+                div()
+                    .ml(px(BUTTON_SKIP))
+                    .size(px(ROW))
+                    .rounded_full()
+                    .bg(c(p.history_compose_area_bg))
+                    .child(self.icon_button(
+                        "live-text-reset",
+                        Icon::TabsUndo,
+                        (ROW, ROW),
+                        None,
+                        ((0., 0.), ROW),
+                        (p.history_compose_icon_fg, p.history_compose_icon_fg_over),
+                        window,
+                        cx,
+                        |this, _, cx| this.live_reset(cx),
+                    ))
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    /// `showMenu`: "Auto-Detect" and the languages with a model (variants
+    /// in submenus), the current one checked.
+    fn open_live_language_menu(&mut self, at: Point<Pixels>) {
+        let Some(panel) = &self.record.live else {
+            return;
+        };
+        let automatic = panel.live.automatic();
+        let current = if automatic {
+            String::new()
+        } else {
+            panel.live.language()
+        };
+        let variant = panel.live.variant();
+        let check = |on: bool| on.then_some(Icon::PlayerCheck);
+        let mut entries = vec![Entry::Action {
+            label: "Auto-Detect".into(),
+            icon: check(automatic),
+            action: MenuAction::LiveAutoDetect,
+            attention: false,
+            check: None,
+            shortcut: None,
+            submenu: None,
+        }];
+        for row in crate::speech::box_state().rows {
+            let base = row.base.clone();
+            if row.variants.len() < 2 {
+                entries.push(Entry::Action {
+                    label: crate::speech::language_name(&base).into(),
+                    icon: check(base == current),
+                    action: MenuAction::LivePick(base.clone(), None),
+                    attention: false,
+                    check: None,
+                    shortcut: None,
+                    submenu: None,
+                });
+                continue;
+            }
+            let sub = row
+                .variants
+                .iter()
+                .map(|code| Entry::Action {
+                    label: crate::speech::variant_name(code).into(),
+                    icon: check(base == current && code.eq_ignore_ascii_case(&variant)),
+                    action: MenuAction::LivePick(base.clone(), Some(code.clone())),
+                    attention: false,
+                    check: None,
+                    shortcut: None,
+                    submenu: None,
+                })
+                .collect();
+            entries.push(Entry::Action {
+                label: crate::speech::language_name(&base).into(),
+                icon: check(base == current),
+                action: MenuAction::None,
+                attention: false,
+                check: None,
+                shortcut: None,
+                submenu: Some(sub),
+            });
+        }
+        self.open_popup(PopupMenu::new(entries, true, at));
+    }
+
+    /// `showStyles`: the styles (only the default one here) and "Enhance".
+    fn open_live_styles_menu(&mut self, at: Point<Pixels>) {
+        let Some(panel) = &self.record.live else {
+            return;
+        };
+        if panel.styling.is_some() || !panel.paused {
+            return;
+        }
+        let entries = vec![Entry::Item {
+            label: "Enhance".into(),
+            shortcut: None,
+            enabled: true,
+            action: MenuAction::LiveEnhance,
+            submenu: None,
+        }];
+        self.open_popup(PopupMenu::new(entries, false, at));
+    }
+
+    /// The language menu's choice.
+    pub(super) fn live_pick(&mut self, base: Option<(String, Option<String>)>) {
+        let Some(panel) = &mut self.record.live else {
+            return;
+        };
+        match base {
+            None => {
+                crate::speech::set_enabled_languages(Vec::new());
+                panel.live.detect();
+            }
+            Some((base, variant)) => {
+                if let Some(code) = variant {
+                    crate::speech::set_variant(&base, &code);
+                }
+                crate::speech::set_enabled_languages(vec![base.clone()]);
+                panel.live.pick(&base);
+            }
+        }
+    }
+
+    /// `sendText`: the text goes as a message instead of the voice one
+    /// (`CanSendLiveText`: only with an empty field).
+    fn live_send_text(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = &self.record.live else {
+            return;
+        };
+        if panel.styling.is_some() {
+            return;
+        }
+        let text = panel.shown().trim().to_string();
+        let Some(peer) = self.selected else {
+            return;
+        };
+        if text.is_empty() || self.input.read(cx).has_text() {
+            return;
+        }
+        self.record_stop(false, cx);
+        self.send_plain_text(peer, text, cx);
+    }
+
+    /// A text message from here (not the field): echoed, then sent.
+    pub(super) fn send_plain_text(&mut self, peer: PeerKey, text: String, cx: &mut Context<Self>) {
+        let reply = self
+            .reply_to
+            .get(&peer)
+            .map(|r| (r.msg_id, r.name.clone(), r.text.clone()));
+        let reply_to = self.take_reply_for_send(peer);
+        self.stick_to_bottom = true;
+        if self.thread.is_none() && !self.newer_available {
+            self.echo_sent(peer, &text, &[], reply);
+        }
+        let _ = self.commands.send(Command::Send {
+            peer,
+            text,
+            entities: Vec::new(),
+            reply_to,
+        });
+        cx.notify();
+    }
+
+    /// `applyStyle(nullptr)`: the text rewritten by the server's AI.
+    pub(super) fn live_enhance(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.record.live else {
+            return;
+        };
+        let source = panel.original.clone().unwrap_or_else(|| panel.shown());
+        if panel.styling.is_some() || !panel.paused || source.trim().is_empty() {
+            return;
+        }
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        panel.styling = Some((serial, Instant::now()));
+        panel.styled = None;
+        let _ = self.commands.send(Command::ComposeAi {
+            serial,
+            text: source,
+            tone: "voice".into(),
+        });
+        // `kStyleTimeout`: no answer, no wait.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(STYLE_TIMEOUT).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(panel) = &mut this.record.live
+                    && panel.styling.is_some_and(|(s, _)| s == serial)
+                    && panel.styled.is_none()
+                {
+                    panel.styling = None;
+                    this.show_toast("AI request failed.", None);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// `Update::ComposedAi`.
+    pub(super) fn live_composed(
+        &mut self,
+        serial: u64,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = &mut self.record.live else {
+            return;
+        };
+        if panel.styling.is_none_or(|(s, _)| s != serial) {
+            return;
+        }
+        match result {
+            Ok(text) if !text.trim().is_empty() => {
+                let source = panel.original.clone().unwrap_or_else(|| panel.shown());
+                panel.styled = Some((text, source));
+                crate::repaint::after_ms(0);
+            }
+            Ok(_) => {
+                panel.styling = None;
+                self.show_toast("AI request failed.", None);
+            }
+            Err(error) => {
+                panel.styling = None;
+                // `ShowComposeAiError`.
+                match error.as_str() {
+                    "AICOMPOSE_FLOOD_PREMIUM" => {
+                        let text =
+                            "Get Telegram Premium for 50x more AI text transformations per day.";
+                        let bold = text.find("50x").map(|at| at..at + 3);
+                        self.show_premium_toast(text, bold, "Telegram Premium", 4000.);
+                    }
+                    "INPUT_TEXT_TOO_LONG" => self.show_toast("Sorry, this text is too long.", None),
+                    "" => self.show_toast("AI request failed.", None),
+                    other => self.show_toast(other, None),
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// `reset`: the text before "Enhance".
+    fn live_reset(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.record.live else {
+            return;
+        };
+        if panel.styling.is_some() {
+            return;
+        }
+        if let Some(original) = panel.original.take() {
+            panel.fixed = Some(original);
+        }
+        cx.notify();
+    }
+}

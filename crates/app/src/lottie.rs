@@ -1,11 +1,14 @@
 //! A small Lottie player for tdesktop's toast icons (`animations/toast/*.tgs`, gzipped
-//! Lottie JSON): shape layers with filled paths, null layers as parents, keyframed
+//! Lottie JSON) and the voice <-> round icons of the record button: shape layers
+//! with filled or stroked paths, trimmed paths, null layers as parents, keyframed
 //! transforms and paths with bezier easing. That is all those icons use; tdesktop
 //! plays them with rlottie. Frames are rendered once with tiny-skia.
 
 use std::io::Read;
 
-use resvg::tiny_skia::{self, FillRule, Paint, PathBuilder, Pixmap, Transform};
+use resvg::tiny_skia::{
+    self, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform,
+};
 use serde_json::Value;
 
 type Vec2 = (f64, f64);
@@ -219,6 +222,20 @@ enum Shape {
     Fill {
         opacity: Prop<f64>,
     },
+    Stroke {
+        opacity: Prop<f64>,
+        width: Prop<f64>,
+        cap: LineCap,
+        join: LineJoin,
+        miter: f64,
+    },
+    /// Trims the paths before it (`m` 1, each path on its own): start and end
+    /// in percent, the offset in degrees.
+    Trim {
+        start: Prop<f64>,
+        end: Prop<f64>,
+        offset: Prop<f64>,
+    },
 }
 
 fn shapes(list: &Value) -> Vec<Shape> {
@@ -250,6 +267,26 @@ fn shapes(list: &Value) -> Vec<Shape> {
             ))),
             "fl" => Some(Shape::Fill {
                 opacity: prop(&s["o"], num, 100.),
+            }),
+            "st" => Some(Shape::Stroke {
+                opacity: prop(&s["o"], num, 100.),
+                width: prop(&s["w"], num, 1.),
+                cap: match s["lc"].as_i64() {
+                    Some(2) => LineCap::Round,
+                    Some(3) => LineCap::Square,
+                    _ => LineCap::Butt,
+                },
+                join: match s["lj"].as_i64() {
+                    Some(2) => LineJoin::Round,
+                    Some(3) => LineJoin::Bevel,
+                    _ => LineJoin::Miter,
+                },
+                miter: s["ml"].as_f64().unwrap_or(4.),
+            }),
+            "tm" => Some(Shape::Trim {
+                start: prop(&s["s"], num, 0.),
+                end: prop(&s["e"], num, 100.),
+                offset: prop(&s["o"], num, 0.),
             }),
             _ => None,
         })
@@ -339,6 +376,8 @@ impl Animation {
 
 fn paint(items: &[Shape], m: Transform, opacity: f64, frame: f64, pixmap: &mut Pixmap) {
     let mut paths = Vec::new();
+    // The kept part of each path (0..=1 of its length, may wrap past 1).
+    let mut trim: Option<(f64, f64)> = None;
     for item in items {
         match item {
             Shape::Group { items, transform } => {
@@ -362,8 +401,138 @@ fn paint(items: &[Shape], m: Transform, opacity: f64, frame: f64, pixmap: &mut P
                     pixmap.fill_path(path, &paint, FillRule::Winding, m, None);
                 }
             }
+            Shape::Stroke {
+                opacity: o,
+                width,
+                cap,
+                join,
+                miter,
+            } => {
+                let alpha = (opacity * o.at(frame) / 100.).clamp(0., 1.);
+                let width = width.at(frame);
+                if width <= 0. {
+                    continue;
+                }
+                let mut paint = Paint::default();
+                paint.set_color(tiny_skia::Color::from_rgba(1., 1., 1., alpha as f32).unwrap());
+                paint.anti_alias = true;
+                let stroke = Stroke {
+                    width: width as f32,
+                    line_cap: *cap,
+                    line_join: *join,
+                    miter_limit: *miter as f32,
+                    dash: None,
+                };
+                for path in &paths {
+                    for stroke in trimmed(path, trim, &stroke) {
+                        pixmap.stroke_path(path, &paint, &stroke, m, None);
+                    }
+                }
+            }
+            Shape::Trim { start, end, offset } => {
+                let shift = offset.at(frame) / 360.;
+                let (a, b) = (start.at(frame) / 100., end.at(frame) / 100.);
+                let (a, b) = (a.min(b) + shift, a.max(b) + shift);
+                let whole = a.floor();
+                trim = Some((a - whole, b - whole));
+            }
         }
     }
+}
+
+/// The strokes drawing the kept part of `path` (`Trim`): one dash, or two
+/// when the part wraps past the path's end; none when nothing is kept.
+fn trimmed(path: &tiny_skia::Path, trim: Option<(f64, f64)>, stroke: &Stroke) -> Vec<Stroke> {
+    let Some((a, b)) = trim else {
+        return vec![stroke.clone()];
+    };
+    if b - a >= 1. {
+        return vec![stroke.clone()];
+    }
+    if b - a <= 1e-6 {
+        return Vec::new();
+    }
+    let length = path_length(path);
+    if length <= 0. {
+        return Vec::new();
+    }
+    let dash = |from: f64, to: f64| {
+        let on = ((to - from) * length) as f32;
+        let period = on + length as f32 + 1.;
+        // The pattern's start sits at `from` along the path.
+        let phase = period - (from * length) as f32;
+        let mut s = stroke.clone();
+        s.dash = StrokeDash::new(vec![on, length as f32 + 1.], phase);
+        s.dash.is_some().then_some(s)
+    };
+    let mut out = Vec::new();
+    if b <= 1. {
+        out.extend(dash(a, b));
+    } else {
+        out.extend(dash(a, 1.));
+        out.extend(dash(0., b - 1.));
+    }
+    out
+}
+
+/// The length of a path, its curves flattened.
+fn path_length(path: &tiny_skia::Path) -> f64 {
+    use tiny_skia::PathSegment;
+    let dist = |a: tiny_skia::Point, b: tiny_skia::Point| f64::from((b.x - a.x).hypot(b.y - a.y));
+    let mut length = 0.;
+    let mut last = tiny_skia::Point::zero();
+    let mut first = last;
+    for segment in path.segments() {
+        match segment {
+            PathSegment::MoveTo(p) => {
+                last = p;
+                first = p;
+            }
+            PathSegment::LineTo(p) => {
+                length += dist(last, p);
+                last = p;
+            }
+            PathSegment::QuadTo(c, p) => {
+                let mut prev = last;
+                for k in 1..=16 {
+                    let t = k as f32 / 16.;
+                    let u = 1. - t;
+                    let q = tiny_skia::Point::from_xy(
+                        u * u * last.x + 2. * u * t * c.x + t * t * p.x,
+                        u * u * last.y + 2. * u * t * c.y + t * t * p.y,
+                    );
+                    length += dist(prev, q);
+                    prev = q;
+                }
+                last = p;
+            }
+            PathSegment::CubicTo(c1, c2, p) => {
+                let mut prev = last;
+                for k in 1..=32 {
+                    let t = k as f32 / 32.;
+                    let u = 1. - t;
+                    let q = tiny_skia::Point::from_xy(
+                        u * u * u * last.x
+                            + 3. * u * u * t * c1.x
+                            + 3. * u * t * t * c2.x
+                            + t * t * t * p.x,
+                        u * u * u * last.y
+                            + 3. * u * u * t * c1.y
+                            + 3. * u * t * t * c2.y
+                            + t * t * t * p.y,
+                    );
+                    length += dist(prev, q);
+                    prev = q;
+                }
+                last = p;
+            }
+            PathSegment::Close => {
+                length += dist(last, first);
+                last = first;
+            }
+        }
+    }
+    length
 }
 
 fn build(b: &Bezier) -> Option<tiny_skia::Path> {
@@ -407,6 +576,31 @@ mod tests {
         assert!(covered(0.) < covered(60.));
         assert!(covered(60.) > 400, "{}", covered(60.));
         assert_eq!(a.render(60., 64), a.render(70., 64));
+    }
+
+    #[test]
+    fn voice_round_icons_render() {
+        for bytes in [
+            include_bytes!("../../../assets/tdesktop-animations/chat__voice_to_video.tgs")
+                .as_slice(),
+            include_bytes!("../../../assets/tdesktop-animations/chat__video_to_voice.tgs")
+                .as_slice(),
+        ] {
+            let a = Animation::from_tgs(bytes).unwrap();
+            assert_eq!(a.frames, 12);
+            for frame in [0., 11.] {
+                let covered = a.render(frame, 52).iter().filter(|c| **c > 128).count();
+                assert!(covered > 100, "{covered}");
+            }
+            if let Ok(dir) = std::env::var("LOTTIE_DUMP") {
+                for frame in 0..12 {
+                    let c = a.render(frame as f64, 52);
+                    let img = image::GrayImage::from_raw(52, 52, c).unwrap();
+                    img.save(format!("{dir}/{}-{frame}.png", bytes.len()))
+                        .unwrap();
+                }
+            }
+        }
     }
 
     #[test]

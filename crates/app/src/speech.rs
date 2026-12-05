@@ -1682,6 +1682,96 @@ pub fn transcribe(
 }
 
 // ---------------------------------------------------------------------------
+// Live text while recording (`Speech::Recognizer`'s side of the catalog).
+
+/// `Recognizer::Allowed`: "Transcribe while recording" is on and a model
+/// may be had (the demo makes its words up).
+pub fn live_allowed() -> bool {
+    let s = state();
+    s.prefs.live_text && (s.demo || s.usable())
+}
+
+pub fn demo() -> bool {
+    state().demo
+}
+
+/// A model and the languages it is told to hear, with their variants.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveRoute {
+    pub key: String,
+    pub bases: Vec<String>,
+    /// `Codes`: each base's picked variant.
+    pub codes: Vec<String>,
+}
+
+fn live_route_of(s: &State, route: tdr_speech::routing::Route) -> LiveRoute {
+    let codes = route
+        .bases
+        .iter()
+        .map(|base| {
+            let picked = s.prefs.variants.get(base).cloned().unwrap_or_default();
+            s.list
+                .models
+                .iter()
+                .find(|m| m.key == route.key)
+                .map_or_else(|| base.clone(), |m| rules::choose_variant(m, base, &picked))
+        })
+        .collect();
+    LiveRoute {
+        key: route.key,
+        bases: route.bases,
+        codes,
+    }
+}
+
+/// `InitialRoute` (without a chosen language: the keyboard layouts'
+/// languages lead), or the route of a language picked in the panel's menu.
+/// `None` with no model at all.
+pub fn live_route(pick: Option<&str>) -> Option<LiveRoute> {
+    let s = state();
+    if let Some(base) = pick {
+        let model = s.list.model(base)?;
+        let route = tdr_speech::routing::Route {
+            key: model.key.clone(),
+            bases: vec![base.to_string()],
+        };
+        return Some(live_route_of(&s, route));
+    }
+    let downloaded = |key: &str| s.downloaded(key);
+    let context = tdr_speech::routing::RouteContext {
+        candidates: tdr_speech::routing::keyboard_candidates(
+            &crate::emoji_suggest::keyboard_layouts(),
+        ),
+        enabled: s.enabled_languages(),
+        downloaded: &downloaded,
+        auto_download: s.auto_download(),
+    };
+    let route = tdr_speech::routing::starting_route(&s.list, &context)?;
+    Some(live_route_of(&s, route))
+}
+
+/// The route's model is on disk (`Recognizer::downloaded`).
+pub fn live_downloaded(key: &str) -> bool {
+    let s = state();
+    s.demo || s.downloaded(key)
+}
+
+/// `Store::acquireRecognizer` for live text: blocks while the model
+/// downloads (when allowed); call on a worker.
+pub fn live_engine(key: &str) -> Option<Arc<Engine>> {
+    recognizer(key)
+}
+
+/// `SetEnabledLanguages`: exactly these (empty: "Auto-Detect").
+pub fn set_enabled_languages(bases: Vec<String>) {
+    let mut s = state();
+    s.prefs.languages = bases;
+    s.save_prefs();
+    drop(s);
+    changed();
+}
+
+// ---------------------------------------------------------------------------
 // Names (`LanguageName`, `VariantName`).
 
 /// A base language's English name (`Ui::LanguageName`).

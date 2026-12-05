@@ -23,6 +23,7 @@ tdr-lottie.workspace = true
 tdr-webm.workspace = true
 tdr-speech.workspace = true
 tdr-devices.workspace = true
+tdr-voice.workspace = true
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
 qrcode = { version = "0.14.1", default-features = false }
 rpassword = "7.5.4"

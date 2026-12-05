@@ -139,6 +139,11 @@ pub enum MenuAction {
     LogOut,
     /// A speech model's variant chosen in the Transcription box (base, code).
     SpeechVariant(String, String),
+    /// The live text's language menu: "Auto-Detect", a language (and its
+    /// variant); its styles menu's "Enhance".
+    LiveAutoDetect,
+    LivePick(String, Option<String>),
+    LiveEnhance,
     /// The tray menu's first item: show or hide the window.
     TrayShow,
     TrayHide,

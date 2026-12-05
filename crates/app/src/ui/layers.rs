@@ -89,6 +89,9 @@ pub(super) enum LayerBox {
     DictationInfo,
     /// "Delete the downloaded speech models?", over the Transcription box.
     DeleteSpeechModels,
+    /// "Do you want to stop recording and discard your voice message?"
+    /// (`VoiceRecordBar::showDiscardBox`).
+    DiscardRecording,
     /// Pin or unpin a message (`PinMessageBox`).
     Pin {
         peer: tdr_data::tdr_storage::PeerKey,
@@ -821,6 +824,46 @@ impl MainView {
             .into_any_element()
     }
 
+    /// `VoiceRecordBar::showDiscardBox`: a `ConfirmBox` with "Discard" in red.
+    fn render_discard_recording(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette();
+        let font = scale::font(14.);
+        let [pl, pt, pr, pb] = BOX_PADDING;
+        let text = self.record_discard_text();
+        let body = div()
+            .pt(px(BOX_MARGIN_TOP + pt))
+            .pl(px(pl))
+            .pr(px(pr))
+            .pb(px(pb))
+            .text_size(font.size)
+            .line_height(px(BOX_LABEL_LINE))
+            .text_color(c(p.box_text_fg))
+            .child(text);
+        let confirm = self.box_button(
+            "record-discard-confirm",
+            "Discard",
+            true,
+            window,
+            cx,
+            |this, _, cx| {
+                this.layers.hide_layer();
+                this.record_discard(cx);
+            },
+        );
+        let cancel = self.box_button(
+            "record-discard-cancel",
+            "Cancel",
+            false,
+            window,
+            cx,
+            |this, _, _| {
+                this.layers.hide_layer();
+            },
+        );
+        self.box_frame(BOX_WIDTH, body, vec![confirm, cancel])
+            .into_any_element()
+    }
+
     /// `DeleteChatBox` for a group or channel: its userpic and name
     /// (`IconWithTitle`), the question, "Leave" in red and "Cancel". Leaving closes
     /// the chat (`closeChatFromWindows`).
@@ -1082,6 +1125,7 @@ impl MainView {
                 LayerBox::LogOut(id) => self.render_logout(id, window, cx),
                 LayerBox::Leave(peer) => self.render_leave(peer, window, cx),
                 LayerBox::ResetRecentEmoji => self.render_reset_recent_emoji(window, cx),
+                LayerBox::DiscardRecording => self.render_discard_recording(window, cx),
                 LayerBox::Countries => self.render_country_box(window, cx),
                 LayerBox::EmojiSet => self.render_emoji_set_box(window, cx),
                 LayerBox::RemoveEmojiSet => self.render_remove_emoji_set(window, cx),

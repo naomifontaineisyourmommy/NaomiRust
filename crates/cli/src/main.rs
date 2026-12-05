@@ -128,6 +128,7 @@ async fn main() -> Result<()> {
         ["probe", "download-speed"] => probe_download_speed().await,
         ["probe", "cache-layers"] => probe_cache_layers(),
         ["probe", "devices"] => probe_devices(),
+        ["probe", "record"] => probe_record(),
         ["probe", "transcribe"] => probe_transcribe(false).await,
         ["probe", "transcribe", "round"] => probe_transcribe(true).await,
         ["logout"] => logout().await,
@@ -1242,6 +1243,55 @@ async fn probe_download_speed() -> Result<()> {
 /// Speakers, microphones and cameras as Settings lists them, then 3 s of the
 /// default microphone's level and of the default camera's frames (levels,
 /// frame counts and sizes only).
+/// Records 3 s from the default microphone into a voice message and reads
+/// it back (sizes, durations and the loudest bar only; nothing is kept).
+fn probe_record() -> Result<()> {
+    use std::sync::{Arc, Mutex};
+    let recording = Arc::new(Mutex::new(
+        tdr_voice::Recording::new().map_err(anyhow::Error::msg)?,
+    ));
+    let fed = recording.clone();
+    let started = std::time::Instant::now();
+    let recorder = tdr_devices::Recorder::start(
+        tdr_devices::DEFAULT_ID,
+        Box::new(move |samples| {
+            if let Ok(mut r) = fed.lock() {
+                r.push(samples);
+            }
+        }),
+    );
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    drop(recorder);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let recording = Arc::try_unwrap(recording)
+        .map_err(|_| anyhow::anyhow!("the recorder still holds the recording"))?
+        .into_inner()
+        .map_err(|_| anyhow::anyhow!("poisoned"))?;
+    let samples = recording.samples();
+    println!(
+        "recorded {samples} samples in {:.2} s ({:.2} s of audio)",
+        started.elapsed().as_secs_f32(),
+        samples as f32 / tdr_voice::RATE as f32
+    );
+    let encode = std::time::Instant::now();
+    let Some(voice) = recording.finish() else {
+        println!("too short");
+        return Ok(());
+    };
+    println!(
+        "ogg {} bytes, {} ms, {} bars (loudest {}), finished in {} ms",
+        voice.ogg.len(),
+        voice.duration_ms,
+        voice.waveform.len(),
+        voice.waveform.iter().max().copied().unwrap_or(0),
+        encode.elapsed().as_millis()
+    );
+    let decoded =
+        tdr_speech::ogg::decode_at(&voice.ogg, tdr_voice::RATE).map_err(anyhow::Error::msg)?;
+    println!("decoded back: {} samples", decoded.len());
+    Ok(())
+}
+
 fn probe_devices() -> Result<()> {
     use tdr_devices::{Camera, DEFAULT_ID, Kind, LevelTester, devices};
     for kind in [Kind::Playback, Kind::Capture, Kind::Camera] {

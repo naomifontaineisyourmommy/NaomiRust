@@ -3990,7 +3990,7 @@ fn round_waveform(id: i64) -> Vec<u8> {
     wave
 }
 
-fn paint_waveform(
+pub(super) fn paint_waveform(
     window: &mut Window,
     bounds: Bounds<Pixels>,
     waveform: &[u8],

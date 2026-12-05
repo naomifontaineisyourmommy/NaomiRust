@@ -21,6 +21,7 @@ tdr-lottie.workspace = true
 tdr-webm.workspace = true
 tdr-speech.workspace = true
 tdr-devices.workspace = true
+tdr-voice.workspace = true
 gpui = "0.2.2"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }

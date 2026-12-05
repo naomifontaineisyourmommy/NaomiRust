@@ -964,6 +964,9 @@ impl MainView {
                 self.layers.show_layer(super::layers::LayerBox::Leave(peer));
             }
             MenuAction::SpeechVariant(base, code) => crate::speech::set_variant(&base, &code),
+            MenuAction::LiveAutoDetect => self.live_pick(None),
+            MenuAction::LivePick(base, variant) => self.live_pick(Some((base, variant))),
+            MenuAction::LiveEnhance => self.live_enhance(cx),
             MenuAction::TogglePhoneSpoiler => {
                 let hidden = self
                     .accounts

@@ -120,8 +120,24 @@ pub enum Icon {
     AiStar1,
     AiStar2,
     Expand,
-    /// Transcription's microphone (`settingsIconDictation`).
+    /// Transcription's microphone (`settingsIconDictation`), also the lock's
+    /// resume icon (`historyRecordLockInput`).
     Dictation,
+    /// The record bar's lock (`RecordBarLock`: `historyRecordLock*`), its
+    /// round resume icon, the Play Once button (`historyRecordVoiceOnce*`)
+    /// and the listen state's delete (`historyRecordDelete`).
+    RecordLockTop,
+    RecordLockTopShadow,
+    RecordLockBottom,
+    RecordLockBottomShadow,
+    RecordLockBody,
+    RecordLockBodyShadow,
+    RecordLockArrow,
+    RecordLockRound,
+    VoiceOnceBg,
+    VoiceOnceNumber,
+    VoiceOnceInactive,
+    RecordDelete,
     /// `menuIconDownload`.
     MenuDownload,
     /// The "›" after links like "Learn More" (`textMoreIconEmoji`).
@@ -184,6 +200,10 @@ pub enum Icon {
     MenuQrCode,
     MenuLock,
     MenuChatBubble,
+    SettingsLanguage,
+    /// `expand_arrow_small-flip_vertical`: points up.
+    ExpandArrowSmall,
+    TabsUndo,
     MenuShowInFolder,
     MenuManage,
     MenuUnmute,
@@ -394,6 +414,24 @@ impl Icon {
             Icon::AiStar2 => svg_bytes!("chat__ai_star2", 20, 20),
             Icon::Expand => svg_bytes!("menu__rich__expand", 20, 20),
             Icon::Dictation => Source::Png(icon_bytes!("voice_lock__input_mic_s")),
+            Icon::RecordLockTop => Source::Png(icon_bytes!("voice_lock__record_lock_top")),
+            Icon::RecordLockTopShadow => {
+                Source::Png(icon_bytes!("voice_lock__record_lock_top_shadow"))
+            }
+            Icon::RecordLockBottom => Source::Png(icon_bytes!("voice_lock__record_lock_bottom")),
+            Icon::RecordLockBottomShadow => {
+                Source::Png(icon_bytes!("voice_lock__record_lock_bottom_shadow"))
+            }
+            Icon::RecordLockBody => Source::Png(icon_bytes!("voice_lock__record_lock_body")),
+            Icon::RecordLockBodyShadow => {
+                Source::Png(icon_bytes!("voice_lock__record_lock_body_shadow"))
+            }
+            Icon::RecordLockArrow => Source::Png(icon_bytes!("voice_lock__voice_arrow")),
+            Icon::RecordLockRound => Source::Png(icon_bytes!("voice_lock__input_round_s")),
+            Icon::VoiceOnceBg => Source::Png(icon_bytes!("voice_lock__audio_once_bg")),
+            Icon::VoiceOnceNumber => Source::Png(icon_bytes!("voice_lock__audio_once_number")),
+            Icon::VoiceOnceInactive => Source::Png(icon_bytes!("chat__audio_once")),
+            Icon::RecordDelete => Source::Png(icon_bytes!("voice_lock__recorded_delete")),
             Icon::MenuDownload => Source::Png(icon_bytes!("menu__download")),
             Icon::MoreArrow => Source::Png(icon_bytes!("dialogs__dialogs_topic_arrow")),
             Icon::Understood => svg_bytes!("limits__filled_understood", 20, 20),
@@ -448,6 +486,9 @@ impl Icon {
             Icon::MenuQrCode => Source::Png(icon_bytes!("menu__qr_code")),
             Icon::MenuLock => Source::Png(icon_bytes!("menu__lock")),
             Icon::MenuChatBubble => Source::Png(icon_bytes!("menu__chat_bubble")),
+            Icon::SettingsLanguage => Source::Png(icon_bytes!("settings__language")),
+            Icon::ExpandArrowSmall => Source::Png(icon_bytes!("info_edit__expand_arrow_small")),
+            Icon::TabsUndo => svg_bytes!("menu__tabs_undo", 24, 24),
             Icon::MenuShowInFolder => Source::Png(icon_bytes!("menu__show_in_folder")),
             Icon::MenuManage => Source::Png(icon_bytes!("menu__manage")),
             Icon::MenuUnmute => Source::Png(icon_bytes!("menu__unmute")),
@@ -731,7 +772,7 @@ fn tinted(icon: Icon, color: Color, scale_factor: f32) -> Arc<Tinted> {
             image::imageops::FilterType::Triangle,
         );
     }
-    if icon == Icon::UpArrow {
+    if matches!(icon, Icon::UpArrow | Icon::ExpandArrowSmall) {
         image::imageops::flip_vertical_in_place(&mut mask);
     }
     let rgba = color.rgba();

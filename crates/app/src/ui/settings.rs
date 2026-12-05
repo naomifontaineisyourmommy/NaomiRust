@@ -318,6 +318,17 @@ impl MainView {
             "calls-output" => self.open_device_box(tdr_devices::Kind::Playback),
             "calls-input" => self.open_device_box(tdr_devices::Kind::Capture),
             "calls-camera" => self.open_device_box(tdr_devices::Kind::Camera),
+            // `OpenSystemSettings(SystemSettingsType::Audio)`: the Sound
+            // control panel (`control.exe mmsys.cpl`).
+            "calls-system-prefs" => {
+                #[cfg(windows)]
+                if let Err(e) = std::process::Command::new("control.exe")
+                    .arg("mmsys.cpl")
+                    .spawn()
+                {
+                    tracing::error!("sound preferences: {e}");
+                }
+            }
             "speech-live-text" => {
                 crate::speech::set_live_text(!crate::speech::box_state().live_text);
             }

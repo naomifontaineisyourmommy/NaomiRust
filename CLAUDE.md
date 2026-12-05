@@ -386,3 +386,22 @@
   level and picture are made up: never film or hear the user in demo checks.
   `tdr probe devices` lists devices and times the mic level and camera
   (names, counts and sizes only).
+- Recording voice messages and round videos (`VoiceRecordBar`): `tdr-voice`
+  (Opus/Ogg `Recording` with pause, waveform, `mux`), `record.rs` (`Capture`:
+  the chosen microphone or the demo's made-up voice, a `Tap` for listeners;
+  `Listen` plays a paused recording), `ui/record_bar.rs` (press 200 ms, hold,
+  slide up to lock, pause/listen/resume, Play Once for private chats, Esc asks
+  `LayerBox::DiscardRecording`; tiny-skia images per frame, 30 fps), devices
+  `tdr_devices::Recorder`/`Player`, `device_settings` keeps
+  `record_video_messages` and `ttl_voice_tip_hidden`. Round videos:
+  `round.rs` (camera square 400 px, mirrored, the sound's clock, demo picture)
+  encoded by `tdr_webm::Mp4Writer` (Media Foundation sink writer, H.264 + AAC),
+  the preview `render_round_preview`. Sent by `Command::SendRecorded`
+  (`Sync::send_recorded`). `tdr probe record` checks the microphone pipeline.
+- Live text while recording (`VoiceLiveText`): `live.rs` (`Live`: 16 kHz
+  samples kept from the start, tinyasr's streaming `tdr_speech::LiveSession`
+  on a worker once locked, units committed/partial; the demo makes words up),
+  routes from `speech::live_route` (keyboard layouts, chosen languages);
+  the panel `ui/live_text.rs` (gear, language menu, Send as text, Enhance via
+  `Command::ComposeAi` -> `messages.composeMessageWithAI` tone `voice`,
+  Restore Original, the faint three-color glow inside its edge).

@@ -5688,6 +5688,7 @@ dependencies = [
  "tdr-prism",
  "tdr-speech",
  "tdr-theme",
+ "tdr-voice",
  "tdr-webm",
  "tokio",
  "tracing",
@@ -5714,6 +5715,7 @@ dependencies = [
  "tdr-mtproto",
  "tdr-speech",
  "tdr-tl",
+ "tdr-voice",
  "tdr-webm",
  "tokio",
  "tracing-subscriber",
@@ -5846,6 +5848,14 @@ version = "0.1.0"
 dependencies = [
  "tdr-tl",
  "tdr-tl-parser",
+]
+
+[[package]]
+name = "tdr-voice"
+version = "0.1.0"
+dependencies = [
+ "opus-rs",
+ "tdr-speech",
 ]
 
 [[package]]

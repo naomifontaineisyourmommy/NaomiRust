@@ -389,16 +389,44 @@ pub fn max_query_length() -> usize {
     with_keywords(|k| keywords::max_query_length(&k.packs))
 }
 
+/// `Platform::KeyboardLanguages`: the keyboard layouts' locale names
+/// (`ru-RU`).
+pub fn keyboard_layouts() -> Vec<String> {
+    let mut out = Vec::new();
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::LCIDToLocaleName;
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList;
+        // SAFETY: the count first, then a buffer of that size.
+        unsafe {
+            let n = GetKeyboardLayoutList(None);
+            if n > 0 {
+                let mut layouts = vec![Default::default(); n as usize];
+                let n = GetKeyboardLayoutList(Some(&mut layouts));
+                for hkl in layouts.iter().take(n.max(0) as usize) {
+                    let langid = (hkl.0 as usize & 0xFFFF) as u32;
+                    let mut name = [0u16; 85];
+                    let len = LCIDToLocaleName(langid, Some(&mut name), 0);
+                    if len > 1 {
+                        let name = String::from_utf16_lossy(&name[..len as usize - 1]);
+                        if !out.contains(&name) {
+                            out.push(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// `EmojiKeywords::languages`: the interface's (English), the system's and the
 /// keyboard layouts' languages, as `ru-RU` and `ru`.
 pub fn languages() -> Vec<String> {
     let mut out = vec!["en".to_string()];
     #[cfg(windows)]
     {
-        use windows::Win32::Globalization::{
-            GetUserPreferredUILanguages, LCIDToLocaleName, MUI_LANGUAGE_NAME,
-        };
-        use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList;
+        use windows::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
         let mut count = 0u32;
         let mut len = 0u32;
         // SAFETY: sizes first, then a buffer of that size.
@@ -418,21 +446,9 @@ pub fn languages() -> Vec<String> {
                     }
                 }
             }
-            let n = GetKeyboardLayoutList(None);
-            if n > 0 {
-                let mut layouts = vec![Default::default(); n as usize];
-                let n = GetKeyboardLayoutList(Some(&mut layouts));
-                for hkl in layouts.iter().take(n.max(0) as usize) {
-                    let langid = (hkl.0 as usize & 0xFFFF) as u32;
-                    let mut name = [0u16; 85];
-                    let len = LCIDToLocaleName(langid, Some(&mut name), 0);
-                    if len > 1 {
-                        out.push(String::from_utf16_lossy(&name[..len as usize - 1]));
-                    }
-                }
-            }
         }
     }
+    out.extend(keyboard_layouts());
     let mut all = Vec::new();
     for l in out {
         if let Some((base, _)) = l.split_once('-') {

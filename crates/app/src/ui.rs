@@ -45,6 +45,7 @@ mod emoji_set_box;
 mod emoji_suggest_box;
 mod kira;
 mod layers;
+mod live_text;
 mod main_menu;
 mod media;
 mod menus;
@@ -53,6 +54,7 @@ mod pinned_bar;
 mod premium;
 mod reactions;
 mod reactions_panel;
+mod record_bar;
 mod send_as_box;
 mod send_flight;
 mod settings;
@@ -1068,6 +1070,8 @@ pub struct MainView {
     send_switch: (bool, Instant),
     fatal: Option<String>,
     commands: mpsc::UnboundedSender<Command>,
+    /// Recording voice messages (`ui/record_bar.rs`).
+    record: record_bar::RecordUi,
     focus: FocusHandle,
     /// Font with the Windows caption-button glyphs.
     icon_font: SharedString,
@@ -1378,6 +1382,7 @@ impl MainView {
             send_switch: (false, Instant::now() - Duration::from_secs(1)),
             fatal: None,
             commands,
+            record: Default::default(),
             focus: cx.focus_handle(),
             icon_font: icon_font.into(),
             first_list_frame_logged: false,
@@ -1883,6 +1888,7 @@ impl MainView {
             || self.dialogs_bar.drag.is_some()
             || self.settings_bar.drag.is_some()
             || self.emoji_bar.drag.is_some()
+            || self.record.held()
     }
 
     /// The mouse moved while something is dragged: wherever it is, like Qt's mouse grab
@@ -1908,6 +1914,7 @@ impl MainView {
         self.drag_scrollbar(Area::Dialogs, e.position.y, cx);
         self.drag_scrollbar(Area::Settings, e.position.y, cx);
         self.drag_scrollbar(Area::Emoji, e.position.y, cx);
+        self.record_mouse_moved(e.position, cx);
     }
 
     fn drag_ended(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -1926,6 +1933,7 @@ impl MainView {
         self.end_drag(Area::Dialogs, cx);
         self.end_drag(Area::Settings, cx);
         self.end_drag(Area::Emoji, cx);
+        self.record_released(cx);
     }
 
     fn pinned_order(&self) -> Vec<PeerKey> {
@@ -2650,6 +2658,7 @@ impl MainView {
                 self.folders = list;
             }
             Update::Toast(text) => self.show_toast(&text, None),
+            Update::ComposedAi { serial, result } => self.live_composed(serial, result, cx),
             Update::PhoneResolved { phone, user } => self.phone_resolved(&phone, user),
             Update::BankCard { number, data } => self.bank_card_resolved(&number, data),
             Update::Resolved { peer, msg_id } => {
@@ -3203,6 +3212,8 @@ impl MainView {
         if self.hide_menu() || self.clear_text_selection() {
         } else if self.layers.any() {
             self.layers.hide_current();
+        } else if self.record_escape() {
+            // `VoiceRecordBar::showDiscardBox`.
         } else if let Some(peer) = self.selected
             && self.reply_to.remove(&peer).is_some()
         {
@@ -6412,7 +6423,8 @@ impl MainView {
             .unread_reactions
             .get(&peer)
             .and_then(|ids| ids.first().copied());
-        let show = self.thread.is_none() && count > 0 && first.is_some();
+        // `cornerButtonsUnreadMayBeShown`: not while the record bar's lock is up.
+        let show = self.thread.is_none() && count > 0 && first.is_some() && !self.record.active();
         self.reactions_button_shown.set(if show { 1. } else { 0. });
         let shown = self.reactions_button_shown.value();
         if shown <= 0. {
@@ -6722,6 +6734,7 @@ impl MainView {
         crate::spoiler::begin_frame(window);
         self.trim_userpics(window);
         crate::video::drop_replaced(window);
+        self.record_tick(window, cx);
         self.trim_text_cache();
         crate::vector::begin_frame(window);
         self.flush_media(window);
@@ -7121,7 +7134,9 @@ impl MainView {
                 .size_full()
                 .pb(px(8.));
                 let (_, max, offset) = self.scroll_metrics(Area::History);
-                let show_to_down = max - offset > TO_DOWN_SHOWN_AFTER;
+                // `cornerButtonsDownShown`: hidden while the record bar's lock
+                // (or its Play Once button) is up.
+                let show_to_down = max - offset > TO_DOWN_SHOWN_AFTER && !self.record.active();
                 self.to_down_shown.set(if show_to_down { 1. } else { 0. });
                 let down_shown = self.to_down_shown.value();
                 let to_down = (down_shown > 0.).then(|| {
@@ -7189,6 +7204,7 @@ impl MainView {
                 self.input
                     .update(cx, |i, cx| i.set_placeholder(placeholder, cx));
                 let has_text = !self.input.read(cx).is_empty();
+                let record_els = self.render_record(window, cx);
                 let field_extras = self.render_field_extras(self.chat_width(window), window, cx);
                 let reply_bar = self.render_reply_bar(window, cx);
                 let reply_keyboard =
@@ -7259,8 +7275,9 @@ impl MainView {
                             }))
                             .child(self.render_emoji(window, cx)),
                     )
-                    .child(self.render_send(has_text, window, cx))
-                    .children(field_extras);
+                    .child(self.render_send(has_text || self.record.listening(), window, cx))
+                    .children(field_extras)
+                    .children(record_els);
                 let live = div()
                     .flex_1()
                     .min_w(px(0.))
@@ -7347,6 +7364,12 @@ impl MainView {
                     .min_h(px(0.))
                     .flex()
                     .track_focus(&self.focus)
+                    // Enter sends a locked recording (the field is not focused then).
+                    .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
+                        if this.record_key(e, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
                     .children(self.render_folders(window, cx))
                     .children(main_columns)
                     // The column edge (`_firstColumnResizeArea`): at the chat's left side.

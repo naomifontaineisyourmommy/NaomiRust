@@ -102,6 +102,88 @@ impl Engine {
     }
 }
 
+/// A recognized word (`Recognizer::Unit`): times in seconds from the start
+/// of the session's audio, `join` written without a space before it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Word {
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
+    pub join: bool,
+}
+
+/// What a live session reports (`Recognizer::apply`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum LiveEvent {
+    /// Final words, after all earlier ones.
+    Commit(Vec<Word>),
+    /// The words not final yet, replacing the previous partial.
+    Partial(Vec<Word>),
+    /// The language switched to (a model code).
+    Language(String),
+}
+
+/// Live recognition of audio as it comes (`RecognitionSession`, tinyasr's
+/// streaming `Session`).
+pub struct LiveSession<'a> {
+    session: tinyasr::Session<'a>,
+}
+
+fn words(list: Vec<tinyasr::Word>) -> Vec<Word> {
+    list.into_iter()
+        .filter(|w| !w.text.is_empty())
+        .map(|w| Word {
+            text: w.text,
+            start: f64::from(w.start),
+            end: f64::from(w.end),
+            join: w.join,
+        })
+        .collect()
+}
+
+fn live_events(list: Vec<tinyasr::Event>) -> Vec<LiveEvent> {
+    list.into_iter()
+        .filter_map(|e| match e {
+            tinyasr::Event::Commit(w) => Some(LiveEvent::Commit(words(w))),
+            tinyasr::Event::Partial { open, tail } => {
+                let mut all = words(open);
+                all.extend(words(tail));
+                Some(LiveEvent::Partial(all))
+            }
+            tinyasr::Event::Language(code) => Some(LiveEvent::Language(code)),
+            tinyasr::Event::Eou { .. } => None,
+        })
+        .collect()
+}
+
+impl Engine {
+    /// A live session in `codes` (empty: all of the model's).
+    pub fn live(&self, codes: &[&str]) -> LiveSession<'_> {
+        let started = std::time::Instant::now();
+        let options = tinyasr::Options {
+            start_lang: codes.first().map_or_else(String::new, |c| (*c).to_string()),
+            clock: Some(Box::new(move || started.elapsed().as_secs_f64())),
+            beam: beam(),
+            ..Default::default()
+        };
+        LiveSession {
+            session: tinyasr::Session::new(&self.models, codes, options),
+        }
+    }
+}
+
+impl LiveSession<'_> {
+    /// Feeds 16 kHz mono samples.
+    pub fn push(&mut self, samples: &[f32]) -> Vec<LiveEvent> {
+        live_events(self.session.push(samples))
+    }
+
+    /// The end of the audio: every word becomes final.
+    pub fn finish(&mut self) -> Vec<LiveEvent> {
+        live_events(self.session.finish())
+    }
+}
+
 /// The language identifier (`tinylid`).
 pub struct Identifier {
     model: tinylid::Model,

@@ -2,16 +2,16 @@
 //! (webrtc's `DeviceInfoDS`), WASAPI capture for the microphone test and a
 //! Media Foundation source reader for camera frames.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::S_OK;
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE, DEVICE_STATE_ACTIVE,
-    DEVICE_STATEMASK_ALL, EDataFlow, ERole, IAudioCaptureClient, IAudioClient, IMMDevice,
-    IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eCapture, eCommunications, eConsole,
-    eRender,
+    DEVICE_STATEMASK_ALL, EDataFlow, ERole, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
+    IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eCapture, eCommunications,
+    eConsole, eRender,
 };
 use windows::Win32::Media::DirectShow::ICreateDevEnum;
 use windows::Win32::Media::MediaFoundation::{
@@ -280,10 +280,46 @@ fn open_input(id: &str) -> windows::core::Result<IMMDevice> {
 
 /// Hears the microphone until `stop`, opening it again after it fails.
 pub fn test_input(id: &str, stop: &AtomicBool, max_sample: &AtomicI32) {
+    keep_hearing(id, stop, &mut |chunk| {
+        if !chunk.silent {
+            max_sample.fetch_max(peak(chunk.samples, chunk.bytes), Ordering::Relaxed);
+        }
+    });
+}
+
+/// Records the microphone `id` (the default one while it is not there) as
+/// 48 kHz mono until `stop`; a device that fails is opened again (meanwhile
+/// nothing is heard, the time doesn't stop).
+pub fn record(id: &str, stop: &AtomicBool, on_samples: &mut dyn FnMut(&[f32])) {
+    let mut resampler = Resampler::default();
+    keep_hearing(id, stop, &mut |chunk| {
+        let mono = if chunk.silent {
+            vec![0.; chunk.frames]
+        } else {
+            mono_of(chunk.samples, chunk.bytes, chunk.channels)
+        };
+        let out = resampler.run(&mono, chunk.rate);
+        if !out.is_empty() {
+            on_samples(&out);
+        }
+    });
+}
+
+/// A captured packet.
+struct Chunk<'a> {
+    samples: Samples,
+    bytes: &'a [u8],
+    frames: usize,
+    channels: usize,
+    rate: u32,
+    silent: bool,
+}
+
+fn keep_hearing(id: &str, stop: &AtomicBool, sink: &mut dyn FnMut(&Chunk)) {
     com();
     while !stop.load(Ordering::Relaxed) {
-        if let Err(e) = hear(id, stop, max_sample) {
-            tracing::debug!("microphone test: {e}");
+        if let Err(e) = hear(id, stop, sink) {
+            tracing::debug!("microphone: {e}");
         }
         for _ in 0..10 {
             if stop.load(Ordering::Relaxed) {
@@ -297,7 +333,7 @@ pub fn test_input(id: &str, stop: &AtomicBool, max_sample: &AtomicI32) {
 /// One session with a device: returns when it fails, when the default one
 /// changes (for `DEFAULT_ID` and a chosen device that is not there) or on
 /// `stop`.
-fn hear(id: &str, stop: &AtomicBool, max_sample: &AtomicI32) -> windows::core::Result<()> {
+fn hear(id: &str, stop: &AtomicBool, sink: &mut dyn FnMut(&Chunk)) -> windows::core::Result<()> {
     unsafe {
         let device = open_input(id)?;
         let opened = take_string(device.GetId()?);
@@ -308,13 +344,19 @@ fn hear(id: &str, stop: &AtomicBool, max_sample: &AtomicI32) -> windows::core::R
             return Ok(());
         }
         let samples = samples_of(format);
-        let block = usize::from(std::ptr::read_unaligned(format).nBlockAlign);
+        let f = std::ptr::read_unaligned(format);
+        let block = usize::from(f.nBlockAlign);
+        let channels = usize::from(f.nChannels).max(1);
+        let rate = f.nSamplesPerSec;
         let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, format, None);
         CoTaskMemFree(Some(format as *const _));
         init?;
         let Some(samples) = samples else {
             return Ok(());
         };
+        if rate == 0 || block == 0 {
+            return Ok(());
+        }
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
         let mut checked = Instant::now();
@@ -342,10 +384,20 @@ fn hear(id: &str, stop: &AtomicBool, max_sample: &AtomicI32) -> windows::core::R
                 let mut frames = 0u32;
                 let mut flags = 0u32;
                 capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
-                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 == 0 && !data.is_null() {
-                    let bytes = std::slice::from_raw_parts(data, frames as usize * block);
-                    max_sample.fetch_max(peak(samples, bytes), Ordering::Relaxed);
-                }
+                let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null();
+                let bytes: &[u8] = if silent {
+                    &[]
+                } else {
+                    std::slice::from_raw_parts(data, frames as usize * block)
+                };
+                sink(&Chunk {
+                    samples,
+                    bytes,
+                    frames: frames as usize,
+                    channels,
+                    rate,
+                    silent,
+                });
                 capture.ReleaseBuffer(frames)?;
                 packet = capture.GetNextPacketSize()?;
             }
@@ -353,6 +405,201 @@ fn hear(id: &str, stop: &AtomicBool, max_sample: &AtomicI32) -> windows::core::R
         };
         let _ = client.Stop();
         result
+    }
+}
+
+/// Every sample of `bytes` in [-1, 1].
+fn values(samples: Samples, bytes: &[u8]) -> Vec<f32> {
+    match samples {
+        Samples::F32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect(),
+        Samples::I16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| f32::from(i16::from_le_bytes(*c)) / 32768.)
+            .collect(),
+        Samples::I24 => bytes
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|c| (i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8) as f32 / 8_388_608.)
+            .collect(),
+        Samples::I32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c) as f32 / 2_147_483_648.)
+            .collect(),
+    }
+}
+
+/// The channels mixed down to one.
+fn mono_of(samples: Samples, bytes: &[u8], channels: usize) -> Vec<f32> {
+    let all = values(samples, bytes);
+    all.chunks_exact(channels)
+        .map(|frame| frame.iter().sum::<f32>() / channels as f32)
+        .collect()
+}
+
+/// Linear resampling to 48 kHz across packets.
+#[derive(Default)]
+struct Resampler {
+    rate: u32,
+    /// The position of the next output sample in input samples, counted
+    /// from `last` (the previous packet's last sample).
+    at: f64,
+    last: f32,
+}
+
+impl Resampler {
+    fn run(&mut self, input: &[f32], rate: u32) -> Vec<f32> {
+        if rate == crate::PLAY_RATE {
+            return input.to_vec();
+        }
+        if rate != self.rate {
+            *self = Resampler {
+                rate,
+                at: 1.,
+                last: 0.,
+            };
+        }
+        let step = f64::from(rate) / f64::from(crate::PLAY_RATE);
+        let mut out = Vec::with_capacity((input.len() as f64 / step) as usize + 2);
+        // Index 0 is `last`, 1.. are `input`.
+        let sample = |i: usize| if i == 0 { self.last } else { input[i - 1] };
+        while self.at <= input.len() as f64 {
+            let i = self.at.floor() as usize;
+            let frac = (self.at - i as f64) as f32;
+            let a = sample(i);
+            let b = if i < input.len() { sample(i + 1) } else { a };
+            out.push(a + (b - a) * frac);
+            self.at += step;
+        }
+        self.at -= input.len() as f64;
+        if let Some(l) = input.last() {
+            self.last = *l;
+        }
+        out
+    }
+}
+
+/// The speakers `id` while they are usable, else the default ones.
+fn open_output(id: &str) -> windows::core::Result<IMMDevice> {
+    let enumerator = enumerator()?;
+    unsafe {
+        if id != DEFAULT_ID
+            && let Ok(device) = enumerator.GetDevice(&HSTRING::from(id))
+            && device.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE)
+        {
+            return Ok(device);
+        }
+        enumerator.GetDefaultAudioEndpoint(eRender, eConsole)
+    }
+}
+
+/// Plays 48 kHz mono `audio` from `position` on the speakers `id` until the
+/// end or `stop`; `paused` holds it (silence). `position` moves with what
+/// was handed to the device.
+pub fn play(
+    id: &str,
+    audio: &[f32],
+    position: &AtomicUsize,
+    paused: &AtomicBool,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    com();
+    unsafe {
+        let e = |e: windows::core::Error| e.to_string();
+        let device = open_output(id).map_err(e)?;
+        let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(e)?;
+        let format = client.GetMixFormat().map_err(e)?;
+        if format.is_null() {
+            return Err("no mix format".into());
+        }
+        let samples = samples_of(format);
+        let f = std::ptr::read_unaligned(format);
+        let channels = usize::from(f.nChannels).max(1);
+        let rate = f.nSamplesPerSec;
+        let block = usize::from(f.nBlockAlign);
+        let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, format, None);
+        CoTaskMemFree(Some(format as *const _));
+        init.map_err(e)?;
+        let samples = samples.ok_or("an unknown mix format")?;
+        if rate == 0 || block == 0 {
+            return Err("a bad mix format".into());
+        }
+        let size = client.GetBufferSize().map_err(e)? as usize;
+        let render: IAudioRenderClient = client.GetService().map_err(e)?;
+        let step = f64::from(crate::PLAY_RATE) / f64::from(rate);
+        let mut at = position.load(Ordering::Relaxed) as f64;
+        let mut started = false;
+        let mut ended_at: Option<Instant> = None;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let padding = client.GetCurrentPadding().map_err(e)? as usize;
+            let free = size.saturating_sub(padding);
+            if free > 0 {
+                let data = render.GetBuffer(free as u32).map_err(e)?;
+                let out = std::slice::from_raw_parts_mut(data, free * block);
+                let hold = paused.load(Ordering::Relaxed);
+                let jumped = position.load(Ordering::Relaxed);
+                if (jumped as f64 - at).abs() > 1. {
+                    at = jumped as f64;
+                }
+                for frame in 0..free {
+                    let value = if hold || at as usize >= audio.len() {
+                        0.
+                    } else {
+                        let i = at.floor() as usize;
+                        let frac = (at - i as f64) as f32;
+                        let a = audio[i];
+                        let b = audio.get(i + 1).copied().unwrap_or(a);
+                        at += step;
+                        a + (b - a) * frac
+                    };
+                    for ch in 0..channels {
+                        let o = frame * block + ch * (block / channels);
+                        write_sample(samples, &mut out[o..], value);
+                    }
+                }
+                render.ReleaseBuffer(free as u32, 0).map_err(e)?;
+                position.store((at as usize).min(audio.len()), Ordering::Relaxed);
+            }
+            if !started {
+                client.Start().map_err(e)?;
+                started = true;
+            }
+            if at as usize >= audio.len() {
+                // Let the device play out what it has.
+                let since = ended_at.get_or_insert_with(Instant::now);
+                if since.elapsed() > Duration::from_millis(150) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = client.Stop();
+        Ok(())
+    }
+}
+
+fn write_sample(samples: Samples, out: &mut [u8], value: f32) {
+    let v = value.clamp(-1., 1.);
+    match samples {
+        Samples::F32 => out[..4].copy_from_slice(&v.to_le_bytes()),
+        Samples::I16 => out[..2].copy_from_slice(&((v * 32767.) as i16).to_le_bytes()),
+        Samples::I24 => {
+            let b = ((v * 8_388_607.) as i32).to_le_bytes();
+            out[..3].copy_from_slice(&b[..3]);
+        }
+        Samples::I32 => out[..4].copy_from_slice(&((v * 2_147_483_647.) as i32).to_le_bytes()),
     }
 }
 

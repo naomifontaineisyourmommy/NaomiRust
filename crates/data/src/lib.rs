@@ -230,6 +230,36 @@ pub struct OutReply {
     pub top_id: Option<i32>,
 }
 
+/// `kTimeOnce`: a view-once message's `ttl_seconds`.
+pub const VIEW_ONCE: i32 = 0x7FFF_FFFF;
+
+/// A recorded message to send.
+#[derive(Debug, Clone)]
+pub enum OutRecorded {
+    /// Ogg Opus; `waveform` packed 5-bit (`documentWaveformEncode5bit`).
+    Voice {
+        ogg: Vec<u8>,
+        duration_ms: u64,
+        waveform: Vec<u8>,
+        view_once: bool,
+    },
+    /// A square MP4.
+    Round {
+        mp4: Vec<u8>,
+        duration_ms: u64,
+        side: u32,
+        view_once: bool,
+    },
+}
+
+/// What the user is doing in a chat (`messages.setTyping`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutAction {
+    RecordVoice,
+    RecordRound,
+    Cancel,
+}
+
 /// The archive's folder id (`Data::Folder::kId`).
 pub const ARCHIVE_FOLDER: i32 = 1;
 /// `meta` keys: the archive's size on the server; the account's
@@ -1717,6 +1747,189 @@ impl Sync {
         self.feed(updates).await
     }
 
+    /// Uploads a file in 128 KB parts (`upload.saveFilePart`, or
+    /// `saveBigFilePart` past 10 MB, as `FileLoader`'s limits).
+    async fn upload_file(&self, bytes: &[u8], name: &str) -> Result<enums::InputFile> {
+        const PART: usize = 128 * 1024;
+        const BIG: usize = 10 * 1024 * 1024;
+        let file_id = i64::from_le_bytes(tdr_crypto_random());
+        let parts: Vec<&[u8]> = bytes.chunks(PART).collect();
+        let total = parts.len().max(1) as i32;
+        let big = bytes.len() > BIG;
+        for (i, part) in parts.iter().enumerate() {
+            if big {
+                self.client
+                    .invoke(&functions::upload::SaveBigFilePart {
+                        file_id,
+                        file_part: i as i32,
+                        file_total_parts: total,
+                        bytes: part.to_vec().into(),
+                    })
+                    .await?;
+            } else {
+                self.client
+                    .invoke(&functions::upload::SaveFilePart {
+                        file_id,
+                        file_part: i as i32,
+                        bytes: part.to_vec().into(),
+                    })
+                    .await?;
+            }
+        }
+        Ok(if big {
+            types::InputFileBig {
+                id: file_id,
+                parts: total,
+                name: name.to_string(),
+            }
+            .into()
+        } else {
+            types::InputFile {
+                id: file_id,
+                parts: total,
+                name: name.to_string(),
+                md5_checksum: String::new(),
+            }
+            .into()
+        })
+    }
+
+    /// Sends a recorded voice message or round video (`SendMediaType::Audio`
+    /// / `Round`): uploaded, then `messages.sendMedia`; `view_once` is
+    /// `ttl_seconds = kTimeOnce`.
+    pub async fn send_recorded(
+        &mut self,
+        peer: PeerKey,
+        media: OutRecorded,
+        reply_to: Option<OutReply>,
+    ) -> Result<Applied> {
+        let access_hash = self.store.access_hash(peer)?;
+        let Some(input) = convert::input_peer(peer, access_hash) else {
+            return Ok(Applied::default());
+        };
+        let (bytes, name, mime, attribute, view_once) = match media {
+            OutRecorded::Voice {
+                ogg,
+                duration_ms,
+                waveform,
+                view_once,
+            } => (
+                ogg,
+                "audio.ogg",
+                "audio/ogg",
+                enums::DocumentAttribute::from(types::DocumentAttributeAudio {
+                    voice: true,
+                    duration: (duration_ms / 1000) as i32,
+                    title: None,
+                    performer: None,
+                    waveform: (!waveform.is_empty()).then(|| waveform.into()),
+                }),
+                view_once,
+            ),
+            OutRecorded::Round {
+                mp4,
+                duration_ms,
+                side,
+                view_once,
+            } => (
+                mp4,
+                "video.mp4",
+                "video/mp4",
+                types::DocumentAttributeVideo {
+                    round_message: true,
+                    supports_streaming: true,
+                    nosound: false,
+                    duration: duration_ms as f64 / 1000.,
+                    w: side as i32,
+                    h: side as i32,
+                    preload_prefix_size: None,
+                    video_start_ts: None,
+                    video_codec: None,
+                }
+                .into(),
+                view_once,
+            ),
+        };
+        let file = self.upload_file(&bytes, name).await?;
+        let media = types::InputMediaUploadedDocument {
+            nosound_video: false,
+            force_file: false,
+            spoiler: false,
+            file,
+            thumb: None,
+            mime_type: mime.to_string(),
+            attributes: vec![attribute],
+            stickers: None,
+            video_cover: None,
+            video_timestamp: None,
+            ttl_seconds: view_once.then_some(VIEW_ONCE),
+        };
+        let random_id = i64::from_le_bytes(tdr_crypto_random());
+        let updates = self
+            .client
+            .invoke(&functions::messages::SendMedia {
+                silent: false,
+                background: false,
+                clear_draft: false,
+                noforwards: false,
+                update_stickersets_order: false,
+                invert_media: false,
+                allow_paid_floodskip: false,
+                peer: input,
+                reply_to: reply_to.map(|r| {
+                    types::InputReplyToMessage {
+                        reply_to_msg_id: r.msg_id,
+                        top_msg_id: r.top_id,
+                        reply_to_peer_id: None,
+                        quote_text: None,
+                        quote_entities: None,
+                        quote_offset: None,
+                        monoforum_peer_id: None,
+                        todo_item_id: None,
+                        poll_option: None,
+                        quote_rich: None,
+                    }
+                    .into()
+                }),
+                media: media.into(),
+                message: String::new(),
+                random_id,
+                reply_markup: None,
+                entities: None,
+                schedule_date: None,
+                schedule_repeat_period: None,
+                send_as: self.send_as_input(peer)?,
+                quick_reply_shortcut: None,
+                effect: None,
+                allow_paid_stars: None,
+                suggested_post: None,
+            })
+            .await?;
+        self.feed(updates).await
+    }
+
+    /// `messages.setTyping` with a recording action (`SendProgressType`), or
+    /// its cancel.
+    pub async fn send_action(&self, peer: PeerKey, action: OutAction) -> Result<()> {
+        let access_hash = self.store.access_hash(peer)?;
+        let Some(input) = convert::input_peer(peer, access_hash) else {
+            return Ok(());
+        };
+        let action: enums::SendMessageAction = match action {
+            OutAction::RecordVoice => types::SendMessageRecordAudioAction {}.into(),
+            OutAction::RecordRound => types::SendMessageRecordRoundAction {}.into(),
+            OutAction::Cancel => types::SendMessageCancelAction {}.into(),
+        };
+        self.client
+            .invoke(&functions::messages::SetTyping {
+                peer: input,
+                top_msg_id: None,
+                action,
+            })
+            .await?;
+        Ok(())
+    }
+
     /// The folders (`messages.getDialogFilters`), "All chats" where it stands; kept
     /// in the cache (the TL object with its layer) for the next start.
     pub async fn dialog_filters(&mut self) -> Result<Vec<filters::FilterEntry>> {
@@ -2484,6 +2697,30 @@ pub struct Transcribed {
 /// `variant`: who made it ("server", or "local:" and the languages heard).
 fn transcript_key(peer: PeerKey, id: i32, variant: &str) -> String {
     format!("transcript:{}:{}:{id}:{variant}", peer.kind as i64, peer.id)
+}
+
+/// `messages.composeMessageWithAI` (`Api::ComposeWithAi`): the text
+/// rewritten in a default tone (`voice`: tidied dictation), or the
+/// error's type.
+pub async fn compose_with_ai(client: &Client, text: &str, tone: &str) -> Result<String> {
+    let enums::messages::ComposedMessageWithAI::ComposedMessageWithAI(r) = client
+        .invoke(&functions::messages::ComposeMessageWithAI {
+            proofread: false,
+            emojify: false,
+            text: enums::TextWithEntities::TextWithEntities(Box::new(types::TextWithEntities {
+                text: text.to_string(),
+                entities: Vec::new(),
+            })),
+            translate_to_lang: None,
+            tone: Some(enums::InputAiComposeTone::Default(Box::new(
+                types::InputAiComposeToneDefault {
+                    tone: tone.to_string(),
+                },
+            ))),
+        })
+        .await?;
+    let enums::TextWithEntities::TextWithEntities(result) = r.result_text;
+    Ok(result.text)
 }
 
 /// A voice message's text, once transcribed (here or by the server).

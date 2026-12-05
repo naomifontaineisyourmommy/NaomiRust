@@ -1,0 +1,17 @@
+[package]
+name = "tdr-voice"
+version = "0.1.0"
+description = "Voice messages as tdesktop records them: Opus in Ogg, the waveform"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+opus-rs = "0.1.42"
+
+[dev-dependencies]
+tdr-speech.workspace = true
+
+[lints]
+workspace = true

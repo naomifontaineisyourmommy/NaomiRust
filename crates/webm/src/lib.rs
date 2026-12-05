@@ -1,16 +1,21 @@
 //! WebM video stickers and emoji (Telegram's `video/webm`: VP9, often with an alpha
 //! channel stored as a second VP9 stream in each block's `BlockAdditional`):
 //! Matroska demuxing here, VP9 decoding by the system (Media Foundation's VP9
-//! decoder on Windows; tdesktop uses FFmpeg's libvpx).
+//! decoder on Windows; tdesktop uses FFmpeg's libvpx). Also MP4 reading
+//! (videos, round videos) and writing (recorded round videos).
 
 #[cfg(windows)]
 mod mf;
 mod mkv;
 #[cfg(windows)]
 mod mp4;
+#[cfg(windows)]
+mod write;
 
 #[cfg(windows)]
 pub use mp4::{Reader, Source, VideoFrame, audio};
+#[cfg(windows)]
+pub use write::{Mp4Writer, WriterOptions};
 
 pub use mkv::{Block, Video, demux};
 

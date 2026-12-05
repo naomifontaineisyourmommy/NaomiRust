@@ -103,6 +103,24 @@ pub enum Command {
         entities: Vec<tdr_data::OutEntity>,
         reply_to: Option<tdr_data::OutReply>,
     },
+    /// A recorded voice message or round video (`VoiceRecordBar::sendVoiceRequests`).
+    SendRecorded {
+        peer: PeerKey,
+        media: tdr_data::OutRecorded,
+        reply_to: Option<tdr_data::OutReply>,
+    },
+    /// "Recording a voice message" and the like in the chat (`sendActionUpdates`).
+    SendAction {
+        peer: PeerKey,
+        action: tdr_data::OutAction,
+    },
+    /// `messages.composeMessageWithAI` in a default tone (the live text's
+    /// "Enhance"); the answer is `Update::ComposedAi` with this serial.
+    ComposeAi {
+        serial: u64,
+        text: String,
+        tone: String,
+    },
     /// The user saw the open chat's messages up to `max_id`: mark them read.
     Read {
         peer: PeerKey,
@@ -443,6 +461,11 @@ pub enum Update {
     },
     /// Show a toast with this text.
     Toast(String),
+    /// The rewritten text of `Command::ComposeAi`, or the error's type.
+    ComposedAi {
+        serial: u64,
+        result: Result<String, String>,
+    },
     /// Who has this phone number: `None` when it is not on Telegram.
     PhoneResolved {
         phone: String,
@@ -5662,6 +5685,43 @@ async fn run(
                             }
                         }
                     }
+                    Command::SendRecorded {
+                        peer,
+                        media,
+                        reply_to,
+                    } => match sync.send_recorded(peer, media, reply_to).await {
+                        Ok(applied) => {
+                            absorb_into_thread(&mut shown, peer, &applied.new_messages);
+                            send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
+                            if open == Some(peer) {
+                                send_history(sync.store(), peer, &shown, None, &tx)?;
+                            }
+                        }
+                        Err(e) => {
+                            error!("send recorded: {e}");
+                            let _ = tx.send(Update::Toast(format!("Not sent: {e}")));
+                        }
+                    },
+                    Command::SendAction { peer, action } => {
+                        if let Err(e) = sync.send_action(peer, action).await {
+                            debug!("send action: {e}");
+                        }
+                    }
+                    Command::ComposeAi { serial, text, tone } => {
+                        let (client, tx) = (client.clone(), tx.clone());
+                        tokio::spawn(async move {
+                            let result = tdr_data::compose_with_ai(&client, &text, &tone)
+                                .await
+                                .map_err(|e| match e {
+                                    tdr_data::Error::Api(tdr_api::Error::Rpc(rpc)) => rpc.message,
+                                    other => {
+                                        debug!("compose with AI: {other}");
+                                        String::new()
+                                    }
+                                });
+                            let _ = tx.send(Update::ComposedAi { serial, result });
+                        });
+                    }
                 }
             }
             Some((peer, photo_id, bytes)) = pics_rx.recv() => {
@@ -6082,8 +6142,92 @@ fn demo_toggle(
     (!r.buttons.is_empty()).then_some(r)
 }
 
+/// The demo's "Enhance": sentences capitalized and ended, fillers gone.
+fn demo_enhanced(text: &str) -> String {
+    let mut out = String::new();
+    for sentence in text.split_inclusive(['.', '!', '?']) {
+        let words: Vec<&str> = sentence
+            .split_whitespace()
+            .filter(|w| !matches!(w.to_lowercase().trim_matches(','), "um" | "uh" | "like"))
+            .collect();
+        if words.is_empty() {
+            continue;
+        }
+        let mut sentence = words.join(" ");
+        if let Some(first) = sentence.chars().next() {
+            sentence.replace_range(..first.len_utf8(), &first.to_uppercase().to_string());
+        }
+        if !sentence.ends_with(['.', '!', '?']) {
+            sentence.push('.');
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&sentence);
+    }
+    out
+}
+
 /// The demo's media messages (Daniel's chat, `--open=7`): every kind the
 /// chat draws, the pictures drawn locally (`FileLoc::Demo`).
+/// The demo's view of a message the user recorded.
+fn demo_recorded(id: i32, media: &tdr_data::OutRecorded) -> tdr_data::media::MediaView {
+    use tdr_data::OutRecorded as R;
+    use tdr_data::media::{DocKind, DocRef, MediaView as V};
+    let (kind, duration_ms, waveform, side, size, mime) = match media {
+        R::Voice {
+            ogg,
+            duration_ms,
+            waveform,
+            ..
+        } => (
+            DocKind::Voice,
+            *duration_ms,
+            tdr_data::media::decode_waveform(waveform),
+            0,
+            ogg.len(),
+            "audio/ogg",
+        ),
+        R::Round {
+            mp4,
+            duration_ms,
+            side,
+            ..
+        } => (
+            DocKind::Round,
+            *duration_ms,
+            Vec::new(),
+            *side as i32,
+            mp4.len(),
+            "video/mp4",
+        ),
+    };
+    V::Document {
+        doc: DocRef {
+            id: 900_000 + id as i64,
+            access_hash: 0,
+            file_reference: Vec::new(),
+            dc_id: 0,
+            size: size as i64,
+            mime: mime.into(),
+            name: String::new(),
+            kind,
+            w: side,
+            h: side,
+            duration: duration_ms as f64 / 1000.,
+            waveform,
+            performer: String::new(),
+            title: String::new(),
+            sticker: None,
+            alt: String::new(),
+            thumbs: Vec::new(),
+            stripped: None,
+            raw: None,
+        },
+        spoiler: false,
+    }
+}
+
 fn demo_media_history(start: i32) -> Vec<MessageItem> {
     use tdr_data::media::{
         ContactView, DocKind, DocRef, GeoView, MediaView as V, PhotoRef, PollAnswerView, PollView,
@@ -7940,6 +8084,25 @@ pub fn start_demo(
                     let mut item = local_echo(next_id, &text, &entities, demo_author(true), None);
                     item.sending = false;
                     history.push(item);
+                }
+                Command::SendRecorded { media, .. } => {
+                    next_id += 1;
+                    let mut item = local_echo(next_id, "", &[], demo_author(true), None);
+                    item.sending = false;
+                    item.media_view = Some(Arc::new(demo_recorded(next_id, &media)));
+                    history.push(item);
+                }
+                Command::SendAction { .. } => {}
+                Command::ComposeAi { serial, text, .. } => {
+                    // A tidier text a moment later (no AI in the demo).
+                    let tx = up_tx.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(1200));
+                        let _ = tx.send(Update::ComposedAi {
+                            serial,
+                            result: Ok(demo_enhanced(&text)),
+                        });
+                    });
                 }
             }
             // Replies: two of the first messages answer earlier ones.
