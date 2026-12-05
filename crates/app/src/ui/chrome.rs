@@ -2021,53 +2021,18 @@ impl MainView {
     /// of three lines or more (`HasEnoughLinesForAi`, `HasEnoughLinesForExpand`).
     /// Positions relative to the message area's top left.
     pub(super) fn render_field_extras(
-        &self,
+        &mut self,
         area_width: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let ai = self.render_ai_button(AI_BUTTON, window, cx);
         let input = self.input.read(cx);
         if input.shown_lines() < 3 || !input.has_text() {
             return Vec::new();
         }
         let p = self.palette();
         let colors = (p.history_compose_icon_fg, p.history_compose_icon_fg_over);
-        let ai_over = self
-            .button_hovered
-            .as_ref()
-            .is_some_and(|h| h.as_ref() == "compose-ai");
-        let ai_color = if ai_over { colors.1 } else { colors.0 };
-        let ai = self
-            .icon_button(
-                "compose-ai",
-                Icon::AiLetters,
-                (AI_BUTTON, AI_BUTTON),
-                None,
-                ((0., 0.), AI_BUTTON),
-                colors,
-                window,
-                cx,
-                |_, _, _| {},
-            )
-            // The two stars over the letters (`ComposeAiButton::paintIcons`).
-            .child(
-                div()
-                    .absolute()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(Icon::AiStar1, ai_color, window)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(Icon::AiStar2, ai_color, window)),
-            );
         let expand = self.icon_button(
             "compose-expand",
             Icon::Expand,
@@ -2081,20 +2046,25 @@ impl MainView {
         );
         let top = FIELD_TOP + AI_POSITION.1;
         let expand_left = area_width - AI_BUTTON + AI_POSITION.0;
-        vec![
-            div()
-                .absolute()
-                .left(px(-AI_POSITION.0))
-                .top(px(top))
-                .child(ai)
-                .into_any_element(),
+        let mut extras = vec![
             div()
                 .absolute()
                 .left(px(expand_left))
                 .top(px(top))
                 .child(expand)
                 .into_any_element(),
-        ]
+        ];
+        if let Some(ai) = ai {
+            extras.push(
+                div()
+                    .absolute()
+                    .left(px(-AI_POSITION.0))
+                    .top(px(top))
+                    .child(ai)
+                    .into_any_element(),
+            );
+        }
+        extras
     }
 }
 

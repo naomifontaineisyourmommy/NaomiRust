@@ -810,7 +810,8 @@ impl MainView {
         });
         if let Some(round) = rec.round {
             drop(rec.capture);
-            if let Some((_, image)) = rec.round_image {
+            let poster = rec.round_image.map(|(_, image)| image);
+            if !send && let Some(image) = poster.clone() {
                 crate::video::replaced(image);
             }
             if send {
@@ -830,9 +831,18 @@ impl MainView {
                     estimate,
                     reply,
                 );
+                // The camera's last frame stands in the circle while the
+                // video is finished.
+                if let Some(image) = poster {
+                    match &progress_key {
+                        Some(key) => self.set_upload_poster(key.clone(), image),
+                        None => crate::video::replaced(image),
+                    }
+                }
                 let commands = self.commands.clone();
                 round.finish(move |mp4| {
                     let Some(mp4) = mp4 else {
+                        let _ = commands.send(Command::RecordedFailed { peer });
                         return;
                     };
                     let _ = commands.send(Command::SendRecorded {

@@ -154,8 +154,43 @@ impl MainView {
         };
         item.media_view = Some(std::sync::Arc::new(view));
         self.media_ui.uploading.insert(key.clone());
+        if kind == tdr_data::media::DocKind::Round {
+            // Its file comes as `Update::VideoStream` once encoded.
+            self.media_ui
+                .videos_asked
+                .borrow_mut()
+                .insert(key.clone(), 0);
+        }
         self.push_echo(peer, item);
         Some(key)
+    }
+
+    /// The cross on a local copy's upload (`cancelUpload`): the copy goes
+    /// away and its file is never sent.
+    pub(super) fn cancel_upload(&mut self, peer: PeerKey, msg_id: i32) {
+        let Some(at) = self
+            .pending_sends
+            .iter()
+            .position(|(p, item, _)| *p == peer && item.id == msg_id)
+        else {
+            return;
+        };
+        let (_, item, _) = self.pending_sends.remove(at);
+        if let Some(tdr_data::media::MediaView::Document { doc, .. }) = item.media_view.as_deref() {
+            let _ = self.commands.send(crate::bridge::Command::CancelUpload {
+                key: doc.file().key(),
+            });
+        }
+        self.forget_upload(&item);
+        if self.selected == Some(peer) {
+            let list: Vec<_> = self
+                .messages
+                .iter()
+                .filter(|m| m.id != msg_id)
+                .cloned()
+                .collect();
+            self.set_messages(list);
+        }
     }
 
     fn push_echo(&mut self, peer: PeerKey, item: crate::bridge::MessageItem) {

@@ -296,6 +296,9 @@ pub(super) struct MediaUi {
     /// Files of our messages being uploaded (their local copies): they show
     /// the progress and are never asked for.
     pub(super) uploading: HashSet<String>,
+    /// The camera's last frame of a round video being sent, until its file
+    /// plays.
+    posters: HashMap<String, Arc<RenderImage>>,
     /// Documents known to be downloaded (or not), and those asked about.
     docs: HashMap<String, bool>,
     docs_asked: RefCell<HashSet<String>>,
@@ -306,7 +309,7 @@ pub(super) struct MediaUi {
     /// at (device pixels); streams that failed.
     players: RefCell<HashMap<String, (crate::video::Player, Instant)>>,
     streams: RefCell<HashMap<String, (Arc<crate::stream::StreamFile>, Instant)>>,
-    videos_asked: RefCell<HashMap<String, u32>>,
+    pub(super) videos_asked: RefCell<HashMap<String, u32>>,
     videos_wanted: RefCell<Vec<(FileLoc, Origin, usize)>>,
     videos_failed: RefCell<HashSet<String>>,
     /// The message being drawn is an unplayed voice message (`isUnreadMedia`).
@@ -705,12 +708,51 @@ impl MainView {
         self.media_ui.progress.insert(key, loaded);
     }
 
+    /// The picture of a round video being sent until its file plays.
+    pub(super) fn set_upload_poster(&mut self, key: String, image: Arc<RenderImage>) {
+        if let Some(old) = self.media_ui.posters.insert(key, image) {
+            crate::video::replaced(old);
+        }
+    }
+
+    /// A click area cancelling the upload of our message being sent
+    /// (`_cancell` while `isSending`).
+    fn upload_cancel(&self, doc: &DocRef) -> Option<AnyElement> {
+        if !self.media_ui.uploading.contains(&doc.file().key()) {
+            return None;
+        }
+        let (peer, msg_id) = self.media_ui.item.get()?;
+        let me = self.me.clone();
+        Some(
+            div()
+                .id(gpui::SharedString::from(format!("upload-cancel-{msg_id}")))
+                .absolute()
+                .size_full()
+                .rounded_full()
+                .cursor_pointer()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    let _ = me.update(cx, |this, cx| {
+                        this.cancel_upload(peer, msg_id);
+                        cx.notify();
+                    });
+                })
+                .into_any_element(),
+        )
+    }
+
     /// The local copy of a message with a file went away (sent or failed).
     pub(super) fn forget_upload(&mut self, item: &crate::bridge::MessageItem) {
         if let Some(tdr_data::media::MediaView::Document { doc, .. }) = item.media_view.as_deref() {
             let key = doc.file().key();
             if self.media_ui.uploading.remove(&key) {
                 self.media_ui.progress.remove(&key);
+                self.media_ui.videos_asked.borrow_mut().remove(&key);
+                if let Some(image) = self.media_ui.posters.remove(&key) {
+                    crate::video::replaced(image);
+                }
+                self.media_ui.streams.borrow_mut().remove(&key);
+                drop(self.media_ui.players.borrow_mut().remove(&key));
             }
         }
     }
@@ -793,7 +835,10 @@ impl MainView {
         }
         let key = doc.file().key();
         if self.media_ui.uploading.contains(&key) {
-            return None;
+            // Our round video being sent plays its own file (sent to us by
+            // the bridge, never asked for).
+            let side = ((w.max(h) * scale::get()).ceil() as u32).max(2);
+            return self.stream_frame(doc.file(), doc.size.max(0) as usize, side);
         }
         let loaded = self.document_state(doc) == DocState::Loaded;
         if doc.kind == DocKind::Gif && !loaded {
@@ -1965,17 +2010,18 @@ impl MainView {
             .map(|b| (format!("stripped:doc:{}", doc.id), b));
         let corners = Corners::all(gpui::px(side / 2.));
         let playing = self.video_frame(doc, (side, side));
-        let shown = match &playing {
-            Some(Playing {
-                frame: Some(_),
-                left: Some(left),
-                ..
-            }) => (*left / 1000) as i64,
-            _ => doc.duration.round() as i64,
-        };
-        let picture = match playing.as_ref().and_then(|p| p.frame.as_ref()) {
-            Some((image, size)) => frame_canvas(image.clone(), *size, corners),
-            None => self.picture_canvas(loc, stripped, p.msg_service_bg, corners, true),
+        // `Gif::updateStatusText`: a round video playing by itself (muted,
+        // looped) keeps its duration; only the round player (a click, with
+        // the sound) counts down.
+        let shown = doc.duration.round() as i64;
+        let poster = self.media_ui.posters.get(&doc.file().key());
+        let picture = match (playing.as_ref().and_then(|p| p.frame.as_ref()), poster) {
+            (Some((image, size)), _) => frame_canvas(image.clone(), *size, corners),
+            (None, Some(image)) => {
+                let side = crate::round::SIDE;
+                frame_canvas(image.clone(), (side, side), corners)
+            }
+            (None, None) => self.picture_canvas(loc, stripped, p.msg_service_bg, corners, true),
         };
         let thumb = lg(FILE.thumb);
         let size = doc.size.max(0) as usize;
@@ -2022,6 +2068,7 @@ impl MainView {
                 super::transcripts::glow_rim(rim, Corners::all(gpui::px(side / 2.)), None)
             }))
             .children(radial)
+            .children(self.upload_cancel(doc))
             .child(
                 date_pill(
                     format_duration(shown),
@@ -2508,7 +2555,9 @@ impl MainView {
                     .absolute()
                     .left(gpui::px(tx))
                     .top(gpui::px(ty))
-                    .child(circle),
+                    .size(gpui::px(thumb))
+                    .child(circle)
+                    .children(self.upload_cancel(doc)),
             );
             // `drawCornerDownload`: music streams, its download is a small
             // button at the corner of the play one.

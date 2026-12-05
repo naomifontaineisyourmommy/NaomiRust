@@ -117,6 +117,18 @@ pub enum Icon {
     InputRecord,
     // `historyAiComposeButton` (three layers) and `historyExpandComposeButton`: SVGs.
     AiLetters,
+    /// The AI Editor's tabs and styles (`aiComposeTab*Icon`,
+    /// `aiComposeAddStyleIcon`, `aiToneIconPreviewPlaceholder`).
+    MenuEditStars,
+    MenuEditStarsAdd,
+    MenuSearchCheck,
+    AiStyleTone,
+    MenuStats,
+    /// The style's context menu (see docs/BACKLOG.md).
+    #[allow(dead_code)]
+    MenuShare,
+    /// `aiComposeSendButton`'s round send arrow.
+    InputSendRound,
     AiStar1,
     AiStar2,
     Expand,
@@ -201,6 +213,8 @@ pub enum Icon {
     SettingsLanguage,
     /// `expand_arrow_small-flip_vertical`: points up.
     ExpandArrowSmall,
+    /// `info/edit/expand_arrow_small` as drawn (pointing down).
+    ExpandArrowSmallDown,
     TabsUndo,
     MenuShowInFolder,
     MenuManage,
@@ -407,6 +421,13 @@ impl Icon {
             Icon::InputSmile => Source::Png(icon_bytes!("chat__input_smile_face")),
             Icon::InputRecord => Source::Png(icon_bytes!("chat__input_record")),
             Icon::AiLetters => svg_bytes!("chat__ai_letters", 20, 20),
+            Icon::MenuEditStars => svg_bytes!("menu__edit_stars", 24, 24),
+            Icon::MenuEditStarsAdd => svg_bytes!("menu__edit_stars_add", 24, 24),
+            Icon::MenuSearchCheck => svg_bytes!("menu__search_check", 24, 24),
+            Icon::AiStyleTone => svg_bytes!("chat__ai_style_tone", 48, 48),
+            Icon::MenuStats => Source::Png(icon_bytes!("menu__stats")),
+            Icon::MenuShare => Source::Png(icon_bytes!("menu__share")),
+            Icon::InputSendRound => Source::Png(icon_bytes!("chat__input_send_round")),
             Icon::MenuShareOff => svg_bytes!("menu__share_off", 24, 24),
             Icon::AiStar1 => svg_bytes!("chat__ai_star1", 20, 20),
             Icon::AiStar2 => svg_bytes!("chat__ai_star2", 20, 20),
@@ -481,7 +502,9 @@ impl Icon {
             Icon::MenuLock => Source::Png(icon_bytes!("menu__lock")),
             Icon::MenuChatBubble => Source::Png(icon_bytes!("menu__chat_bubble")),
             Icon::SettingsLanguage => Source::Png(icon_bytes!("settings__language")),
-            Icon::ExpandArrowSmall => Source::Png(icon_bytes!("info_edit__expand_arrow_small")),
+            Icon::ExpandArrowSmall | Icon::ExpandArrowSmallDown => {
+                Source::Png(icon_bytes!("info_edit__expand_arrow_small"))
+            }
             Icon::TabsUndo => svg_bytes!("menu__tabs_undo", 24, 24),
             Icon::MenuShowInFolder => Source::Png(icon_bytes!("menu__show_in_folder")),
             Icon::MenuManage => Source::Png(icon_bytes!("menu__manage")),

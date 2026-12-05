@@ -414,3 +414,12 @@
   for); the bridge uploads in a task (`tdr_data::upload_file`, parts in
   parallel) and sends `Command::SendUploaded`; `merge_pending` matches the
   server's message by text and document kind.
+- AI writing (`ComposeAiBox`): `tdr_data::ai_compose` (tones, compose, diff),
+  `ui/ai_compose.rs` (`AiUi`: the field's AI button `render_ai_button`, the editor
+  and its sub-boxes `LayerBox::AiCompose/AiLanguage/AiNewStyle/AiToneIcon/Cocoon`,
+  which go back to the editor in `hide_layer`; `ai_layers_settled` drops their
+  state). Requests share `live_text::SERIAL` with the live text, whose Enhance menu
+  (`open_live_styles_menu`: All Styles, tones, Enhance) uses the same box with
+  `Target::Live`. Menu items can carry a custom emoji (`Entry::with_emoji`).
+  The round's local copy plays the recorded file (`MediaUi.uploading` poster) and
+  its upload radial's cross cancels the send (`cancel_upload`).

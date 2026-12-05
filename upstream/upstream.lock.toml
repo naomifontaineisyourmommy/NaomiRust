@@ -4127,3 +4127,83 @@ sha256 = "37011d73b9e7021ecccd0440ce1a6564621ad04f3b6f446140e997f1c4eb4c5e"
 path = "assets/tdesktop-icons/menu__tabs_undo.svg"
 upstream = "Telegram/Resources/icons/menu/tabs_undo.svg"
 sha256 = "a4c7588badf6f2b7f3d3e2e040d4c2176e58dc0ff71f246635d9832c371fe788"
+
+[[vendored]]
+path = "assets/tdesktop-icons/menu__edit_stars.svg"
+upstream = "Telegram/Resources/icons/menu/edit_stars.svg"
+sha256 = "8c3932535a0488b59069ac544676a7e9697a1436b71c9fe12691fa481e1d9e8d"
+
+[[vendored]]
+path = "assets/tdesktop-icons/menu__edit_stars_add.svg"
+upstream = "Telegram/Resources/icons/menu/edit_stars_add.svg"
+sha256 = "d05804f7f839aacbe542d3f8dee07d8541bb65421a1be8bd3b9889154a08e665"
+
+[[vendored]]
+path = "assets/tdesktop-icons/menu__search_check.svg"
+upstream = "Telegram/Resources/icons/menu/search_check.svg"
+sha256 = "e65d3da8b6021ba07c00245311a5103681afdf1cb8d5f193d10acd029b8b32c0"
+
+[[vendored]]
+path = "assets/tdesktop-icons/chat__ai_style_tone.svg"
+upstream = "Telegram/Resources/icons/chat/ai_style_tone.svg"
+sha256 = "0016edbf259f409536467bd56572278e23aab7b6d94a3c3271bebbc94c2db148"
+
+[[vendored]]
+path = "assets/tdesktop-art/cocoon.webp"
+upstream = "Telegram/Resources/art/cocoon.webp"
+sha256 = "fb42ce0c0a139f949ffbca06a22cf06b4d7dbbb2a65d313f53ad847b36df355d"
+
+[[vendored]]
+path = "assets/tdesktop-animations/chat__white_flag_emoji.tgs"
+upstream = "Telegram/Resources/animations/chat/white_flag_emoji.tgs"
+sha256 = "e7e6ddf556387bf10603400345b874f5bc0825458e138a9f2bf3fc1a5298b419"
+
+[[vendored]]
+path = "assets/tdesktop-animations/chat__sparkles_emoji.tgs"
+upstream = "Telegram/Resources/animations/chat/sparkles_emoji.tgs"
+sha256 = "0a433a3c4cfb59d7a5b78f49065c957cb9b045d7aa7e0cf401d54e9846c78a08"
+
+[[vendored]]
+path = "assets/tdesktop-icons/menu__stats.png"
+upstream = "Telegram/Resources/icons/menu/stats.png"
+sha256 = "dccd9f464bc2f22b999b043cc4865408fcb9c17c8adb551997c19d45782b0153"
+
+[[vendored]]
+path = "assets/tdesktop-icons/menu__stats@2x.png"
+upstream = "Telegram/Resources/icons/menu/stats@2x.png"
+sha256 = "3ff36a5d707058d042c8ea478e708bbe5f82fcdc5286b0fe2399c498f1a45786"
+
+[[vendored]]
+path = "assets/tdesktop-icons/menu__stats@3x.png"
+upstream = "Telegram/Resources/icons/menu/stats@3x.png"
+sha256 = "12f81e8fc7ea0f1a3791ca9f32894c2cf8985dab921d67e312b1a05f458588e4"
+
+[[vendored]]
+path = "assets/tdesktop-icons/menu__share.png"
+upstream = "Telegram/Resources/icons/menu/share.png"
+sha256 = "680125c19be38a89f1d52634b7b3f0ebb36c254e8d39f6506af26a9135d771cc"
+
+[[vendored]]
+path = "assets/tdesktop-icons/menu__share@2x.png"
+upstream = "Telegram/Resources/icons/menu/share@2x.png"
+sha256 = "fb7117bfc9b37580b687632a1aa2b6730457f0cce7a27c35a95fc8169d761156"
+
+[[vendored]]
+path = "assets/tdesktop-icons/menu__share@3x.png"
+upstream = "Telegram/Resources/icons/menu/share@3x.png"
+sha256 = "63f1f643ccbe1450f29f46bda1b1f7ca7bd191963f1cb396ca3c9d2f427697ee"
+
+[[vendored]]
+path = "assets/tdesktop-icons/chat__input_send_round.png"
+upstream = "Telegram/Resources/icons/chat/input_send_round.png"
+sha256 = "8b2dd1081a0296876f915a6798bc0f8289bb980daec2e7a9ce14cfbb16b22fe6"
+
+[[vendored]]
+path = "assets/tdesktop-icons/chat__input_send_round@2x.png"
+upstream = "Telegram/Resources/icons/chat/input_send_round@2x.png"
+sha256 = "cde501112d2436690e9e70ffc20c44afa6d7fb993f8cb9f1d35d4f6153421b4d"
+
+[[vendored]]
+path = "assets/tdesktop-icons/chat__input_send_round@3x.png"
+upstream = "Telegram/Resources/icons/chat/input_send_round@3x.png"
+sha256 = "23e044be62e4555b211df32afc1cd64ffbd10c278276f74e1b00139f0284bf11"

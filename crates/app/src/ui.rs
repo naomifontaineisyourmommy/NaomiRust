@@ -31,6 +31,7 @@ use crate::text_input::{FieldMenu, Submit, TagSpan, TextInput};
 
 pub(crate) use chrome::paint_radial;
 
+mod ai_compose;
 mod archive;
 mod bot_keyboard;
 mod calls_settings;
@@ -1011,6 +1012,8 @@ pub struct MainView {
     /// "Local transcription languages" while open.
     /// The Transcription box (`ui/dictation.rs`).
     dictation: dictation::DictationUi,
+    /// The AI Editor, the account's writing styles.
+    ai: ai_compose::AiUi,
     /// The window's width at the last frame (the layout follows it).
     window_w: f32,
     /// The last chat list of each folder: a folder opens at once with it.
@@ -1350,6 +1353,7 @@ impl MainView {
             layers,
             country_box: None,
             dictation: Default::default(),
+            ai: Default::default(),
             window_w: 0.,
             folder_lists: HashMap::new(),
             column_slide: None,
@@ -2660,7 +2664,9 @@ impl MainView {
                 self.folders = list;
             }
             Update::Toast(text) => self.show_toast(&text, None),
-            Update::ComposedAi { serial, result } => self.live_composed(serial, result, cx),
+            Update::AiComposed { serial, result } => self.ai_composed(serial, result, cx),
+            Update::AiTones(tones) => self.ai_tones_updated(tones, cx),
+            Update::AiToneCreated(result) => self.ai_tone_created(result, cx),
             Update::PhoneResolved { phone, user } => self.phone_resolved(&phone, user),
             Update::BankCard { number, data } => self.bank_card_resolved(&number, data),
             Update::Resolved { peer, msg_id } => {
@@ -7223,7 +7229,19 @@ impl MainView {
                     .items_end()
                     .bg(c(p.history_compose_area_bg))
                     .text_color(c(p.history_compose_area_fg))
-                    .when(!replying, |d| d.border_t_1().border_color(border))
+                    // The top line as a child under the others: GPUI paints a
+                    // border over the children, across the raised record button.
+                    .when(!replying, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(gpui::px(1.))
+                                .bg(border),
+                        )
+                    })
                     .child(self.render_attach(window, cx))
                     .children(self.render_send_as_button(cx))
                     .child(

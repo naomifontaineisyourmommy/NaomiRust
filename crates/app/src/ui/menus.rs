@@ -988,7 +988,19 @@ impl MainView {
             MenuAction::SpeechVariant(base, code) => crate::speech::set_variant(&base, &code),
             MenuAction::LiveAutoDetect => self.live_pick(None),
             MenuAction::LivePick(base, variant) => self.live_pick(Some((base, variant))),
-            MenuAction::LiveEnhance => self.live_enhance(cx),
+            MenuAction::LiveEnhance => self.live_enhance(None, cx),
+            MenuAction::LiveAllStyles => self.live_all_styles(cx),
+            MenuAction::LiveTone(key) => {
+                let tone = self
+                    .ai
+                    .tones
+                    .iter()
+                    .find(|t| t.key() == key)
+                    .map(tdr_data::ai_compose::Tone::as_ref);
+                if tone.is_some() {
+                    self.live_enhance(tone, cx);
+                }
+            }
             MenuAction::TogglePhoneSpoiler => {
                 let hidden = self
                     .accounts

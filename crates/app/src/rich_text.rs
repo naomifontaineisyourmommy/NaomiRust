@@ -627,6 +627,7 @@ fn quote_min_width(quote: &Quote, mono_header_width: f32, hint_width: f32) -> f3
 }
 
 /// A paragraph shaped as one line: widths and positions for wrapping and hit tests.
+#[derive(Clone)]
 struct ShapedParagraph {
     layout: Arc<LineLayout>,
     /// Allowed line starts (byte offsets in the paragraph), ascending, with its end.
@@ -640,10 +641,14 @@ impl ShapedParagraph {
 }
 
 /// The text measured once (fonts and break points); laid out at any width.
+#[derive(Clone)]
 pub struct Measured {
     pub rich: Rc<Rich>,
     /// The font size in style pixels (13 for messages; labels choose theirs).
     size: f32,
+    /// Logical pixels added to every line, the text centered in it (a
+    /// style's `lineHeight` taller than its font).
+    pub extra: f32,
     paragraphs: Vec<ShapedParagraph>,
     /// Natural width of each paragraph (trailing spaces left out).
     natural: Vec<f32>,
@@ -806,6 +811,7 @@ impl Measured {
             natural,
             quote_max,
             quote_min,
+            extra: 0.,
         }
     }
 
@@ -836,7 +842,7 @@ impl Measured {
     /// Lines at `width` (`Renderer::enumerate`), with the skip block placed after
     /// the last line or on a line of its own.
     pub fn layout(self: &Rc<Self>, width: f32, skip: (f32, f32)) -> Layout {
-        let line_height = scale::font(self.size).height;
+        let line_height = scale::font(self.size).height + self.extra;
         let mut lines = Vec::new();
         let mut boxes = Vec::new();
         let mut y = 0.;
@@ -882,7 +888,7 @@ impl Measured {
                     paragraph: k,
                     range: p.range.start + range.start..p.range.start + range.end,
                     x: x0,
-                    y,
+                    y: y + self.extra / 2.,
                     width: line_width,
                     avail,
                     quote: p.quote,

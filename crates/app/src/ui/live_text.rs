@@ -65,7 +65,7 @@ const GLOW_STEPS: usize = 4;
 /// The text's cache key.
 const TEXT_KEY_ID: i32 = i32::MIN + 11;
 
-static SERIAL: AtomicU64 = AtomicU64::new(1);
+pub(super) static SERIAL: AtomicU64 = AtomicU64::new(1);
 
 /// The panel's state, kept while the recording goes.
 pub(super) struct LivePanel {
@@ -912,7 +912,7 @@ impl MainView {
                 None,
                 window,
             )
-            .on_click(cx.listener(|this, _, _, cx| this.live_enhance(cx)));
+            .on_click(cx.listener(|this, _, _, cx| this.live_enhance(None, cx)));
         let right = div()
             .id("live-text-styles")
             .flex_none()
@@ -1035,14 +1035,21 @@ impl MainView {
         if panel.styling.is_some() || !panel.paused {
             return;
         }
-        let entries = vec![Entry::Item {
-            label: "Enhance".into(),
-            shortcut: None,
-            enabled: true,
-            action: MenuAction::LiveEnhance,
-            submenu: None,
-        }];
-        self.open_popup(PopupMenu::new(entries, false, at));
+        // "All Styles", every style with its emoji, "Enhance".
+        let mut entries = vec![Entry::item(
+            "All Styles",
+            None,
+            true,
+            MenuAction::LiveAllStyles,
+        )];
+        for tone in self.ai.tones.iter().filter(|t| !t.title.is_empty()) {
+            entries.push(
+                Entry::item(&tone.title, None, true, MenuAction::LiveTone(tone.key()))
+                    .with_emoji((tone.emoji_id != 0).then_some(tone.emoji_id)),
+            );
+        }
+        entries.push(Entry::item("Enhance", None, true, MenuAction::LiveEnhance));
+        self.open_popup(PopupMenu::new(entries, false, at).bottom_left_origin());
     }
 
     /// The language menu's choice.
@@ -1087,6 +1094,17 @@ impl MainView {
 
     /// A text message from here (not the field): echoed, then sent.
     pub(super) fn send_plain_text(&mut self, peer: PeerKey, text: String, cx: &mut Context<Self>) {
+        self.send_text_with(peer, text, Vec::new(), cx);
+    }
+
+    /// A text with its entities from here (the live text, the AI Editor).
+    pub(super) fn send_text_with(
+        &mut self,
+        peer: PeerKey,
+        text: String,
+        entities: Vec<tdr_data::OutEntity>,
+        cx: &mut Context<Self>,
+    ) {
         let reply = self
             .reply_to
             .get(&peer)
@@ -1094,19 +1112,62 @@ impl MainView {
         let reply_to = self.take_reply_for_send(peer);
         self.stick_to_bottom = true;
         if self.thread.is_none() && !self.newer_available {
-            self.echo_sent(peer, &text, &[], reply);
+            self.echo_sent(peer, &text, &entities, reply);
         }
         let _ = self.commands.send(Command::Send {
             peer,
             text,
-            entities: Vec::new(),
+            entities,
             reply_to,
         });
         cx.notify();
     }
 
-    /// `applyStyle(nullptr)`: the text rewritten by the server's AI.
-    pub(super) fn live_enhance(&mut self, cx: &mut Context<Self>) {
+    /// The running style request's serial (its answer comes as
+    /// `Update::AiComposed`).
+    pub(super) fn live_styling_serial(&self) -> Option<u64> {
+        self.record.live.as_ref()?.styling.map(|(s, _)| s)
+    }
+
+    /// "All Styles" applied a text (`VoiceLiveText::showStylesBox`'s
+    /// `styled`): it is swapped in as an "Enhance" result.
+    pub(super) fn live_styled_from_box(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.record.live else {
+            return;
+        };
+        if text.trim().is_empty() {
+            return;
+        }
+        let source = panel.original.clone().unwrap_or_else(|| panel.shown());
+        panel.close_field();
+        let asked = Instant::now()
+            .checked_sub(STYLE_MIN_BUSY)
+            .unwrap_or_else(Instant::now);
+        panel.styling = Some((0, asked));
+        panel.styled = Some((text, source));
+        crate::repaint::after_ms(0);
+        cx.notify();
+    }
+
+    /// "All Styles": the AI Editor with the live text (`showStylesBox`).
+    pub(super) fn live_all_styles(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = &self.record.live else {
+            return;
+        };
+        if panel.styling.is_some() || !panel.paused {
+            return;
+        }
+        let source = panel.original.clone().unwrap_or_else(|| panel.shown());
+        self.open_ai_editor(super::ai_compose::Target::Live, source, Vec::new(), cx);
+    }
+
+    /// `applyStyle`: the text rewritten by the server's AI in a style, or
+    /// "Enhance" (`voice`).
+    pub(super) fn live_enhance(
+        &mut self,
+        tone: Option<tdr_data::ai_compose::ToneRef>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(panel) = &mut self.record.live else {
             return;
         };
@@ -1118,10 +1179,15 @@ impl MainView {
         panel.close_field();
         panel.styling = Some((serial, Instant::now()));
         panel.styled = None;
-        let _ = self.commands.send(Command::ComposeAi {
+        let _ = self.commands.send(Command::AiCompose {
             serial,
-            text: source,
-            tone: "voice".into(),
+            request: tdr_data::ai_compose::Request {
+                text: source,
+                tone: Some(
+                    tone.unwrap_or_else(|| tdr_data::ai_compose::ToneRef::Default("voice".into())),
+                ),
+                ..Default::default()
+            },
         });
         // `kStyleTimeout`: no answer, no wait.
         cx.spawn(async move |this, cx| {

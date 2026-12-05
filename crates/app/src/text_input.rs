@@ -1540,17 +1540,7 @@ impl TextInput {
             .iter()
             .filter_map(|t| {
                 let (s, e) = (t.range.start.max(r.start), t.range.end.min(r.end));
-                let tag = match t.tag {
-                    Tag::Bold => "**".to_string(),
-                    Tag::Italic => "__".to_string(),
-                    Tag::Underline => "^^".to_string(),
-                    Tag::Strike => "~~".to_string(),
-                    Tag::Code => "`".to_string(),
-                    Tag::Pre => "```".to_string(),
-                    Tag::Blockquote => ">".to_string(),
-                    Tag::Spoiler => "||".to_string(),
-                    Tag::CustomEmoji(id) => crate::clipboard::custom_emoji_link(id),
-                };
+                let tag = tag_mime(t.tag);
                 (s < e).then(|| (s - r.start..e - r.start, tag))
             })
             .collect();
@@ -2296,6 +2286,21 @@ pub fn out_entities_with(
         }
     }
     out
+}
+
+/// A tag as tdesktop's clipboard and drafts write it.
+pub fn tag_mime(tag: Tag) -> String {
+    match tag {
+        Tag::Bold => "**".to_string(),
+        Tag::Italic => "__".to_string(),
+        Tag::Underline => "^^".to_string(),
+        Tag::Strike => "~~".to_string(),
+        Tag::Code => "`".to_string(),
+        Tag::Pre => "```".to_string(),
+        Tag::Blockquote => ">".to_string(),
+        Tag::Spoiler => "||".to_string(),
+        Tag::CustomEmoji(id) => crate::clipboard::custom_emoji_link(id),
+    }
 }
 
 pub fn out_entities(text: &str, tags: &[TagSpan]) -> Vec<tdr_data::OutEntity> {

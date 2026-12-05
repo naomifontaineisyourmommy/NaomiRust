@@ -144,6 +144,10 @@ pub enum MenuAction {
     LiveAutoDetect,
     LivePick(String, Option<String>),
     LiveEnhance,
+    /// The live text's "All Styles" (the AI Editor).
+    LiveAllStyles,
+    /// The live text in a style (its key).
+    LiveTone(String),
     /// The tray menu's first item: show or hide the window.
     TrayShow,
     TrayHide,
@@ -182,6 +186,9 @@ pub enum Entry {
         enabled: bool,
         action: MenuAction,
         submenu: Option<Vec<Entry>>,
+        /// A custom emoji before the label (`setMarkedText` with
+        /// `SingleCustomEmoji`: the live text's styles).
+        emoji: Option<i64>,
     },
     /// `defaultMenuSeparator`: a thin line.
     Separator,
@@ -249,7 +256,16 @@ impl Entry {
             enabled,
             action,
             submenu: None,
+            emoji: None,
         }
+    }
+
+    /// The same item with a custom emoji before its label.
+    pub fn with_emoji(mut self, id: Option<i64>) -> Self {
+        if let Entry::Item { emoji, .. } = &mut self {
+            *emoji = id;
+        }
+        self
     }
 
     /// An action with an icon opening a submenu with icons (`fillSubmenu`).
@@ -280,6 +296,7 @@ impl Entry {
             enabled,
             action: MenuAction::None,
             submenu: Some(entries),
+            emoji: None,
         }
     }
 
@@ -615,6 +632,7 @@ impl PopupMenu {
                     label,
                     shortcut,
                     submenu,
+                    emoji,
                     ..
                 } => {
                     let right = match (shortcut, submenu) {
@@ -622,8 +640,13 @@ impl PopupMenu {
                         (Some(s), None) => lg(ITEM_RIGHT_SKIP) + text_width(window, s, FONT_SIZE),
                         _ => 0.,
                     };
+                    let emoji_w = if emoji.is_some() {
+                        emoji_advance(window)
+                    } else {
+                        0.
+                    };
                     (
-                        pl + text_width(window, label, FONT_SIZE) + right + pr,
+                        pl + emoji_w + text_width(window, label, FONT_SIZE) + right + pr,
                         pt + font_h + pb,
                     )
                 }
@@ -946,6 +969,7 @@ fn render_frame(
                 shortcut,
                 enabled,
                 submenu,
+                emoji,
                 ..
             } => {
                 let (text, sub) = match (enabled, hovered) {
@@ -954,12 +978,38 @@ fn render_frame(
                     (true, false) => (colors.fg, colors.sub),
                 };
                 let right = lg(st.item_padding[2]);
+                let emoji_w = emoji.map_or(0., |_| emoji_advance(window));
+                let row = match *emoji {
+                    Some(id) => {
+                        let side = crate::custom_emoji::size_normal();
+                        let s = side as f32 / crate::scale::get();
+                        let color = hsla(text);
+                        row.child(
+                            gpui::canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    let at = gpui::point(
+                                        bounds.origin.x,
+                                        bounds.origin.y + (bounds.size.height - gpx(s)) / 2.,
+                                    );
+                                    crate::custom_emoji::paint(id, at, side, color, window);
+                                },
+                            )
+                            .absolute()
+                            .left(gpx(pl))
+                            .top(gpx(pt))
+                            .w(gpx(s))
+                            .h(font_h.line_height()),
+                        )
+                    }
+                    None => row,
+                };
                 row.child(
                     div()
                         .absolute()
-                        .left(gpx(pl))
+                        .left(gpx(pl + emoji_w))
                         .top(gpx(pt))
-                        .w(gpx(g.w - pl - right))
+                        .w(gpx(g.w - pl - emoji_w - right))
                         .h(font_h.line_height())
                         .text_color(hsla(text))
                         .child(one_line(label.clone())),
@@ -1294,4 +1344,10 @@ fn render_frame(
         .opacity(opacity)
         .child(frame)
         .into_any_element()
+}
+
+/// A custom emoji before an item's label and the space after it.
+fn emoji_advance(window: &Window) -> f32 {
+    crate::custom_emoji::size_normal() as f32 / crate::scale::get()
+        + text_width(window, " ", FONT_SIZE)
 }

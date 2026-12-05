@@ -119,19 +119,42 @@ pub enum Command {
         media: tdr_data::OutRecorded,
         file: tdr_data::Uploaded,
         reply_to: Option<tdr_data::OutReply>,
+        progress_key: Option<String>,
+    },
+    /// The local copy with this file key was cancelled (`cancelUpload`): its
+    /// upload stops, and it is never sent.
+    CancelUpload {
+        key: String,
+    },
+    /// A recording could not be finished (the round video's encoder failed):
+    /// its local copy goes away (`Update::SendFailed`).
+    RecordedFailed {
+        peer: PeerKey,
     },
     /// "Recording a voice message" and the like in the chat (`sendActionUpdates`).
     SendAction {
         peer: PeerKey,
         action: tdr_data::OutAction,
     },
-    /// `messages.composeMessageWithAI` in a default tone (the live text's
-    /// "Enhance"); the answer is `Update::ComposedAi` with this serial.
-    ComposeAi {
+    /// The AI Editor's request (`ComposeWithAi::request`); the answer is
+    /// `Update::AiComposed` with this serial.
+    AiCompose {
         serial: u64,
-        text: String,
-        tone: String,
+        request: tdr_data::ai_compose::Request,
     },
+    /// The writing styles (`AiComposeTones::refresh`): `Update::AiTones`.
+    AiTones,
+    /// "New Style" (`AiComposeTones::create`): `Update::AiToneCreated`.
+    AiCreateTone {
+        title: String,
+        prompt: String,
+        emoji_id: i64,
+        display_author: bool,
+    },
+    /// Deletes our style or removes another's (`AiComposeTones::remove`);
+    /// sent by the style's context menu (see docs/BACKLOG.md).
+    #[allow(dead_code)]
+    AiRemoveTone(tdr_data::ai_compose::Tone),
     /// The user saw the open chat's messages up to `max_id`: mark them read.
     Read {
         peer: PeerKey,
@@ -472,11 +495,15 @@ pub enum Update {
     },
     /// Show a toast with this text.
     Toast(String),
-    /// The rewritten text of `Command::ComposeAi`, or the error's type.
-    ComposedAi {
+    /// The answer to `Command::AiCompose`, or the error's type.
+    AiComposed {
         serial: u64,
-        result: Result<String, String>,
+        result: Result<tdr_data::ai_compose::Composed, String>,
     },
+    /// The account's writing styles.
+    AiTones(Vec<tdr_data::ai_compose::Tone>),
+    /// "New Style" made a style, or failed with this error.
+    AiToneCreated(Result<tdr_data::ai_compose::Tone, String>),
     /// Who has this phone number: `None` when it is not on Telegram.
     PhoneResolved {
         phone: String,
@@ -2297,16 +2324,15 @@ fn transcribe_error(e: &tdr_data::Error) -> String {
 
 /// A message we send, shown at once (`HistoryItem` with a local id and
 /// `Flag::Sending`) until the server's copy replaces it.
-pub fn local_echo(
-    id: i32,
-    text: &str,
-    entities: &[tdr_data::OutEntity],
-    author: Author,
-    reply: Option<ReplyLine>,
-) -> MessageItem {
+/// A text with the API's entities (UTF-16) as shown text with its spans.
+pub fn out_text(text: &str, entities: &[tdr_data::OutEntity]) -> (String, Vec<TextEntity>) {
+    message_text(text, &describe_entities(entities))
+}
+
+fn describe_entities(entities: &[tdr_data::OutEntity]) -> Vec<describe::Entity> {
     use describe::EntityKind as E;
     use tdr_data::OutKind as O;
-    let entities: Vec<describe::Entity> = entities
+    entities
         .iter()
         .map(|e| describe::Entity {
             offset: e.offset,
@@ -2326,7 +2352,17 @@ pub fn local_echo(
                 O::CustomEmoji(id) => E::CustomEmoji(*id),
             },
         })
-        .collect();
+        .collect()
+}
+
+pub fn local_echo(
+    id: i32,
+    text: &str,
+    entities: &[tdr_data::OutEntity],
+    author: Author,
+    reply: Option<ReplyLine>,
+) -> MessageItem {
+    let entities = describe_entities(entities);
     let date = Local::now().timestamp() as i32;
     let (text, entities) = message_text(text, &entities);
     MessageItem {
@@ -4549,6 +4585,10 @@ async fn run(
     let mut media_loading: HashSet<String> = HashSet::new();
     // Videos streaming now (one download per file, shared by its players).
     let mut streams: HashMap<String, std::sync::Weak<crate::stream::StreamFile>> = HashMap::new();
+    // Uploads of recorded messages by their local copy's key, and the copies
+    // cancelled (maybe before their file was ready).
+    let mut uploads: HashMap<String, tokio::task::AbortHandle> = HashMap::new();
+    let mut cancelled_uploads: HashSet<String> = HashSet::new();
     // Documents known without `getCustomEmojiDocuments` (the reactions'
     // animations, stickers): downloaded like custom emoji when one is painted.
     let known_docs: &'static std::sync::Mutex<HashMap<i64, tdr_data::tdr_tl::enums::Document>> =
@@ -5702,11 +5742,18 @@ async fn run(
                         reply_to,
                         progress_key,
                     } => {
+                        if let Some(key) = &progress_key
+                            && cancelled_uploads.remove(key)
+                        {
+                            continue;
+                        }
+                        play_recorded(&tx, &media, &progress_key);
                         // `FileUploader`: the upload runs beside the data
                         // loop (the local copy shows its progress), then the
                         // message is sent.
                         let (client, tx, back) = (client.clone(), tx.clone(), self_tx.clone());
-                        tokio::spawn(async move {
+                        let task_key = progress_key.clone();
+                        let task = tokio::spawn(async move {
                             let (bytes, name) = media.file();
                             let report = |loaded: usize| {
                                 if let Some(key) = &progress_key {
@@ -5723,6 +5770,7 @@ async fn run(
                                         media,
                                         file,
                                         reply_to,
+                                        progress_key,
                                     });
                                 }
                                 Err(e) => {
@@ -5732,14 +5780,54 @@ async fn run(
                                 }
                             }
                         });
+                        if let Some(key) = task_key {
+                            uploads.retain(|_, t: &mut tokio::task::AbortHandle| !t.is_finished());
+                            uploads.insert(key, task.abort_handle());
+                        }
+                    }
+                    Command::RecordedFailed { peer } => {
+                        let _ = tx.send(Update::Toast("Not sent: the video could not be made".into()));
+                        let _ = tx.send(Update::SendFailed { peer });
+                    }
+                    Command::CancelUpload { key } => {
+                        if let Some(task) = uploads.remove(&key) {
+                            task.abort();
+                        }
+                        cancelled_uploads.insert(key);
                     }
                     Command::SendUploaded {
                         peer,
                         media,
                         file,
                         reply_to,
-                    } => match sync.send_uploaded(peer, &media, file, reply_to).await {
+                        progress_key,
+                    } => match progress_key.as_ref().is_some_and(|k| cancelled_uploads.remove(k)) {
+                        true => {}
+                        false => match sync.send_uploaded(peer, &media, file, reply_to).await {
                         Ok(applied) => {
+                            if let Some(key) = &progress_key {
+                                uploads.remove(key);
+                            }
+                            // The file we have is the sent document's
+                            // (`Data::Document::setDataAndCache`): it plays
+                            // from the cache instead of being downloaded.
+                            for row in &applied.new_messages {
+                                if row.peer == peer
+                                    && row.out
+                                    && let Some(tdr_data::media::MediaView::Document { doc, .. }) =
+                                        tdr_data::media::of_message(&row.raw)
+                                    && matches!(
+                                        doc.kind,
+                                        tdr_data::media::DocKind::Voice
+                                            | tdr_data::media::DocKind::Round
+                                    )
+                                {
+                                    let _ = pics.send(PicJob::MediaDownloaded {
+                                        loc: doc.file(),
+                                        bytes: media.file().0.to_vec(),
+                                    });
+                                }
+                            }
                             absorb_into_thread(&mut shown, peer, &applied.new_messages);
                             send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
                             if open == Some(peer) {
@@ -5752,24 +5840,61 @@ async fn run(
                             let _ = tx.send(Update::SendFailed { peer });
                         }
                     },
+                    },
                     Command::SendAction { peer, action } => {
                         if let Err(e) = sync.send_action(peer, action).await {
                             debug!("send action: {e}");
                         }
                     }
-                    Command::ComposeAi { serial, text, tone } => {
+                    Command::AiCompose { serial, request } => {
                         let (client, tx) = (client.clone(), tx.clone());
                         tokio::spawn(async move {
-                            let result = tdr_data::compose_with_ai(&client, &text, &tone)
+                            let result = tdr_data::ai_compose::compose(&client, &request)
                                 .await
-                                .map_err(|e| match e {
-                                    tdr_data::Error::Api(tdr_api::Error::Rpc(rpc)) => rpc.message,
-                                    other => {
-                                        debug!("compose with AI: {other}");
-                                        String::new()
-                                    }
-                                });
-                            let _ = tx.send(Update::ComposedAi { serial, result });
+                                .map_err(rpc_error_type);
+                            let _ = tx.send(Update::AiComposed { serial, result });
+                        });
+                    }
+                    Command::AiTones => {
+                        let (client, tx) = (client.clone(), tx.clone());
+                        tokio::spawn(async move {
+                            match tdr_data::ai_compose::tones(&client, 0).await {
+                                Ok(Some((_, tones))) => {
+                                    let _ = tx.send(Update::AiTones(tones));
+                                }
+                                Ok(None) => {}
+                                Err(e) => debug!("AI tones: {e}"),
+                            }
+                        });
+                    }
+                    Command::AiCreateTone {
+                        title,
+                        prompt,
+                        emoji_id,
+                        display_author,
+                    } => {
+                        let (client, tx, back) = (client.clone(), tx.clone(), self_tx.clone());
+                        tokio::spawn(async move {
+                            let result = tdr_data::ai_compose::create_tone(
+                                &client,
+                                &title,
+                                &prompt,
+                                emoji_id,
+                                display_author,
+                            )
+                            .await
+                            .map_err(rpc_error_type);
+                            let _ = tx.send(Update::AiToneCreated(result));
+                            let _ = back.send(Command::AiTones);
+                        });
+                    }
+                    Command::AiRemoveTone(tone) => {
+                        let (client, back) = (client.clone(), self_tx.clone());
+                        tokio::spawn(async move {
+                            if let Err(e) = tdr_data::ai_compose::remove_tone(&client, &tone).await {
+                                debug!("AI remove tone: {e}");
+                            }
+                            let _ = back.send(Command::AiTones);
                         });
                     }
                 }
@@ -6193,6 +6318,78 @@ fn demo_toggle(
 }
 
 /// The demo's "Enhance": sentences capitalized and ended, fillers gone.
+/// An API error's type (`MTP::Error::type`); other failures give none.
+fn rpc_error_type(e: tdr_data::Error) -> String {
+    match e {
+        tdr_data::Error::Api(tdr_api::Error::Rpc(rpc)) => rpc.message,
+        other => {
+            debug!("AI compose: {other}");
+            String::new()
+        }
+    }
+}
+
+/// The demo's styles: the server's eight with the demo's animations, then
+/// the ones made in this run.
+fn demo_ai_tones(own: &[tdr_data::ai_compose::Tone]) -> Vec<tdr_data::ai_compose::Tone> {
+    let defaults = [
+        ("voice", "Voice"),
+        ("formal", "Formal"),
+        ("short", "Short"),
+        ("tribal", "Tribal"),
+        ("corp", "Corp"),
+        ("biblical", "Biblical"),
+        ("viking", "Viking"),
+        ("zen", "Zen"),
+    ];
+    defaults
+        .iter()
+        .enumerate()
+        .map(|(i, (tone, title))| tdr_data::ai_compose::Tone {
+            title: (*title).into(),
+            emoji_id: DEMO_CUSTOM_EMOJI[i % DEMO_CUSTOM_EMOJI.len()].0,
+            is_default: true,
+            default_type: (*tone).into(),
+            ..Default::default()
+        })
+        .chain(own.iter().cloned())
+        .collect()
+}
+
+/// The demo's AI: proofreading marks a made-up change, a translation and a
+/// style are tidier texts.
+fn demo_ai_composed(request: &tdr_data::ai_compose::Request) -> tdr_data::ai_compose::Composed {
+    use tdr_data::ai_compose::{Composed, Diff, DiffEntity, DiffKind};
+    let tidy = demo_enhanced(&request.text);
+    let mut text = match (&request.translate_to, &request.tone) {
+        (Some(lang), _) => format!("[{lang}] {tidy}"),
+        (None, Some(tdr_data::ai_compose::ToneRef::Default(tone))) if tone != "voice" => {
+            format!("{tidy} ({tone})")
+        }
+        _ => tidy,
+    };
+    if request.emojify {
+        text.push_str(" ✨");
+    }
+    let diff = request.proofread.then(|| {
+        let units = |s: &str| s.encode_utf16().count() as i32;
+        let first = text.split_whitespace().next().unwrap_or("").to_string();
+        Diff {
+            text: format!("{}{}", first, &text[first.len()..]),
+            entities: vec![DiffEntity {
+                offset: 0,
+                length: units(&first),
+                kind: DiffKind::Replace(first.to_lowercase()),
+            }],
+        }
+    });
+    Composed {
+        text,
+        entities: Vec::new(),
+        diff,
+    }
+}
+
 fn demo_enhanced(text: &str) -> String {
     let mut out = String::new();
     for sentence in text.split_inclusive(['.', '!', '?']) {
@@ -6221,6 +6418,20 @@ fn demo_enhanced(text: &str) -> String {
 /// The demo's media messages (Daniel's chat, `--open=7`): every kind the
 /// chat draws, the pictures drawn locally (`FileLoc::Demo`).
 /// The demo's view of a message the user recorded.
+/// A round video being sent plays from its file at once (the local copy).
+fn play_recorded(
+    tx: &mpsc::UnboundedSender<Update>,
+    media: &tdr_data::OutRecorded,
+    key: &Option<String>,
+) {
+    if let (Some(key), tdr_data::OutRecorded::Round { mp4, .. }) = (key, media) {
+        let _ = tx.send(Update::VideoStream {
+            key: key.clone(),
+            file: crate::stream::StreamFile::complete(mp4.clone()),
+        });
+    }
+}
+
 /// A recording's document as a message shows it, before the server has it
 /// (the local copy, the demo).
 pub fn recorded_view(doc_id: i64, media: &tdr_data::OutRecorded) -> tdr_data::media::MediaView {
@@ -6949,6 +7160,8 @@ pub fn start_demo(
 ) {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
     let self_cmd = cmd_tx.downgrade();
+    let mut demo_cancelled: HashSet<String> = HashSet::new();
+    let mut demo_tones: Vec<tdr_data::ai_compose::Tone> = Vec::new();
     let (up_tx, up_rx) = mpsc::unbounded_channel();
     // Reactions changed by clicks: (chat, message) to what it shows now.
     let mut demo_reacted: HashMap<(i64, i32), Option<MessageReactions>> = HashMap::new();
@@ -8162,6 +8375,10 @@ pub fn start_demo(
                     reply_to,
                     progress_key: Some(key),
                 } => {
+                    if demo_cancelled.remove(&key) {
+                        continue;
+                    }
+                    play_recorded(&up_tx, &media, &Some(key.clone()));
                     let (tx, back) = (up_tx.clone(), self_cmd.clone());
                     std::thread::spawn(move || {
                         let size = media.file().0.len();
@@ -8173,11 +8390,12 @@ pub fn start_demo(
                             });
                         }
                         if let Some(back) = back.upgrade() {
-                            let _ = back.send(Command::SendRecorded {
+                            let _ = back.send(Command::SendUploaded {
                                 peer,
                                 media,
+                                file: tdr_data::Uploaded::demo(),
                                 reply_to,
-                                progress_key: None,
+                                progress_key: Some(key),
                             });
                         }
                     });
@@ -8192,18 +8410,67 @@ pub fn start_demo(
                     )));
                     history.push(item);
                 }
-                Command::SendUploaded { .. } => {}
+                Command::SendUploaded {
+                    peer,
+                    media,
+                    reply_to,
+                    progress_key,
+                    ..
+                } => {
+                    if !progress_key.is_some_and(|k| demo_cancelled.remove(&k))
+                        && let Some(back) = self_cmd.upgrade()
+                    {
+                        let _ = back.send(Command::SendRecorded {
+                            peer,
+                            media,
+                            reply_to,
+                            progress_key: None,
+                        });
+                    }
+                }
+                Command::CancelUpload { key } => {
+                    demo_cancelled.insert(key);
+                }
+                Command::RecordedFailed { peer } => {
+                    let _ = up_tx.send(Update::SendFailed { peer });
+                }
                 Command::SendAction { .. } => {}
-                Command::ComposeAi { serial, text, .. } => {
-                    // A tidier text a moment later (no AI in the demo).
+                Command::AiCompose { serial, request } => {
                     let tx = up_tx.clone();
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(1200));
-                        let _ = tx.send(Update::ComposedAi {
+                        let _ = tx.send(Update::AiComposed {
                             serial,
-                            result: Ok(demo_enhanced(&text)),
+                            result: Ok(demo_ai_composed(&request)),
                         });
                     });
+                }
+                Command::AiTones => {
+                    let _ = up_tx.send(Update::AiTones(demo_ai_tones(&demo_tones)));
+                }
+                Command::AiCreateTone {
+                    title,
+                    prompt,
+                    emoji_id,
+                    ..
+                } => {
+                    let tone = tdr_data::ai_compose::Tone {
+                        id: 7000 + demo_tones.len() as i64,
+                        access_hash: 1,
+                        slug: title.to_lowercase(),
+                        title,
+                        emoji_id,
+                        prompt,
+                        creator: true,
+                        ..Default::default()
+                    };
+                    demo_tones.push(tone.clone());
+                    let _ = up_tx.send(Update::AiToneCreated(Ok(tone)));
+                    let _ = up_tx.send(Update::AiTones(demo_ai_tones(&demo_tones)));
+                }
+                Command::AiRemoveTone(tone) => {
+                    demo_tones.retain(|t| t.id != tone.id);
+                    let _ = up_tx.send(Update::AiTones(demo_ai_tones(&demo_tones)));
                 }
             }
             // Replies: two of the first messages answer earlier ones.

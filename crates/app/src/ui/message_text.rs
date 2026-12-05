@@ -240,6 +240,31 @@ impl MainView {
         measured
     }
 
+    /// [`Self::rich_measured_sized`] with lines `line` style pixels tall
+    /// (`TextStyle::lineHeight`).
+    pub(super) fn rich_measured_lined(
+        &self,
+        key: TextKey,
+        text: &str,
+        entities: &[TextEntity],
+        (size, line): (f32, f32),
+        window: &Window,
+    ) -> Rc<Measured> {
+        let measured = self.rich_measured_sized(key, text, entities, size, window);
+        let extra = (crate::scale::lg(line) - crate::scale::font(size).height).max(0.);
+        if measured.extra == extra {
+            return measured;
+        }
+        let mut lined = Measured::clone(&measured);
+        lined.extra = extra;
+        let lined = Rc::new(lined);
+        if let Some(e) = self.text_ui.cache.borrow_mut().get_mut(&key) {
+            e.measured = lined.clone();
+            e.layout = None;
+        }
+        lined
+    }
+
     pub(super) fn rich_layout(
         &self,
         key: TextKey,

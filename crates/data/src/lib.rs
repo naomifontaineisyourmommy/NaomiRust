@@ -6,6 +6,7 @@
 //! live updates. Every batch is written in one transaction together with the update
 //! state it leads to, so after a crash the cache and the state always agree.
 
+pub mod ai_compose;
 pub mod auto_download;
 pub mod convert;
 pub mod countries;
@@ -265,6 +266,21 @@ impl OutRecorded {
 /// An uploaded file, ready to be sent (`InputFile`).
 #[derive(Debug, Clone)]
 pub struct Uploaded(enums::InputFile);
+
+impl Uploaded {
+    /// A file that was never uploaded (the demo's sends).
+    pub fn demo() -> Self {
+        Self(
+            types::InputFile {
+                id: 0,
+                parts: 0,
+                name: String::new(),
+                md5_checksum: String::new(),
+            }
+            .into(),
+        )
+    }
+}
 
 /// `upload.saveFilePart` parts in flight at once (`FileUploader`'s
 /// parallel requests).
@@ -2748,30 +2764,6 @@ pub struct Transcribed {
 /// `variant`: who made it ("server", or "local:" and the languages heard).
 fn transcript_key(peer: PeerKey, id: i32, variant: &str) -> String {
     format!("transcript:{}:{}:{id}:{variant}", peer.kind as i64, peer.id)
-}
-
-/// `messages.composeMessageWithAI` (`Api::ComposeWithAi`): the text
-/// rewritten in a default tone (`voice`: tidied dictation), or the
-/// error's type.
-pub async fn compose_with_ai(client: &Client, text: &str, tone: &str) -> Result<String> {
-    let enums::messages::ComposedMessageWithAI::ComposedMessageWithAI(r) = client
-        .invoke(&functions::messages::ComposeMessageWithAI {
-            proofread: false,
-            emojify: false,
-            text: enums::TextWithEntities::TextWithEntities(Box::new(types::TextWithEntities {
-                text: text.to_string(),
-                entities: Vec::new(),
-            })),
-            translate_to_lang: None,
-            tone: Some(enums::InputAiComposeTone::Default(Box::new(
-                types::InputAiComposeToneDefault {
-                    tone: tone.to_string(),
-                },
-            ))),
-        })
-        .await?;
-    let enums::TextWithEntities::TextWithEntities(result) = r.result_text;
-    Ok(result.text)
 }
 
 /// A voice message's text, once transcribed (here or by the server).

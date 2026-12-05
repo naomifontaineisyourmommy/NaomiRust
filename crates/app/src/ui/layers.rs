@@ -92,6 +92,16 @@ pub(super) enum LayerBox {
     /// "Do you want to stop recording and discard your voice message?"
     /// (`VoiceRecordBar::showDiscardBox`).
     DiscardRecording,
+    /// The AI Editor (`ComposeAiBox`, `ui/ai_compose.rs`).
+    AiCompose,
+    /// Its language list (`ChooseLanguageBox`), over the AI Editor.
+    AiLanguage,
+    /// "New Style" (`CreateAiToneBox`), over the AI Editor.
+    AiNewStyle,
+    /// "Style Icon" (`ChooseToneIconBox`), over "New Style".
+    AiToneIcon,
+    /// "Cocoon" (`AboutCocoonBox`), over the AI Editor.
+    Cocoon,
     /// Pin or unpin a message (`PinMessageBox`).
     Pin {
         peer: tdr_data::tdr_storage::PeerKey,
@@ -127,6 +137,8 @@ pub(super) struct Layers {
     menu: bool,
     special: Option<Special>,
     layer: Option<LayerBox>,
+    /// The AI Editor is under its language, "New Style" or "Cocoon" box.
+    pub ai_editor_open: bool,
     /// Still drawn while they fade out.
     special_drawn: Option<Special>,
     layer_drawn: Option<LayerBox>,
@@ -274,7 +286,29 @@ impl Layers {
             self.start(Action::ShowLayer(LayerBox::Transcription));
             return;
         }
+        if matches!(
+            self.layer,
+            Some(LayerBox::AiLanguage | LayerBox::AiNewStyle | LayerBox::Cocoon)
+        ) && self.ai_editor_open
+        {
+            self.start(Action::ShowLayer(LayerBox::AiCompose));
+            return;
+        }
+        if self.layer == Some(LayerBox::AiToneIcon) {
+            self.start(Action::ShowLayer(LayerBox::AiNewStyle));
+            return;
+        }
         self.start(Action::HideLayer);
+    }
+
+    /// The box shown (or showing).
+    pub fn current(&self) -> Option<LayerBox> {
+        self.layer
+    }
+
+    /// The box drawn (also while it fades out).
+    pub fn drawn(&self) -> Option<LayerBox> {
+        self.layer_drawn
     }
 
     /// The box goes, whichever it is (Settings stay).
@@ -958,6 +992,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         self.layers.settle();
+        self.ai_layers_settled();
         if self.layers.animating() {
             window.request_animation_frame();
         }
@@ -1134,6 +1169,11 @@ impl MainView {
                 LayerBox::ChooseDevice(kind) => self.render_device_box(kind, window, cx),
                 LayerBox::DictationInfo => self.render_dictation_info(window, cx),
                 LayerBox::DeleteSpeechModels => self.render_delete_speech_models(window, cx),
+                LayerBox::AiCompose => self.render_ai_editor(window, cx),
+                LayerBox::AiLanguage => self.render_ai_language(window, cx),
+                LayerBox::AiNewStyle => self.render_ai_new_style(window, cx),
+                LayerBox::AiToneIcon => self.render_ai_tone_icon(window, cx),
+                LayerBox::Cocoon => self.render_cocoon(window, cx),
                 LayerBox::Pin { peer, id, unpin } => {
                     self.render_pin_box(peer, id, unpin, window, cx)
                 }
