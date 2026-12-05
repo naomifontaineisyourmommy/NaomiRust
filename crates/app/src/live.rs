@@ -1,20 +1,25 @@
 //! Live text while recording a voice message (tdesktop's `Speech::Recognizer`):
 //! the recording's samples (48 kHz, from `record::Capture`'s tap) are brought
-//! to 16 kHz and kept from the start; once the recording is locked a worker
-//! runs tinyasr's streaming session over them, from where the current piece
-//! started (`resume` after a pause starts a new piece). Words are published
-//! as units (committed first, then the partial ones); the UI reads them each
-//! frame. A pause finishes the piece: every
+//! to 16 kHz (`tdr_speech::Decimator`) and kept from the start; once the
+//! recording is locked a worker runs tinyasr's streaming session over them,
+//! from where the current piece started (`resume` after a pause starts a new
+//! piece). Words are published as units (committed first, then the partial
+//! ones); the UI reads them each frame. A pause finishes the piece: every
 //! word becomes final.
 //!
-//! Ours: the language isn't identified while speaking (tdesktop's tinylid
-//! checks every 700 ms); with several languages the session itself picks
-//! among them. The demo makes its words up (it never hears the user).
+//! Without chosen languages the route starts from the remembered language
+//! and the language identifier (tinylid) is asked every 700 ms while the
+//! speech grows (`LiveCheckDue`); a sure answer moves recognition to that
+//! language's route (the piece starts over) and is remembered. A pause asks
+//! it once more (`settle`) before the piece is finished. The worker runs the
+//! checks between pushes, as tdesktop's does. The demo makes its words up
+//! (it never hears the user).
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tdr_speech::{LiveEvent, Word};
+use tdr_speech::routing;
+use tdr_speech::{Identifier, LiveEvent, Word};
 
 /// `kFrequency`.
 const RATE: usize = 16_000;
@@ -26,6 +31,12 @@ const MAX_PUSH: usize = RATE * 320 / 1000;
 const IDLE_WAIT: Duration = Duration::from_millis(40);
 /// The capture's rate over ours.
 const DOWN: usize = tdr_voice::RATE as usize / RATE;
+/// `kCheckPeriod`.
+const CHECK_PERIOD: Duration = Duration::from_millis(700);
+/// `kCheckSamples`: half a second more to check again.
+const CHECK_SAMPLES: usize = RATE / 2;
+/// `kIdentifierWindowMs`: no checks after 30 s of speech answered.
+const IDENTIFIER_WINDOW_MS: usize = 30 * 1000;
 
 /// `Recognizer::Unit`.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,8 +67,8 @@ pub enum State {
 struct Shared {
     /// 16 kHz mono, from the start of the recording.
     samples: Vec<f32>,
-    /// Input samples not making a whole output sample yet.
-    carry: Vec<f32>,
+    /// 48 kHz to 16 kHz (`swr`).
+    decimator: tdr_speech::Decimator,
     locked: bool,
     /// Paused (or stopped): the piece ends once everything is pushed.
     ended: bool,
@@ -73,6 +84,22 @@ struct Shared {
     language: String,
     state: State,
     finished: bool,
+    /// No language chosen: the identifier is asked.
+    automatic: bool,
+    /// The chosen languages count (until "Auto-Detect" is picked).
+    with_enabled: bool,
+    identifier: Option<Arc<Identifier>>,
+    labels: Vec<String>,
+    identifying: bool,
+    /// A language was sure once (`_confirmed`).
+    confirmed: bool,
+    speech_ms: usize,
+    answered_ms: usize,
+    checked_size: usize,
+    /// When the check timer fires next (`_checkTimer`), while it runs.
+    next_tick: Option<Instant>,
+    /// The final check was done (or isn't needed): the piece may finish.
+    decided: bool,
 }
 
 type Pair = Arc<(Mutex<Shared>, Condvar)>;
@@ -83,7 +110,6 @@ fn lock(pair: &Pair) -> MutexGuard<'_, Shared> {
 
 pub struct Live {
     shared: Pair,
-    automatic: bool,
     worker: bool,
 }
 
@@ -109,11 +135,11 @@ impl Live {
             Some(r) if !automatic => r.bases.first().cloned().unwrap_or_default(),
             _ => String::new(),
         };
-        Live {
+        let live = Live {
             shared: Arc::new((
                 Mutex::new(Shared {
                     samples: Vec::new(),
-                    carry: Vec::new(),
+                    decimator: tdr_speech::Decimator::new(DOWN),
                     locked: false,
                     ended: false,
                     closed: false,
@@ -125,12 +151,54 @@ impl Live {
                     language,
                     state,
                     finished: false,
+                    automatic,
+                    with_enabled: true,
+                    identifier: None,
+                    labels: Vec::new(),
+                    identifying: false,
+                    confirmed: false,
+                    speech_ms: 0,
+                    answered_ms: 0,
+                    checked_size: 0,
+                    next_tick: None,
+                    decided: false,
                 }),
                 Condvar::new(),
             )),
-            automatic,
             worker: false,
+        };
+        if automatic && state == State::Listening {
+            live.acquire_identifier();
         }
+        live
+    }
+
+    /// `acquireIdentifier`: loads (or downloads) tinylid on its own thread.
+    fn acquire_identifier(&self) {
+        {
+            let mut s = lock(&self.shared);
+            if s.identifier.is_some() || s.identifying || crate::speech::demo() {
+                return;
+            }
+            s.identifying = true;
+        }
+        let weak = Arc::downgrade(&self.shared);
+        let _ = std::thread::Builder::new()
+            .name("live language".into())
+            .spawn(move || {
+                let model = crate::speech::live_identifier();
+                let Some(pair) = weak.upgrade() else {
+                    return;
+                };
+                let mut s = lock(&pair);
+                s.identifying = false;
+                if let Some(model) = model {
+                    s.labels = model.labels();
+                    s.identifier = Some(model);
+                }
+                drop(s);
+                pair.1.notify_all();
+            });
     }
 
     /// What the capture feeds (48 kHz mono).
@@ -144,18 +212,9 @@ impl Live {
             if s.closed || s.ended || s.samples.len() >= MAX_SAMPLES {
                 return;
             }
-            // A box average of each three: the capture is 48 kHz.
-            s.carry.extend_from_slice(samples);
-            let whole = s.carry.len() / DOWN * DOWN;
-            let carry = std::mem::take(&mut s.carry);
-            let (done, rest) = carry.split_at(whole);
-            s.samples.extend(
-                done.as_chunks::<DOWN>()
-                    .0
-                    .iter()
-                    .map(|c| c.iter().sum::<f32>() / DOWN as f32),
-            );
-            s.carry = rest.to_vec();
+            let converted = s.decimator.push(samples);
+            let room = MAX_SAMPLES - s.samples.len();
+            s.samples.extend(converted.into_iter().take(room));
             drop(s);
             pair.1.notify_one();
         })
@@ -169,6 +228,9 @@ impl Live {
                 return;
             }
             s.locked = true;
+            if s.automatic {
+                s.next_tick = Some(Instant::now() + CHECK_PERIOD);
+            }
         }
         if !self.worker {
             self.worker = true;
@@ -186,8 +248,14 @@ impl Live {
         if s.ended {
             return;
         }
+        // `seal`: the resampler's last samples.
+        if !s.closed {
+            let converted = s.decimator.flush();
+            let room = MAX_SAMPLES.saturating_sub(s.samples.len());
+            s.samples.extend(converted.into_iter().take(room));
+        }
         s.ended = true;
-        s.carry.clear();
+        s.next_tick = None;
         if !s.locked {
             s.finished = true;
         }
@@ -199,9 +267,14 @@ impl Live {
     pub fn resume(&mut self) -> f64 {
         let mut s = lock(&self.shared);
         if s.locked && s.ended {
+            s.decimator = tdr_speech::Decimator::new(DOWN);
             s.ended = false;
+            s.decided = false;
             s.finished = false;
             s.from = s.samples.len();
+            if s.automatic {
+                s.next_tick = Some(Instant::now() + CHECK_PERIOD);
+            }
             new_piece(&mut s);
         }
         let from = s.from;
@@ -215,11 +288,12 @@ impl Live {
         let Some(route) = crate::speech::live_route(Some(base)) else {
             return;
         };
-        self.automatic = false;
         let mut s = lock(&self.shared);
         if !s.locked || s.ended {
             return;
         }
+        s.automatic = false;
+        s.next_tick = None;
         s.route = Some(route);
         s.language = base.to_string();
         s.state = State::Listening;
@@ -228,26 +302,23 @@ impl Live {
         self.shared.1.notify_one();
     }
 
-    /// `Recognizer::detect`: back to the starting route of all languages.
+    /// `Recognizer::detect`: the identifier picks the language from now on
+    /// (the route stays until it is sure of another).
     pub fn detect(&mut self) {
-        if self.automatic {
-            return;
+        {
+            let mut s = lock(&self.shared);
+            if !s.locked || s.ended || s.automatic {
+                return;
+            }
+            s.automatic = true;
+            s.with_enabled = false;
+            s.confirmed = false;
+            s.checked_size = 0;
+            s.speech_ms = 0;
+            s.answered_ms = 0;
+            s.next_tick = Some(Instant::now() + CHECK_PERIOD);
         }
-        self.automatic = true;
-        let route = crate::speech::live_route(None);
-        let mut s = lock(&self.shared);
-        if !s.locked || s.ended {
-            return;
-        }
-        s.state = if route.is_some() {
-            State::Listening
-        } else {
-            State::Unavailable
-        };
-        s.route = route;
-        s.language.clear();
-        new_piece(&mut s);
-        drop(s);
+        self.acquire_identifier();
         self.shared.1.notify_one();
     }
 
@@ -278,7 +349,7 @@ impl Live {
     }
 
     pub fn automatic(&self) -> bool {
-        self.automatic
+        lock(&self.shared).automatic
     }
 
     /// `Recognizer::variant`: the shown language's variant code.
@@ -385,26 +456,102 @@ fn work(pair: Pair) {
     }
 }
 
+/// A language check asked for (`Check`).
+struct CheckRequest {
+    model: Arc<Identifier>,
+    labels: Vec<String>,
+    route: crate::speech::LiveRoute,
+    with_enabled: bool,
+    speech_ms: usize,
+    answered_ms: usize,
+    final_check: bool,
+    snapshot: Vec<f32>,
+}
+
+/// What the worker does next.
+enum Step {
+    Push,
+    Check(Box<CheckRequest>),
+    Finish,
+}
+
+/// `tick`: time for a live check with enough new samples.
+fn tick_due(s: &mut Shared) -> bool {
+    let Some(at) = s.next_tick else {
+        return false;
+    };
+    let now = Instant::now();
+    if now < at {
+        return false;
+    }
+    s.next_tick = Some(now + CHECK_PERIOD);
+    if !s.automatic
+        || s.identifier.is_none()
+        || s.state == State::Unavailable
+        || s.answered_ms >= IDENTIFIER_WINDOW_MS
+        || s.samples.len() < s.checked_size + CHECK_SAMPLES
+    {
+        return false;
+    }
+    s.checked_size = s.samples.len();
+    true
+}
+
+fn check_request(s: &Shared, final_check: bool) -> Option<Box<CheckRequest>> {
+    Some(Box::new(CheckRequest {
+        model: s.identifier.clone()?,
+        labels: s.labels.clone(),
+        route: s.route.clone()?,
+        with_enabled: s.with_enabled,
+        speech_ms: s.speech_ms,
+        answered_ms: s.answered_ms,
+        final_check,
+        snapshot: s.samples.clone(),
+    }))
+}
+
 /// One piece: pushes the samples as they come until the generation changes
-/// or the recording pauses (then everything is committed).
+/// or the recording pauses (then everything is committed); the language
+/// checks run in between.
 fn run(pair: &Pair, generation: u64, from: usize, session: &mut dyn Recognition) {
     let mut cursor = from;
     let mut pcm = Vec::new();
     loop {
-        let finish = {
+        let step = {
             let mut s = lock(pair);
             loop {
                 if s.closed || s.generation != generation {
                     return;
                 }
+                if !s.ended
+                    && tick_due(&mut s)
+                    && let Some(request) = check_request(&s, false)
+                {
+                    break Step::Check(request);
+                }
                 if cursor < s.samples.len() {
                     let till = s.samples.len().min(cursor + MAX_PUSH);
                     pcm.clear();
                     pcm.extend_from_slice(&s.samples[cursor..till]);
-                    break false;
+                    break Step::Push;
                 }
                 if s.ended {
-                    break true;
+                    // `finalize`: an automatic piece asks the identifier once
+                    // more, waiting for it while it loads.
+                    if !s.decided {
+                        if !s.automatic || s.confirmed || s.state == State::Unavailable {
+                            s.decided = true;
+                        } else if s.identifying {
+                            s = pair.1.wait(s).unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        } else if let Some(request) = check_request(&s, true) {
+                            s.decided = true;
+                            break Step::Check(request);
+                        } else {
+                            s.decided = true;
+                        }
+                    }
+                    break Step::Finish;
                 }
                 s = pair
                     .1
@@ -413,16 +560,131 @@ fn run(pair: &Pair, generation: u64, from: usize, session: &mut dyn Recognition)
                     .0;
             }
         };
-        if finish {
-            let events = session.finish();
-            apply(pair, generation, events, true);
+        match step {
+            Step::Push => {
+                let events = session.push(&pcm);
+                cursor += pcm.len();
+                if !events.is_empty() {
+                    apply(pair, generation, events, false);
+                }
+            }
+            Step::Check(request) => identify(pair, generation, *request),
+            Step::Finish => {
+                let events = session.finish();
+                apply(pair, generation, events, true);
+                return;
+            }
+        }
+    }
+}
+
+/// The check on the worker, then `identified` (`confirm` or `settle`).
+fn identify(pair: &Pair, generation: u64, request: CheckRequest) {
+    let ints: Vec<i16> = request
+        .snapshot
+        .iter()
+        .map(|s| (s * 32768.).clamp(-32768., 32767.) as i16)
+        .collect();
+    let speech = routing::speech_only(&ints);
+    let speech_ms = speech.len() / (RATE / 1000);
+    let due = if request.final_check {
+        routing::final_check_due(speech_ms)
+    } else {
+        routing::live_check_due(speech_ms, request.speech_ms, request.answered_ms)
+    };
+    let probabilities = if due {
+        let languages =
+            crate::speech::live_languages(&request.route, &request.labels, request.with_enabled);
+        request.model.identify_speech(&speech, &languages)
+    } else {
+        Vec::new()
+    };
+    let labels = &request.labels;
+    // The route the answer leads to, found before taking the lock.
+    let (verdict, route) = if request.final_check {
+        let verdict = routing::final_verdict(labels, &probabilities, speech_ms);
+        let route = if verdict.sure {
+            crate::speech::live_route_for(&request.route, &verdict.language, request.with_enabled)
+        } else if !probabilities.is_empty() {
+            crate::speech::live_route_among(
+                &request.route,
+                labels,
+                &probabilities,
+                request.with_enabled,
+            )
+        } else {
+            None
+        };
+        (verdict, route)
+    } else if probabilities.is_empty() {
+        (routing::Verdict::default(), None)
+    } else {
+        let verdict = routing::live_verdict(labels, &probabilities, speech_ms);
+        let route = verdict.sure.then(|| {
+            crate::speech::live_route_for(&request.route, &verdict.language, request.with_enabled)
+        });
+        (verdict, route.flatten())
+    };
+    let mut remember = false;
+    {
+        let mut s = lock(pair);
+        // A live answer after the pause is late (`final != _stopped`).
+        if s.generation != generation || s.closed || s.ended != request.final_check {
             return;
         }
-        let events = session.push(&pcm);
-        cursor += pcm.len();
-        if !events.is_empty() {
-            apply(pair, generation, events, false);
+        if request.final_check {
+            // `settle`.
+            if s.state != State::Unavailable
+                && let Some(route) = route
+            {
+                remember = verdict.sure;
+                let shown = if verdict.sure {
+                    verdict.language.clone()
+                } else {
+                    String::new()
+                };
+                follow(&mut s, route, shown);
+            }
+        } else {
+            s.speech_ms = speech_ms;
+            if !probabilities.is_empty() {
+                s.answered_ms = speech_ms;
+                // `confirm`.
+                if verdict.sure
+                    && s.state != State::Unavailable
+                    && let Some(route) = route
+                    && (same_route(&route, &request.route)
+                        || routing::switch_allowed(&verdict, s.confirmed))
+                {
+                    s.confirmed = true;
+                    remember = true;
+                    follow(&mut s, route, verdict.language.clone());
+                }
+            }
         }
+    }
+    pair.1.notify_all();
+    if remember {
+        crate::speech::set_remembered_language(&verdict.language);
+    }
+    crate::repaint::after_ms(0);
+}
+
+fn same_route(a: &crate::speech::LiveRoute, b: &crate::speech::LiveRoute) -> bool {
+    a.key == b.key && a.bases == b.bases
+}
+
+/// `follow`: another route starts the piece over, the same one only shows
+/// the language.
+fn follow(s: &mut Shared, route: crate::speech::LiveRoute, shown: String) {
+    let changed = s.route.as_ref().is_none_or(|r| !same_route(r, &route));
+    if changed {
+        s.route = Some(route);
+        s.language = shown;
+        s.state = State::Listening;
+        new_piece(s);
+    } else if !shown.is_empty() {
+        s.language = shown;
     }
 }
 

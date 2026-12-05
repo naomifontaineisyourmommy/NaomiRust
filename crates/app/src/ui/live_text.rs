@@ -7,9 +7,7 @@
 //! in the `voice` tone) with its styles arrow, "Restore Original" after it,
 //! and the send arrow in the field's corner.
 //!
-//! Ours: the glow is the transcription glow's three colors flowing (faint),
-//! not the accent color; the text doesn't morph between versions, can't be
-//! trimmed with the waveform or edited by a click (see `docs/BACKLOG.md`).
+//! Ours: the text can't be trimmed with the waveform (see `docs/BACKLOG.md`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -59,8 +57,6 @@ const TEXT_SIZE: f32 = 13.;
 /// `kGlowRest`, `kGlowSteps`.
 const GLOW_REST: f32 = 0.35;
 const GLOW_STEPS: usize = 4;
-/// The faint glow's strongest line (like the transcription glow's rim).
-const GLOW_ALPHA: f32 = 0.28;
 /// The text's cache key.
 const TEXT_KEY_ID: i32 = i32::MIN + 11;
 
@@ -214,24 +210,6 @@ impl LivePanel {
     }
 }
 
-/// The three colors of the transcription glow flowing into each other.
-fn glow_color(dark: bool, at: f32) -> gpui::Rgba {
-    let colors: [(f32, f32, f32); 3] = if dark {
-        [(0.12, 0.40, 1.00), (0.22, 0.86, 1.00), (0.43, 0.33, 1.00)]
-    } else {
-        [(0.18, 0.77, 0.78), (0.24, 0.79, 0.63), (0.31, 0.70, 0.94)]
-    };
-    let phase = (at * 1.6 / std::f32::consts::TAU).fract() * 3.;
-    let (i, f) = (phase.floor() as usize % 3, phase.fract());
-    let (a, b) = (colors[i], colors[(i + 1) % 3]);
-    gpui::Rgba {
-        r: a.0 + (b.0 - a.0) * f,
-        g: a.1 + (b.1 - a.1) * f,
-        b: a.2 + (b.2 - a.2) * f,
-        a: 1.,
-    }
-}
-
 impl MainView {
     /// `VoiceLiveText::place` + `paintEvent`: the panel in the composer's
     /// coordinates, its bottom `SKIP` over the bar.
@@ -347,16 +325,18 @@ impl MainView {
             |_, _, _| {},
         );
         // The field: its background, the glow inside its edge, the text.
+        // `PaintGlow`: four 1 px lines inside the edge in the accent color
+        // (`historyRecordCancelActive`), fading inwards.
+        let glow_color = c(p.history_send_icon_fg);
         let glow_el = (glow > 0.01 && !crate::profile::off("shadows")).then(|| {
-            let started = appeared;
             canvas(
                 |_, _, _| {},
                 move |bounds, _, window, _| {
-                    let color = glow_color(dark, started.elapsed().as_secs_f32());
+                    let color = glow_color;
                     let line = lg(1.);
                     for i in 0..GLOW_STEPS {
                         let inset = gpui::px(line * i as f32);
-                        let alpha = GLOW_ALPHA * glow * (GLOW_STEPS - i) as f32 / GLOW_STEPS as f32;
+                        let alpha = color.a * glow * (GLOW_STEPS - i) as f32 / GLOW_STEPS as f32;
                         let r = Bounds::new(
                             bounds.origin + point(inset, inset),
                             gpui::size(
@@ -381,7 +361,7 @@ impl MainView {
             .size_full()
         });
         if glow > 0.01 && !paused {
-            // The colors flow on (and the level moves the glow).
+            // The level moves the glow.
             crate::repaint::after_ms(33);
         }
         let field = div()
@@ -841,7 +821,10 @@ impl MainView {
                 submenu: Some(sub),
             });
         }
-        self.open_popup(PopupMenu::new(entries, true, at));
+        // `RecordBarLive.menu`: maxHeight 400px, unrolled from the bottom left.
+        let mut menu = PopupMenu::new(entries, true, at).bottom_left_origin();
+        menu.max_height = 400.;
+        self.open_popup(menu);
     }
 
     /// `showStyles`: the styles (only the default one here) and "Enhance".

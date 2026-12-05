@@ -337,6 +337,11 @@ pub struct PopupMenu {
     /// `setAdditionalMenuPadding`) and its width at least (`setForceWidth`).
     pub reserve_top: f32,
     pub min_width: f32,
+    /// `maxHeight` (logical px, 0: none): taller content scrolls by the wheel.
+    pub max_height: f32,
+    scroll: f32,
+    /// `setForcedOrigin(BottomLeft)`: the anchor is the bottom left corner.
+    bottom_left: bool,
 }
 
 /// Mouse input over a menu.
@@ -356,6 +361,8 @@ pub enum MenuEvent {
     },
     /// A click outside: the menu goes.
     Dismiss,
+    /// The wheel over the menu (pixels, down positive).
+    Scroll(f32),
     /// An event of the open submenu.
     Child(Box<MenuEvent>),
 }
@@ -365,6 +372,7 @@ pub struct Geometry {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    content_h: f32,
     rows: Vec<(f32, f32)>,
     from_right: bool,
     from_bottom: bool,
@@ -421,7 +429,17 @@ impl PopupMenu {
             top_right: false,
             reserve_top: 0.,
             min_width: 0.,
+            max_height: 0.,
+            scroll: 0.,
+            bottom_left: false,
         }
+    }
+
+    /// Opens above the anchor and unrolls from the bottom left corner
+    /// (`PanelAnimation::Origin::BottomLeft`).
+    pub fn bottom_left_origin(mut self) -> Self {
+        self.bottom_left = true;
+        self
     }
 
     /// Opens to the left of the anchor and unrolls from the top right corner
@@ -543,7 +561,7 @@ impl PopupMenu {
                     row,
                     center: (
                         f32::from(at.x) - geometry.x,
-                        f32::from(at.y) - geometry.y - top,
+                        f32::from(at.y) - geometry.y - top + self.scroll,
                     ),
                     start: Instant::now(),
                     released: None,
@@ -570,6 +588,11 @@ impl PopupMenu {
             }
             MenuEvent::Dismiss => {
                 self.hide();
+                None
+            }
+            MenuEvent::Scroll(delta) => {
+                let most = (geometry.content_h - geometry.h).max(0.);
+                self.scroll = (self.scroll + delta).clamp(0., most);
                 None
             }
         }
@@ -655,7 +678,12 @@ impl PopupMenu {
             y += h;
         }
         let w = width.max(lg(WIDTH_MIN)).max(self.min_width);
-        let h = y + lg(st.scroll_padding);
+        let content_h = y + lg(st.scroll_padding);
+        let h = if self.max_height > 0. {
+            content_h.min(lg(self.max_height))
+        } else {
+            content_h
+        };
         let reserve = self.reserve_top;
         let (ax, ay) = (f32::from(self.anchor.x), f32::from(self.anchor.y));
         let (left, top) = (f32::from(area.origin.x), f32::from(area.origin.y));
@@ -664,7 +692,7 @@ impl PopupMenu {
             top + f32::from(area.size.height),
         );
         let from_right = self.top_right || ax + w > right;
-        let from_bottom = ay + h > bottom;
+        let from_bottom = self.bottom_left || ay + h > bottom;
         // A submenu that does not fit on the right goes left of its parent.
         let flipped = match self.parent {
             Some((parent_x, _)) if from_right => parent_x - w,
@@ -681,6 +709,7 @@ impl PopupMenu {
             y: y.round(),
             w: w.ceil(),
             h,
+            content_h,
             rows,
             from_right,
             from_bottom,
@@ -1154,10 +1183,12 @@ fn render_frame(
     let content = div()
         .absolute()
         .left(gpx(g.x - frame_x))
-        .top(gpx(g.y - frame_y))
+        .top(gpx(g.y - frame_y - menu.scroll))
         .w(gpx(g.w))
-        .h(gpx(g.h))
+        .h(gpx(g.content_h))
         .children(rows);
+    let wheel = handler.clone();
+    let scrolls = g.content_h > g.h;
     // The soft edge that reveals the items (`_fadeMask`, `_fadeLast`).
     let fade_band = g.h * FADE_HEIGHT;
     let reveal = (g.h * ease_out_circ(dt)).min(fh);
@@ -1244,6 +1275,14 @@ fn render_frame(
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .when(scrolls, |d| {
+            d.on_scroll_wheel(move |e, window, cx| {
+                cx.stop_propagation();
+                let dy = -f32::from(e.delta.pixel_delta(gpx(40.)).y);
+                wheel(MenuEvent::Scroll(dy), window, cx);
+                window.refresh();
+            })
+        })
         .child(content)
         .children(band)
         .children(solid);

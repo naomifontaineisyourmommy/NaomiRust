@@ -157,12 +157,11 @@ fn live_events(list: Vec<tinyasr::Event>) -> Vec<LiveEvent> {
 }
 
 impl Engine {
-    /// A live session in `codes` (empty: all of the model's).
+    /// A live session in `codes` (empty: all of the model's), started as
+    /// tdesktop's `RecognitionSession` (no start language, tinyasr's own
+    /// clock).
     pub fn live(&self, codes: &[&str]) -> LiveSession<'_> {
-        let started = std::time::Instant::now();
         let options = tinyasr::Options {
-            start_lang: codes.first().map_or_else(String::new, |c| (*c).to_string()),
-            clock: Some(Box::new(move || started.elapsed().as_secs_f64())),
             beam: beam(),
             ..Default::default()
         };
@@ -219,11 +218,96 @@ impl Identifier {
         let probs = self.model.predict(&speech, tinylid::Mode::Fast);
         self.model.restrict(&probs, &[])
     }
+
+    /// `IdentifyLanguage` on speech already cut (`routing::speech_only`),
+    /// the answer restricted to `languages`.
+    pub fn identify_speech(&self, speech: &[f32], languages: &[String]) -> Vec<f32> {
+        let probs = self.model.predict(speech, tinylid::Mode::Fast);
+        if probs.is_empty() {
+            return probs;
+        }
+        let allowed: Vec<&str> = languages.iter().map(String::as_str).collect();
+        self.model.restrict(&probs, &allowed)
+    }
 }
 
-/// Samples at `rate` brought to the recognizer's 16 kHz: each output sample
-/// averages the input it covers (a box low-pass, enough for speech), then
-/// linear between neighbours when upsampling.
+/// A streaming low-pass and decimation by a whole factor (48 kHz to the
+/// recognizer's 16 kHz): a Kaiser-windowed sinc of 32 taps per output
+/// phase with the cutoff at 97% of the output's Nyquist, like FFmpeg's
+/// `swresample` defaults tdesktop converts with. The output is aligned with
+/// the input (no delay): output `k` is centered at input `k * factor`.
+pub struct Decimator {
+    factor: usize,
+    taps: Vec<f32>,
+    buffer: Vec<f32>,
+}
+
+impl Decimator {
+    pub fn new(factor: usize) -> Decimator {
+        let factor = factor.max(1);
+        let half = 16 * factor;
+        let cutoff = 0.97 / (2. * factor as f64);
+        let beta = 9.;
+        let bessel = |x: f64| {
+            // I0 by its series.
+            let (mut sum, mut term, mut k) = (1., 1., 1.);
+            while term > 1e-12 * sum {
+                term *= (x / (2. * k)) * (x / (2. * k));
+                sum += term;
+                k += 1.;
+            }
+            sum
+        };
+        let norm = bessel(beta);
+        let mut taps: Vec<f64> = (0..=2 * half)
+            .map(|i| {
+                let n = i as f64 - half as f64;
+                let sinc = if n == 0. {
+                    2. * cutoff
+                } else {
+                    (2. * std::f64::consts::PI * cutoff * n).sin() / (std::f64::consts::PI * n)
+                };
+                let r = n / half as f64;
+                sinc * bessel(beta * (1. - r * r).max(0.).sqrt()) / norm
+            })
+            .collect();
+        let sum: f64 = taps.iter().sum();
+        taps.iter_mut().for_each(|t| *t /= sum);
+        Decimator {
+            factor,
+            taps: taps.into_iter().map(|t| t as f32).collect(),
+            buffer: vec![0.; half],
+        }
+    }
+
+    /// Feeds input samples, returns the output samples they complete.
+    pub fn push(&mut self, input: &[f32]) -> Vec<f32> {
+        self.buffer.extend_from_slice(input);
+        let len = self.taps.len();
+        let mut out = Vec::with_capacity(self.buffer.len() / self.factor + 1);
+        let mut pos = 0;
+        while pos + len <= self.buffer.len() {
+            let window = &self.buffer[pos..pos + len];
+            out.push(window.iter().zip(&self.taps).map(|(a, b)| a * b).sum());
+            pos += self.factor;
+        }
+        self.buffer.drain(..pos);
+        out
+    }
+
+    /// The end of the input: the last outputs, as if silence followed.
+    pub fn flush(&mut self) -> Vec<f32> {
+        let half = self.taps.len() / 2;
+        let out = self.push(&vec![0.; half]);
+        self.buffer.clear();
+        self.buffer.resize(half, 0.);
+        out
+    }
+}
+
+/// Samples at `rate` brought to the recognizer's 16 kHz: a whole multiple
+/// through `Decimator`; else each output sample averages the input it covers
+/// (a box low-pass), or linear between neighbours when upsampling.
 pub fn resample_16k(samples: &[f32], rate: u32) -> Vec<f32> {
     const OUT: f64 = 16_000.;
     if rate == 0 || samples.is_empty() {
@@ -231,6 +315,12 @@ pub fn resample_16k(samples: &[f32], rate: u32) -> Vec<f32> {
     }
     if rate == 16_000 {
         return samples.to_vec();
+    }
+    if rate.is_multiple_of(16_000) {
+        let mut decimator = Decimator::new((rate / 16_000) as usize);
+        let mut out = decimator.push(samples);
+        out.extend(decimator.flush());
+        return out;
     }
     let step = rate as f64 / OUT;
     let count = (samples.len() as f64 / step).floor() as usize;
@@ -260,5 +350,37 @@ mod tests {
         assert_eq!(super::resample_16k(&tone, 48_000).len(), 16_000);
         assert_eq!(super::resample_16k(&tone[..44_100], 44_100).len(), 16_000);
         assert_eq!(super::resample_16k(&tone[..8_000], 8_000).len(), 16_000);
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn decimator_streams_and_filters() {
+        let tone = |hz: f32| -> Vec<f32> {
+            (0..48_000)
+                .map(|i| (i as f32 * hz * std::f32::consts::TAU / 48_000.).sin())
+                .collect()
+        };
+        // In chunks the same as at once.
+        let speech = tone(1000.);
+        let mut whole = super::Decimator::new(3);
+        let mut once = whole.push(&speech);
+        once.extend(whole.flush());
+        let mut parts = super::Decimator::new(3);
+        let mut chunked = Vec::new();
+        for chunk in speech.chunks(480 + 7) {
+            chunked.extend(parts.push(chunk));
+        }
+        chunked.extend(parts.flush());
+        assert_eq!(once.len(), 16_000);
+        assert_eq!(once, chunked);
+        // Speech passes, what would fold back into it is cut.
+        let middle = |x: &[f32]| rms(&x[1000..15_000]);
+        assert!((middle(&once) - rms(&speech)).abs() < 0.01);
+        let mut high = super::Decimator::new(3);
+        let folded = high.push(&tone(12_000.));
+        assert!(middle(&folded) < 0.01, "{}", middle(&folded));
     }
 }

@@ -129,8 +129,9 @@ async fn main() -> Result<()> {
         ["probe", "cache-layers"] => probe_cache_layers(),
         ["probe", "devices"] => probe_devices(),
         ["probe", "record"] => probe_record(),
-        ["probe", "transcribe"] => probe_transcribe(false).await,
-        ["probe", "transcribe", "round"] => probe_transcribe(true).await,
+        ["probe", "transcribe"] => probe_transcribe(false, false).await,
+        ["probe", "transcribe", "round"] => probe_transcribe(true, false).await,
+        ["probe", "transcribe", "live"] => probe_transcribe(false, true).await,
         ["logout"] => logout().await,
         ["selftest", "reconnect"] => selftest_reconnect().await,
         ["selftest", "unknown-key"] => selftest_unknown_key().await,
@@ -1421,7 +1422,7 @@ async fn probe_model(
 /// (`messages.getTranscriptionModels`) and transcribes Saved Messages' newest
 /// voice message on this computer (timings, word and character counts only:
 /// never the text).
-async fn probe_transcribe(round: bool) -> Result<()> {
+async fn probe_transcribe(round: bool, live: bool) -> Result<()> {
     use tdr_data::media::{DocKind, MediaView as V, of_message};
     use tdr_speech::rules::{EntryKind, kind_of, set_key};
     let client = logged_in()?;
@@ -1462,7 +1463,13 @@ async fn probe_transcribe(round: bool) -> Result<()> {
     } else {
         DocKind::Voice
     };
-    let limit = if round { 3 } else { 1 };
+    let limit = if live {
+        12
+    } else if round {
+        3
+    } else {
+        1
+    };
     let mut found = Vec::new();
     for peer in peers {
         let history = store.history(peer, 300)?;
@@ -1508,11 +1515,26 @@ async fn probe_transcribe(round: bool) -> Result<()> {
             tdr_speech::ogg::decode(&bytes).map_err(|e| anyhow::anyhow!(e))?
         };
         let seconds = audio.len() as f64 / 16000.;
+        let peak = audio.iter().fold(0f32, |m, s| m.max(s.abs()));
+        if live && peak < 0.05 {
+            println!("{seconds:.1} s, peak {peak:.3}: too quiet, skipped");
+            continue;
+        }
         println!(
             "{} bytes, {seconds:.1} s of audio, decoded in {:.2} s",
             bytes.len(),
             started.elapsed().as_secs_f64()
         );
+        if live {
+            let langs = engine.langs();
+            println!("model languages: {}", langs.len());
+            probe_live(&engine, &audio, &["ru"]);
+            if langs.iter().any(|l| l == "en") {
+                probe_live(&engine, &audio, &["ru", "en"]);
+            }
+            probe_live(&engine, &audio, &[]);
+            continue;
+        }
         let started = std::time::Instant::now();
         let text = engine
             .transcribe_samples(&audio, &["ru"], &mut |_| {}, &|| false)
@@ -1525,6 +1547,73 @@ async fn probe_transcribe(round: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Live text over a recording pushed in real time (320 ms parts, as the
+/// recorder gives them): when each word first shows, behind its end in the
+/// audio. Counts and timings only.
+fn probe_live(engine: &tdr_speech::Engine, audio: &[f32], codes: &[&str]) {
+    use tdr_speech::LiveEvent;
+    const PART: usize = 16_000 * 320 / 1000;
+    let mut session = engine.live(codes);
+    let started = std::time::Instant::now();
+    let mut shown = 0usize;
+    let mut lags = Vec::new();
+    let mut updates = 0;
+    let mut busy = 0f64;
+    let mut committed = 0usize;
+    let mut words_now = 0usize;
+    let mut languages = 0;
+    for (i, part) in audio.chunks(PART).enumerate() {
+        let due = std::time::Duration::from_secs_f64(((i + 1) * PART) as f64 / 16_000.);
+        if let Some(wait) = due.checked_sub(started.elapsed()) {
+            std::thread::sleep(wait);
+        }
+        let t = std::time::Instant::now();
+        let events = session.push(part);
+        busy += t.elapsed().as_secs_f64();
+        let now = started.elapsed().as_secs_f64();
+        for event in events {
+            match event {
+                LiveEvent::Commit(w) => {
+                    committed += w.len();
+                    words_now = committed;
+                }
+                LiveEvent::Partial(w) => {
+                    words_now = committed + w.len();
+                    updates += 1;
+                    for word in w.iter().skip(shown.saturating_sub(committed)) {
+                        lags.push(now - word.end);
+                    }
+                }
+                LiveEvent::Language(_) => languages += 1,
+            }
+            if words_now > shown {
+                shown = words_now;
+            }
+        }
+    }
+    let t = std::time::Instant::now();
+    let rest = session.finish();
+    let finish = t.elapsed().as_secs_f64();
+    let total: usize = rest
+        .iter()
+        .map(|e| match e {
+            LiveEvent::Commit(w) => w.len(),
+            _ => 0,
+        })
+        .sum::<usize>()
+        + committed;
+    lags.sort_by(f64::total_cmp);
+    let pick = |q: f64| lags.get(((lags.len() as f64 - 1.) * q) as usize).copied();
+    println!(
+        "live {:?}: {total} words, {updates} partials, {languages} language switches; word lag: median {:.2} s, p90 {:.2} s; push time {:.0}% of the audio, finish {:.2} s",
+        codes,
+        pick(0.5).unwrap_or(f64::NAN),
+        pick(0.9).unwrap_or(f64::NAN),
+        100. * busy / (audio.len() as f64 / 16_000.),
+        finish,
+    );
 }
 
 async fn probe_folders() -> Result<()> {

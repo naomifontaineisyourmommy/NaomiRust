@@ -130,8 +130,6 @@ pub enum Icon {
     RecordLockTopShadow,
     RecordLockBottom,
     RecordLockBottomShadow,
-    RecordLockBody,
-    RecordLockBodyShadow,
     RecordLockArrow,
     RecordLockRound,
     VoiceOnceBg,
@@ -421,10 +419,6 @@ impl Icon {
             Icon::RecordLockBottom => Source::Png(icon_bytes!("voice_lock__record_lock_bottom")),
             Icon::RecordLockBottomShadow => {
                 Source::Png(icon_bytes!("voice_lock__record_lock_bottom_shadow"))
-            }
-            Icon::RecordLockBody => Source::Png(icon_bytes!("voice_lock__record_lock_body")),
-            Icon::RecordLockBodyShadow => {
-                Source::Png(icon_bytes!("voice_lock__record_lock_body_shadow"))
             }
             Icon::RecordLockArrow => Source::Png(icon_bytes!("voice_lock__voice_arrow")),
             Icon::RecordLockRound => Source::Png(icon_bytes!("voice_lock__input_round_s")),

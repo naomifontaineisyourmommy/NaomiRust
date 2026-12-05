@@ -11,6 +11,9 @@ const MIN_THRESHOLD: f64 = -55.;
 const FINAL_MIN_SPEECH: usize = 500;
 const FINAL_SURE_AT: f32 = 0.6;
 const NEVER_SURE: f32 = 2.;
+const SWITCH_CONFIRMED: f32 = 0.8;
+const STEPS: [usize; 4] = [1000, 2000, 5000, 10000];
+const PAUSE_GROWTH: usize = 100;
 const MIN_PROBABILITY: f32 = 0.1;
 
 /// A model and the languages it is told to hear (the first leads).
@@ -265,6 +268,23 @@ pub fn route_among(
     Some(result)
 }
 
+/// `RestrictLanguages`: the keyboard's languages, then every label a model
+/// could hear (what the identifier may answer while recording).
+pub fn restrict_languages(
+    list: &ModelList,
+    context: &RouteContext,
+    current: &Route,
+    labels: &[String],
+) -> Vec<String> {
+    let mut result = context.candidates.clone();
+    for label in labels {
+        if !result.contains(label) && model_for(list, context, current, label, true).is_some() {
+            result.push(label.clone());
+        }
+    }
+    result
+}
+
 /// `RecordedRoute`: the route for a whole recording (a voice message) from
 /// the identifier's probabilities; `None` when a language is likely but no
 /// model knows it.
@@ -339,6 +359,30 @@ pub fn speech_only(samples: &[i16]) -> Vec<f32> {
         }
     }
     out
+}
+
+/// `LiveCheckDue`: the next step of speech was reached, or the speech
+/// stopped growing (a pause) with something new since the last answer.
+pub fn live_check_due(speech_ms: usize, previous_ms: usize, answered_ms: usize) -> bool {
+    if let Some(&next) = STEPS.iter().find(|&&step| step > answered_ms)
+        && speech_ms >= next
+    {
+        return true;
+    }
+    speech_ms >= STEPS[0]
+        && speech_ms.saturating_sub(previous_ms) < PAUSE_GROWTH
+        && speech_ms.saturating_sub(answered_ms) >= PAUSE_GROWTH
+}
+
+/// `LiveVerdict`.
+pub fn live_verdict(labels: &[String], probabilities: &[f32], speech_ms: usize) -> Verdict {
+    take_verdict(labels, probabilities, sure_at(speech_ms))
+}
+
+/// `SwitchAllowed`: once a language was confirmed, only a surer one moves
+/// recognition to another model.
+pub fn switch_allowed(verdict: &Verdict, confirmed: bool) -> bool {
+    !confirmed || verdict.probability >= SWITCH_CONFIRMED
 }
 
 /// `FinalCheckDue`: enough speech to ask the identifier.

@@ -27,7 +27,7 @@ use tdr_theme::Color;
 
 use super::{Fade, MainView, c};
 use crate::bridge::Command;
-use crate::icons::{Icon, icon, stretched};
+use crate::icons::{Icon, icon};
 use crate::record::{Capture, Listen};
 use crate::scale::{self, lg, px};
 
@@ -304,6 +304,9 @@ struct Rec {
     /// A round video's camera and encoder, its preview's newest frame.
     round: Option<crate::round::RoundRecorder>,
     round_image: Option<(u64, Arc<RenderImage>)>,
+    /// A round video reached its limit (`_fullRecord`): paused for good, the
+    /// lock goes away and Play Once takes its place.
+    full: bool,
 }
 
 impl Rec {
@@ -689,6 +692,7 @@ impl MainView {
             lock_image: None,
             round,
             round_image: None,
+            full: false,
         });
         self.record.live = live.map(super::live_text::LivePanel::new);
         cx.notify();
@@ -945,7 +949,8 @@ impl MainView {
         let Some(rec) = &mut self.record.rec else {
             return;
         };
-        if rec.listen.take().is_none() {
+        // A full round video can't go on.
+        if rec.full || rec.listen.take().is_none() {
             return;
         }
         rec.capture.resume();
@@ -1055,7 +1060,13 @@ impl MainView {
                 return;
             }
             if rec.listen.is_none() && round.duration_ms() >= crate::round::MAX_MS {
-                self.record_stop(true, cx);
+                // `update.finished`: the listen state, nothing is sent yet.
+                rec.full = true;
+                rec.held = false;
+                rec.lock = 1.;
+                rec.lock_shown = Fade::new(1., LOCK_SHOW);
+                rec.lock_shown.set(0.);
+                self.record_pause(cx);
                 return;
             }
         }
@@ -1590,68 +1601,26 @@ impl MainView {
         let content_shadow = (full.0 + SHADOW_CAP, (full.1 - 2. * SHADOW_CAP).max(0.));
         let at = |y: f32| gpui::px(lg(y));
         let mut layers: Vec<AnyElement> = Vec::new();
-        let piece = |glyph: Icon, color: Color, x: f32, y: f32| {
+        // The capsule (`historyRecordLockTop`, `...Body` stretched, `...Bottom`
+        // over their shadows) drawn whole: stretched mask pieces leave seams.
+        let _ = (content, content_shadow);
+        layers.push(
             div()
                 .absolute()
-                .left(px(x))
-                .top(at(y))
-                .child(icon(glyph, color, window))
-                .into_any_element()
-        };
-        layers.push(piece(
-            Icon::RecordLockTopShadow,
-            p.history_to_down_shadow,
-            0.,
-            full.0,
-        ));
-        layers.push(piece(
-            Icon::RecordLockTop,
-            p.history_to_down_bg,
-            LOCK_MARGIN,
-            inner.0,
-        ));
-        layers.push(piece(
-            Icon::RecordLockBottomShadow,
-            p.history_to_down_shadow,
-            0.,
-            content_shadow.0 + content_shadow.1,
-        ));
-        layers.push(piece(
-            Icon::RecordLockBottom,
-            p.history_to_down_bg,
-            LOCK_MARGIN,
-            content.0 + content.1,
-        ));
-        if content_shadow.1 > 0. {
-            layers.push(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(at(content_shadow.0))
-                    .h(at(content_shadow.1))
-                    .child(stretched(
-                        Icon::RecordLockBodyShadow,
-                        p.history_to_down_shadow,
-                        window,
-                    ))
-                    .into_any_element(),
-            );
-        }
-        if content.1 > 0. {
-            layers.push(
-                div()
-                    .absolute()
-                    .left(px(LOCK_MARGIN))
-                    .top(at(content.0))
-                    .h(at(content.1))
-                    .child(stretched(
-                        Icon::RecordLockBody,
-                        p.history_to_down_bg,
-                        window,
-                    ))
-                    .into_any_element(),
-            );
-        }
+                .left(px(LOCK_MARGIN))
+                .top(at(inner.0))
+                .w(px(LOCK_W - 2. * LOCK_MARGIN))
+                .h(at(inner.1.max(2. * CAP)))
+                .rounded(px(CAP))
+                .bg(c(p.history_to_down_bg))
+                .shadow(vec![gpui::BoxShadow {
+                    color: c(p.history_to_down_shadow).into(),
+                    offset: gpui::point(gpui::px(0.), px(1.)),
+                    blur_radius: px(4.),
+                    spread_radius: gpui::px(0.),
+                }])
+                .into_any_element(),
+        );
         if progress < 1. {
             layers.push(
                 div()
@@ -1786,7 +1755,9 @@ impl MainView {
             return Vec::new();
         }
         let right = crate::anim::mix(-LOCK_W, LOCK_RIGHT, value);
-        let bottom = lg(BAR_H) + lg(LOCK_ABOVE) + lg(LOCK_W);
+        // `updateTTLGeometry`: down in the lock's place once it went.
+        let lock_left = if rec.full { rec.lock_shown.value() } else { 1. };
+        let bottom = lg(BAR_H) + lg(LOCK_ABOVE) + lg(LOCK_W) * lock_left;
         let a = ttl.active.value();
         let center = |glyph: Icon, color: Color, opacity: f32| {
             div()

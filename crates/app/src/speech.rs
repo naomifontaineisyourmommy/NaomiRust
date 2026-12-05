@@ -85,6 +85,8 @@ struct Prefs {
     voice_cloud: bool,
     languages: Vec<String>,
     variants: BTreeMap<String, String>,
+    /// `speech.last_language`: the language live text was last sure of.
+    last_language: String,
 }
 
 impl Default for Prefs {
@@ -94,6 +96,7 @@ impl Default for Prefs {
             voice_cloud: false,
             languages: Vec::new(),
             variants: BTreeMap::new(),
+            last_language: String::new(),
         }
     }
 }
@@ -108,6 +111,7 @@ impl Prefs {
             match key {
                 "live_text" => prefs.live_text = value != "0",
                 "voice_cloud" => prefs.voice_cloud = value == "1",
+                "last_language" => prefs.last_language = value.to_string(),
                 "languages" => {
                     prefs.languages = value
                         .split(',')
@@ -127,10 +131,11 @@ impl Prefs {
 
     fn serialize(&self) -> String {
         let mut out = format!(
-            "live_text={}\nvoice_cloud={}\nlanguages={}\n",
+            "live_text={}\nvoice_cloud={}\nlanguages={}\nlast_language={}\n",
             u8::from(self.live_text),
             u8::from(self.voice_cloud),
             self.languages.join(","),
+            self.last_language,
         );
         for (base, code) in &self.variants {
             out += &format!("variant.{base}={code}\n");
@@ -1724,9 +1729,37 @@ fn live_route_of(s: &State, route: tdr_speech::routing::Route) -> LiveRoute {
     }
 }
 
-/// `InitialRoute` (without a chosen language: the keyboard layouts'
-/// languages lead), or the route of a language picked in the panel's menu.
-/// `None` with no model at all.
+/// `Context`: the keyboard layouts' languages and the chosen ones
+/// (`with_enabled: false` once "Auto-Detect" was picked in the panel).
+fn live_context<'a>(
+    s: &State,
+    downloaded: &'a dyn Fn(&str) -> bool,
+    with_enabled: bool,
+) -> tdr_speech::routing::RouteContext<'a> {
+    tdr_speech::routing::RouteContext {
+        candidates: tdr_speech::routing::keyboard_candidates(
+            &crate::emoji_suggest::keyboard_layouts(),
+        ),
+        enabled: if with_enabled {
+            s.enabled_languages()
+        } else {
+            Vec::new()
+        },
+        downloaded,
+        auto_download: s.auto_download(),
+    }
+}
+
+fn plain_route(route: &LiveRoute) -> tdr_speech::routing::Route {
+    tdr_speech::routing::Route {
+        key: route.key.clone(),
+        bases: route.bases.clone(),
+    }
+}
+
+/// `InitialRoute` (the keyboard layouts' and the chosen languages lead, the
+/// remembered language wins without chosen ones), or the route of a
+/// language picked in the panel's menu. `None` with no model at all.
 pub fn live_route(pick: Option<&str>) -> Option<LiveRoute> {
     let s = state();
     if let Some(base) = pick {
@@ -1738,16 +1771,70 @@ pub fn live_route(pick: Option<&str>) -> Option<LiveRoute> {
         return Some(live_route_of(&s, route));
     }
     let downloaded = |key: &str| s.downloaded(key);
-    let context = tdr_speech::routing::RouteContext {
-        candidates: tdr_speech::routing::keyboard_candidates(
-            &crate::emoji_suggest::keyboard_layouts(),
-        ),
-        enabled: s.enabled_languages(),
-        downloaded: &downloaded,
-        auto_download: s.auto_download(),
-    };
-    let route = tdr_speech::routing::starting_route(&s.list, &context)?;
+    let context = live_context(&s, &downloaded, true);
+    let mut route = tdr_speech::routing::starting_route(&s.list, &context)?;
+    if context.enabled.is_empty()
+        && let Some(saved) =
+            tdr_speech::routing::route_for(&s.list, &context, &route, &s.prefs.last_language)
+    {
+        route = saved;
+    }
     Some(live_route_of(&s, route))
+}
+
+/// The language identifier for live text (`acquireLanguageIdentifier`):
+/// blocks while it downloads; call on a worker.
+pub fn live_identifier() -> Option<Arc<Identifier>> {
+    if state().demo {
+        return None;
+    }
+    identifier()
+}
+
+/// `RestrictLanguages` for the current route.
+pub fn live_languages(current: &LiveRoute, labels: &[String], with_enabled: bool) -> Vec<String> {
+    let s = state();
+    let downloaded = |key: &str| s.downloaded(key);
+    let context = live_context(&s, &downloaded, with_enabled);
+    tdr_speech::routing::restrict_languages(&s.list, &context, &plain_route(current), labels)
+}
+
+/// `RouteFor`: the route for a language the identifier is sure of.
+pub fn live_route_for(current: &LiveRoute, base: &str, with_enabled: bool) -> Option<LiveRoute> {
+    let s = state();
+    let downloaded = |key: &str| s.downloaded(key);
+    let context = live_context(&s, &downloaded, with_enabled);
+    let route = tdr_speech::routing::route_for(&s.list, &context, &plain_route(current), base)?;
+    Some(live_route_of(&s, route))
+}
+
+/// `RouteAmong`: the model most of the likely languages go to.
+pub fn live_route_among(
+    current: &LiveRoute,
+    labels: &[String],
+    probabilities: &[f32],
+    with_enabled: bool,
+) -> Option<LiveRoute> {
+    let s = state();
+    let downloaded = |key: &str| s.downloaded(key);
+    let context = live_context(&s, &downloaded, with_enabled);
+    let route = tdr_speech::routing::route_among(
+        &s.list,
+        &context,
+        &plain_route(current),
+        labels,
+        probabilities,
+    )?;
+    Some(live_route_of(&s, route))
+}
+
+/// `SetRememberedLanguage`.
+pub fn set_remembered_language(base: &str) {
+    let mut s = state();
+    if s.prefs.last_language != base {
+        s.prefs.last_language = base.to_string();
+        s.save_prefs();
+    }
 }
 
 /// The route's model is on disk (`Recognizer::downloaded`).
