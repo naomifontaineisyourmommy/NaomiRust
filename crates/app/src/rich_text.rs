@@ -1314,6 +1314,9 @@ fn with_alpha(color: Color, alpha: f32) -> Hsla {
     c
 }
 
+/// Colors over byte ranges of a text (`TextState::tints`).
+pub type Tints = Vec<(Range<usize>, Hsla)>;
+
 /// The state the view keeps for one text.
 #[derive(Clone, Debug, Default)]
 pub struct TextState {
@@ -1330,6 +1333,9 @@ pub struct TextState {
     /// The message field: spoilers touching the caret or the selection are shown
     /// (`refreshSpoilerShown`).
     pub shown_spoilers: Option<Range<usize>>,
+    /// Colors (with their alpha) over ranges of the text, instead of the
+    /// spans' own (the live text's word fades).
+    pub tints: Option<std::rc::Rc<Tints>>,
 }
 
 /// `Message::_linkRipple`: a ripple from the press point, inside the pressed link's
@@ -1859,6 +1865,14 @@ impl RichText {
                     cuts.push(s.range.start);
                 }
             }
+            let tints = self.state.tints.as_deref().map_or(&[][..], Vec::as_slice);
+            for (r, _) in tints {
+                cuts.extend(
+                    [r.start, r.end]
+                        .into_iter()
+                        .filter(|c| *c > range.start && *c < range.end),
+                );
+            }
             cuts.sort_unstable();
             cuts.dedup();
             let mut runs = Vec::new();
@@ -1897,6 +1911,10 @@ impl RichText {
                 } else {
                     color
                 };
+                let color = tints
+                    .iter()
+                    .find(|(r, _)| r.start <= a && b <= r.end)
+                    .map_or(color, |(_, tint)| *tint);
                 let underline_on = !is_mono
                     && (flags & UNDERLINE != 0
                         || (link.is_some() && self.state.hovered_link == link));

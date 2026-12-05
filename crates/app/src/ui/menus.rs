@@ -362,12 +362,25 @@ impl MainView {
     /// "Formatting" submenu (`InputField::contextMenuEventInner`,
     /// `addMarkdownActions`). No "Spelling" yet: there is no spell checker.
     pub(super) fn open_field_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.open_field_menu_for(None, at, cx);
+    }
+
+    /// The menu of a text field (`InputField::contextMenuEvent`): the message
+    /// field's (`None`) has "Formatting", a plain one (the live text) not.
+    pub(super) fn open_field_menu_for(
+        &mut self,
+        target: Option<gpui::Entity<crate::text_input::TextInput>>,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
         use crate::text_input::Tag;
         let can_paste = cx
             .read_from_clipboard()
             .and_then(|item| item.text())
             .is_some_and(|t| !t.is_empty());
-        let input = self.input.read(cx);
+        let rich = target.is_none();
+        let field = target.clone().unwrap_or_else(|| self.input.clone());
+        let input = field.read(cx);
         let selected = input.has_selection();
         let tagged = input.selection_has_tags();
         let format = |label: &str, shortcut: &str, tag: Tag| {
@@ -402,7 +415,7 @@ impl MainView {
                 MenuAction::FieldClearFormat,
             ),
         ];
-        let entries = vec![
+        let mut entries = vec![
             Entry::item(
                 "Undo",
                 Some("Ctrl+Z"),
@@ -430,6 +443,11 @@ impl MainView {
                 MenuAction::FieldSelectAll,
             ),
         ];
+        if !rich {
+            // No "Formatting" and the separator after it.
+            entries.drain(7..9);
+        }
+        self.text_ui.field_target = target;
         self.text_ui.menu = Some(OpenMenu {
             menu: PopupMenu::new(entries, false, at),
             tag: MenuTag::Other,
@@ -906,7 +924,11 @@ impl MainView {
     }
 
     fn menu_action(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
-        let input = self.input.clone();
+        let input = self
+            .text_ui
+            .field_target
+            .take()
+            .unwrap_or_else(|| self.input.clone());
         let field = |window: &mut Window, cx: &mut Context<Self>| {
             window.focus(&input.focus_handle(cx));
             input.clone()

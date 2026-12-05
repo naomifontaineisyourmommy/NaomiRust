@@ -291,8 +291,11 @@ pub(super) struct MediaUi {
     /// refreshed from it) and its chat's kind for the auto-download rules.
     origin: Cell<Option<(PeerKey, i32)>>,
     source: Cell<Option<tdr_data::auto_download::Source>>,
-    /// Bytes received of pictures and documents being downloaded.
+    /// Bytes received of pictures and documents being downloaded (or sent).
     progress: HashMap<String, usize>,
+    /// Files of our messages being uploaded (their local copies): they show
+    /// the progress and are never asked for.
+    pub(super) uploading: HashSet<String>,
     /// Documents known to be downloaded (or not), and those asked about.
     docs: HashMap<String, bool>,
     docs_asked: RefCell<HashSet<String>>,
@@ -368,6 +371,8 @@ pub(super) struct InfoLine {
     pub(super) pinned: bool,
     pub(super) time: String,
     pub(super) read: Option<bool>,
+    /// Being sent: the clock (`historySendingInvertedIcon`) for the checks.
+    pub(super) sending: bool,
 }
 
 /// An item of a message of only emoji (`Ui::Text::IsolatedEmoji`).
@@ -700,6 +705,16 @@ impl MainView {
         self.media_ui.progress.insert(key, loaded);
     }
 
+    /// The local copy of a message with a file went away (sent or failed).
+    pub(super) fn forget_upload(&mut self, item: &crate::bridge::MessageItem) {
+        if let Some(tdr_data::media::MediaView::Document { doc, .. }) = item.media_view.as_deref() {
+            let key = doc.file().key();
+            if self.media_ui.uploading.remove(&key) {
+                self.media_ui.progress.remove(&key);
+            }
+        }
+    }
+
     /// Whether a document is in the file cache (`Document::dataLoaded`); one
     /// the rules auto-download is asked for at once.
     fn document_state(&self, doc: &DocRef) -> DocState {
@@ -707,6 +722,12 @@ impl MainView {
         let key = loc.key();
         if self.media_ui.docs.get(&key) == Some(&true) {
             return DocState::Loaded;
+        }
+        if self.media_ui.uploading.contains(&key) {
+            // The size of a round video still encoding is a guess.
+            let bytes = self.media_ui.progress.get(&key).copied().unwrap_or(0);
+            let till = (doc.size.max(1) as usize * 99) / 100;
+            return DocState::Loading(bytes.min(till));
         }
         if let Some(&bytes) = self.media_ui.progress.get(&key) {
             return DocState::Loading(bytes);
@@ -771,6 +792,9 @@ impl MainView {
             return None;
         }
         let key = doc.file().key();
+        if self.media_ui.uploading.contains(&key) {
+            return None;
+        }
         let loaded = self.document_state(doc) == DocState::Loaded;
         if doc.kind == DocKind::Gif && !loaded {
             return None;
@@ -1955,14 +1979,29 @@ impl MainView {
         };
         let thumb = lg(FILE.thumb);
         let size = doc.size.max(0) as usize;
-        let radial = playing.as_ref().filter(|p| p.buffering).map(|playing| {
+        // Our round video being sent shows its upload (`FileUploader`).
+        let uploading = self
+            .media_ui
+            .uploading
+            .contains(&doc.file().key())
+            .then(|| match self.document_state(doc) {
+                DocState::Loading(bytes) => bytes,
+                _ => 0,
+            });
+        let loading = uploading.or_else(|| {
+            playing
+                .as_ref()
+                .filter(|p| p.buffering)
+                .map(|playing| playing.loading.unwrap_or(size))
+        });
+        let radial = loading.map(|loading| {
             div()
                 .absolute()
                 .left(gpui::px((side - thumb) / 2.))
                 .top(gpui::px((side - thumb) / 2.))
                 .child(radial_circle(
                     thumb,
-                    playing.loading.unwrap_or(size),
+                    loading,
                     size,
                     (p.msg_date_img_bg, p.history_file_thumb_icon_fg),
                     window,
@@ -2332,11 +2371,12 @@ impl MainView {
         };
         // Files may be downloaded (`Data::AutoDownload`); voice messages and
         // music are streamed, never downloaded first.
-        let state = if doc.kind == DocKind::File {
-            self.document_state(doc)
-        } else {
-            DocState::Idle
-        };
+        let state =
+            if doc.kind == DocKind::File || self.media_ui.uploading.contains(&doc.file().key()) {
+                self.document_state(doc)
+            } else {
+                DocState::Idle
+            };
         let thumbed = layout.thumb > FILE.thumb;
         let mut root = div().relative().w(gpui::px(w)).h(gpui::px(h));
         if thumbed {
@@ -3608,7 +3648,9 @@ pub(super) fn render_info_pill(
         .child(info.time.clone())
         .children(info.read.map(|read| {
             div().pl(gpui::px(lg(4.))).child(icon(
-                if read {
+                if info.sending {
+                    Icon::HistorySending
+                } else if read {
                     Icon::HistoryReceived
                 } else {
                     Icon::HistorySent

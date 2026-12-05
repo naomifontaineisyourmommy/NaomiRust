@@ -5,17 +5,21 @@
 //! (sends the text instead of the voice message); the field glows along its
 //! inner edge with the voice. Paused: "Enhance" (`messages.composeMessageWithAI`
 //! in the `voice` tone) with its styles arrow, "Restore Original" after it,
-//! and the send arrow in the field's corner.
+//! and the send arrow in the field's corner. A click on the paused text
+//! makes it a field (`startEditing`): the caret where it was clicked, typing,
+//! Enter sends, the plain field menu.
 //!
 //! Ours: the text can't be trimmed with the waveform (see `docs/BACKLOG.md`).
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Bounds, Context, Edges, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Pixels, Point, StatefulInteractiveElement, Styled, Window, canvas, div, point,
-    prelude::FluentBuilder,
+    AnyElement, AppContext, Bounds, Context, Edges, Focusable, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, Point, StatefulInteractiveElement, Styled, Window, canvas,
+    div, point, prelude::FluentBuilder,
 };
 use tdr_data::tdr_storage::PeerKey;
 use tdr_theme::Color;
@@ -27,6 +31,7 @@ use crate::live::{Live, State};
 use crate::popup_menu::{Entry, MenuAction, PopupMenu};
 use crate::rich_text::TextColors;
 use crate::scale::{self, lg, px};
+use crate::text_input::{FieldMenu, Submit, TextInput};
 
 /// `kMaxLines`.
 const MAX_LINES: f32 = 6.;
@@ -83,6 +88,17 @@ pub(super) struct LivePanel {
     styled: Option<(String, String)>,
     /// The field's height animating (from, to, since).
     height: (f32, f32, Option<Instant>),
+    /// The text as a field (`_field`), while paused, and its listeners.
+    field: Option<gpui::Entity<TextInput>>,
+    /// The text last put into the field (anything else was typed).
+    field_set: String,
+    field_subs: Vec<gpui::Subscription>,
+    /// Where the text was painted (for the click that starts editing).
+    text_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The words' fades and the sweep (`_effects`, `_rebuild`).
+    effects: super::live_effects::Effects,
+    /// The text's lines at the last frame (`RebuildDuration`).
+    lines: usize,
 }
 
 impl LivePanel {
@@ -100,7 +116,19 @@ impl LivePanel {
             styling: None,
             styled: None,
             height: (0., 0., None),
+            field: None,
+            field_set: String::new(),
+            field_subs: Vec::new(),
+            text_bounds: Rc::default(),
+            effects: Default::default(),
+            lines: 1,
         }
+    }
+
+    /// `_field = nullptr`.
+    fn close_field(&mut self) {
+        self.field = None;
+        self.field_subs.clear();
     }
 
     /// `lockRecognizer`: recognition starts and the panel may show.
@@ -127,6 +155,7 @@ impl LivePanel {
             return;
         }
         self.kept = self.shown();
+        self.close_field();
         self.fixed = None;
         self.original = None;
         self.styling = None;
@@ -245,9 +274,32 @@ impl MainView {
             if panel.original.is_none() {
                 panel.original = Some(source);
             }
+            let old = panel.shown();
+            panel
+                .effects
+                .start_rebuild(old, panel.lines, Instant::now());
             panel.fixed = Some(text);
             panel.styling = None;
         }
+        // `changes`: an edited field fixes the text; while it isn't edited,
+        // late words still come into it (`refresh`).
+        if let Some(field) = panel.field.clone() {
+            let typed = field.read(cx).text();
+            if typed != panel.field_set {
+                panel.field_set = typed.clone();
+                panel.fixed = Some(typed);
+            } else if panel.fixed.is_none() && typed != panel.shown() {
+                let text = panel.shown();
+                panel.field_set = text.clone();
+                field.update(cx, |f, cx| {
+                    let at = f.cursor();
+                    f.set_text(text.clone(), cx);
+                    f.set_cursor(at.min(text.len()), cx);
+                });
+            }
+        }
+        let editing = panel.field.clone();
+        let text_bounds = panel.text_bounds.clone();
         let shown = panel.shown();
         let language = if panel.live.language().is_empty() {
             "Detecting…".to_string()
@@ -290,6 +342,33 @@ impl MainView {
         let panel = self.record.live.as_mut()?;
         let field_h = panel.height_to(field_h);
         let scroll = (text_h - (field_h - 2. * padding)).max(0.);
+        // `animateText`: the words that came fade in.
+        let now = Instant::now();
+        panel.lines = layout.lines.len().max(1);
+        if editing.is_some() {
+            panel.effects.settle(&shown);
+        } else {
+            let animate = !crate::profile::off("reveal") && appear >= 1.;
+            panel.effects.update(&shown, animate, now);
+        }
+        if panel.effects.tick(now) {
+            crate::repaint::after_ms(16);
+        }
+        let text_fg = gpui::Hsla::from(c(fg));
+        let accent = gpui::Hsla::from(c(p.history_send_icon_fg));
+        let soft = lg(super::live_effects::SOFT);
+        let sweep = super::live_effects::Sweep {
+            w: width,
+            h: field_h,
+            origin: (lg(SKIP), padding - scroll),
+            line,
+        };
+        let replacing = panel
+            .effects
+            .replacing(now)
+            .map(|(old, left)| (old.to_string(), left));
+        let rebuilding = panel.effects.rebuild().map(|r| r.old.clone());
+        let word_tints = panel.effects.tints(now, text_fg, accent);
         let glow = panel.glow();
         let original = panel.original.is_some();
         let animating = panel.animating();
@@ -315,7 +394,54 @@ impl MainView {
             syntax: [fg; 8],
             copy_hint: false,
         };
-        let (state, _) = self.text_state(key);
+        let (mut state, _) = self.text_state(key);
+        // The replaced or swept-away text over the new one.
+        let mut old_el = None;
+        let mut overlay = None;
+        let old_text = rebuilding
+            .clone()
+            .or_else(|| replacing.as_ref().map(|r| r.0.clone()));
+        if let Some(old) = old_text.filter(|t| !t.is_empty()) {
+            let old_key = (peer, TEXT_KEY_ID + 1);
+            let old_measured = self.rich_measured_sized(old_key, &old, &[], TEXT_SIZE, window);
+            let old_layout = self.rich_layout(old_key, &old_measured, inner.max(1.), (0., 0.));
+            let (mut old_state, _) = self.text_state(old_key);
+            let tints = if rebuilding.is_some() {
+                let panel = self.record.live.as_mut()?;
+                let rebuild = panel.effects.rebuild()?;
+                rebuild.prepare(sweep, (&old_layout, &old), (&layout, &shown), soft, lg(1.));
+                state.tints = Some(Rc::new(
+                    rebuild.fresh_tints(&layout, &shown, text_fg, accent, soft, now),
+                ));
+                overlay = Some(rebuild.overlay(soft, lg(3.), now));
+                rebuild.old_tints(&old_layout, &old, text_fg, soft, now)
+            } else {
+                let left = replacing.as_ref().map_or(0., |r| r.1);
+                let mut faded = text_fg;
+                faded.a *= left;
+                vec![(0..old.len(), faded)]
+            };
+            old_state.tints = Some(Rc::new(tints));
+            old_el = Some(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .child(crate::rich_text::view(
+                        gpui::SharedString::from("live-text-old"),
+                        old_layout,
+                        colors,
+                        old_state,
+                        false,
+                        |_, _, _| {},
+                    )),
+            );
+        }
+        if rebuilding.is_none()
+            && let Some(tints) = word_tints
+        {
+            state.tints = Some(Rc::new(tints));
+        }
         let text_el = crate::rich_text::view(
             gpui::SharedString::from("live-text"),
             layout,
@@ -324,6 +450,51 @@ impl MainView {
             false,
             |_, _, _| {},
         );
+        // `LiveTextRebuild::paint`'s light and grains over the field.
+        let overlay_el = overlay.map(|overlay| {
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let o = bounds.origin;
+                    for (x, w, parts) in &overlay.light {
+                        for &(top, bottom, a0, a1) in parts {
+                            let r = Bounds::from_corners(
+                                o + point(gpui::px(*x), gpui::px(top)),
+                                o + point(gpui::px(x + w), gpui::px(bottom)),
+                            );
+                            let mut c0 = accent;
+                            c0.a *= a0;
+                            let mut c1 = accent;
+                            c1.a *= a1;
+                            window.paint_quad(gpui::fill(
+                                r,
+                                gpui::linear_gradient(
+                                    180.,
+                                    gpui::linear_color_stop(c0, 0.),
+                                    gpui::linear_color_stop(c1, 1.),
+                                ),
+                            ));
+                        }
+                    }
+                    let size = gpui::px(lg(1.));
+                    for &(x, y, opacity) in &overlay.grains {
+                        let mut color = accent;
+                        color.a *= opacity;
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(
+                                o + point(gpui::px(x), gpui::px(y)),
+                                gpui::size(size, size),
+                            ),
+                            color,
+                        ));
+                    }
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        });
         // The field: its background, the glow inside its edge, the text.
         // `PaintGlow`: four 1 px lines inside the edge in the accent color
         // (`historyRecordCancelActive`), fading inwards.
@@ -380,6 +551,7 @@ impl MainView {
                 spread_radius: gpui::px(0.),
             }])
             .children(glow_el)
+            .children(overlay_el)
             .child(
                 div()
                     .absolute()
@@ -388,7 +560,35 @@ impl MainView {
                     .w(gpui::px(inner))
                     .h(gpui::px((field_h - 2. * padding).max(0.)))
                     .overflow_hidden()
-                    .child(div().relative().top(gpui::px(-scroll)).child(text_el)),
+                    .when_some(editing.clone(), |d, field| d.child(field))
+                    .when(editing.is_none(), |d| {
+                        d.child(
+                            div()
+                                .relative()
+                                .top(gpui::px(-scroll))
+                                .child(text_el)
+                                .children(old_el)
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| text_bounds.set(Some(bounds)),
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full(),
+                                ),
+                        )
+                    })
+                    .when(paused && !styling && has_text && editing.is_none(), |d| {
+                        d.cursor(gpui::CursorStyle::IBeam).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.live_start_editing(e.position, window, cx);
+                            }),
+                        )
+                    }),
             )
             .when(paused && has_text, |d| {
                 d.child(if styling {
@@ -915,6 +1115,7 @@ impl MainView {
             return;
         }
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        panel.close_field();
         panel.styling = Some((serial, Instant::now()));
         panel.styled = None;
         let _ = self.commands.send(Command::ComposeAi {
@@ -982,6 +1183,73 @@ impl MainView {
         cx.notify();
     }
 
+    /// `startEditing`: the paused text becomes a field, the caret where it
+    /// was clicked.
+    fn live_start_editing(
+        &mut self,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(peer) = self.selected else {
+            return;
+        };
+        let palette = self.palette();
+        let Some(panel) = &self.record.live else {
+            return;
+        };
+        let shown = panel.shown();
+        if !panel.paused || panel.styling.is_some() || shown.is_empty() || panel.field.is_some() {
+            return;
+        }
+        // The caret's place from the text as it is drawn.
+        let index = match panel.text_bounds.get() {
+            Some(bounds) => {
+                let key = (peer, TEXT_KEY_ID);
+                let measured = self.rich_measured_sized(key, &shown, &[], TEXT_SIZE, window);
+                let width = f32::from(bounds.size.width).max(1.);
+                let layout = self.rich_layout(key, &measured, width, (0., 0.));
+                let local = at - bounds.origin;
+                layout
+                    .hit(gpui::point(f32::from(local.x), f32::from(local.y)))
+                    .index
+            }
+            None => shown.len(),
+        };
+        let line = scale::font(TEXT_SIZE).height;
+        let field = cx.new(|cx| {
+            let mut field = TextInput::new("", palette, cx);
+            field.set_max_height(MAX_LINES * line);
+            field.set_text(shown.clone(), cx);
+            field.set_cursor(index, cx);
+            field
+        });
+        let menu = cx.subscribe(&field, |this: &mut Self, field, FieldMenu(at), cx| {
+            this.open_field_menu_for(Some(field), *at, cx);
+        });
+        let submit = cx.subscribe(&field, |this: &mut Self, field, Submit { text, .. }, cx| {
+            if let Some(panel) = &mut this.record.live {
+                panel.fixed = Some(text.clone());
+            }
+            this.live_send_text(cx);
+            // Not sent (the message field has text): the text stays.
+            if let Some(panel) = &this.record.live
+                && panel.field.is_some()
+            {
+                let text = text.clone();
+                field.update(cx, |f, cx| f.set_text(text, cx));
+            }
+        });
+        window.focus(&field.focus_handle(cx));
+        if let Some(panel) = &mut self.record.live {
+            panel.field_set = shown;
+            panel.effects.clear();
+            panel.field = Some(field);
+            panel.field_subs = vec![menu, submit];
+        }
+        cx.notify();
+    }
+
     /// `reset`: the text before "Enhance".
     fn live_reset(&mut self, cx: &mut Context<Self>) {
         let Some(panel) = &mut self.record.live else {
@@ -990,7 +1258,12 @@ impl MainView {
         if panel.styling.is_some() {
             return;
         }
+        panel.close_field();
         if let Some(original) = panel.original.take() {
+            let old = panel.shown();
+            panel
+                .effects
+                .start_rebuild(old, panel.lines, Instant::now());
             panel.fixed = Some(original);
         }
         cx.notify();

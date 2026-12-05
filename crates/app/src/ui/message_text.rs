@@ -73,6 +73,8 @@ pub(super) struct TextUi {
     ripple: Option<TextRipple>,
     /// Code just copied: its hint stays away until the mouse leaves that line.
     pub(super) code_suppressed: Option<(TextKey, gpui::Bounds<gpui::Pixels>)>,
+    /// The field the open field menu acts on (`None`: the message field).
+    pub(super) field_target: Option<gpui::Entity<crate::text_input::TextInput>>,
 }
 
 struct TextRipple {
@@ -347,6 +349,7 @@ impl MainView {
                     .and_then(|p| p.hit.link),
                 revealed: t.revealed.get(&key).copied(),
                 shown_spoilers: None,
+                tints: None,
                 code_highlight: self.code_highlight(key),
                 ripple: t.ripple.as_ref().filter(|r| r.key == key).map(|r| {
                     let t = (r.start.elapsed().as_secs_f32() * 1000. / RIPPLE_SHOW_MS).min(1.) - 1.;

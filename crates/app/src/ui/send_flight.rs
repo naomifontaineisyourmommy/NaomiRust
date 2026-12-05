@@ -111,6 +111,68 @@ impl MainView {
         entities: &[tdr_data::OutEntity],
         reply: Option<(i32, String, String)>,
     ) {
+        let item = self.echo_item(peer, text, entities, reply);
+        self.push_echo(peer, item);
+    }
+
+    /// The reply of the field as the local copy shows it.
+    pub(super) fn reply_line_for_echo(&self, peer: PeerKey) -> Option<(i32, String, String)> {
+        self.reply_to
+            .get(&peer)
+            .map(|r| (r.msg_id, r.name.clone(), r.text.clone()))
+    }
+
+    /// A voice message or a round video in the history at once, with the
+    /// clock and its upload's progress (`FileUploader` of a local message):
+    /// the key of its file, whose progress comes as `Update::MediaProgress`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn echo_recorded(
+        &mut self,
+        peer: PeerKey,
+        kind: tdr_data::media::DocKind,
+        duration_ms: u64,
+        waveform: &[u8],
+        side: u32,
+        size: usize,
+        reply: Option<(i32, String, String)>,
+    ) -> Option<String> {
+        if self.thread.is_some() || self.newer_available || self.selected != Some(peer) {
+            return None;
+        }
+        let mut item = self.echo_item(peer, "", &[], reply);
+        let view = crate::bridge::recorded_doc_view(
+            i64::from(item.id) - (1 << 40),
+            kind,
+            duration_ms,
+            waveform,
+            side,
+            size,
+        );
+        let key = match &view {
+            tdr_data::media::MediaView::Document { doc, .. } => doc.file().key(),
+            _ => return None,
+        };
+        item.media_view = Some(std::sync::Arc::new(view));
+        self.media_ui.uploading.insert(key.clone());
+        self.push_echo(peer, item);
+        Some(key)
+    }
+
+    fn push_echo(&mut self, peer: PeerKey, item: crate::bridge::MessageItem) {
+        self.pending_sends
+            .push((peer, item.clone(), Instant::now()));
+        let mut list = self.messages.clone();
+        list.push(item);
+        self.set_messages(list);
+    }
+
+    fn echo_item(
+        &mut self,
+        peer: PeerKey,
+        text: &str,
+        entities: &[tdr_data::OutEntity],
+        reply: Option<(i32, String, String)>,
+    ) -> crate::bridge::MessageItem {
         let author = self
             .messages
             .iter()
@@ -142,12 +204,7 @@ impl MainView {
         });
         let id = self.next_local_id;
         self.next_local_id -= 1;
-        let item = crate::bridge::local_echo(id, text, entities, author, reply);
-        self.pending_sends
-            .push((peer, item.clone(), Instant::now()));
-        let mut list = self.messages.clone();
-        list.push(item);
-        self.set_messages(list);
+        crate::bridge::local_echo(id, text, entities, author, reply)
     }
 
     /// The history as the data thread sent it, with our messages it does not
@@ -177,11 +234,13 @@ impl MainView {
                         && !known.contains(&m.id)
                         && !used.contains(&m.id)
                         && m.text == item.text
+                        && same_kind(m, &item)
                 })
                 .map(|m| m.id);
             match real {
                 Some(real) => {
                     used.insert(real);
+                    self.forget_upload(&item);
                     if let Some(f) = &mut self.send_flight
                         && f.msg_id == Some(item.id)
                     {
@@ -200,8 +259,10 @@ impl MainView {
                         heights.insert(real, h);
                     }
                 }
-                // Given up after a while (the server's copy came changed).
-                None if at.elapsed() > Duration::from_secs(60) => {}
+                // Given up after a while (the server's copy came changed); a
+                // file may upload for longer.
+                None if at.elapsed() > Duration::from_secs(60) && item.media_view.is_none() => {}
+                None if at.elapsed() > Duration::from_secs(600) => self.forget_upload(&item),
                 None => {
                     list.push(item.clone());
                     keep.push((p, item, at));
@@ -360,4 +421,15 @@ pub(super) fn mark_text(text: AnyElement, at: Rc<Cell<Option<Point<Pixels>>>>) -
         )
         .child(text)
         .into_any_element()
+}
+
+/// Whether the server's message can be our local copy: both text, or both a
+/// document of the same kind.
+fn same_kind(real: &crate::bridge::MessageItem, echo: &crate::bridge::MessageItem) -> bool {
+    use tdr_data::media::MediaView as V;
+    match (real.media_view.as_deref(), echo.media_view.as_deref()) {
+        (_, None) => true,
+        (Some(V::Document { doc: a, .. }), Some(V::Document { doc: b, .. })) => a.kind == b.kind,
+        _ => false,
+    }
 }

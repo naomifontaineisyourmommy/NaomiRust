@@ -252,6 +252,96 @@ pub enum OutRecorded {
     },
 }
 
+impl OutRecorded {
+    /// The file's bytes and name.
+    pub fn file(&self) -> (&[u8], &'static str) {
+        match self {
+            OutRecorded::Voice { ogg, .. } => (ogg, "audio.ogg"),
+            OutRecorded::Round { mp4, .. } => (mp4, "video.mp4"),
+        }
+    }
+}
+
+/// An uploaded file, ready to be sent (`InputFile`).
+#[derive(Debug, Clone)]
+pub struct Uploaded(enums::InputFile);
+
+/// `upload.saveFilePart` parts in flight at once (`FileUploader`'s
+/// parallel requests).
+const UPLOAD_PARALLEL: usize = 4;
+
+/// Uploads a file in 128 KB parts (`upload.saveFilePart`, or
+/// `saveBigFilePart` past 10 MB, as `FileLoader`'s limits), several at a
+/// time; `progress(bytes sent)` after each part.
+pub async fn upload_file(
+    client: &Client,
+    bytes: &[u8],
+    name: &str,
+    progress: &(dyn Fn(usize) + Send + std::marker::Sync),
+) -> Result<Uploaded> {
+    const PART: usize = 128 * 1024;
+    const BIG: usize = 10 * 1024 * 1024;
+    let file_id = i64::from_le_bytes(tdr_crypto_random());
+    let parts: Vec<Vec<u8>> = bytes.chunks(PART).map(<[u8]>::to_vec).collect();
+    let total = parts.len().max(1) as i32;
+    let big = bytes.len() > BIG;
+    let mut pending = parts.into_iter().enumerate();
+    let mut running = tokio::task::JoinSet::new();
+    let mut sent = 0usize;
+    loop {
+        while running.len() < UPLOAD_PARALLEL
+            && let Some((i, part)) = pending.next()
+        {
+            let client = client.clone();
+            running.spawn(async move {
+                let size = part.len();
+                let result = if big {
+                    client
+                        .invoke(&functions::upload::SaveBigFilePart {
+                            file_id,
+                            file_part: i as i32,
+                            file_total_parts: total,
+                            bytes: part.into(),
+                        })
+                        .await
+                } else {
+                    client
+                        .invoke(&functions::upload::SaveFilePart {
+                            file_id,
+                            file_part: i as i32,
+                            bytes: part.into(),
+                        })
+                        .await
+                };
+                result.map(|_| size)
+            });
+        }
+        let Some(done) = running.join_next().await else {
+            break;
+        };
+        let size =
+            done.map_err(|e| Error::Io(std::io::Error::other(format!("upload task: {e}"))))??;
+        sent += size;
+        progress(sent);
+    }
+    Ok(Uploaded(if big {
+        types::InputFileBig {
+            id: file_id,
+            parts: total,
+            name: name.to_string(),
+        }
+        .into()
+    } else {
+        types::InputFile {
+            id: file_id,
+            parts: total,
+            name: name.to_string(),
+            md5_checksum: String::new(),
+        }
+        .into()
+    }))
+}
+
 /// What the user is doing in a chat (`messages.setTyping`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutAction {
@@ -1747,93 +1837,55 @@ impl Sync {
         self.feed(updates).await
     }
 
-    /// Uploads a file in 128 KB parts (`upload.saveFilePart`, or
-    /// `saveBigFilePart` past 10 MB, as `FileLoader`'s limits).
-    async fn upload_file(&self, bytes: &[u8], name: &str) -> Result<enums::InputFile> {
-        const PART: usize = 128 * 1024;
-        const BIG: usize = 10 * 1024 * 1024;
-        let file_id = i64::from_le_bytes(tdr_crypto_random());
-        let parts: Vec<&[u8]> = bytes.chunks(PART).collect();
-        let total = parts.len().max(1) as i32;
-        let big = bytes.len() > BIG;
-        for (i, part) in parts.iter().enumerate() {
-            if big {
-                self.client
-                    .invoke(&functions::upload::SaveBigFilePart {
-                        file_id,
-                        file_part: i as i32,
-                        file_total_parts: total,
-                        bytes: part.to_vec().into(),
-                    })
-                    .await?;
-            } else {
-                self.client
-                    .invoke(&functions::upload::SaveFilePart {
-                        file_id,
-                        file_part: i as i32,
-                        bytes: part.to_vec().into(),
-                    })
-                    .await?;
-            }
-        }
-        Ok(if big {
-            types::InputFileBig {
-                id: file_id,
-                parts: total,
-                name: name.to_string(),
-            }
-            .into()
-        } else {
-            types::InputFile {
-                id: file_id,
-                parts: total,
-                name: name.to_string(),
-                md5_checksum: String::new(),
-            }
-            .into()
-        })
-    }
-
     /// Sends a recorded voice message or round video (`SendMediaType::Audio`
-    /// / `Round`): uploaded, then `messages.sendMedia`; `view_once` is
-    /// `ttl_seconds = kTimeOnce`.
+    /// / `Round`): uploaded, then `messages.sendMedia`.
     pub async fn send_recorded(
         &mut self,
         peer: PeerKey,
         media: OutRecorded,
         reply_to: Option<OutReply>,
     ) -> Result<Applied> {
+        let (bytes, name) = media.file();
+        let file = upload_file(&self.client, bytes, name, &|_| {}).await?;
+        self.send_uploaded(peer, &media, file, reply_to).await
+    }
+
+    /// `messages.sendMedia` with an uploaded recording; `view_once` is
+    /// `ttl_seconds = kTimeOnce`.
+    pub async fn send_uploaded(
+        &mut self,
+        peer: PeerKey,
+        media: &OutRecorded,
+        file: Uploaded,
+        reply_to: Option<OutReply>,
+    ) -> Result<Applied> {
         let access_hash = self.store.access_hash(peer)?;
         let Some(input) = convert::input_peer(peer, access_hash) else {
             return Ok(Applied::default());
         };
-        let (bytes, name, mime, attribute, view_once) = match media {
+        let (mime, attribute, view_once) = match *media {
             OutRecorded::Voice {
-                ogg,
                 duration_ms,
-                waveform,
+                ref waveform,
                 view_once,
+                ..
             } => (
-                ogg,
-                "audio.ogg",
                 "audio/ogg",
                 enums::DocumentAttribute::from(types::DocumentAttributeAudio {
                     voice: true,
                     duration: (duration_ms / 1000) as i32,
                     title: None,
                     performer: None,
-                    waveform: (!waveform.is_empty()).then(|| waveform.into()),
+                    waveform: (!waveform.is_empty()).then(|| waveform.clone().into()),
                 }),
                 view_once,
             ),
             OutRecorded::Round {
-                mp4,
                 duration_ms,
                 side,
                 view_once,
+                ..
             } => (
-                mp4,
-                "video.mp4",
                 "video/mp4",
                 types::DocumentAttributeVideo {
                     round_message: true,
@@ -1850,12 +1902,11 @@ impl Sync {
                 view_once,
             ),
         };
-        let file = self.upload_file(&bytes, name).await?;
         let media = types::InputMediaUploadedDocument {
             nosound_video: false,
             force_file: false,
             spoiler: false,
-            file,
+            file: file.0,
             thumb: None,
             mime_type: mime.to_string(),
             attributes: vec![attribute],

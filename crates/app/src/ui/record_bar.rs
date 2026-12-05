@@ -32,6 +32,10 @@ use crate::record::{Capture, Listen};
 use crate::scale::{self, lg, px};
 
 /// `st::universalDuration`, `historyRecordLockShowDuration`.
+/// A round video's bytes per second (`round::VIDEO_BITRATE` and the sound):
+/// the local copy's size before the file is finished.
+const ROUND_BYTES_PER_SECOND: usize = 140_000;
+
 const UNIVERSAL: Duration = Duration::from_millis(120);
 const LOCK_SHOW: Duration = Duration::from_millis(150);
 /// The recorder's height (`historySendSize`), the send button's width.
@@ -811,8 +815,21 @@ impl MainView {
             }
             if send {
                 let duration_ms = round.duration_ms();
+                let reply = self.reply_line_for_echo(peer);
                 let reply_to = self.take_reply_for_send(peer);
                 self.stick_to_bottom = true;
+                // The local copy shows at once, while the video is finished
+                // and uploaded (its size estimated by the bitrate).
+                let estimate = (duration_ms as usize * ROUND_BYTES_PER_SECOND) / 1000;
+                let progress_key = self.echo_recorded(
+                    peer,
+                    tdr_data::media::DocKind::Round,
+                    duration_ms,
+                    &[],
+                    crate::round::SIDE,
+                    estimate,
+                    reply,
+                );
                 let commands = self.commands.clone();
                 round.finish(move |mp4| {
                     let Some(mp4) = mp4 else {
@@ -827,21 +844,34 @@ impl MainView {
                             view_once,
                         },
                         reply_to,
+                        progress_key,
                     });
                 });
             }
         } else if send && let Some(voice) = rec.capture.finish() {
+            let reply = self.reply_line_for_echo(peer);
             let reply_to = self.take_reply_for_send(peer);
             self.stick_to_bottom = true;
+            let waveform = tdr_voice::encode_waveform(&voice.waveform);
+            let progress_key = self.echo_recorded(
+                peer,
+                tdr_data::media::DocKind::Voice,
+                voice.duration_ms,
+                &waveform,
+                0,
+                voice.ogg.len(),
+                reply,
+            );
             let _ = self.commands.send(Command::SendRecorded {
                 peer,
                 media: tdr_data::OutRecorded::Voice {
                     ogg: voice.ogg,
                     duration_ms: voice.duration_ms,
-                    waveform: tdr_voice::encode_waveform(&voice.waveform),
+                    waveform,
                     view_once,
                 },
                 reply_to,
+                progress_key,
             });
         }
         cx.notify();

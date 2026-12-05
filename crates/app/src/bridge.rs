@@ -108,6 +108,17 @@ pub enum Command {
         peer: PeerKey,
         media: tdr_data::OutRecorded,
         reply_to: Option<tdr_data::OutReply>,
+        /// The local copy's file key: the upload's progress comes as
+        /// `Update::MediaProgress` of it.
+        progress_key: Option<String>,
+    },
+    /// The recording is uploaded: `messages.sendMedia` (sent by the upload
+    /// task to the data loop).
+    SendUploaded {
+        peer: PeerKey,
+        media: tdr_data::OutRecorded,
+        file: tdr_data::Uploaded,
+        reply_to: Option<tdr_data::OutReply>,
     },
     /// "Recording a voice message" and the like in the chat (`sendActionUpdates`).
     SendAction {
@@ -5689,7 +5700,45 @@ async fn run(
                         peer,
                         media,
                         reply_to,
-                    } => match sync.send_recorded(peer, media, reply_to).await {
+                        progress_key,
+                    } => {
+                        // `FileUploader`: the upload runs beside the data
+                        // loop (the local copy shows its progress), then the
+                        // message is sent.
+                        let (client, tx, back) = (client.clone(), tx.clone(), self_tx.clone());
+                        tokio::spawn(async move {
+                            let (bytes, name) = media.file();
+                            let report = |loaded: usize| {
+                                if let Some(key) = &progress_key {
+                                    let _ = tx.send(Update::MediaProgress {
+                                        key: key.clone(),
+                                        loaded,
+                                    });
+                                }
+                            };
+                            match tdr_data::upload_file(&client, bytes, name, &report).await {
+                                Ok(file) => {
+                                    let _ = back.send(Command::SendUploaded {
+                                        peer,
+                                        media,
+                                        file,
+                                        reply_to,
+                                    });
+                                }
+                                Err(e) => {
+                                    error!("upload recorded: {e}");
+                                    let _ = tx.send(Update::Toast(format!("Not sent: {e}")));
+                                    let _ = tx.send(Update::SendFailed { peer });
+                                }
+                            }
+                        });
+                    }
+                    Command::SendUploaded {
+                        peer,
+                        media,
+                        file,
+                        reply_to,
+                    } => match sync.send_uploaded(peer, &media, file, reply_to).await {
                         Ok(applied) => {
                             absorb_into_thread(&mut shown, peer, &applied.new_messages);
                             send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
@@ -5700,6 +5749,7 @@ async fn run(
                         Err(e) => {
                             error!("send recorded: {e}");
                             let _ = tx.send(Update::Toast(format!("Not sent: {e}")));
+                            let _ = tx.send(Update::SendFailed { peer });
                         }
                     },
                     Command::SendAction { peer, action } => {
@@ -6171,22 +6221,22 @@ fn demo_enhanced(text: &str) -> String {
 /// The demo's media messages (Daniel's chat, `--open=7`): every kind the
 /// chat draws, the pictures drawn locally (`FileLoc::Demo`).
 /// The demo's view of a message the user recorded.
-fn demo_recorded(id: i32, media: &tdr_data::OutRecorded) -> tdr_data::media::MediaView {
+/// A recording's document as a message shows it, before the server has it
+/// (the local copy, the demo).
+pub fn recorded_view(doc_id: i64, media: &tdr_data::OutRecorded) -> tdr_data::media::MediaView {
     use tdr_data::OutRecorded as R;
-    use tdr_data::media::{DocKind, DocRef, MediaView as V};
-    let (kind, duration_ms, waveform, side, size, mime) = match media {
+    let (kind, duration_ms, waveform, side, size) = match media {
         R::Voice {
             ogg,
             duration_ms,
             waveform,
             ..
         } => (
-            DocKind::Voice,
+            tdr_data::media::DocKind::Voice,
             *duration_ms,
-            tdr_data::media::decode_waveform(waveform),
+            waveform.as_slice(),
             0,
             ogg.len(),
-            "audio/ogg",
         ),
         R::Round {
             mp4,
@@ -6194,17 +6244,35 @@ fn demo_recorded(id: i32, media: &tdr_data::OutRecorded) -> tdr_data::media::Med
             side,
             ..
         } => (
-            DocKind::Round,
+            tdr_data::media::DocKind::Round,
             *duration_ms,
-            Vec::new(),
-            *side as i32,
+            &[][..],
+            *side,
             mp4.len(),
-            "video/mp4",
         ),
     };
+    recorded_doc_view(doc_id, kind, duration_ms, waveform, side, size)
+}
+
+/// The same from what is known before the file is ready (a round video
+/// still encoding: its size estimated).
+pub fn recorded_doc_view(
+    doc_id: i64,
+    kind: tdr_data::media::DocKind,
+    duration_ms: u64,
+    waveform: &[u8],
+    side: u32,
+    size: usize,
+) -> tdr_data::media::MediaView {
+    use tdr_data::media::{DocKind, DocRef, MediaView as V};
+    let (side, mime) = match kind {
+        DocKind::Round => (side as i32, "video/mp4"),
+        _ => (0, "audio/ogg"),
+    };
+    let waveform = tdr_data::media::decode_waveform(waveform);
     V::Document {
         doc: DocRef {
-            id: 900_000 + id as i64,
+            id: doc_id,
             access_hash: 0,
             file_reference: Vec::new(),
             dc_id: 0,
@@ -6880,6 +6948,7 @@ pub fn start_demo(
     mpsc::UnboundedReceiver<Update>,
 ) {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
+    let self_cmd = cmd_tx.downgrade();
     let (up_tx, up_rx) = mpsc::unbounded_channel();
     // Reactions changed by clicks: (chat, message) to what it shows now.
     let mut demo_reacted: HashMap<(i64, i32), Option<MessageReactions>> = HashMap::new();
@@ -8085,13 +8154,45 @@ pub fn start_demo(
                     item.sending = false;
                     history.push(item);
                 }
+                // The demo's upload takes three seconds (the local copy's
+                // radial), then the message comes.
+                Command::SendRecorded {
+                    peer,
+                    media,
+                    reply_to,
+                    progress_key: Some(key),
+                } => {
+                    let (tx, back) = (up_tx.clone(), self_cmd.clone());
+                    std::thread::spawn(move || {
+                        let size = media.file().0.len();
+                        for step in 1..=10 {
+                            std::thread::sleep(Duration::from_millis(300));
+                            let _ = tx.send(Update::MediaProgress {
+                                key: key.clone(),
+                                loaded: size * step / 10,
+                            });
+                        }
+                        if let Some(back) = back.upgrade() {
+                            let _ = back.send(Command::SendRecorded {
+                                peer,
+                                media,
+                                reply_to,
+                                progress_key: None,
+                            });
+                        }
+                    });
+                }
                 Command::SendRecorded { media, .. } => {
                     next_id += 1;
                     let mut item = local_echo(next_id, "", &[], demo_author(true), None);
                     item.sending = false;
-                    item.media_view = Some(Arc::new(demo_recorded(next_id, &media)));
+                    item.media_view = Some(Arc::new(recorded_view(
+                        900_000 + i64::from(next_id),
+                        &media,
+                    )));
                     history.push(item);
                 }
+                Command::SendUploaded { .. } => {}
                 Command::SendAction { .. } => {}
                 Command::ComposeAi { serial, text, .. } => {
                     // A tidier text a moment later (no AI in the demo).

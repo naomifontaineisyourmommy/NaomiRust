@@ -404,4 +404,13 @@
   routes from `speech::live_route` (keyboard layouts, chosen languages);
   the panel `ui/live_text.rs` (gear, language menu, Send as text, Enhance via
   `Command::ComposeAi` -> `messages.composeMessageWithAI` tone `voice`,
-  Restore Original, the faint three-color glow inside its edge).
+  Restore Original, the glow of tdesktop inside its edge). On pause a click
+  opens the text in a `TextInput` (`live_start_editing`); appearing words and
+  the Enhance/Restore rebuild are `ui/live_effects.rs` (`Effects`, `Rebuild`,
+  painted as `rich_text::Tints` plus an overlay canvas).
+- Recorded messages show at once: `echo_recorded` (`send_flight.rs`) puts a
+  local copy with a negative document id whose key is in
+  `MediaUi.uploading` (radial from `Update::MediaProgress`, never asked
+  for); the bridge uploads in a task (`tdr_data::upload_file`, parts in
+  parallel) and sends `Command::SendUploaded`; `merge_pending` matches the
+  server's message by text and document kind.

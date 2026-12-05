@@ -45,6 +45,7 @@ mod emoji_set_box;
 mod emoji_suggest_box;
 mod kira;
 mod layers;
+mod live_effects;
 mod live_text;
 mod main_menu;
 mod media;
@@ -2580,6 +2581,7 @@ impl MainView {
             Update::SendFailed { peer } => {
                 if let Some(at) = self.pending_sends.iter().position(|(p, ..)| *p == peer) {
                     let (_, item, _) = self.pending_sends.remove(at);
+                    self.forget_upload(&item);
                     if self.selected == Some(peer) {
                         let list: Vec<MessageItem> = self
                             .messages
@@ -4664,6 +4666,7 @@ impl MainView {
             pinned: item.pinned,
             time: time_text.clone(),
             read: item.read,
+            sending: item.sending,
         };
         let media_key = (pane.peer.unwrap_or(PeerKey::user(0)), item.id);
         self.media_ui.unread.set(item.media_unread);

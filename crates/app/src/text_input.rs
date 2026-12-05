@@ -266,6 +266,9 @@ pub struct TextInput {
     /// clipboard (`FieldTagMimeProcessor`); the cell says whether custom emoji
     /// need Premium there.
     rich_paste: Option<Rc<std::cell::Cell<bool>>>,
+    /// The height it grows to before scrolling (logical px; `None`: the
+    /// message field's).
+    max_height: Option<f32>,
 }
 
 /// One replacement made while typing.
@@ -486,6 +489,7 @@ impl TextInput {
             replaced: Vec::new(),
             suggest: None,
             rich_paste: None,
+            max_height: None,
         }
     }
 
@@ -779,6 +783,28 @@ impl TextInput {
     /// Something besides spaces is typed.
     pub fn has_text(&self) -> bool {
         self.content.chars().any(|c| !c.is_whitespace())
+    }
+
+    /// `setMaxHeight` (logical px): taller text scrolls inside.
+    pub fn set_max_height(&mut self, height: f32) {
+        self.max_height = Some(height);
+    }
+
+    /// Where the caret is (a byte offset).
+    pub fn cursor(&self) -> usize {
+        self.cursor_offset()
+    }
+
+    /// Puts the caret at a byte offset (snapped to a character boundary).
+    pub fn set_cursor(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let mut offset = offset.min(self.content.len());
+        while !self.content.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        self.selected_range = offset..offset;
+        self.selection_reversed = false;
+        self.blink_since = std::time::Instant::now();
+        cx.notify();
     }
 
     pub fn set_single_line(&mut self, single: bool) {
@@ -1985,6 +2011,7 @@ impl Element for TextElement {
         let tags = input.tags.clone();
         let marked = input.marked_range.clone();
         let cache = input.measured.clone();
+        let max_height = input.max_height;
         let mut layout_style = Style::default();
         layout_style.size.width = relative(1.).into();
         let id =
@@ -2007,7 +2034,7 @@ impl Element for TextElement {
                     width,
                     height: px(layout.height)
                         .max(line_height())
-                        .min(crate::scale::px(MAX_HEIGHT)),
+                        .min(max_height.map_or_else(|| crate::scale::px(MAX_HEIGHT), px)),
                 }
             });
         (id, ())
