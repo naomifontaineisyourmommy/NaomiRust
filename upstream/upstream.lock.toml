@@ -3,15 +3,15 @@
 
 repo = "telegramdesktop/tdesktop"
 channel = "stable"
-tag = "v7.5.1"
-commit = "ba156448df18114601c1ede75cfc7a654a553ed1"
-published_at = "2026-12-04T14:58:44Z"
-layer = 236
+tag = "v7.5.3"
+commit = "2ace1e894515be4cf8c9e9c69347346404effe42"
+published_at = "2026-12-11T09:15:49Z"
+layer = 237
 
 [[vendored]]
 path = "schema/api.tl"
 upstream = "Telegram/SourceFiles/mtproto/scheme/api.tl"
-sha256 = "8a1c4c46f42ec4dc4ce837284494a98b019ae6e8cbcfcf710a39fccdb21dcf41"
+sha256 = "8d4e3e6ff6ab3c1ff76673d61b8c8d7070d99b62400c0d72a3954a742cdcdf63"
 
 [[vendored]]
 path = "schema/mtproto.tl"
@@ -3556,7 +3556,7 @@ sha256 = "b912d00db4796f0801580b8bea9748e6967c16691fe3ea31dafa518f9da8522f"
 [[vendored]]
 path = "assets/tdesktop-icons/limits__filled_understood.svg"
 upstream = "Telegram/Resources/icons/limits/filled_understood.svg"
-sha256 = "205267e51b3d372ce46f21749de23e9d76672c713c9a6545278d3dc0b74a3216"
+sha256 = "afab5a7581284f9fce298ea6407276367e908a2dac49339b1b1a947635fd68cb"
 
 [[vendored]]
 path = "assets/tdesktop-icons/chat__input_record_filled.png"
@@ -3861,17 +3861,17 @@ sha256 = "50a80d66149ac7e1c94b3ab1adacd5326be05a113551d294b3b0c17536be853c"
 [[vendored]]
 path = "assets/tdesktop-icons/settings__premium__checklist.svg"
 upstream = "Telegram/Resources/icons/settings/premium/checklist.svg"
-sha256 = "74423a750d46e26d1eb93852746b5d15589bc73fb41f399222004e2fc22c9806"
+sha256 = "6a8d20f659ecfb65956d244aac0c1cc49fe6eb57a48644bb028c71f919c54bea"
 
 [[vendored]]
 path = "assets/tdesktop-icons/settings__premium__peer_colors.svg"
 upstream = "Telegram/Resources/icons/settings/premium/peer_colors.svg"
-sha256 = "2960b11e560d64cc5fa168fda9ce09504501abc45d6e96234c685ebdf7dcd106"
+sha256 = "8e9a2a965f92fbf7b67d7772eadbe410fe86898772580f3c98773b4350bc160c"
 
 [[vendored]]
 path = "assets/tdesktop-icons/settings__premium__rich.svg"
 upstream = "Telegram/Resources/icons/settings/premium/rich.svg"
-sha256 = "b184b90aa7bf1e7bd44b25f8c777510517364142f02118945bbc6fa32c543b59"
+sha256 = "e5f5448d76032660f047e55e0abc1f2db44e0447e59fd3fd0f763ded0bb0bc91"
 
 [[vendored]]
 path = "assets/tdesktop-icons/settings__premium__arrow.png"
@@ -4126,27 +4126,27 @@ sha256 = "37011d73b9e7021ecccd0440ce1a6564621ad04f3b6f446140e997f1c4eb4c5e"
 [[vendored]]
 path = "assets/tdesktop-icons/menu__tabs_undo.svg"
 upstream = "Telegram/Resources/icons/menu/tabs_undo.svg"
-sha256 = "a4c7588badf6f2b7f3d3e2e040d4c2176e58dc0ff71f246635d9832c371fe788"
+sha256 = "7469a071e2001e570a885d28337cc14fffe274c91405814b56edb3352513ea9e"
 
 [[vendored]]
 path = "assets/tdesktop-icons/menu__edit_stars.svg"
 upstream = "Telegram/Resources/icons/menu/edit_stars.svg"
-sha256 = "8c3932535a0488b59069ac544676a7e9697a1436b71c9fe12691fa481e1d9e8d"
+sha256 = "97a427631bfab6fbb069a5f41f3f9ad836fea31dcd234ba2476d48f6bf22468c"
 
 [[vendored]]
 path = "assets/tdesktop-icons/menu__edit_stars_add.svg"
 upstream = "Telegram/Resources/icons/menu/edit_stars_add.svg"
-sha256 = "d05804f7f839aacbe542d3f8dee07d8541bb65421a1be8bd3b9889154a08e665"
+sha256 = "79a51713658fa83fc70ff3fe259bde258f4b36526a805c49b4e87c44870c8567"
 
 [[vendored]]
 path = "assets/tdesktop-icons/menu__search_check.svg"
 upstream = "Telegram/Resources/icons/menu/search_check.svg"
-sha256 = "e65d3da8b6021ba07c00245311a5103681afdf1cb8d5f193d10acd029b8b32c0"
+sha256 = "a8e34d1fc85c1bddf16faceb6cb8cc8b1a5c83ff5648d2c6d14254d59c00677a"
 
 [[vendored]]
 path = "assets/tdesktop-icons/chat__ai_style_tone.svg"
 upstream = "Telegram/Resources/icons/chat/ai_style_tone.svg"
-sha256 = "0016edbf259f409536467bd56572278e23aab7b6d94a3c3271bebbc94c2db148"
+sha256 = "ade603497869a272c5a7618e00aafe3887446c4ef18cf4befd131330748007db"
 
 [[vendored]]
 path = "assets/tdesktop-art/cocoon.webp"
@@ -4241,4 +4241,4 @@ sha256 = "bb1d3096d3f7b01d54a0e8c8972df5bd9cf0498a55fc4358582951fcc2593c6e"
 [[vendored]]
 path = "assets/tdesktop-icons/chat__refresh.svg"
 upstream = "Telegram/Resources/icons/chat/refresh.svg"
-sha256 = "ba5e8f16fc8892ea9e60ca4564c44be73fcca7dd1f6bb48b40a99da90c432383"
+sha256 = "76731b1e2d6385907aa48692b925d3c14ec949c216a132752904a3026bc89b7b"
