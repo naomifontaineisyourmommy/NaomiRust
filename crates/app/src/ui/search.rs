@@ -4,6 +4,7 @@
 //! and the menus of its rows. The data side is `bridge/search.rs`.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -249,6 +250,8 @@ pub(super) struct SearchUi {
     /// "No Results" plays once from here.
     empty_since: Cell<Option<Instant>>,
     empty_image: KeptFrame,
+    /// Channels whose subscribers were asked for.
+    counted: RefCell<HashSet<PeerKey>>,
 }
 
 /// `Ui::SlideAnimation` between two tabs.
@@ -795,6 +798,12 @@ impl MainView {
         let ui = &mut self.search_ui;
         match answer {
             Answer::Suggest(lists) => ui.suggest = *lists,
+            Answer::Count { peer, status } => {
+                let rows = ui.suggest.channels.iter_mut().chain(&mut ui.peers.mine);
+                for row in rows.filter(|r| r.item.peer == peer) {
+                    row.item.status = status.clone();
+                }
+            }
             Answer::Peers {
                 query,
                 scope,
@@ -1455,14 +1464,21 @@ impl MainView {
     }
 
     fn peer_photo(&self, size: f32, d: &crate::bridge::DialogItem) -> AnyElement {
-        self.userpic(
-            size,
-            Some(d.peer),
-            d.photo,
-            &d.initials,
-            d.color,
-            d.is_saved,
-        )
+        self.chat_userpic(size, d)
+    }
+
+    /// A name in a `PeerListRow`: an emoji status stands in the check's place
+    /// (`PeerBadge::Descriptor::bothVerifyAndStatus` is off there).
+    fn peer_row_name(&self, d: &crate::bridge::DialogItem, window: &Window) -> AnyElement {
+        use crate::bridge::PeerBadge;
+        let badge = match d.badge {
+            PeerBadge::Status { id, .. } => PeerBadge::Status {
+                id,
+                verified: false,
+            },
+            other => other,
+        };
+        self.name_with_verification((&d.name, badge, d.verification), false, 0., window)
     }
 
     /// The green dot at a userpic's corner (`size` wide, over `bg`).
@@ -1653,8 +1669,15 @@ impl MainView {
         let p = self.palette();
         let d = &peer.item;
         let font = scale::font(FONT);
-        let (status, online) = recent_status(peer, kind);
-        let badge = (d.unread > 0 && !matches!(kind, Kind::App | Kind::PopularApp | Kind::Found))
+        let (mut status, online) = recent_status(peer, kind);
+        if status.is_empty() && kind == Kind::MyChannel {
+            status = "channel".into();
+            if self.search_ui.counted.borrow_mut().insert(d.peer) {
+                let _ = self.commands.send(Command::Search(Request::Count(d.peer)));
+            }
+        }
+        // Only `RecentRow` has one, the channels' rows are plain `PeerListRow`s.
+        let badge = (d.unread > 0 && kind == Kind::Recent)
             .then(|| self.count_badge(&d.unread.to_string(), d.muted, window));
         let right = if badge.is_some() {
             text_width(
@@ -1706,7 +1729,7 @@ impl MainView {
                     .h(font.line_height())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(p.dialogs_name_fg))
-                    .child(self.name_with_verification(d, false, 0., window)),
+                    .child(self.peer_row_name(d, window)),
             )
             .child(
                 div()
@@ -1797,7 +1820,7 @@ impl MainView {
         let verified = self
             .verification(d.verification, active, super::CHAT_TYPE_SKIP)
             .map(|(icon, _)| icon);
-        let kind = super::chat_type_icon(d.kind).filter(|_| verified.is_none());
+        let kind = super::chat_type_icon(d).filter(|_| verified.is_none());
         let type_icon = kind.map(|(kind, offset)| {
             div()
                 .flex_none()

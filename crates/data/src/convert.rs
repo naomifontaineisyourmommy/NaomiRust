@@ -55,6 +55,7 @@ pub fn user_row(user: &enums::User) -> Option<PeerRow> {
         name,
         username: primary_username(u.username.as_ref(), u.usernames.as_deref()),
         is_megagroup: false,
+        members: None,
         raw: raw(user),
     })
 }
@@ -85,6 +86,10 @@ pub fn chat_row(chat: &enums::Chat) -> Option<PeerRow> {
             name: name.to_string(),
             username,
             is_megagroup,
+            members: match chat {
+                enums::Chat::Channel(c) => c.participants_count,
+                _ => None,
+            },
             raw: raw(chat),
         };
     Some(match chat {

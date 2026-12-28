@@ -4622,3 +4622,23 @@ sha256 = "0541c6219817d1440e2efaabcf8fbee204992a1a6e7c98cea5825df31b552d9c"
 path = "assets/tdesktop-animations/noresults.tgs"
 upstream = "Telegram/Resources/animations/noresults.tgs"
 sha256 = "2e73e73572c701ecfd0db98dc056357ed2feff224b8cc7a6fd7a1f386a0594e7"
+
+[[vendored]]
+path = "assets/tdesktop-icons/dialogs__dialogs_forum.png"
+upstream = "Telegram/Resources/icons/dialogs/dialogs_forum.png"
+sha256 = "ac5cc609cae32956b65409f0b85b3b68940696f8e38f1ae489fa734293523c15"
+
+[[vendored]]
+path = "assets/tdesktop-icons/dialogs__dialogs_forum@2x.png"
+upstream = "Telegram/Resources/icons/dialogs/dialogs_forum@2x.png"
+sha256 = "d1a63054e3841aee4e1e6c685ae7f3e338b22b2c3fbc7056613cc13437d9d64e"
+
+[[vendored]]
+path = "assets/tdesktop-icons/dialogs__dialogs_forum@3x.png"
+upstream = "Telegram/Resources/icons/dialogs/dialogs_forum@3x.png"
+sha256 = "60b02c3329cdbb1e382ef37a4520fdd7014b52403af30897090d210d0c9eea1a"
+
+[[vendored]]
+path = "assets/tdesktop-icons/dialogs__dialogs_chatlist_poll.svg"
+upstream = "Telegram/Resources/icons/dialogs/dialogs_chatlist_poll.svg"
+sha256 = "d44a4266d2f52b1c3209ce6a267ef0c922d8441ef8e4a00ffd559ed21bfe4a59"

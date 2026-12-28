@@ -36,6 +36,7 @@ pub enum Icon {
     DownShadow,
     /// Before a group's name in the chat list.
     ChatGroup,
+    ChatForum,
     ChatChannel,
     ChatBot,
     /// The round "go to original" button of forwarded messages
@@ -283,6 +284,8 @@ pub enum Icon {
     MiniFile,
     /// `dialogsMiniInvoiceIcon` (`payments/payment_card-18x18`).
     MiniInvoice,
+    /// `dialogsMiniPollIcon`.
+    MiniPoll,
     /// `historyPinInIcon` / `Out`: a pinned message's mark before its time.
     HistoryPin,
     /// `historyTranscribeInIcon` / `Out` (`chat/voice_to_text`).
@@ -619,6 +622,7 @@ impl Icon {
             Icon::ReplyUser => Source::Png(icon_bytes!("chat__reply_type_user")),
             Icon::MiniAudio => svg_bytes!("menu__rich__audio", 18, 18),
             Icon::MiniFile => svg_bytes!("local_storage__documents", 18, 18),
+            Icon::MiniPoll => svg_bytes!("dialogs__dialogs_chatlist_poll", 18, 18),
             Icon::MiniInvoice => Source::PngSized(icon_bytes!("payments__payment_card"), 18, 18),
             Icon::HistoryPin => Source::Png(icon_bytes!("history_pin")),
             Icon::Transcribe => Source::Png(icon_bytes!("chat__voice_to_text")),
@@ -670,6 +674,7 @@ impl Icon {
             Icon::DownCircle => icon_bytes!("history_down_circle"),
             Icon::DownShadow => icon_bytes!("history_down_shadow"),
             Icon::ChatGroup => icon_bytes!("dialogs__dialogs_chat"),
+            Icon::ChatForum => icon_bytes!("dialogs__dialogs_forum"),
             Icon::ChatChannel => icon_bytes!("dialogs__dialogs_channel"),
             Icon::ChatBot => icon_bytes!("dialogs__dialogs_bot"),
             Icon::DialogsSent => icon_bytes!("dialogs__dialogs_sent"),

@@ -1102,6 +1102,18 @@ pub struct LastLine {
     pub marks: Vec<std::ops::Range<usize>>,
 }
 
+impl LastLine {
+    /// How much of `accent` is in the service color: not the comma before the
+    /// caption (`lng_dialogs_text_media_wrapped`).
+    pub fn accent_colored(&self) -> usize {
+        let accent = self.accent.as_deref().unwrap_or_default();
+        match accent.strip_suffix(',') {
+            Some(name) if !self.text.is_empty() => name.len(),
+            _ => accent.len(),
+        }
+    }
+}
+
 /// The icon before a file's preview in the chat list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeIcon {
@@ -1109,6 +1121,8 @@ pub enum TypeIcon {
     Audio,
     /// `dialogsMiniInvoiceIcon` before an invoice's title.
     Invoice,
+    /// `dialogsMiniPollIcon` before a poll's question.
+    Poll,
 }
 
 /// The formatting a chat list's preview keeps (`DialogsPreviewText`: italic,
@@ -1319,6 +1333,9 @@ fn last_line_of(store: &Storage, m: &MessageRow, is_channel: bool) -> LastLine {
         };
         line.unread_dot = doc.kind == DocKind::Voice && info.media_unread;
     }
+    if matches!(info.media, Some(describe::Media::Poll(_))) {
+        line.type_icon = Some(TypeIcon::Poll);
+    }
     line
 }
 
@@ -1329,7 +1346,11 @@ fn last_line_content(
     info: &describe::MessageInfo,
 ) -> LastLine {
     let origin = (m.peer, m.id);
-    let (text, spoilers, custom, formats) = preview_text(m, info);
+    let (text, spoilers, custom, formats) = match info.media {
+        // `consumeMessageText`: a poll's and a game's text is theirs, not a caption.
+        Some(describe::Media::Poll(_) | describe::Media::Game(_)) => Default::default(),
+        _ => preview_text(m, info),
+    };
     let view = tdr_data::media::of_message(&m.raw);
     // An album: its messages before this one with the same group.
     if let (Some(group), Some(view)) = (info.grouped_id, &view) {
@@ -2838,6 +2859,10 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
         .then(|| store.peer_full(peer).ok().flatten())
         .flatten()
         .and_then(|raw| describe::full_info(&Some(raw)));
+    // `ChannelData::membersCount`: chats often come without it.
+    let members = info
+        .members
+        .or_else(|| full.as_ref().and_then(|f| f.members));
     let now = Local::now();
     // `TopBarWidget::paintTopBar`: Saved Messages and Replies have no status.
     let status = if is_saved || is_replies {
@@ -2851,12 +2876,10 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
                 .lastseen
                 .map(|l| present::lastseen_text(l, now))
                 .unwrap_or_else(|| "last seen a long time ago".into()),
-            ChatKind::Group => info
-                .members
+            ChatKind::Group => members
                 .map(|n| present::count_text(n.max(1), "member", "members"))
                 .unwrap_or_default(),
-            ChatKind::Channel => info
-                .members
+            ChatKind::Channel => members
                 .map(|n| present::count_text(n.max(1), "subscriber", "subscribers"))
                 .unwrap_or_default(),
         }

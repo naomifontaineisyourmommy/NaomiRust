@@ -79,6 +79,26 @@ pub fn run(config: Config, paths: Paths, file: &str) {
         println!("similar {}", peers(&s.recommended));
         println!("apps {}", peers(&s.apps));
         println!("popular {}", peers(&s.popular));
+        // The subscribers of the first channels without them.
+        let unknown = || s.channels.iter().filter(|p| p.item.status.is_empty());
+        let asked = unknown().take(ROWS).count();
+        println!("channels without a count {}", unknown().count());
+        let one = (s.channels.iter()).filter(|p| p.item.status.starts_with("1 "));
+        println!("channels with a count of one {}", one.count());
+        for peer in unknown().take(ROWS) {
+            let _ = commands.send(Command::Search(Request::Count(peer.item.peer)));
+        }
+        let mut counted = 0;
+        if asked > 0 {
+            next(
+                &mut |a| {
+                    counted += usize::from(matches!(a, Answer::Count { .. }));
+                    counted == asked
+                },
+                WAIT,
+            );
+        }
+        println!("counted {counted} of {asked}");
     }
     for (i, query) in queries.lines().enumerate() {
         println!("== query {}", i + 1);

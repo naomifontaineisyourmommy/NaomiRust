@@ -1271,7 +1271,8 @@ pub fn peer_info(row: &PeerRow) -> PeerInfo {
                         r.manage_call
                     }),
                 call_empty: c.call_active && !c.call_not_empty,
-                members: c.participants_count,
+                // Most objects come without it: the last known one.
+                members: c.participants_count.or(row.members),
                 photo: chat_photo(&c.photo),
                 verified: c.verified,
                 emoji_status: c.emoji_status.as_ref().and_then(status_document),

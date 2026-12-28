@@ -958,16 +958,7 @@ impl MainView {
         let font = scale::font(14.);
         let title_font = scale::font(TITLE_FONT);
         let [pl, pt, pr, pb] = BOX_PADDING;
-        let userpic = chat.as_ref().map(|c| {
-            self.userpic(
-                LEAVE_USERPIC,
-                Some(c.peer),
-                c.photo,
-                &c.initials,
-                c.color,
-                false,
-            )
-        });
+        let userpic = chat.as_ref().map(|c| self.chat_userpic(LEAVE_USERPIC, c));
         // `AddSkip` twice around the userpic line (`defaultVerticalListSkip`).
         let head = div()
             .flex()

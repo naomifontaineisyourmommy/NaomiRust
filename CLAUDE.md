@@ -338,6 +338,8 @@
 - Opening a chat shows the cache first through the `cache reader` thread
   (`Storage::open_reader`, `spawn_cache_reader`): history, pinned
   (`tdr_data::cached_pinned`) and background (`cached_wallpaper`).
+- `peers.members` (schema 11) keeps a channel's member count: most channel objects come
+  without it (`COALESCE` in `put_peer`), so never read the count from the blob alone.
 - Unread reactions: `dialogs.unread_reactions` (schema 10), patched by
   `updateMessageReactions` (`describe::reactions_unread`), read by
   `Sync::read_message_contents` (`Command::ReadContents` from `scan_visible`);
@@ -478,7 +480,10 @@
   the same device pixels), messages' pictures `picture_canvas`.
 - Stories: `tdr_data::stories` (pure state), `bridge/stories.rs` (`Update::Stories`),
   `ui/stories.rs` (the strip in the search field and open under it, `with_story_ring` for chat
-  rows), rings `vector::paint_ring`. Nothing opens stories yet. The demo has several;
+  rows; the archive's strip stands in its header, `StoriesView.hidden`), rings
+  `vector::paint_ring`. Nothing opens stories yet. The demo has several;
   `tdr probe stories` loads the real ones (counts only).
+- A chat's userpic is `MainView::chat_userpic` (forums are rounded squares), not `userpic`.
+  A new `Area` with a scrollbar must be added to `MainView::dragging`, or it can't be dragged.
 - Third-party verification icons: `MainView::verification`, `author_verification`; hidden by
   "Hide Third-Party Verification" in NaomiRust Settings.

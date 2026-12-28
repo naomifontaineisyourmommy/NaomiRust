@@ -37,6 +37,7 @@ use tracing::{debug, info, warn};
 
 pub use tdr_storage;
 pub use tdr_tl;
+pub use tdr_tl::enums::messages::ChatFull;
 
 /// Formatting of a message being sent, in UTF-16 offsets.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1644,20 +1645,12 @@ impl Sync {
     /// is opened: `channels.getFullChannel`): stored with the peers that came with
     /// it (the channel itself, its discussion group). Returns it.
     pub async fn load_full(&mut self, peer: PeerKey) -> Result<Option<describe::FullInfo>> {
-        let enums::messages::ChatFull::ChatFull(full) = match peer.kind {
+        let full = match peer.kind {
             PeerKind::Channel => {
-                let Some(access_hash) = self.store.access_hash(peer)? else {
+                let Some(request) = self.full_channel_request(peer) else {
                     return Ok(None);
                 };
-                self.client
-                    .invoke(&functions::channels::GetFullChannel {
-                        channel: types::InputChannel {
-                            channel_id: peer.id,
-                            access_hash,
-                        }
-                        .into(),
-                    })
-                    .await?
+                self.client.invoke(&request).await?
             }
             // A basic group (`messages.getFullChat`): its reactions.
             PeerKind::Chat => {
@@ -1667,13 +1660,42 @@ impl Sync {
             }
             _ => return Ok(None),
         };
-        let peer_rows: Vec<_> = full
+        self.keep_full(peer, &full)
+    }
+
+    /// The request for a channel's full info, to be sent in a task.
+    pub fn full_channel_request(
+        &self,
+        peer: PeerKey,
+    ) -> Option<functions::channels::GetFullChannel> {
+        let access_hash = self.store.access_hash(peer).ok().flatten()?;
+        Some(functions::channels::GetFullChannel {
+            channel: types::InputChannel {
+                channel_id: peer.id,
+                access_hash,
+            }
+            .into(),
+        })
+    }
+
+    /// Stores a chat's full info and returns it.
+    pub fn keep_full(
+        &mut self,
+        peer: PeerKey,
+        full: &ChatFull,
+    ) -> Result<Option<describe::FullInfo>> {
+        let ChatFull::ChatFull(full) = full;
+        let raw = convert::raw(&full.full_chat);
+        let info = describe::full_info(&raw);
+        let mut peer_rows: Vec<_> = full
             .users
             .iter()
             .filter_map(convert::user_row)
             .chain(full.chats.iter().filter_map(convert::chat_row))
             .collect();
-        let raw = convert::raw(&full.full_chat);
+        for p in peer_rows.iter_mut().filter(|p| p.key == peer) {
+            p.members = p.members.or(info.as_ref().and_then(|i| i.members));
+        }
         self.store.write(|w| {
             for p in &peer_rows {
                 w.put_peer(p)?;
@@ -1683,7 +1705,7 @@ impl Sync {
             }
             Ok(())
         })?;
-        Ok(describe::full_info(&raw))
+        Ok(info)
     }
 
     /// Sends a text message and records it in the cache.
@@ -3838,6 +3860,7 @@ mod tests {
                     access_hash: None,
                     is_min: true,
                     is_megagroup: false,
+                    members: None,
                     name: String::new(),
                     username: None,
                     raw: None,

@@ -6,18 +6,20 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, Rgba,
-    Styled, Window, canvas, div,
+    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Rgba, Styled, Window, canvas, div,
 };
 use tdr_data::stories::Counts;
 use tdr_data::tdr_storage::PeerKey;
 use tdr_theme::Palette;
 
+use super::archive::{self, TITLE_FONT};
 use super::chrome::{FILTER_PADDING, FILTER_SKIP, SEARCH_HEIGHT};
-use super::{Area, DIALOG_PHOTO, DIALOG_ROW_HEIGHT, MainView, TOP_BAR_HEIGHT, c, px};
+use super::{Area, DIALOG_PHOTO, DIALOG_ROW_HEIGHT, MainView, TOP_BAR_HEIGHT, c, px, text_width};
 use crate::anim::{Simple, linear, mix, sine_in_out, value};
 use crate::bridge::stories::{StoriesView, StoryEntry};
 use crate::one_line::one_line;
+use crate::present;
 use crate::scale::{self, lg};
 use crate::vector::{Cap, Segments, Stroke, paint_ring, paint_strokes};
 
@@ -75,6 +77,8 @@ const HIDE_DURATION: f32 = 200.;
 #[derive(Default)]
 pub(super) struct StoriesUi {
     view: Arc<StoriesView>,
+    /// The archive is open: its strip is the one that opens.
+    archive: bool,
     /// `_storiesExplicitExpand` and the strip's height, 0 to 1.
     open: bool,
     height: Option<Simple>,
@@ -92,8 +96,35 @@ pub(super) struct StoriesUi {
 }
 
 impl StoriesUi {
+    /// Nobody has stories in the main list.
     pub(super) fn empty(&self) -> bool {
         self.view.strip.is_empty()
+    }
+
+    fn strip(&self, archive: bool) -> &[StoryEntry] {
+        if archive {
+            &self.view.hidden
+        } else {
+            &self.view.strip
+        }
+    }
+
+    /// `_expandedAnimation`, 0 to 2, of one of the strips.
+    fn morphed(&self, archive: bool) -> f32 {
+        if archive != self.archive {
+            return 0.;
+        }
+        value(&self.morph, if self.expanded { 2. } else { 0. })
+    }
+
+    /// `Widget::updateStoriesTitleShown`: "Archived chats" gives its place to
+    /// the collapsed strip.
+    pub(super) fn archive_title(&self) -> f32 {
+        if self.view.hidden.is_empty() {
+            1.
+        } else {
+            self.morphed(true).min(1.)
+        }
     }
 
     pub(super) fn of(&self, peer: PeerKey) -> Option<Counts> {
@@ -157,7 +188,7 @@ impl StoriesUi {
     }
 
     fn scroll_max(&self, width: f32) -> f32 {
-        let n = self.view.strip.len() as f32;
+        let n = self.strip(self.archive).len() as f32;
         (lg(FULL.left) + n * single_full() - width).max(0.)
     }
 }
@@ -232,6 +263,22 @@ fn layout(count: usize, mine: bool, width: f32, scroll: f32, last: f32, expanded
     }
 }
 
+/// A userpic's size and top on the way from the small to the full strip.
+fn photo_place(l: &Layout, last: f32) -> (f32, f32) {
+    (
+        mix(lg(SMALL.photo), lg(FULL.photo), l.ratio),
+        mix(lg(SMALL.photo_top), lg(FULL.photo_top), last),
+    )
+}
+
+/// The top of the small userpic `index` (`ySmall`): the first ones go down
+/// faster.
+fn small_top(l: &Layout, index: isize, photo_top: f32) -> f32 {
+    let top = lg(SMALL.photo_top);
+    let place = SMALL_SHOWN as isize - (l.small_from + index) + l.small_skip;
+    top + (photo_top - top) * place as f32 / 0.5
+}
+
 /// The collapsed strip's width.
 fn small_width(count: usize, mine: bool) -> f32 {
     let shown = SMALL_SHOWN.min(count - usize::from(count > 1 && mine));
@@ -303,7 +350,7 @@ fn live_badge(p: &Palette, x: f32, y: f32, side: f32) -> Div {
                 .text_color(c(p.active_button_fg))
                 .text_size(font.size)
                 .line_height(px(11.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::SEMIBOLD)
                 .whitespace_nowrap()
                 .child("LIVE"),
         )
@@ -311,9 +358,10 @@ fn live_badge(p: &Palette, x: f32, y: f32, side: f32) -> Div {
 
 impl MainView {
     pub(super) fn stories_changed(&mut self, view: Arc<StoriesView>) {
-        self.stories_ui.view = view;
-        if self.stories_ui.empty() {
-            self.stories_ui.collapse();
+        let ui = &mut self.stories_ui;
+        ui.view = view;
+        if ui.strip(ui.archive).is_empty() {
+            ui.collapse();
         }
     }
 
@@ -329,8 +377,12 @@ impl MainView {
             ui.hiding = Some(Simple::new(from, till, HIDE_DURATION, linear));
             ui.hidden = hidden;
         }
-        if hidden || self.archive_open || self.forum.is_some() {
+        if hidden || ui.archive != self.archive_open || self.forum.is_some() {
             ui.collapse();
+        }
+        if ui.archive != self.archive_open {
+            ui.archive = self.archive_open;
+            ui.scroll = 0.;
         }
         if ui.open && offset > ui.opened_at + lg(DIALOG_ROW_HEIGHT) {
             ui.toggle(false, offset);
@@ -348,31 +400,49 @@ impl MainView {
     }
 
     /// The strip over the search field and under it, for the whole chat list
-    /// `width` wide.
+    /// `width` wide; the archive's stands in its title's place, with their
+    /// number after it. While the archive slides the leaving list has its own,
+    /// closed.
     pub(super) fn render_stories(
         &self,
+        archive: bool,
         width: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let ui = &self.stories_ui;
-        let hidden = ui.hidden();
-        if ui.empty() || hidden >= 1. {
+        let current = archive == ui.archive;
+        let hidden = if current { ui.hidden() } else { 0. };
+        let items = ui.strip(archive);
+        if items.is_empty() || hidden >= 1. {
             return None;
         }
         let p = self.palette();
-        let items = &ui.view.strip;
         let mine = items[0].mine;
-        let last = ui.ratio();
-        let scroll = ui.scroll.clamp(0., ui.scroll_max(width));
-        let expanded = value(&ui.morph, if ui.expanded { 2. } else { 0. });
+        let (last, scroll) = if current {
+            (ui.ratio(), ui.scroll.clamp(0., ui.scroll_max(width)))
+        } else {
+            (0., 0.)
+        };
+        let expanded = ui.morphed(archive);
         let l = layout(items.len(), mine, width, scroll, last, expanded);
 
         // `setLayoutConstraints`, `countSmallGeometry`: in the field, at its
         // right.
-        let small_w = small_width(items.len(), mine);
+        let title = archive.then(|| {
+            // `lng_stories_row_count`.
+            let text = present::count_text(items.len() as i32, "Story", "Stories");
+            let w = text_width(window, &text, TITLE_FONT, FontWeight::SEMIBOLD);
+            (text, w.ceil())
+        });
+        let small_w =
+            small_width(items.len(), mine) + title.as_ref().map_or(0., |(_, w)| w + lg(SMALL.left));
         let small_h = 2. * lg(SMALL.photo_top) + lg(SMALL.photo);
-        let small_x = width - lg(FILTER_SKIP) - lg(FILTER_PADDING) - small_w;
+        let small_x = if archive {
+            archive::title_left(window) - lg(SMALL.left) - lg(SMALL.photo_left)
+        } else {
+            width - lg(FILTER_SKIP) - lg(FILTER_PADDING) - small_w
+        };
         let small_y =
             lg((TOP_BAR_HEIGHT - SEARCH_HEIGHT) / 2.) + ((lg(SEARCH_HEIGHT) - small_h) / 2.);
         let full_y = lg(TOP_BAR_HEIGHT);
@@ -385,9 +455,44 @@ impl MainView {
             .w(gpui::px(width))
             .h(gpui::px(mix(small_h, lg(FULL_HEIGHT), l.ratio)));
         // What the circles around userpics cut out of those under them.
-        let under = blend(c(p.filter_input_inactive_bg), c(p.dialogs_bg), l.ratio);
-        for part in self.story_parts(&l, last, under, window) {
+        let small_bg = if archive {
+            p.window_bg
+        } else {
+            p.filter_input_inactive_bg
+        };
+        let under = blend(c(small_bg), c(p.dialogs_bg), l.ratio);
+        for part in self.story_parts(items, &l, last, under, window) {
             root = root.child(part);
+        }
+        let title_shown = 1. - expanded.min(1.);
+        if let Some((text, w)) = title.filter(|_| title_shown > 0.) {
+            // After the last of the small userpics.
+            let (photo, top) = photo_place(&l, last);
+            let index = l.small_till - 1 - l.small_from;
+            let font = scale::font(TITLE_FONT);
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(gpui::px(
+                        l.left
+                            + l.single * index as f32
+                            + l.photo_left
+                            + photo
+                            + lg(SMALL.photo_left)
+                            + lg(SMALL.left),
+                    ))
+                    .top(gpui::px(
+                        mix(small_top(&l, index, top), top, l.expand)
+                            + (photo - f32::from(font.line_height())) / 2.,
+                    ))
+                    .w(gpui::px(w + 1.))
+                    .text_size(font.size)
+                    .line_height(font.line_height())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(p.dialogs_name_fg))
+                    .opacity(title_shown)
+                    .child(one_line(text)),
+            );
         }
         let area = if last > 0. {
             div()
@@ -459,20 +564,24 @@ impl MainView {
                 .overflow_hidden()
                 .opacity(1. - hidden)
                 .child(root)
-                .child(area)
+                .children(current.then_some(area))
                 .into_any_element(),
         )
     }
 
     /// `List::paint`: what is drawn, in its order.
-    fn story_parts(&self, l: &Layout, last: f32, under: Rgba, window: &Window) -> Vec<AnyElement> {
+    fn story_parts(
+        &self,
+        items: &[StoryEntry],
+        l: &Layout,
+        last: f32,
+        under: Rgba,
+        window: &Window,
+    ) -> Vec<AnyElement> {
         let p = self.palette();
-        let items = &self.stories_ui.view.strip;
         let line = mix(lg(SMALL.line), lg(FULL.line), l.expand) / 2.;
         let line_read = mix(lg(SMALL.line_read), lg(FULL.line_read), l.expand) / 2.;
-        let photo = mix(lg(SMALL.photo), lg(FULL.photo), l.ratio);
-        let top_small = lg(SMALL.photo_top);
-        let photo_top = mix(top_small, lg(FULL.photo_top), last);
+        let (photo, photo_top) = photo_place(l, last);
 
         struct Single<'a> {
             x: f32,
@@ -483,9 +592,7 @@ impl MainView {
         let lookup = |index: isize| {
             let small_at = l.small_from + index;
             let full_at = l.full_from + index;
-            let y_small = top_small
-                + (photo_top - top_small) * (SMALL_SHOWN as isize - small_at + l.small_skip) as f32
-                    / 0.5;
+            let y_small = small_top(l, index, photo_top);
             let small = (l.expand < 1. && small_at < l.small_till && small_at >= l.small_skip)
                 .then(|| items.get(small_at as usize))
                 .flatten();
@@ -507,7 +614,7 @@ impl MainView {
         let gradient = |s: &Single, parts: &mut Vec<AnyElement>| {
             if let Some(full) = s.full {
                 let font = scale::font((NAME_FONT * last).max(1.));
-                let space = super::text_width(window, " ", NAME_FONT, gpui::FontWeight::NORMAL);
+                let space = text_width(window, " ", NAME_FONT, FontWeight::NORMAL);
                 let w = last * (single_full() - 2. * space.round());
                 let top = lg(NAME_TOP) + photo_top + photo - lg(FULL.photo_top) - lg(FULL.photo);
                 let fg = if full.counts.unread > 0 || full.mine {

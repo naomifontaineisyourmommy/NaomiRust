@@ -26,6 +26,8 @@ pub struct StoryEntry {
 pub struct StoriesView {
     /// The strip, empty when nobody has stories.
     pub strip: Vec<StoryEntry>,
+    /// The archive's (`StorySourcesList::Hidden`).
+    pub hidden: Vec<StoryEntry>,
     /// How many archived peers have stories, how many of them unseen
     /// (`Folder::storiesCount`).
     pub archived: Counts,
@@ -44,6 +46,14 @@ fn my_story_first(strip: &mut Vec<StoryEntry>, me: impl FnOnce() -> StoryEntry) 
     match strip.iter().position(|e| e.mine) {
         Some(i) => strip[..=i].rotate_right(1),
         None => strip.insert(0, me()),
+    }
+}
+
+fn archived_counts(hidden: &[StoryEntry]) -> Counts {
+    Counts {
+        total: hidden.len() as u32,
+        unread: hidden.iter().filter(|e| e.counts.unread > 0).count() as u32,
+        live: false,
     }
 }
 
@@ -72,14 +82,13 @@ fn view(sync: &Sync) -> StoriesView {
         .map(|(peer, counts)| entry(peer, counts))
         .collect();
     my_story_first(&mut strip, || entry(me, Counts::default()));
-    let hidden = sync.stories().list(true);
+    let hidden: Vec<_> = (sync.stories().list(true).into_iter())
+        .map(|(peer, counts)| entry(peer, counts))
+        .collect();
     StoriesView {
         strip,
-        archived: Counts {
-            total: hidden.len() as u32,
-            unread: hidden.iter().filter(|(_, c)| c.unread > 0).count() as u32,
-            live: false,
-        },
+        archived: archived_counts(&hidden),
+        hidden,
         counts: sync.stories().counts(),
     }
 }
@@ -150,7 +159,7 @@ pub(super) fn step(
     }
 }
 
-/// The demo's stories: some unseen, one live, ours to add, one archived.
+/// The demo's stories: some unseen, one live, ours to add, two archived.
 pub(super) fn demo(dialogs: &[DialogItem], archived: &[DialogItem]) -> StoriesView {
     let counts = |total, unread, live| Counts {
         total,
@@ -167,21 +176,28 @@ pub(super) fn demo(dialogs: &[DialogItem], archived: &[DialogItem]) -> StoriesVi
         ("Elena", counts(2, 0, false)),
         ("Hanna", counts(1, 0, false)),
     ];
-    let mut strip: Vec<StoryEntry> = Vec::new();
-    for (name, counts) in of {
-        if let Some(d) = dialogs.iter().find(|d| d.name.starts_with(name)) {
-            strip.push(StoryEntry {
-                peer: d.peer,
-                name: d.name.split(' ').next().unwrap_or_default().into(),
-                initials: d.initials.clone(),
-                color: d.color,
-                photo: None,
-                counts,
-                mine: false,
-            });
-        }
-    }
-    let counts = strip.iter().map(|e| (e.peer, e.counts)).collect();
+    let entry = |d: &DialogItem, counts| StoryEntry {
+        peer: d.peer,
+        name: d.name.split(' ').next().unwrap_or_default().into(),
+        initials: d.initials.clone(),
+        color: d.color,
+        photo: None,
+        counts,
+        mine: false,
+    };
+    let mut strip: Vec<StoryEntry> = (of.into_iter())
+        .filter_map(|(name, counts)| {
+            let d = dialogs.iter().find(|d| d.name.starts_with(name))?;
+            Some(entry(d, counts))
+        })
+        .collect();
+    let hidden: Vec<StoryEntry> = (archived.iter().skip(1))
+        .zip([counts(2, 1, false), counts(1, 0, false)])
+        .map(|(d, counts)| entry(d, counts))
+        .collect();
+    let counts = (strip.iter().chain(&hidden))
+        .map(|e| (e.peer, e.counts))
+        .collect();
     my_story_first(&mut strip, || StoryEntry {
         peer: PeerKey::user(DEMO_ME),
         name: MY_STORY.into(),
@@ -193,11 +209,8 @@ pub(super) fn demo(dialogs: &[DialogItem], archived: &[DialogItem]) -> StoriesVi
     });
     StoriesView {
         strip,
-        archived: Counts {
-            total: u32::from(!archived.is_empty()),
-            unread: 0,
-            live: false,
-        },
+        archived: archived_counts(&hidden),
+        hidden,
         counts,
     }
 }

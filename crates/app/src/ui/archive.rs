@@ -23,9 +23,14 @@ use crate::popup_menu::{Entry, MenuAction, PopupMenu};
 use crate::scale::{self, lg, px};
 
 /// `historySavedFont`: the top bar's "Archived chats".
-const TITLE_FONT: f32 = 14.;
+pub(super) const TITLE_FONT: f32 = 14.;
 /// The archive's menu "Move to main menu" toast (`kArchivedToastDuration`).
 const TO_MENU_TOAST_MS: f32 = 5000.;
+
+/// `TopBarWidget::titleLeft`: a space after the back button.
+pub(super) fn title_left(window: &Window) -> f32 {
+    lg(super::BACK_WIDTH) + text_width(window, " ", FONT_SIZE, FontWeight::NORMAL).round()
+}
 
 /// The chat list sliding while the archive opens or closes: what was shown before,
 /// drawn as it was (tdesktop slides a grab of it).
@@ -246,7 +251,7 @@ impl MainView {
             .read(cx)
             .active()
             .map(|s| s.state)
-            .filter(|s| s.unread > 0)
+            .filter(|s| s.unread > 0 && !s.unread_muted)
             .map(|s| (s.unread, s.unread_muted));
         div()
             .flex_none()
@@ -268,7 +273,8 @@ impl MainView {
                     .cursor_pointer()
                     .child(icon(Icon::Back, p.box_title_close_fg, window))
                     // `TopBarWidget::updateUnreadBadge`: the unread messages outside
-                    // the archive (`unreadBadgeIgnoreOne`).
+                    // the archive (`unreadBadgeIgnoreOne`); none when all of
+                    // them are muted.
                     .children(unread.map(|(count, muted)| {
                         div()
                             .absolute()
@@ -287,8 +293,10 @@ impl MainView {
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
+                    .pl(gpui::px(title_left(window) - lg(super::BACK_WIDTH)))
                     .flex()
                     .items_center()
+                    .opacity(self.stories_ui.archive_title())
                     .text_size(font.size)
                     .line_height(font.line_height())
                     .font_weight(FontWeight::SEMIBOLD)
@@ -317,16 +325,6 @@ impl MainView {
                     this.open_archive_menu(at, ArchiveMenu::TopBar);
                 },
             ))
-            // `PlainShadow` under it.
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .h(gpui::px(lg(1.)))
-                    .bg(c(p.shadow_fg)),
-            )
     }
 
     /// The right edge of the chat list in the window.
@@ -499,6 +497,9 @@ impl MainView {
         } else {
             self.render_archive_bar(window, cx)
         };
+        let stories = (!narrow)
+            .then(|| self.render_stories(!slide.opening, dialogs_width, window, cx))
+            .flatten();
         let height = lg(DIALOG_ROW_HEIGHT);
         let skip = usize::from(slide.old_row);
         let first = (slide.old_offset / height).floor().max(0.) as usize;
@@ -524,12 +525,14 @@ impl MainView {
             );
         }
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(c(p.dialogs_bg))
             .child(header)
             .child(rows)
+            .children(stories)
     }
 
     /// The chat list column's content, sliding while the archive opens or closes.

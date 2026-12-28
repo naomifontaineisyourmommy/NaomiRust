@@ -3,7 +3,7 @@
 //! made ready to draw. Requests run in tasks that send their answer back as a
 //! command ([`Request::Got`]), so the data loop never waits for them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -64,6 +64,8 @@ pub enum Request {
     },
     /// "Remove all & Disable" of the frequent contacts.
     DisableTop,
+    /// A joined channel's row is shown and its subscribers aren't known.
+    Count(PeerKey),
     /// Loads the next part of the chat list (the loop's own).
     LoadChats,
     /// A task's answer (the loop's own).
@@ -81,6 +83,8 @@ pub enum Got {
     Popular(Vec<PeerRow>, String),
     Contacts(Vec<PeerRow>),
     Statuses(Vec<PeerRow>),
+    /// A channel's full info (`None`: the request failed).
+    Full(PeerKey, Option<tdr_data::ChatFull>),
     Peers {
         query: String,
         scope: PeerScope,
@@ -137,6 +141,11 @@ pub struct Suggest {
 #[derive(Debug, Clone)]
 pub enum Answer {
     Suggest(Box<Suggest>),
+    /// How many subscribers a joined channel has.
+    Count {
+        peer: PeerKey,
+        status: String,
+    },
     Peers {
         query: String,
         scope: PeerScope,
@@ -177,6 +186,8 @@ pub struct State {
     top_asked: Option<Instant>,
     statuses_asked: Option<Instant>,
     loading_chats: bool,
+    /// Channels whose full info is asked for, one by one.
+    counts: VecDeque<PeerKey>,
     index: Option<Index>,
     cursors: HashMap<(String, Scope), Option<Cursor>>,
     asking: HashSet<(String, Scope)>,
@@ -476,42 +487,90 @@ impl State {
 }
 
 /// The query's words marked in a found message's line, which starts a little
-/// before the first of them (`MessageView::prepare` with the search text).
+/// before the first of them (`MessageView::prepare` with the search text): the
+/// sender, the icon and the media's name are cut away with the text. Before
+/// pictures and the forward arrow the sender stands on its own.
 fn mark_line(line: &mut LastLine, query: &str) {
     const BEFORE: usize = 15;
-    let marks = search::highlights(&line.text, query);
-    let Some(first) = marks.first().map(|r| r.start) else {
+    const DOTS: &str = "\u{2026}";
+    let sender = (line.prefix.as_ref())
+        .filter(|_| line.images.is_empty() && !line.forwarded)
+        .map(|name| format!("{name}:"));
+    let mut full = String::new();
+    // What is in the service color anyway.
+    let mut marks: Vec<Range<usize>> = Vec::new();
+    if let Some(sender) = &sender {
+        full.push_str(sender);
+        marks.push(0..full.len());
+        full.push(' ');
+    }
+    // An icon is one character of tdesktop's line.
+    let icon = (line.type_icon.is_some() || line.unread_dot).then_some(full.len());
+    if let Some(accent) = &line.accent {
+        let start = full.len();
+        full.push_str(accent);
+        marks.push(start..start + line.accent_colored());
+        if !line.text.is_empty() {
+            full.push(' ');
+        }
+    }
+    let text_at = full.len();
+    full.push_str(&line.text);
+
+    let found = search::highlights(&full, query);
+    let Some(first) = found.first().map(|r| r.start) else {
         return;
     };
-    let cut = line.text[..first]
-        .char_indices()
-        .rev()
-        .nth(BEFORE - 1)
-        .map_or(0, |(i, _)| i);
-    if cut == 0 {
-        line.marks = marks;
+    let place = |at: usize| {
+        let units: usize = full[..at].chars().map(char::len_utf16).sum();
+        units + usize::from(icon.is_some_and(|i| i < at))
+    };
+    let from = place(first).saturating_sub(BEFORE);
+    if from == 0 {
+        line.marks = found
+            .iter()
+            .filter(|r| r.start >= text_at)
+            .map(|r| r.start - text_at..r.end - text_at)
+            .collect();
         return;
     }
-    const DOTS: &str = "\u{2026}";
+    let cut = (full.char_indices())
+        .map(|(i, _)| i)
+        .find(|&i| place(i) + usize::from(icon == Some(i)) >= from)
+        .unwrap_or(first);
     let shift = |r: &Range<usize>| {
         let place = |i: usize| i.saturating_sub(cut) + DOTS.len();
         (r.end > cut).then(|| place(r.start)..place(r.end))
     };
-    line.marks = marks.iter().filter_map(shift).collect();
-    line.spoilers = line.spoilers.iter().filter_map(shift).collect();
+    let in_full = |r: &Range<usize>| r.start + text_at..r.end + text_at;
+    marks.extend(found);
+    marks.sort_by_key(|r| r.start);
+    line.marks = Vec::new();
+    for r in marks.iter().filter_map(shift) {
+        match line.marks.last_mut() {
+            Some(last) if r.start < last.end => last.end = last.end.max(r.end),
+            _ => line.marks.push(r),
+        }
+    }
+    line.spoilers = (line.spoilers.iter())
+        .filter_map(|r| shift(&in_full(r)))
+        .collect();
     // A custom emoji cut in half is left out.
-    line.custom = line
-        .custom
-        .iter()
+    line.custom = (line.custom.iter())
+        .map(|(r, id)| (in_full(r), *id))
         .filter(|(r, _)| r.start >= cut)
-        .filter_map(|(r, id)| Some((shift(r)?, *id)))
+        .filter_map(|(r, id)| Some((shift(&r)?, id)))
         .collect();
-    line.formats = line
-        .formats
-        .iter()
-        .filter_map(|(r, f)| Some((shift(r)?, *f)))
+    line.formats = (line.formats.iter())
+        .filter_map(|(r, f)| Some((shift(&in_full(r))?, *f)))
         .collect();
-    line.text = format!("{DOTS}{}", &line.text[cut..]);
+    line.text = format!("{DOTS}{}", &full[cut..]);
+    line.accent = None;
+    line.type_icon = None;
+    line.unread_dot = false;
+    if sender.is_some() {
+        line.prefix = None;
+    }
 }
 
 /// `Overview::Layout::SearchTitle`: a private chat's voice message is named by
@@ -603,6 +662,12 @@ pub async fn handle(
             if !complete && !state.loading_chats {
                 state.loading_chats = true;
                 let _ = commands.send(Command::Search(Request::LoadChats));
+            }
+        }
+        Request::Count(peer) => {
+            state.counts.push_back(peer);
+            if state.counts.len() == 1 {
+                ask_count(sync, state, commands);
             }
         }
         Request::LoadChats => {
@@ -729,7 +794,7 @@ pub async fn handle(
         Request::Got(got) => {
             // The only holder: the command was made for this.
             match Arc::try_unwrap(got) {
-                Ok(got) => received(got, sync, state, tx)?,
+                Ok(got) => received(got, sync, state, commands, tx)?,
                 Err(_) => error!("a search answer is shared"),
             }
         }
@@ -792,10 +857,26 @@ fn ask_suggestions(sync: &Sync, state: &mut State, commands: &mpsc::UnboundedSen
     }
 }
 
+/// `channels.getFullChannel` of the first waiting channel.
+fn ask_count(sync: &Sync, state: &mut State, commands: &mpsc::UnboundedSender<Command>) {
+    while let Some(&peer) = state.counts.front() {
+        if let Some(request) = sync.full_channel_request(peer) {
+            let client = sync.client().clone();
+            spawn(commands, async move {
+                let full = or_log("count", client.invoke(&request).await.map_err(Into::into));
+                Some(Got::Full(peer, full))
+            });
+            return;
+        }
+        state.counts.pop_front();
+    }
+}
+
 fn received(
     got: Got,
     sync: &mut Sync,
     state: &mut State,
+    commands: &mpsc::UnboundedSender<Command>,
     tx: &mpsc::UnboundedSender<Update>,
 ) -> anyhow::Result<()> {
     let keys = |rows: &[PeerRow]| rows.iter().map(|p| p.key).collect::<Vec<_>>();
@@ -831,6 +912,19 @@ fn received(
             sync.store_peers(&rows)?;
             state.index = None;
             state.send_suggest(sync, tx)?;
+        }
+        Got::Full(peer, full) => {
+            state.counts.pop_front();
+            let Some(full) = full else {
+                // Not the time for more of them (a flood wait).
+                state.counts.clear();
+                return Ok(());
+            };
+            if let Some(n) = sync.keep_full(peer, &full)?.and_then(|f| f.members) {
+                let status = super::members_text(sync.store(), peer, n);
+                let _ = tx.send(Update::Search(Answer::Count { peer, status }));
+            }
+            ask_count(sync, state, commands);
         }
         Got::Peers {
             query,
@@ -1056,6 +1150,51 @@ mod tests {
         assert_eq!(short.text, "the word");
         assert_eq!(short.marks.len(), 1);
         assert_eq!(short.marks[0], 4..8);
+    }
+
+    #[test]
+    fn found_lines_cut_the_sender_and_the_media() {
+        let blue = |l: &LastLine| -> Vec<String> {
+            l.marks.iter().map(|r| l.text[r.clone()].into()).collect()
+        };
+        let mut line = LastLine {
+            prefix: Some("Somebody".into()),
+            text: "here is the word".into(),
+            ..Default::default()
+        };
+        mark_line(&mut line, "word");
+        assert_eq!(line.prefix, None);
+        assert_eq!(line.text, "\u{2026}y: here is the word");
+        assert_eq!(blue(&line), ["y:", "word"]);
+        // The sender before a picture stays.
+        let mut line = LastLine {
+            prefix: Some("Somebody".into()),
+            text: "here is the word".into(),
+            forwarded: true,
+            ..Default::default()
+        };
+        mark_line(&mut line, "word");
+        assert_eq!(line.prefix.as_deref(), Some("Somebody"));
+        assert_eq!(line.text, "here is the word");
+        // A song's name goes away with its icon.
+        let mut line = LastLine {
+            accent: Some("Artist \u{2013} Song,".into()),
+            type_icon: Some(super::super::TypeIcon::Audio),
+            text: "a caption with the word in it".into(),
+            ..Default::default()
+        };
+        mark_line(&mut line, "word");
+        assert_eq!((&line.accent, line.type_icon), (&None, None));
+        assert_eq!(line.text, "\u{2026}ption with the word in it");
+        assert_eq!(blue(&line), ["word"]);
+        // The word is in the name itself: all of it is colored.
+        let mut line = LastLine {
+            accent: Some("A long question about the word".into()),
+            ..Default::default()
+        };
+        mark_line(&mut line, "word");
+        assert_eq!(line.text, "\u{2026}tion about the word");
+        assert_eq!(blue(&line), ["tion about the word"]);
     }
 
     #[test]

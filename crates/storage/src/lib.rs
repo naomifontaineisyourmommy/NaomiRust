@@ -26,7 +26,7 @@ pub use rusqlite::Error;
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Schema version (`PRAGMA user_version`); bump with a migration in [`migrate`].
-const SCHEMA_VERSION: i32 = 10;
+const SCHEMA_VERSION: i32 = 11;
 
 /// Message ids above this are made by the client (tdesktop's `ServerMaxMsgId`), e.g.
 /// service notifications that the server sends as updates rather than messages.
@@ -87,6 +87,9 @@ pub struct PeerRow {
     pub username: Option<String>,
     /// Channel that is a supergroup.
     pub is_megagroup: bool,
+    /// The last known member count of a channel or supergroup; `None` keeps the
+    /// cached one.
+    pub members: Option<i32>,
     /// The TL object and the layer it was serialized with.
     pub raw: Option<(i32, Vec<u8>)>,
 }
@@ -257,6 +260,10 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             "ALTER TABLE dialogs ADD COLUMN unread_reactions INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
+    if version < 11 {
+        // A channel's member count: most of its objects come without it.
+        tx.execute_batch("ALTER TABLE peers ADD COLUMN members INTEGER;")?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()
 }
@@ -425,7 +432,7 @@ impl Storage {
     pub fn peer(&self, key: PeerKey) -> Result<Option<PeerRow>> {
         self.conn
             .prepare_cached(
-                "SELECT kind, id, access_hash, is_min, is_megagroup, name, username, raw_layer, raw
+                "SELECT kind, id, access_hash, is_min, is_megagroup, name, username, raw_layer, raw, members
                  FROM peers WHERE kind = ?1 AND id = ?2",
             )?
             .query_row(params![key.kind as i64, key.id], read_peer)
@@ -688,7 +695,7 @@ impl Storage {
                     m.date, m.from_kind, m.from_id, m.out, m.text, m.raw_layer, m.raw,
                     dr.text, dr.date,
                     d.read_inbox_max_id, d.read_outbox_max_id, d.mute_until,
-                    d.unread_mentions, d.unread_mark, d.unread_reactions
+                    d.unread_mentions, d.unread_mark, d.unread_reactions, p.members
              FROM dialogs d
              LEFT JOIN peers p ON p.kind = d.kind AND p.id = d.id
              LEFT JOIN messages m ON m.kind = d.kind AND m.peer_id = d.id AND m.id = d.top_message
@@ -718,7 +725,7 @@ impl Storage {
                 unread_reactions: r.get(31)?,
             };
             let peer = match r.get::<_, Option<i64>>(8)? {
-                Some(_) => Some(read_peer_at(r, 8)?),
+                Some(_) => Some(read_peer_at(r, 8, 32)?),
                 None => None,
             };
             let top = match r.get::<_, Option<i32>>(17)? {
@@ -760,10 +767,10 @@ fn peer_key(kind: Option<i64>, id: Option<i64>) -> Option<PeerKey> {
 }
 
 fn read_peer(r: &rusqlite::Row<'_>) -> rusqlite::Result<PeerRow> {
-    read_peer_at(r, 0)
+    read_peer_at(r, 0, 9)
 }
 
-fn read_peer_at(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<PeerRow> {
+fn read_peer_at(r: &rusqlite::Row<'_>, at: usize, members: usize) -> rusqlite::Result<PeerRow> {
     Ok(PeerRow {
         key: PeerKey {
             kind: PeerKind::from_i64(r.get(at)?),
@@ -774,6 +781,7 @@ fn read_peer_at(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<PeerRow> {
         is_megagroup: r.get(at + 4)?,
         name: r.get(at + 5)?,
         username: r.get(at + 6)?,
+        members: r.get(members)?,
         raw: raw(r.get(at + 7)?, r.get(at + 8)?),
     })
 }
@@ -853,8 +861,8 @@ impl Writer<'_> {
         };
         self.tx
             .prepare_cached(
-                "INSERT INTO peers (kind, id, access_hash, is_min, is_megagroup, name, username, raw_layer, raw)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "INSERT INTO peers (kind, id, access_hash, is_min, is_megagroup, name, username, raw_layer, raw, members)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT (kind, id) DO UPDATE SET
                     access_hash  = COALESCE(excluded.access_hash, peers.access_hash),
                     is_min       = excluded.is_min,
@@ -862,7 +870,8 @@ impl Writer<'_> {
                     name         = excluded.name,
                     username     = excluded.username,
                     raw_layer    = excluded.raw_layer,
-                    raw          = excluded.raw
+                    raw          = excluded.raw,
+                    members      = COALESCE(excluded.members, peers.members)
                  WHERE excluded.is_min = 0 OR peers.is_min = 1",
             )?
             .execute(params![
@@ -874,7 +883,8 @@ impl Writer<'_> {
                 p.name,
                 p.username,
                 layer,
-                data
+                data,
+                p.members
             ])?;
         Ok(())
     }
@@ -1239,7 +1249,7 @@ impl Writer<'_> {
     pub fn peer(&self, key: PeerKey) -> Result<Option<PeerRow>> {
         self.tx
             .prepare_cached(
-                "SELECT kind, id, access_hash, is_min, is_megagroup, name, username, raw_layer, raw
+                "SELECT kind, id, access_hash, is_min, is_megagroup, name, username, raw_layer, raw, members
                  FROM peers WHERE kind = ?1 AND id = ?2",
             )?
             .query_row(params![key.kind as i64, key.id], read_peer)
@@ -1406,6 +1416,7 @@ mod tests {
             name: name.into(),
             username: None,
             is_megagroup: false,
+            members: None,
             raw: Some((233, vec![1, 2, 3])),
         }
     }
@@ -1544,6 +1555,20 @@ mod tests {
         let p = s.peer(PeerKey::user(1)).unwrap().unwrap();
         assert_eq!((p.name.as_str(), p.access_hash), ("Renamed", Some(42)));
         assert_eq!(p.raw, Some((233, vec![1, 2, 3])));
+    }
+
+    #[test]
+    fn member_count_survives_objects_without_it() {
+        let mut s = Storage::open_in_memory().unwrap();
+        let counted = PeerRow {
+            members: Some(602),
+            ..user(1, "Channel", None, false)
+        };
+        s.write(|w| w.put_peer(&counted)).unwrap();
+        s.write(|w| w.put_peer(&user(1, "Channel", None, false)))
+            .unwrap();
+        let p = s.peer(PeerKey::user(1)).unwrap().unwrap();
+        assert_eq!(p.members, Some(602));
     }
 
     #[test]

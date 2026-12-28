@@ -788,14 +788,7 @@ impl MainView {
                         .absolute()
                         .left(px(ROW_PHOTO_AT.0))
                         .top(px(ROW_PHOTO_AT.1))
-                        .child(self.userpic(
-                            ROW_PHOTO,
-                            Some(chat.peer),
-                            chat.photo,
-                            &chat.initials,
-                            chat.color,
-                            chat.is_saved,
-                        )),
+                        .child(self.chat_userpic(ROW_PHOTO, chat)),
                 )
                 .child(
                     div()

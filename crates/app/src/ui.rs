@@ -208,8 +208,9 @@ pub(crate) fn text_width(window: &Window, text: &str, size: f32, weight: FontWei
 }
 
 /// A chat's icon before its name and the icon's offset (`ChatTypeIcon`).
-fn chat_type_icon(kind: ChatKind) -> Option<(Icon, f32)> {
-    match kind {
+fn chat_type_icon(item: &DialogItem) -> Option<(Icon, f32)> {
+    match item.kind {
+        ChatKind::Group if item.rights.forum => Some((Icon::ChatForum, 1.)),
         ChatKind::Group => Some((Icon::ChatGroup, 1.)),
         ChatKind::Channel => Some((Icon::ChatChannel, 3.)),
         ChatKind::Bot => Some((Icon::ChatBot, 1.)),
@@ -2065,6 +2066,7 @@ impl MainView {
             || self.dialogs_bar.drag.is_some()
             || self.settings_bar.drag.is_some()
             || self.emoji_bar.drag.is_some()
+            || self.search_bar.drag.is_some()
             || self.record.held()
     }
 
@@ -3747,6 +3749,35 @@ impl MainView {
         color: u8,
         saved: bool,
     ) -> AnyElement {
+        self.userpic_rounded(size, size / 2., peer, photo, initials, color, saved)
+    }
+
+    /// A chat's userpic: a forum's is a square with round corners
+    /// (`ForumUserpicRadiusMultiplier`).
+    pub(super) fn chat_userpic(&self, size: f32, item: &DialogItem) -> AnyElement {
+        let radius = size * if item.rights.forum { 0.3 } else { 0.5 };
+        self.userpic_rounded(
+            size,
+            radius,
+            Some(item.peer),
+            item.photo,
+            &item.initials,
+            item.color,
+            item.is_saved,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn userpic_rounded(
+        &self,
+        size: f32,
+        radius: f32,
+        peer: Option<PeerKey>,
+        photo: Option<(i64, i32)>,
+        initials: &str,
+        color: u8,
+        saved: bool,
+    ) -> AnyElement {
         let p = self.palette();
         if !saved && let (Some(peer), Some((photo_id, dc_id))) = (peer, photo) {
             if let Some(pic) = self.userpics.get(&peer)
@@ -3756,7 +3787,7 @@ impl MainView {
                 return img(image)
                     .flex_none()
                     .size(px(size))
-                    .rounded_full()
+                    .rounded(px(radius))
                     .into_any_element();
             }
             if self.userpic_requests.borrow_mut().insert(photo_id) {
@@ -3776,7 +3807,9 @@ impl MainView {
                 .rounded_full()
                 .into_any_element();
         }
-        empty_userpic(p, size, initials, color, saved).into_any_element()
+        empty_userpic(p, size, initials, color, saved)
+            .rounded(px(radius))
+            .into_any_element()
     }
 
     /// An organization's own verification before a name (`PeerBadge::
@@ -3814,13 +3847,13 @@ impl MainView {
     /// [`Self::name_with_badge`] with the verification before it.
     pub(super) fn name_with_verification(
         &self,
-        item: &DialogItem,
+        (name, badge, verification): (&str, crate::bridge::PeerBadge, Option<i64>),
         active: bool,
         skip: f32,
         window: &Window,
     ) -> AnyElement {
-        let name = self.name_with_badge(&item.name, item.badge, active, window);
-        match self.verification(item.verification, active, skip) {
+        let name = self.name_with_badge(name, badge, active, window);
+        match self.verification(verification, active, skip) {
             Some((icon, _)) => div()
                 .w_full()
                 .flex()
@@ -4144,16 +4177,7 @@ impl MainView {
                                 .of(peer)
                                 .filter(|_| listed && !item.is_saved),
                             active,
-                            |size| {
-                                self.userpic(
-                                    size,
-                                    Some(peer),
-                                    item.photo,
-                                    &item.initials,
-                                    item.color,
-                                    item.is_saved,
-                                )
-                            },
+                            |size| self.chat_userpic(size, item),
                         ),
                     ),
             );
@@ -4251,7 +4275,7 @@ impl MainView {
         // (1, 4) and (3, 4)); the name follows after `dialogsChatTypeSkip`.
         // An organization's verification takes its place.
         let verified = self.verification(item.verification, active, CHAT_TYPE_SKIP);
-        let type_icon = chat_type_icon(item.kind)
+        let type_icon = chat_type_icon(item)
             .filter(|_| verified.is_none() && !item.is_saved && !item.is_replies);
         let name_left = lg(DIALOG_NAME_LEFT)
             + type_icon.map_or(0., |(kind, offset)| {
@@ -6201,7 +6225,7 @@ impl MainView {
                 let shift = accent.len() + 1;
                 (
                     format!("{accent} {}", last.text),
-                    std::iter::once(0..accent.len()).collect(),
+                    std::iter::once(0..last.accent_colored()).collect(),
                     last.spoilers
                         .iter()
                         .map(|r| r.start + shift..r.end + shift)
@@ -6274,6 +6298,7 @@ impl MainView {
                 crate::bridge::TypeIcon::Audio => Icon::MiniAudio,
                 crate::bridge::TypeIcon::File => Icon::MiniFile,
                 crate::bridge::TypeIcon::Invoice => Icon::MiniInvoice,
+                crate::bridge::TypeIcon::Poll => Icon::MiniPoll,
             };
             div()
                 .flex_none()
@@ -6386,6 +6411,7 @@ impl MainView {
                 crate::bridge::TypeIcon::Audio => Icon::MiniAudio,
                 crate::bridge::TypeIcon::File => Icon::MiniFile,
                 crate::bridge::TypeIcon::Invoice => Icon::MiniInvoice,
+                crate::bridge::TypeIcon::Poll => Icon::MiniPoll,
             };
             div()
                 .flex_none()
@@ -6745,7 +6771,11 @@ impl MainView {
                 }))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                    cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
+                        if area == Area::Search {
+                            // The field keeps the focus, else the search closes.
+                            window.prevent_default();
+                        }
                         let (_, bar, bar_top) = this.bar_geometry(area);
                         let local = f32::from(e.position.y) - this.area_top(area);
                         // On the thumb: hold it there; on the track: by its middle.
@@ -7228,9 +7258,12 @@ impl MainView {
                             .text_color(c(p.window_bold_fg))
                             .child(match &thread_header {
                                 Some((title, _)) => one_line(title.clone()).into_any_element(),
-                                None => {
-                                    self.name_with_verification(chat, false, CHAT_TYPE_SKIP, window)
-                                }
+                                None => self.name_with_verification(
+                                    (&chat.name, chat.badge, chat.verification),
+                                    false,
+                                    CHAT_TYPE_SKIP,
+                                    window,
+                                ),
                             }),
                     )
                     .when(!status.is_empty(), |d| {
@@ -7620,9 +7653,9 @@ impl MainView {
         } else {
             self.render_search_panel(dialogs_width, window, cx)
         };
-        let plain = !forum_open && !self.archive_open && !narrow && self.forum.is_none();
+        let plain = !forum_open && !narrow && self.forum.is_none();
         let stories = (plain && forum_view.is_none())
-            .then(|| self.render_stories(dialogs_width, window, cx))
+            .then(|| self.render_stories(self.archive_open, dialogs_width, window, cx))
             .flatten();
         // The stories open over the list, that goes down; under the opening
         // search it goes down too (`Widget::updateSuggestions`).
