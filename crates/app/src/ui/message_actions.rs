@@ -279,6 +279,34 @@ impl MainView {
         }
     }
 
+    /// Whether a found message may be deleted.
+    pub(super) fn row_can_delete(&self, peer: PeerKey, item: &MessageItem) -> bool {
+        self.chat_item(peer)
+            .is_some_and(|chat| self.marks_of(chat, item).can_delete)
+    }
+
+    /// "Delete" over a found message.
+    pub(super) fn delete_found_message(
+        &mut self,
+        peer: PeerKey,
+        item: &MessageItem,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.chat_item(peer) else {
+            return;
+        };
+        let marks = BTreeMap::from([(item.id, self.marks_of(chat, item))]);
+        self.deleting = Some(Deleting {
+            peer,
+            marks,
+            revoke: !crate::device_settings::flag(ONLY_FOR_ME),
+            touched: false,
+            remember: false,
+        });
+        self.layers.show_layer(LayerBox::DeleteMessages);
+        cx.notify();
+    }
+
     fn show_delete_box(&mut self, marks: BTreeMap<i32, Marks>) {
         let Some(peer) = self.selected else { return };
         self.deleting = Some(Deleting {
@@ -415,11 +443,27 @@ impl MainView {
 
     fn forward_messages(&mut self, ids: Vec<i32>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(from) = self.selected else { return };
-        let saved = self.chat_item(from).is_some_and(|c| c.is_saved);
-        let messages: Vec<_> = self
+        let messages = self
             .messages
             .iter()
             .filter(|m| ids.contains(&m.id))
+            .cloned()
+            .collect();
+        self.forward_items(from, messages, window, cx);
+    }
+
+    /// "Forward to…" with a chat's messages (also ones from a search or the
+    /// Downloads, whose chat isn't open).
+    pub(super) fn forward_items(
+        &mut self,
+        from: PeerKey,
+        messages: Vec<MessageItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let saved = self.chat_item(from).is_some_and(|c| c.is_saved);
+        let messages: Vec<_> = messages
+            .iter()
             .map(|m| {
                 // A forward keeps its first author.
                 let (key, name) = match &m.forwarded {

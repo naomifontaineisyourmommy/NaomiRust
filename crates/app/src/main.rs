@@ -16,6 +16,7 @@ mod bridge;
 mod clipboard;
 mod custom_emoji;
 mod device_settings;
+mod downloads;
 mod emoji;
 mod emoji_font;
 mod emoji_suggest;
@@ -41,6 +42,7 @@ mod round;
 mod round_logo;
 mod round_overlay;
 mod scale;
+mod search_check;
 mod speech;
 mod spoiler;
 mod stream;
@@ -248,6 +250,11 @@ fn main() {
         };
         Some(config)
     };
+    // `search_check`: the first account's search, printed instead of a window.
+    if let (Some(config), Ok(file)) = (&config, std::env::var("TDR_SEARCH_CHECK")) {
+        search_check::run(config.clone(), accounts::paths(&data_dir(), 1), &file);
+        return;
+    }
     // Demo: `--accounts` shows three accounts, `--intro` the login screens of "Add
     // Account", `--start` those of the first launch (the start screen).
     let demo_accounts = demo.then(|| {

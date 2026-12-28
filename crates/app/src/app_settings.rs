@@ -12,6 +12,15 @@ static HIGHLIGHT_MONO: AtomicBool = AtomicBool::new(true);
 /// video the local recognizer is working on. Off by default.
 static TRANSCRIPT_GLOW: AtomicBool = AtomicBool::new(false);
 
+/// "Show all media in Downloads folder": photos, videos and music shown in
+/// chats are saved to the Downloads folder too. Off: only what tdesktop puts
+/// there by itself (files up to 8 MB of private chats and groups) and what
+/// the user downloads. On by default.
+static ALL_MEDIA_IN_DOWNLOADS: AtomicBool = AtomicBool::new(true);
+/// "Hide Third-Party Verification": no icons of organizations' own
+/// verification (`botVerification`) by the names. Off by default.
+static HIDE_THIRD_PARTY_VERIFICATION: AtomicBool = AtomicBool::new(false);
+
 fn path() -> std::path::PathBuf {
     crate::data_dir().join(if DEMO.load(Ordering::Relaxed) {
         "naomirust-demo.txt"
@@ -35,6 +44,10 @@ pub fn load(demo: bool) {
                 tdr_data::KEEP_LOCAL_DRAFTS.store(on, Ordering::Relaxed);
             }
             "transcript_glow" => TRANSCRIPT_GLOW.store(on, Ordering::Relaxed),
+            "all_media_in_downloads" => ALL_MEDIA_IN_DOWNLOADS.store(on, Ordering::Relaxed),
+            "hide_third_party_verification" => {
+                HIDE_THIRD_PARTY_VERIFICATION.store(on, Ordering::Relaxed);
+            }
             _ => {}
         }
     }
@@ -42,10 +55,13 @@ pub fn load(demo: bool) {
 
 fn save() {
     let text = format!(
-        "highlight_mono={}\nkeep_local_drafts={}\ntranscript_glow={}\n",
+        "highlight_mono={}\nkeep_local_drafts={}\ntranscript_glow={}\n\
+         all_media_in_downloads={}\nhide_third_party_verification={}\n",
         u8::from(highlight_mono()),
         u8::from(keep_local_drafts()),
         u8::from(transcript_glow()),
+        u8::from(all_media_in_downloads()),
+        u8::from(hide_third_party_verification()),
     );
     if let Err(e) = tdr_api::write_atomic(&path(), text.as_bytes()) {
         tracing::error!("settings: {e}");
@@ -78,5 +94,23 @@ pub fn transcript_glow() -> bool {
 
 pub fn set_transcript_glow(on: bool) {
     TRANSCRIPT_GLOW.store(on, Ordering::Relaxed);
+    save();
+}
+
+pub fn all_media_in_downloads() -> bool {
+    ALL_MEDIA_IN_DOWNLOADS.load(Ordering::Relaxed)
+}
+
+pub fn set_all_media_in_downloads(on: bool) {
+    ALL_MEDIA_IN_DOWNLOADS.store(on, Ordering::Relaxed);
+    save();
+}
+
+pub fn hide_third_party_verification() -> bool {
+    HIDE_THIRD_PARTY_VERIFICATION.load(Ordering::Relaxed)
+}
+
+pub fn set_hide_third_party_verification(on: bool) {
+    HIDE_THIRD_PARTY_VERIFICATION.store(on, Ordering::Relaxed);
     save();
 }

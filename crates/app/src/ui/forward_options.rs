@@ -447,12 +447,14 @@ impl MainView {
                 initials: m.initials.clone(),
                 color: m.color,
                 photo: m.photo,
+                verification: None,
             });
         let me = me.unwrap_or(Author {
             key: None,
             initials: String::new(),
             color: 0,
             photo: None,
+            verification: None,
         });
         if let Some(b) = &mut self.forward_options {
             b.preview = b.draft.preview(&me, chrono::Utc::now().timestamp() as i32);
@@ -772,6 +774,7 @@ mod tests {
                 initials: String::new(),
                 color: 0,
                 photo: None,
+                verification: None,
             },
             forwarded: None,
             original: None,

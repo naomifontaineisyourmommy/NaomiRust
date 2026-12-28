@@ -200,6 +200,8 @@ impl MainView {
         if !self.reactions_ui.asked {
             self.reactions_ui.asked = true;
             let _ = self.commands.send(Command::LoadReactions);
+            // The Downloads too: what is on its way shows in the bar.
+            let _ = self.commands.send(Command::LoadDownloads);
         }
     }
 

@@ -13,17 +13,30 @@ use tdr_data::tdr_storage::{FileCache, FileCacheConfig};
 
 use chrono::Local;
 use tdr_api::{Client, Config, SessionData};
+use tdr_data::chat_actions::ChatAction;
 use tdr_data::filters::{self, ChatFilter, ChatTraits, FilterEntry, FilterIcon};
 use tdr_data::tdr_storage::{DialogView, MessageRow, PeerKey, PeerKind, Storage};
 use tdr_data::{Applied, Sync};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info};
 
+pub mod search;
+pub mod stories;
+
 use crate::present;
 use crate::rich_text::{Kind as TextKind, TextEntity};
 
 #[derive(Debug, Clone)]
 pub enum Command {
+    /// The search over the chat list.
+    Search(search::Request),
+    /// The server's stories (`bridge::stories`).
+    StoriesLoaded(Arc<tdr_data::stories::Loaded>),
+    /// A chat's context menu: archive, pin, mark read or unread.
+    ChatAction {
+        peer: PeerKey,
+        action: ChatAction,
+    },
     OpenChat(PeerKey),
     /// The window showing this account became active or not: online status
     /// (`Updates::updateOnline`).
@@ -256,6 +269,22 @@ pub enum Command {
         origin: Option<(PeerKey, i32)>,
         size: usize,
     },
+    /// Downloads a message's file or photo to the Downloads folder
+    /// (`DocumentSaveClickHandler::SaveAndTrack`), or to `save_as`.
+    Download {
+        loc: tdr_data::media::FileLoc,
+        origin: (PeerKey, i32),
+        save_as: Option<PathBuf>,
+    },
+    /// `DocumentData::cancel`.
+    CancelDownload(String),
+    /// The Downloads list (`Update::Downloads`).
+    LoadDownloads,
+    /// "Delete from disk" of the list's entries.
+    DeleteDownloads(Vec<i64>),
+    /// Neither on the disk nor in the file cache (the file thread looked):
+    /// download it to the disk.
+    FetchDownload(Box<DownloadJob>),
     /// Our own profile photo's video, if any (`Update::VideoUserpic`).
     LoadVideoUserpic,
     /// Not in the file cache (the file thread looked): stream it.
@@ -272,6 +301,8 @@ pub enum Command {
     RefreshFileReference {
         loc: Option<tdr_data::media::FileLoc>,
         doc: Option<i64>,
+        /// A download to the disk goes on with it.
+        download: Option<Box<DownloadJob>>,
         origin: (PeerKey, i32),
     },
     /// The animated emoji shown for messages of one emoji
@@ -349,6 +380,19 @@ pub enum Command {
     OpenForum(PeerKey),
 }
 
+/// A download to the disk on its way to the data loop.
+#[derive(Debug, Clone)]
+pub struct DownloadJob {
+    loc: tdr_data::media::FileLoc,
+    origin: (PeerKey, i32),
+    save_as: Option<PathBuf>,
+    name: String,
+    row: MessageRow,
+    size: u64,
+    /// Its file reference was refreshed once.
+    refreshed: bool,
+}
+
 /// The text of a message that was not sent.
 #[derive(Debug, Clone)]
 pub struct FailedText {
@@ -378,6 +422,10 @@ pub struct ArchiveInfo {
 
 #[derive(Debug, Clone)]
 pub enum Update {
+    /// The search over the chat list.
+    Search(search::Answer),
+    /// Who has stories now.
+    Stories(Arc<stories::StoriesView>),
     /// A chat's own background (`None`: the theme's).
     Wallpaper {
         peer: PeerKey,
@@ -453,6 +501,19 @@ pub enum Update {
     DocumentState {
         key: String,
         loaded: bool,
+        /// Where it is on the disk.
+        path: Option<PathBuf>,
+    },
+    /// The Downloads list, newest first.
+    Downloads(Vec<crate::downloads::DownloadItem>),
+    /// A download the user asked for started (its progress comes as
+    /// `MediaProgress`), is done (its entry of the list), or was cancelled or
+    /// failed.
+    DownloadStarted(crate::downloads::DownloadItem),
+    DownloadDone(crate::downloads::DownloadItem),
+    DownloadGone {
+        key: String,
+        failed: bool,
     },
     /// Our profile photo's video and its size (`None`: there is none).
     VideoUserpic(Option<(tdr_data::media::FileLoc, usize)>),
@@ -624,6 +685,9 @@ pub struct DialogItem {
     pub is_replies: bool,
     /// After the name (`Ui::PeerBadge`).
     pub badge: PeerBadge,
+    /// Before the name, in place of the chat type's icon: an organization's
+    /// own verification (`botVerifyDetails`, a custom emoji).
+    pub verification: Option<i64>,
     pub last: LastLine,
     /// Our last message: `Some(false)` sent (✓), `Some(true)` read (✓✓).
     pub last_read: Option<bool>,
@@ -888,6 +952,12 @@ pub fn remove_account_files(paths: &Paths) {
         name.push(suffix);
         let _ = std::fs::remove_file(PathBuf::from(name));
     }
+    // The list goes, the user's files stay.
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = paths.downloads.clone().into_os_string();
+        name.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(name));
+    }
     let _ = std::fs::remove_dir_all(&paths.files);
 }
 
@@ -1028,6 +1098,8 @@ pub struct LastLine {
     /// A voice message not listened to: the dot before it
     /// (`lng_in_dlg_audio_unread`, `dialogsUnreadMediaDotEmoji`).
     pub unread_dot: bool,
+    /// Byte ranges of `text` the search found, in the service color.
+    pub marks: Vec<std::ops::Range<usize>>,
 }
 
 /// The icon before a file's preview in the chat list.
@@ -1499,7 +1571,7 @@ fn spawn_media_download(
         };
         match tdr_data::media::download_with_progress(&client, &loc, &mut progress).await {
             Ok(bytes) => {
-                let _ = done.send(PicJob::MediaDownloaded { loc, bytes });
+                let _ = done.send(PicJob::MediaDownloaded { loc, origin, bytes });
             }
             Err(e) => {
                 tracing::debug!("media file: {e}");
@@ -1508,6 +1580,7 @@ fn spawn_media_download(
                         let _ = refresh.send(Command::RefreshFileReference {
                             loc: Some(loc),
                             doc: None,
+                            download: None,
                             origin,
                         });
                     }
@@ -1599,6 +1672,7 @@ fn spawn_stream_downloader(
                                 let _ = refresh.send(Command::RefreshFileReference {
                                     loc: Some(loc),
                                     doc: None,
+                                    download: None,
                                     origin,
                                 });
                                 return;
@@ -1615,7 +1689,7 @@ fn spawn_stream_downloader(
         if finish(&file)
             && let Some(bytes) = file.bytes()
         {
-            let _ = done.send(PicJob::MediaDownloaded { loc, bytes });
+            let _ = done.send(PicJob::MediaDownloaded { loc, origin, bytes });
         }
     });
 }
@@ -2197,6 +2271,8 @@ pub struct Author {
     pub initials: String,
     pub color: u8,
     pub photo: Option<(i64, i32)>,
+    /// A verification icon by an organization (`FromNameVerification`).
+    pub verification: Option<i64>,
 }
 
 /// tdesktop's peer color for an id (`Data::DecideColorIndex`: `id % 7`).
@@ -2803,6 +2879,7 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
         } else {
             PeerBadge::of(&info)
         },
+        verification: info.bot_verification.filter(|_| !is_saved && !is_replies),
         name,
         last: last.unwrap_or_default(),
         last_read,
@@ -2869,10 +2946,15 @@ fn author_of(store: &Storage, key: PeerKey) -> Author {
         initials: initials_of(&name, &info),
         color: info.color.unwrap_or_else(|| color_index(key.id)),
         photo: info.photo,
+        verification: info.bot_verification,
     }
 }
 
-fn message_items(store: &Storage, peer: PeerKey, messages: &[MessageRow]) -> Vec<MessageItem> {
+pub(crate) fn message_items(
+    store: &Storage,
+    peer: PeerKey,
+    messages: &[MessageRow],
+) -> Vec<MessageItem> {
     let ctx = Context::load(store);
     let peer_kind = match peer.kind {
         PeerKind::Chat => ChatKind::Group,
@@ -3375,6 +3457,7 @@ fn hidden_author(name: &str) -> Author {
         initials: initials(name),
         color: (hash % 7) as u8,
         photo: None,
+        verification: None,
     }
 }
 
@@ -3390,6 +3473,8 @@ pub struct Paths {
     pub cache: PathBuf,
     /// The file cache (userpics, media).
     pub files: PathBuf,
+    /// Where the saved files are, and the Downloads list.
+    pub downloads: PathBuf,
 }
 
 /// Userpics are drawn at up to 46 px (dialogs) on screens up to 2x: decode once at this
@@ -3526,6 +3611,14 @@ async fn load_emoji_sets(
 
 /// Work for the userpic thread.
 enum PicJob {
+    /// The user downloads a file.
+    Download {
+        loc: tdr_data::media::FileLoc,
+        origin: (PeerKey, i32),
+        save_as: Option<PathBuf>,
+    },
+    ListDownloads,
+    DeleteDownloads(Vec<i64>),
     /// The UI wants to know whether this document is downloaded.
     WantDocument {
         loc: tdr_data::media::FileLoc,
@@ -3543,6 +3636,7 @@ enum PicJob {
     /// A media picture was downloaded: store it and show it.
     MediaDownloaded {
         loc: tdr_data::media::FileLoc,
+        origin: Option<(PeerKey, i32)>,
         bytes: Vec<u8>,
     },
     /// The UI wants this userpic.
@@ -3554,7 +3648,10 @@ enum PicJob {
     /// The UI wants these custom emoji.
     WantEmoji(Vec<i64>),
     /// A custom emoji's document and file were downloaded: store and show them.
-    EmojiDownloaded { doc_blob: Vec<u8>, bytes: Vec<u8> },
+    EmojiDownloaded {
+        doc_blob: Vec<u8>,
+        bytes: Vec<u8>,
+    },
     /// It was downloaded: store it and show it.
     Downloaded {
         peer: PeerKey,
@@ -3657,6 +3754,7 @@ fn spawn_userpics(
     jobs: std::sync::mpsc::Receiver<PicJob>,
     misses: mpsc::UnboundedSender<Command>,
     tx: mpsc::UnboundedSender<Update>,
+    downloads: crate::downloads::Shared,
 ) {
     let misses_cmd = misses.clone();
     std::thread::Builder::new()
@@ -3704,27 +3802,50 @@ fn spawn_userpics(
                     PicJob::WantMedia(loc, origin) => {
                         let key = loc.key();
                         match files.get(&key) {
-                            Ok(Some(bytes)) => send_media_image(&tx, key, &bytes),
+                            Ok(Some(bytes)) => {
+                                if matches!(loc, tdr_data::media::FileLoc::Photo { .. }) {
+                                    downloads.lock().unwrap().save_auto(&key, origin, &bytes);
+                                }
+                                send_media_image(&tx, key, &bytes);
+                            }
                             _ => {
                                 let _ = misses_cmd.send(Command::FetchMedia(loc, origin));
                             }
                         }
                     }
-                    PicJob::MediaDownloaded { loc, bytes } => {
+                    PicJob::MediaDownloaded { loc, origin, bytes } => {
                         let key = loc.key();
-                        if let Err(e) = files.put(&key, &bytes) {
+                        let path = downloads.lock().unwrap().save_auto(&key, origin, &bytes);
+                        let document = matches!(loc, tdr_data::media::FileLoc::Document { .. });
+                        // A video in the Downloads folder is played from there.
+                        if (path.is_none() || !document)
+                            && let Err(e) = files.put(&key, &bytes)
+                        {
                             error!("file cache: {e}");
                         }
-                        if matches!(loc, tdr_data::media::FileLoc::Document { .. }) {
-                            let _ = tx.send(Update::DocumentState { key, loaded: true });
+                        if document {
+                            let _ = tx.send(Update::DocumentState {
+                                key,
+                                loaded: true,
+                                path,
+                            });
                         } else {
                             send_media_image(&tx, key, &bytes);
                         }
                     }
                     PicJob::WantStream { loc, origin, size } => {
                         let key = loc.key();
-                        match files.get(&key) {
-                            Ok(Some(bytes)) => {
+                        let saved = match downloads.lock().unwrap().locate(&key) {
+                            crate::downloads::Located::Saved(path) => std::fs::read(path).ok(),
+                            _ => None,
+                        };
+                        let from_disk = saved.is_some();
+                        let bytes = saved.or_else(|| files.get(&key).ok().flatten());
+                        match bytes {
+                            Some(bytes) => {
+                                if !from_disk {
+                                    downloads.lock().unwrap().save_auto(&key, origin, &bytes);
+                                }
                                 let _ = tx.send(Update::VideoStream {
                                     key,
                                     file: crate::stream::StreamFile::complete(bytes),
@@ -3740,14 +3861,87 @@ fn spawn_userpics(
                         origin,
                         autoload,
                     } => {
+                        use crate::downloads::{Auto, Located};
                         let key = loc.key();
-                        if files.contains(&key).unwrap_or(false) {
-                            let _ = tx.send(Update::DocumentState { key, loaded: true });
-                        } else if autoload {
-                            let _ = misses_cmd.send(Command::FetchMedia(loc, origin));
+                        let located = downloads.lock().unwrap().locate(&key);
+                        let state = |loaded, path| {
+                            let _ = tx.send(Update::DocumentState {
+                                key: key.clone(),
+                                loaded,
+                                path,
+                            });
+                        };
+                        if let Located::Saved(path) = located {
+                            state(true, Some(path));
+                        } else if files.contains(&key).unwrap_or(false) {
+                            // Cached before (or protected): what the rules
+                            // save goes to the folder now.
+                            let path = files.get(&key).ok().flatten().and_then(|bytes| {
+                                downloads.lock().unwrap().save_auto(&key, origin, &bytes)
+                            });
+                            state(true, path);
+                        } else if !autoload || located == Located::Deleted {
+                            state(false, None);
                         } else {
-                            let _ = tx.send(Update::DocumentState { key, loaded: false });
+                            let auto = downloads.lock().unwrap().auto(&key, origin);
+                            match (auto, origin) {
+                                (Auto::Save(target), Some(origin)) => {
+                                    let target = *target;
+                                    let _ = misses_cmd.send(Command::FetchDownload(Box::new(
+                                        DownloadJob {
+                                            loc,
+                                            origin,
+                                            save_as: None,
+                                            name: target.name,
+                                            row: target.row,
+                                            size: target.size,
+                                            refreshed: false,
+                                        },
+                                    )));
+                                }
+                                (Auto::Never, _) => state(false, None),
+                                _ => {
+                                    let _ = misses_cmd.send(Command::FetchMedia(loc, origin));
+                                }
+                            }
                         }
+                    }
+                    PicJob::Download {
+                        loc,
+                        origin,
+                        save_as,
+                    } => download_asked(
+                        &mut files,
+                        &downloads,
+                        (loc, origin, save_as),
+                        &misses_cmd,
+                        &tx,
+                    ),
+                    PicJob::ListDownloads => {
+                        let mut d = downloads.lock().unwrap();
+                        let _ = tx.send(Update::Downloads(d.list()));
+                        // A window opened now knows nothing of these.
+                        for item in d.running.values().filter_map(|r| r.item.clone()) {
+                            let _ = tx.send(Update::DownloadStarted(item));
+                        }
+                    }
+                    PicJob::DeleteDownloads(started) => {
+                        let mut d = downloads.lock().unwrap();
+                        let gone: Vec<String> = d
+                            .list()
+                            .into_iter()
+                            .filter(|i| started.contains(&i.started))
+                            .map(|i| i.key)
+                            .collect();
+                        d.delete(&started);
+                        for key in gone {
+                            let _ = tx.send(Update::DocumentState {
+                                key,
+                                loaded: false,
+                                path: None,
+                            });
+                        }
+                        let _ = tx.send(Update::Downloads(d.list()));
                     }
                     PicJob::WantEmoji(ids) => {
                         let mut misses = Vec::new();
@@ -3806,6 +4000,273 @@ fn spawn_userpics(
         .expect("spawn userpic thread");
 }
 
+/// A click on a file's download button or "Save As...": it may be on the disk
+/// or in the file cache already.
+fn download_asked(
+    files: &mut FileCache,
+    downloads: &crate::downloads::Shared,
+    (loc, origin, save_as): (tdr_data::media::FileLoc, (PeerKey, i32), Option<PathBuf>),
+    data: &mpsc::UnboundedSender<Command>,
+    tx: &mpsc::UnboundedSender<Update>,
+) {
+    use crate::downloads::Located;
+    let key = loc.key();
+    let mut d = downloads.lock().unwrap();
+    let gone = |failed| {
+        let _ = tx.send(Update::DownloadGone {
+            key: key.clone(),
+            failed,
+        });
+    };
+    // Protected content is never saved.
+    let Some(target) = d.target(&key, origin, true) else {
+        gone(false);
+        return;
+    };
+    let located = d.locate(&key);
+    if let (Located::Saved(path), None) = (&located, &save_as) {
+        let _ = tx.send(Update::DocumentState {
+            key,
+            loaded: true,
+            path: Some(path.clone()),
+        });
+        return;
+    }
+    // "Save As" of a file on the disk copies it.
+    if let (Located::Saved(path), Some(to)) = (&located, &save_as) {
+        let (from, to, tx, key) = (path.clone(), to.clone(), tx.clone(), key.clone());
+        std::thread::spawn(move || {
+            if from != to
+                && let Err(e) = std::fs::copy(&from, &to)
+            {
+                error!("save as: {e}");
+                let _ = tx.send(Update::DownloadGone { key, failed: true });
+            }
+        });
+        return;
+    }
+    if let Some(bytes) = files.get(&key).ok().flatten() {
+        match d.save(&key, &target.name, save_as, &bytes) {
+            Ok(file) => {
+                let photo = matches!(loc, tdr_data::media::FileLoc::Photo { .. });
+                if !photo {
+                    let started = d.next_started();
+                    if let Some(item) = d.add_loaded(started, &key, &target.row, &file) {
+                        let _ = tx.send(Update::DownloadDone(item));
+                    }
+                }
+                let _ = tx.send(Update::DocumentState {
+                    key,
+                    loaded: true,
+                    path: Some(file.path),
+                });
+            }
+            Err(e) => {
+                error!("save a file: {e}");
+                gone(true);
+            }
+        }
+        return;
+    }
+    // On its way by itself: now the user waits for it (`addLoading`).
+    let started = d.next_started();
+    let item = d.pending_item(started, &key, &target);
+    if let Some(running) = d.running.get_mut(&key) {
+        if running.started == 0 {
+            running.started = started;
+            running.item = Some(item.clone());
+            let _ = tx.send(Update::DownloadStarted(item));
+        }
+        return;
+    }
+    d.running.insert(
+        key,
+        crate::downloads::Running {
+            abort: None,
+            started,
+            item: Some(item.clone()),
+        },
+    );
+    let _ = tx.send(Update::DownloadStarted(item));
+    let _ = data.send(Command::FetchDownload(Box::new(DownloadJob {
+        loc,
+        origin,
+        save_as,
+        name: target.name,
+        row: target.row,
+        size: target.size,
+        refreshed: false,
+    })));
+}
+
+/// The file of a download that stops midway goes away with it.
+struct WritingGuard {
+    downloads: crate::downloads::Shared,
+    writing: Option<crate::downloads::Writing>,
+}
+
+impl Drop for WritingGuard {
+    fn drop(&mut self) {
+        if let Some(writing) = self.writing.take() {
+            self.downloads.lock().unwrap().abort(writing);
+        }
+    }
+}
+
+/// Downloads a file to the disk part by part.
+fn spawn_download(
+    client: &Client,
+    job: DownloadJob,
+    downloads: crate::downloads::Shared,
+    tx: &mpsc::UnboundedSender<Update>,
+    refresh: &mpsc::UnboundedSender<Command>,
+    limit: Arc<tokio::sync::Semaphore>,
+) {
+    let key = job.loc.key();
+    let (client, tx, refresh, shared) = (
+        client.clone(),
+        tx.clone(),
+        refresh.clone(),
+        downloads.clone(),
+    );
+    let mut d = downloads.lock().unwrap();
+    let running = d
+        .running
+        .entry(key.clone())
+        .or_insert(crate::downloads::Running {
+            abort: None,
+            started: 0,
+            item: None,
+        });
+    if running.abort.is_some() && !job.refreshed {
+        return;
+    }
+    let task = tokio::spawn(async move {
+        let _permit = limit.acquire().await;
+        let failed = |shared: &crate::downloads::Shared| {
+            shared.lock().unwrap().running.remove(&key);
+            let _ = tx.send(Update::DocumentState {
+                key: key.clone(),
+                loaded: false,
+                path: None,
+            });
+            let _ = tx.send(Update::DownloadGone {
+                key: key.clone(),
+                failed: true,
+            });
+        };
+        let begun = shared
+            .lock()
+            .unwrap()
+            .begin(&key, &job.name, job.save_as.clone());
+        let mut guard = WritingGuard {
+            downloads: shared.clone(),
+            writing: match begun {
+                Ok(writing) => Some(writing),
+                Err(e) => {
+                    error!("download a file: {e}");
+                    failed(&shared);
+                    return;
+                }
+            },
+        };
+        let mut broken = None;
+        let result = {
+            let writing = guard.writing.as_mut().expect("writing");
+            let (tx, key, broken) = (tx.clone(), key.clone(), &mut broken);
+            tdr_data::media::download_into(&client, &job.loc, &mut move |bytes| {
+                if let Err(e) = writing.write(bytes) {
+                    *broken = Some(e);
+                    return false;
+                }
+                let _ = tx.send(Update::MediaProgress {
+                    key: key.clone(),
+                    loaded: writing.written() as usize,
+                });
+                true
+            })
+            .await
+        };
+        if let Err(e) = &result
+            && !job.refreshed
+            && tdr_data::media::is_file_reference_error(e)
+        {
+            drop(guard);
+            let origin = job.origin;
+            let _ = refresh.send(Command::RefreshFileReference {
+                loc: None,
+                doc: None,
+                download: Some(Box::new(DownloadJob {
+                    refreshed: true,
+                    ..job
+                })),
+                origin,
+            });
+            return;
+        }
+        let writing = guard.writing.take().expect("writing");
+        let short = job.size > 0 && writing.written() != job.size;
+        if result.is_err() || broken.is_some() || short {
+            debug!(
+                "download: {:?} {broken:?}, {} of {} bytes",
+                result.err(),
+                writing.written(),
+                job.size
+            );
+            shared.lock().unwrap().abort(writing);
+            failed(&shared);
+            return;
+        }
+        let mut d = shared.lock().unwrap();
+        match d.finish(writing) {
+            Ok(file) => {
+                let started = d.running.remove(&key).map_or(0, |r| r.started);
+                let item = (started > 0)
+                    .then(|| d.add_loaded(started, &key, &job.row, &file))
+                    .flatten();
+                drop(d);
+                let _ = tx.send(Update::DocumentState {
+                    key,
+                    loaded: true,
+                    path: Some(file.path),
+                });
+                if let Some(item) = item {
+                    let _ = tx.send(Update::DownloadDone(item));
+                }
+            }
+            Err(e) => {
+                error!("finish a download: {e}");
+                drop(d);
+                failed(&shared);
+            }
+        }
+    });
+    running.abort = Some(task.abort_handle());
+}
+
+/// `DocumentData::cancel`.
+fn cancel_download(
+    downloads: &crate::downloads::Shared,
+    key: String,
+    tx: &mpsc::UnboundedSender<Update>,
+) {
+    let running = downloads.lock().unwrap().running.remove(&key);
+    if let Some(running) = running {
+        if let Some(abort) = running.abort {
+            abort.abort();
+        }
+        let _ = tx.send(Update::DownloadGone {
+            key: key.clone(),
+            failed: false,
+        });
+        let _ = tx.send(Update::DocumentState {
+            key,
+            loaded: false,
+            path: None,
+        });
+    }
+}
+
 pub fn start(
     config: Config,
     paths: Paths,
@@ -3817,12 +4278,24 @@ pub fn start(
     let (data_tx, cmd_rx) = mpsc::unbounded_channel::<Command>();
     let (up_tx, up_rx) = mpsc::unbounded_channel();
     let (pics_tx, pics_rx) = std::sync::mpsc::channel::<PicJob>();
-    spawn_userpics(paths.files.clone(), pics_rx, data_tx.clone(), up_tx.clone());
+    let downloads = crate::downloads::Downloads::open(
+        &paths.downloads,
+        paths.cache.clone(),
+        crate::downloads::default_folder(),
+    );
+    spawn_userpics(
+        paths.files.clone(),
+        pics_rx,
+        data_tx.clone(),
+        up_tx.clone(),
+        downloads.clone(),
+    );
     let cache_reader = spawn_cache_reader(paths.cache.clone(), up_tx.clone());
     let self_tx = data_tx.clone();
     // Userpic requests go to the userpic thread, everything else to the data thread.
     {
         let pics_tx = pics_tx.clone();
+        let (downloads, up_tx) = (downloads.clone(), up_tx.clone());
         std::thread::Builder::new()
             .name("commands".into())
             .spawn(move || {
@@ -3844,6 +4317,24 @@ pub fn start(
                         }
                         Command::LoadMedia(loc, origin) => {
                             let _ = pics_tx.send(PicJob::WantMedia(loc, origin));
+                        }
+                        Command::Download {
+                            loc,
+                            origin,
+                            save_as,
+                        } => {
+                            let _ = pics_tx.send(PicJob::Download {
+                                loc,
+                                origin,
+                                save_as,
+                            });
+                        }
+                        Command::CancelDownload(key) => cancel_download(&downloads, key, &up_tx),
+                        Command::LoadDownloads => {
+                            let _ = pics_tx.send(PicJob::ListDownloads);
+                        }
+                        Command::DeleteDownloads(started) => {
+                            let _ = pics_tx.send(PicJob::DeleteDownloads(started));
                         }
                         Command::StreamVideo { loc, origin, size } => {
                             let _ = pics_tx.send(PicJob::WantStream { loc, origin, size });
@@ -3885,7 +4376,9 @@ pub fn start(
                 .expect("tokio runtime");
             let account = paths.account;
             rt.block_on(async move {
-                if let Err(e) = run(config, paths, (cmd_rx, self_tx), up_tx.clone(), pics_tx).await
+                let channels = (cmd_rx, self_tx);
+                if let Err(e) =
+                    run(config, paths, channels, up_tx.clone(), pics_tx, downloads).await
                 {
                     error!("data thread: {e:#}");
                     let _ = up_tx.send(Update::Fatal(format!("{e:#}")));
@@ -4663,6 +5156,7 @@ async fn run(
     ),
     tx: mpsc::UnboundedSender<Update>,
     pics: std::sync::mpsc::Sender<PicJob>,
+    disk: crate::downloads::Shared,
 ) -> anyhow::Result<()> {
     // 1. The cached chat list, before any network.
     if let Some(dir) = paths.cache.parent() {
@@ -4764,6 +5258,9 @@ async fn run(
     // limit, so they never wait behind userpics (8 at a time measured best).
     let emoji_downloads = Arc::new(tokio::sync::Semaphore::new(8));
     let media_downloads = Arc::new(tokio::sync::Semaphore::new(4));
+    // Files written to the disk have their own limit: big ones must not hold
+    // up the chat's pictures.
+    let disk_downloads = Arc::new(tokio::sync::Semaphore::new(4));
     let mut media_loading: HashSet<String> = HashSet::new();
     // Videos streaming now (one download per file, shared by its players).
     let mut streams: HashMap<String, std::sync::Weak<crate::stream::StreamFile>> = HashMap::new();
@@ -4786,6 +5283,7 @@ async fn run(
     // What chats left this session showed (`History::scrollTopItem` keeps the
     // place in tdesktop): `ReopenChat` shows it again.
     let mut remembered: HashMap<PeerKey, Shown> = HashMap::new();
+    let mut search_state = search::State::default();
     let mut logging_out = false;
     let mut online = Online::new();
     // The open channel's next short poll (`Updates::addActiveChat`).
@@ -4803,6 +5301,7 @@ async fn run(
             poll_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
         }
         preload_forums(&mut sync, shown_dialogs, &mut folders, &tx).await?;
+        stories::step(&mut sync, &self_tx, &tx);
         tokio::select! {
             cmd = commands.recv() => {
                 let Some(cmd) = cmd else { break };
@@ -4821,6 +5320,28 @@ async fn run(
                     (name, std::time::Instant::now())
                 });
                 match cmd {
+                    Command::Search(request) => {
+                        search::handle(request, &mut sync, &mut search_state, &self_tx, &tx)
+                            .await?;
+                    }
+                    Command::StoriesLoaded(loaded) => {
+                        let now = sync.client().server_time();
+                        if let Err(e) = sync.apply_loaded_stories(&loaded, now) {
+                            error!("stories: {e}");
+                        }
+                    }
+                    Command::ChatAction { peer, action } => {
+                        match sync.chat_action(peer, action).await {
+                            Ok(_) => {
+                                send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
+                                search_state.changed(&sync, &tx)?;
+                            }
+                            Err(e) => {
+                                error!("chat action: {e}");
+                                let _ = tx.send(Update::Toast(e.to_string()));
+                            }
+                        }
+                    }
                     Command::Refresh => {
                         if let Some(previous) = open.take() {
                             remembered.insert(
@@ -4833,6 +5354,7 @@ async fn run(
                         folders.state_sent = None;
                         send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
                         send_me(sync.store(), &tx);
+                        stories::send(&sync, &tx);
                         let _ = tx.send(Update::Connected(*client.connected().borrow()));
                     }
                     Command::SetMuted { peer, mute } => match sync.set_muted(peer, mute).await {
@@ -5446,6 +5968,10 @@ async fn run(
                     },
                     Command::LoadCustomEmoji(_) => {}
                     Command::LoadMedia(..)
+                    | Command::Download { .. }
+                    | Command::CancelDownload(_)
+                    | Command::LoadDownloads
+                    | Command::DeleteDownloads(_)
                     | Command::LoadDocument { .. }
                     | Command::StreamVideo { .. } => {}
                     Command::LoadReactions => {
@@ -5637,6 +6163,7 @@ async fn run(
                                                         let _ = refresh.send(Command::RefreshFileReference {
                                                             loc: None,
                                                             doc: Some(doc.id),
+                                                            download: None,
                                                             origin,
                                                         });
                                                     }
@@ -5694,7 +6221,24 @@ async fn run(
                             );
                         }
                     }
-                    Command::RefreshFileReference { loc, doc, origin } => {
+                    Command::FetchDownload(job) => {
+                        // Cancelled before it started: only one that nobody
+                        // asked for has no entry yet.
+                        spawn_download(
+                            &client,
+                            *job,
+                            disk.clone(),
+                            &tx,
+                            &self_tx,
+                            disk_downloads.clone(),
+                        );
+                    }
+                    Command::RefreshFileReference {
+                        loc,
+                        doc,
+                        download,
+                        origin,
+                    } => {
                         let (peer, msg_id) = origin;
                         if let Some(loc) = &loc {
                             media_loading.remove(&loc.key());
@@ -5734,6 +6278,38 @@ async fn run(
                                 }
                                 _ => {
                                     let _ = tx.send(Update::MediaFailed(key));
+                                }
+                            }
+                        }
+                        if let Some(mut job) = download {
+                            let key = job.loc.key();
+                            let again = fresh.as_ref().and_then(|view| {
+                                tdr_data::media::locations(view)
+                                    .into_iter()
+                                    .find(|l| l.key() == key)
+                            });
+                            let wanted = disk.lock().unwrap().running.contains_key(&key);
+                            match again {
+                                Some(again) if wanted => {
+                                    job.loc = again;
+                                    spawn_download(
+                                        &client,
+                                        *job,
+                                        disk.clone(),
+                                        &tx,
+                                        &self_tx,
+                                        disk_downloads.clone(),
+                                    );
+                                }
+                                Some(_) => {}
+                                None => {
+                                    disk.lock().unwrap().running.remove(&key);
+                                    let _ = tx.send(Update::DocumentState {
+                                        key: key.clone(),
+                                        loaded: false,
+                                        path: None,
+                                    });
+                                    let _ = tx.send(Update::DownloadGone { key, failed: true });
                                 }
                             }
                         }
@@ -6174,6 +6750,7 @@ async fn run(
                                 {
                                     let _ = pics.send(PicJob::MediaDownloaded {
                                         loc: doc.file(),
+                                        origin: None,
                                         bytes: media.file().0.to_vec(),
                                     });
                                 }
@@ -6378,6 +6955,9 @@ async fn run(
     save(&client);
     Ok(())
 }
+
+/// The demo's third-party verification icon (a demo custom emoji).
+const DEMO_VERIFICATION: i64 = DEMO_CUSTOM_EMOJI[2].0;
 
 /// How long "Log out" waits for the server.
 const LOG_OUT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -7591,6 +8171,7 @@ fn demo_author(out: bool) -> Author {
             initials: "ME".into(),
             color: color_index(103),
             photo: None,
+            verification: None,
         }
     } else {
         Author {
@@ -7598,8 +8179,14 @@ fn demo_author(out: bool) -> Author {
             initials: "BO".into(),
             color: color_index(2),
             photo: None,
+            verification: Some(DEMO_VERIFICATION),
         }
     }
+}
+
+/// Where the demo's downloads go: never the user's Downloads folder.
+fn demo_downloads_folder() -> PathBuf {
+    std::env::temp_dir().join("naomirust-demo-downloads")
 }
 
 /// Fake chats for screenshots and UI work without an account (`--demo`).
@@ -7614,6 +8201,9 @@ pub fn start_demo(
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
     let self_cmd = cmd_tx.downgrade();
     let mut demo_cancelled: HashSet<String> = HashSet::new();
+    let demo_downloads: Arc<std::sync::Mutex<Vec<crate::downloads::DownloadItem>>> =
+        Default::default();
+    let demo_download_cancelled: Arc<std::sync::Mutex<HashSet<String>>> = Default::default();
     // Another's style saved earlier (its author shows under the result).
     let mut demo_tones: Vec<tdr_data::ai_compose::Tone> = vec![demo_pirate_tone()];
     let (up_tx, up_rx) = mpsc::unbounded_channel();
@@ -7781,6 +8371,8 @@ pub fn start_demo(
                     },
                     _ => PeerBadge::None,
                 },
+                verification: (*kind == ChatKind::Bot || *name == "Design Team")
+                    .then_some(DEMO_VERIFICATION),
                 last: last.clone(),
                 last_read: *read,
                 time: present::dialogs_date(*date, now),
@@ -7852,6 +8444,7 @@ pub fn start_demo(
             photo: None,
             kind: ChatKind::User,
             badge: PeerBadge::None,
+            verification: None,
             is_saved: false,
             is_replies: false,
             last: line(None, None, "ok"),
@@ -7906,6 +8499,7 @@ pub fn start_demo(
                 ChatKind::User
             },
             badge: PeerBadge::None,
+            verification: None,
             is_saved: false,
             is_replies: false,
             last: line(None, None, "Archived a while ago"),
@@ -7930,6 +8524,8 @@ pub fn start_demo(
         &archived,
         archive_in_menu,
     ))));
+    let demo_stories = Arc::new(stories::demo(&dialogs, &archived));
+    let _ = up_tx.send(Update::Stories(demo_stories.clone()));
     let mut demo_folder = 0;
     // `--folders`: the folder column with a few folders.
     let demo_folders = std::env::args().any(|a| a == "--folders");
@@ -8132,6 +8728,7 @@ pub fn start_demo(
         // Messages deleted, edited and forwarded in the demo.
         let mut demo_deleted: std::collections::HashSet<(PeerKey, i32)> = Default::default();
         let mut demo_edited: HashMap<(PeerKey, i32), (String, Vec<TextEntity>)> = HashMap::new();
+        let mut demo_recent: Vec<PeerKey> = Vec::new();
         let mut demo_forwarded: Vec<(PeerKey, MessageItem)> = Vec::new();
         // The chats' messages as they were last sent.
         let mut demo_sent: HashMap<PeerKey, Vec<MessageItem>> = HashMap::new();
@@ -8139,6 +8736,18 @@ pub fn start_demo(
         let mut focus: Option<(PeerKey, i32)> = None;
         while let Some(cmd) = cmd_rx.blocking_recv() {
             match cmd {
+                Command::Search(request) => {
+                    search::demo(
+                        request,
+                        &dialogs,
+                        &archived,
+                        &demo_sent,
+                        &mut demo_recent,
+                        &up_tx,
+                    );
+                    continue;
+                }
+                Command::ChatAction { .. } | Command::StoriesLoaded(_) => continue,
                 Command::Refresh => {
                     demo_folder = 0;
                     let _ = up_tx.send(Update::Archive(Some(demo_archive_row(
@@ -8152,6 +8761,7 @@ pub fn start_demo(
                     if demo_folders {
                         let _ = up_tx.send(Update::Folders(folder_items(&dialogs)));
                     }
+                    let _ = up_tx.send(Update::Stories(demo_stories.clone()));
                     let _ = up_tx.send(Update::Me(me.clone()));
                     let _ = up_tx.send(Update::AccountState(state));
                     let _ = up_tx.send(Update::Connected(true));
@@ -8515,6 +9125,7 @@ pub fn start_demo(
                 | Command::LoadUserpic { .. }
                 | Command::FetchCustomEmoji(_)
                 | Command::FetchMedia(..)
+                | Command::FetchDownload(_)
                 | Command::FetchStream { .. }
                 | Command::LoadVideoUserpic
                 | Command::RefreshFileReference { .. }
@@ -8740,6 +9351,106 @@ pub fn start_demo(
                         file,
                     });
                 }
+                // A click downloads a small made-up file in nine seconds, into
+                // the demo's own folder.
+                Command::Download {
+                    loc,
+                    origin,
+                    save_as,
+                } => {
+                    let key = loc.key();
+                    let found = demo_sent
+                        .get(&origin.0)
+                        .unwrap_or(&history)
+                        .iter()
+                        .find(|m| m.id == origin.1);
+                    let doc = match found.and_then(|m| m.media_view.as_deref()) {
+                        Some(tdr_data::media::MediaView::Document { doc, .. }) => {
+                            Some(Arc::new(doc.clone()))
+                        }
+                        _ => None,
+                    };
+                    let name = doc.as_ref().map_or("photo.jpg".to_string(), |d| {
+                        crate::downloads::document_name(d, 1_700_000_000)
+                    });
+                    let item = crate::downloads::DownloadItem {
+                        started: chrono::Utc::now().timestamp_millis(),
+                        key: key.clone(),
+                        path: save_as.unwrap_or_else(|| demo_downloads_folder().join(name)),
+                        size: doc.as_ref().map_or(0, |d| d.size.max(0) as u64),
+                        peer: origin.0,
+                        msg_id: origin.1,
+                        doc: doc.clone(),
+                        message: found.cloned().map(Arc::new),
+                    };
+                    let (tx, list, cancelled) = (
+                        up_tx.clone(),
+                        demo_downloads.clone(),
+                        demo_download_cancelled.clone(),
+                    );
+                    cancelled.lock().unwrap().remove(&key);
+                    let photo = doc.is_none();
+                    if !photo {
+                        let _ = up_tx.send(Update::DownloadStarted(item.clone()));
+                    }
+                    std::thread::spawn(move || {
+                        for step in 1..=30u64 {
+                            if photo {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(300));
+                            if cancelled.lock().unwrap().contains(&key) {
+                                return;
+                            }
+                            let _ = tx.send(Update::MediaProgress {
+                                key: key.clone(),
+                                loaded: (item.size * step / 30) as usize,
+                            });
+                        }
+                        if let Some(dir) = item.path.parent() {
+                            let _ = std::fs::create_dir_all(dir);
+                        }
+                        let _ = std::fs::write(&item.path, b"A file of the demo.");
+                        let _ = tx.send(Update::DocumentState {
+                            key,
+                            loaded: true,
+                            path: Some(item.path.clone()),
+                        });
+                        if !photo {
+                            list.lock().unwrap().insert(0, item.clone());
+                            let _ = tx.send(Update::DownloadDone(item));
+                        }
+                    });
+                }
+                Command::CancelDownload(key) => {
+                    demo_download_cancelled.lock().unwrap().insert(key.clone());
+                    let _ = up_tx.send(Update::DownloadGone {
+                        key: key.clone(),
+                        failed: false,
+                    });
+                    let _ = up_tx.send(Update::DocumentState {
+                        key,
+                        loaded: false,
+                        path: None,
+                    });
+                }
+                Command::LoadDownloads => {
+                    let list = demo_downloads.lock().unwrap().clone();
+                    let _ = up_tx.send(Update::Downloads(list));
+                }
+                Command::DeleteDownloads(started) => {
+                    let mut list = demo_downloads.lock().unwrap();
+                    for item in list.iter().filter(|i| started.contains(&i.started)) {
+                        let _ = std::fs::remove_file(&item.path);
+                        let _ = up_tx.send(Update::DocumentState {
+                            key: item.key.clone(),
+                            loaded: false,
+                            path: None,
+                        });
+                    }
+                    list.retain(|i| !started.contains(&i.started));
+                    let _ = up_tx.send(Update::Downloads(list.clone()));
+                }
                 // The demo's even files are downloaded, and so are those the
                 // rules download by themselves.
                 Command::LoadDocument { loc, autoload, .. } => {
@@ -8756,11 +9467,19 @@ pub fn start_demo(
                         let tx = up_tx.clone();
                         std::thread::spawn(move || {
                             std::thread::sleep(std::time::Duration::from_secs(7));
-                            let _ = tx.send(Update::DocumentState { key, loaded: true });
+                            let _ = tx.send(Update::DocumentState {
+                                key,
+                                loaded: true,
+                                path: None,
+                            });
                         });
                     } else {
                         let loaded = autoload || !odd;
-                        let _ = up_tx.send(Update::DocumentState { key, loaded });
+                        let _ = up_tx.send(Update::DocumentState {
+                            key,
+                            loaded,
+                            path: None,
+                        });
                     }
                 }
                 Command::LoadMedia(loc, _) => {
@@ -9192,6 +9911,7 @@ pub fn start_demo(
                                     initials: "AJ".into(),
                                     color: color_index(1),
                                     photo: None,
+                                    verification: None,
                                 }),
                             });
                         }
@@ -9218,6 +9938,7 @@ pub fn start_demo(
                             initials: initials(&name),
                             color,
                             photo: None,
+                            verification: None,
                         };
                         m.post = Some(Post {
                             views: Some(present::count_short([12, 987, 12_345, 1_234_567][k % 4])),

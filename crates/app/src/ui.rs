@@ -40,6 +40,7 @@ mod corner_reaction;
 mod country_box;
 mod devices;
 mod dictation;
+mod downloads;
 mod emoji_panel;
 mod emoji_preview;
 mod emoji_set_box;
@@ -52,6 +53,7 @@ mod live_effects;
 mod live_text;
 mod main_menu;
 mod media;
+mod media_list;
 mod menus;
 mod message_actions;
 mod message_text;
@@ -60,13 +62,18 @@ mod premium;
 mod reactions;
 mod reactions_panel;
 mod record_bar;
+mod search;
 mod selection;
 mod send_as_box;
 mod send_flight;
 mod settings;
 mod skeleton;
+mod stories;
 mod threads;
 mod transcripts;
+
+pub(crate) use media_list::{ListId, RowAct};
+pub(crate) use search::SearchAct;
 
 gpui::actions!(main_view, [Escape]);
 
@@ -91,6 +98,8 @@ const DIALOG_PADDING_Y: f32 = 8.;
 const TOP_BAR_HEIGHT: f32 = 54.;
 // dialogs.style: dialogsChatTypeSkip, dialogsUnread*
 const CHAT_TYPE_SKIP: f32 = 3.;
+/// `emojiSize`: the third-party verification icon's square.
+const VERIFICATION_SIZE: f32 = 18.;
 const UNREAD_HEIGHT: f32 = 19.;
 const UNREAD_PADDING: f32 = 5.;
 // window.style: adaptiveChatWideWidth
@@ -196,6 +205,44 @@ pub(crate) fn text_width(window: &Window, text: &str, size: f32, weight: FontWei
             )
         })
         .fold(0., f32::max)
+}
+
+/// A chat's icon before its name and the icon's offset (`ChatTypeIcon`).
+fn chat_type_icon(kind: ChatKind) -> Option<(Icon, f32)> {
+    match kind {
+        ChatKind::Group => Some((Icon::ChatGroup, 1.)),
+        ChatKind::Channel => Some((Icon::ChatChannel, 3.)),
+        ChatKind::Bot => Some((Icon::ChatBot, 1.)),
+        ChatKind::User => None,
+    }
+}
+
+/// The verification's icon in its square, `shift` to the side, and the width
+/// it takes with `skip` after it (`CreateBotVerifiedEmoji`).
+fn verification_icon(id: i64, color: tdr_theme::Color, shift: f32, skip: f32) -> (gpui::Div, f32) {
+    let outer = scale::device(VERIFICATION_SIZE);
+    let inner = (outer * 0.88).round();
+    let inset = ((outer - inner) / 2.).floor() / scale::get();
+    let width = outer / scale::get() + lg(skip);
+    let color: gpui::Hsla = c(color).into();
+    let icon = div()
+        .flex_none()
+        .w(gpui::px(width))
+        .h(gpui::px(outer / scale::get()))
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let at = point(
+                        bounds.origin.x + gpui::px(shift + inset),
+                        bounds.origin.y + gpui::px(inset),
+                    );
+                    crate::custom_emoji::paint_still_colored(id, at, inner as u32, color, window);
+                },
+            )
+            .size_full(),
+        );
+    (icon, width)
 }
 
 /// [`text_width`] with emoji as the images they are drawn as (`emoji::shape_text`).
@@ -883,6 +930,18 @@ enum Area {
     Settings,
     /// The emoji panel's list.
     Emoji,
+    /// The search over the chat list.
+    Search,
+}
+
+/// Where a chat's row stands.
+#[derive(Clone, Copy)]
+enum RowUse<'a> {
+    List,
+    /// The search: our chat by the query.
+    Filtered(&'a crate::bridge::search::SearchPeer),
+    /// The search: a found message.
+    Found(&'a crate::bridge::search::FoundItem),
 }
 
 impl Area {
@@ -892,7 +951,7 @@ impl Area {
             Area::History => (12., 3.),
             // The emoji panel's too: tdesktop's `emojiScroll` (7 px, a 3 px bar)
             // is too thin to grab (docs/ARCHITECTURE.md).
-            Area::Dialogs | Area::Settings | Area::Emoji => (10., 2.),
+            Area::Dialogs | Area::Settings | Area::Emoji | Area::Search => (10., 2.),
         }
     }
 }
@@ -993,6 +1052,10 @@ pub struct MainView {
     /// The main menu's "Night Mode" row is under the mouse.
     /// Header data of opened chats that are not in the loaded chat list.
     extra_chats: HashMap<PeerKey, DialogItem>,
+    downloads_ui: downloads::DownloadsUi,
+    search_ui: search::SearchUi,
+    stories_ui: stories::StoriesUi,
+    search_bar: Scrollbar,
     /// Show this chat's row once the chat list has it (it joins it when opened).
     reveal_pending: Option<PeerKey>,
     /// Chats left this session with their place, as tdesktop keeps every history's
@@ -1181,7 +1244,11 @@ impl MainView {
             field.set_single_line(true);
             field
         });
-        cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        cx.observe(&search, |this: &mut Self, _, cx| {
+            this.search_text_changed(cx);
+            cx.notify();
+        })
+        .detach();
         // Custom emoji animations and loads repaint the window when their next frame
         // is due (at most `FRAME_MS` apart), instead of on every vsync.
         cx.spawn(async move |this, cx| {
@@ -1399,6 +1466,10 @@ impl MainView {
             archive_slide: None,
             main_list_offset: 0.,
             extra_chats: HashMap::new(),
+            downloads_ui: Default::default(),
+            search_ui: Default::default(),
+            stories_ui: Default::default(),
+            search_bar: Default::default(),
             reveal_pending: None,
             remembered: HashMap::new(),
             back_stack: Vec::new(),
@@ -2019,6 +2090,7 @@ impl MainView {
         self.drag_scrollbar(Area::History, e.position.y, cx);
         self.drag_scrollbar(Area::Dialogs, e.position.y, cx);
         self.drag_scrollbar(Area::Settings, e.position.y, cx);
+        self.drag_scrollbar(Area::Search, e.position.y, cx);
         self.drag_scrollbar(Area::Emoji, e.position.y, cx);
         self.record_mouse_moved(e.position, cx);
     }
@@ -2038,6 +2110,7 @@ impl MainView {
         self.end_drag(Area::History, cx);
         self.end_drag(Area::Dialogs, cx);
         self.end_drag(Area::Settings, cx);
+        self.end_drag(Area::Search, cx);
         self.end_drag(Area::Emoji, cx);
         self.record_released(cx);
     }
@@ -2473,6 +2546,14 @@ impl MainView {
 
     pub(crate) fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
         match update {
+            Update::Stories(view) => {
+                self.stories_changed(view);
+                cx.notify();
+            }
+            Update::Search(answer) => {
+                self.search_answered(answer);
+                cx.notify();
+            }
             Update::CustomEmoji { doc, bytes } => {
                 crate::custom_emoji::loaded(&doc, bytes);
                 cx.notify();
@@ -2532,8 +2613,25 @@ impl MainView {
                 self.video_stream_came(key, file);
                 cx.notify();
             }
-            Update::DocumentState { key, loaded } => {
-                self.document_state_came(key, loaded);
+            Update::DocumentState { key, loaded, path } => {
+                self.document_state_came(key.clone(), loaded);
+                self.document_path_came(&key, path, cx);
+                cx.notify();
+            }
+            Update::Downloads(items) => {
+                self.downloads_came(items);
+                cx.notify();
+            }
+            Update::DownloadStarted(item) => {
+                self.download_started(item);
+                cx.notify();
+            }
+            Update::DownloadDone(item) => {
+                self.download_done(item, cx);
+                cx.notify();
+            }
+            Update::DownloadGone { key, failed } => {
+                self.download_gone(&key, failed, cx);
                 cx.notify();
             }
             Update::AnimatedEmoji(list) => {
@@ -3180,6 +3278,7 @@ impl MainView {
             Area::Dialogs => &mut self.dialogs_bar,
             Area::Settings => &mut self.settings_bar,
             Area::Emoji => &mut self.emoji_bar,
+            Area::Search => &mut self.search_bar,
         }
     }
 
@@ -3189,6 +3288,7 @@ impl MainView {
             Area::Dialogs => &self.dialogs_bar,
             Area::Settings => &self.settings_bar,
             Area::Emoji => &self.emoji_bar,
+            Area::Search => &self.search_bar,
         }
     }
 
@@ -3365,6 +3465,9 @@ impl MainView {
         if self.hide_menu() {
         } else if self.layers.any() {
             self.layers.hide_current();
+        } else if self.search_focused() {
+            // `Widget::escape`: the search field has the focus.
+            self.cancel_search(window, cx);
         } else if self.clear_messages_selection(window, cx)
             || self.clear_text_selection()
             || self.cancel_editing(cx)
@@ -3386,6 +3489,8 @@ impl MainView {
             } else {
                 self.close_chat(window, cx);
             }
+        } else if self.cancel_search(window, cx) {
+            // The results that stayed without the focus.
         } else if self.forum.is_some() {
             self.close_forum(cx);
         } else if self.archive_open {
@@ -3585,6 +3690,14 @@ impl MainView {
                     -f32::from(s.offset().y),
                 )
             }
+            Area::Search => {
+                let s = self.search_scroll();
+                (
+                    f32::from(s.bounds().size.height),
+                    f32::from(s.max_offset().height),
+                    -f32::from(s.offset().y),
+                )
+            }
             Area::Emoji => {
                 let s = &self.emoji_panel.scroll;
                 (
@@ -3606,6 +3719,9 @@ impl MainView {
             Area::Dialogs => {
                 let base = self.dialogs_scroll.0.borrow().base_handle.clone();
                 base.set_offset(point(px(0.), px(-target)));
+            }
+            Area::Search => {
+                self.search_scroll().set_offset(point(px(0.), px(-target)));
             }
             Area::Emoji => {
                 self.emoji_panel
@@ -3661,6 +3777,58 @@ impl MainView {
                 .into_any_element();
         }
         empty_userpic(p, size, initials, color, saved).into_any_element()
+    }
+
+    /// An organization's own verification before a name (`PeerBadge::
+    /// drawVerified`): the still icon at `kBotVerifiedScale` in an
+    /// `emojiSize` square moved 1 px to the left, and `skip` after it.
+    /// Nothing with "Hide Third-Party Verification".
+    pub(super) fn verification(
+        &self,
+        id: Option<i64>,
+        active: bool,
+        skip: f32,
+    ) -> Option<(gpui::Div, f32)> {
+        let id = id.filter(|_| !crate::app_settings::hide_third_party_verification())?;
+        let p = self.palette();
+        let color = if active {
+            p.dialogs_verified_icon_bg_active
+        } else {
+            p.dialogs_verified_icon_bg
+        };
+        Some(verification_icon(id, color, -lg(1.), skip))
+    }
+
+    /// The same before the author's name in a bubble, in the name's color.
+    fn author_verification(&self, item: &MessageItem, color: u8) -> Option<(gpui::Div, f32)> {
+        let id = (item.author.verification)
+            .filter(|_| !crate::app_settings::hide_third_party_verification())?;
+        Some(verification_icon(
+            id,
+            name_color(self.palette(), color),
+            0.,
+            3.,
+        ))
+    }
+
+    /// [`Self::name_with_badge`] with the verification before it.
+    pub(super) fn name_with_verification(
+        &self,
+        item: &DialogItem,
+        active: bool,
+        skip: f32,
+        window: &Window,
+    ) -> AnyElement {
+        let name = self.name_with_badge(&item.name, item.badge, active, window);
+        match self.verification(item.verification, active, skip) {
+            Some((icon, _)) => div()
+                .w_full()
+                .flex()
+                .child(icon)
+                .child(div().flex_1().min_w(gpui::px(0.)).child(name))
+                .into_any_element(),
+            None => name,
+        }
     }
 
     /// A name cut to leave room for its badge, the badge right after it
@@ -3849,11 +4017,28 @@ impl MainView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if !floating && self.pin_drag.as_ref().is_some_and(|d| d.peer == item.peer) {
+        self.render_dialog_row(item, floating, RowUse::List, window, cx)
+    }
+
+    fn render_dialog_row(
+        &self,
+        item: &DialogItem,
+        floating: bool,
+        place: RowUse<'_>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let listed = matches!(place, RowUse::List);
+        if listed && !floating && self.pin_drag.as_ref().is_some_and(|d| d.peer == item.peer) {
             return div().h(px(DIALOG_ROW_HEIGHT)).w_full().into_any_element();
         }
         let p = self.palette();
-        let active = self.selected == Some(item.peer);
+        let active = self.selected == Some(item.peer)
+            && match place {
+                RowUse::List => true,
+                RowUse::Filtered(_) => self.search_opened().is_none(),
+                RowUse::Found(f) => self.search_opened() == Some((item.peer, f.message.id)),
+            };
         let (bg, name_fg, text_fg, date_fg, draft_fg, service_fg, icon_fg, sent_fg) = if active {
             (
                 p.dialogs_bg_active,
@@ -3884,8 +4069,14 @@ impl MainView {
         };
         let peer = item.peer;
         let narrow = self.narrow(window);
-        let shift = self.row_shift(peer);
-        let draft = (!active).then(|| self.draft_of(peer)).flatten();
+        let shift = if listed { self.row_shift(peer) } else { 0. };
+        let found = match place {
+            RowUse::Found(f) => Some(f.message.id),
+            _ => None,
+        };
+        let draft = (!active && found.is_none())
+            .then(|| self.draft_of(peer))
+            .flatten();
         let has_draft = draft.is_some();
         // Unread badge: grey for muted chats (`UnreadBadgeStyle::muted`), the number as
         // `FormatUnreadCounter` writes it.
@@ -3929,7 +4120,7 @@ impl MainView {
         });
         let row = div()
             .id(SharedString::from(format!(
-                "dialog-{:?}-{}",
+                "dialog-{:?}-{}-{listed}-{found:?}",
                 peer.kind, peer.id
             )))
             .h(px(DIALOG_ROW_HEIGHT))
@@ -3941,36 +4132,30 @@ impl MainView {
                 d.hover(|s| s.bg(c(p.dialogs_bg_over)))
             })
             .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, e: &gpui::MouseDownEvent, _, _| {
-                    this.row_pressed(peer, e.position.y)
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, e: &gpui::MouseDownEvent, _, _| {
-                    this.row_pressed(peer, e.position.y)
-                }),
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if !std::mem::take(&mut this.suppress_open) {
-                    this.open(peer, window, cx);
-                }
-            }))
+            .map(|row| self.row_clicks(row, peer, place, cx))
             .child(
                 div()
                     .absolute()
                     .left(px(DIALOG_PADDING_X))
                     .top(px(DIALOG_PADDING_Y))
-                    .child(self.userpic(
-                        DIALOG_PHOTO,
-                        Some(peer),
-                        item.photo,
-                        &item.initials,
-                        item.color,
-                        item.is_saved,
-                    )),
+                    .child(
+                        self.with_story_ring(
+                            self.stories_ui
+                                .of(peer)
+                                .filter(|_| listed && !item.is_saved),
+                            active,
+                            |size| {
+                                self.userpic(
+                                    size,
+                                    Some(peer),
+                                    item.photo,
+                                    &item.initials,
+                                    item.color,
+                                    item.is_saved,
+                                )
+                            },
+                        ),
+                    ),
             );
         // The online dot on the userpic's corner (`PaintCornerBadgeFrame`): a
         // `dialogsOnlineBadgeSize` circle at `dialogsOnlineBadgeSkip` from the corner,
@@ -4064,17 +4249,20 @@ impl MainView {
         });
         // Group / channel / bot icon at the name's left (`ChatTypeIcon`, offsets
         // (1, 4) and (3, 4)); the name follows after `dialogsChatTypeSkip`.
-        let type_icon = match item.kind {
-            ChatKind::Group => Some((Icon::ChatGroup, 1.)),
-            ChatKind::Channel => Some((Icon::ChatChannel, 3.)),
-            ChatKind::Bot => Some((Icon::ChatBot, 1.)),
-            ChatKind::User => None,
-        }
-        .filter(|_| !item.is_saved && !item.is_replies);
+        // An organization's verification takes its place.
+        let verified = self.verification(item.verification, active, CHAT_TYPE_SKIP);
+        let type_icon = chat_type_icon(item.kind)
+            .filter(|_| verified.is_none() && !item.is_saved && !item.is_replies);
         let name_left = lg(DIALOG_NAME_LEFT)
             + type_icon.map_or(0., |(kind, offset)| {
                 lg(offset) + icon_width(kind, window) + lg(CHAT_TYPE_SKIP)
-            });
+            })
+            + verified.as_ref().map_or(0., |(_, w)| *w);
+        let verified = verified.map(|(icon, _)| {
+            icon.absolute()
+                .left(px(DIALOG_NAME_LEFT))
+                .top(px(DIALOG_NAME_TOP))
+        });
         let type_icon = type_icon.map(|(kind, offset)| {
             div()
                 .absolute()
@@ -4133,6 +4321,7 @@ impl MainView {
             p.dialogs_unread_bg_muted
         };
         row.children(type_icon)
+            .children(verified)
             .child(
                 div()
                     .absolute()
@@ -4181,6 +4370,66 @@ impl MainView {
                 )
             })
             .into_any_element()
+    }
+
+    /// What the mouse does to a chat's row.
+    fn row_clicks(
+        &self,
+        row: gpui::Stateful<gpui::Div>,
+        peer: PeerKey,
+        place: RowUse<'_>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        match place {
+            RowUse::List => row
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &gpui::MouseDownEvent, _, _| {
+                        this.row_pressed(peer, e.position.y)
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, e: &gpui::MouseDownEvent, _, _| {
+                        this.row_pressed(peer, e.position.y)
+                    }),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if !std::mem::take(&mut this.suppress_open) {
+                        this.open(peer, window, cx);
+                    }
+                })),
+            RowUse::Filtered(chat) => {
+                let (chosen, menu) = (chat.clone(), chat.clone());
+                row.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
+                            window.prevent_default();
+                            this.open_list_menu(&menu, false, e.position);
+                            cx.notify();
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_filtered_peer(&chosen, window, cx);
+                    }))
+            }
+            RowUse::Found(found) => {
+                let (chosen, menu) = (found.clone(), found.chat.clone());
+                row.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
+                            window.prevent_default();
+                            this.open_list_menu(&menu, true, e.position);
+                            cx.notify();
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_found_message(&chosen, window, cx);
+                    }))
+            }
+        }
     }
 
     /// Whether messages `a` and `b` (in this order) belong to one group: same author,
@@ -4645,7 +4894,10 @@ impl MainView {
         });
         let name_w = sender.map_or(0., |(name, _)| {
             text_width_emoji(window, name, FONT_SIZE, FontWeight::SEMIBOLD)
-        }) + via_w
+        }) + sender
+            .and_then(|(_, color)| self.author_verification(item, *color))
+            .map_or(0., |(_, w)| w)
+            + via_w
             + badge_w;
         // "Forwarded from [userpic] Name" (`HistoryMessageForwarded::text`).
         const FORWARDED_FROM: &str = "Forwarded from ";
@@ -5278,6 +5530,11 @@ impl MainView {
                         .flex()
                         .items_center()
                         .font_weight(FontWeight::SEMIBOLD)
+                        .children(
+                            sender
+                                .and_then(|(_, color)| self.author_verification(item, *color))
+                                .map(|(icon, _)| icon),
+                        )
                         .children(sender.map(|(name, color)| {
                             // `one_line` takes its parent's width: the name's own.
                             let w = text_width_emoji(window, name, FONT_SIZE, FontWeight::SEMIBOLD)
@@ -5967,6 +6224,15 @@ impl MainView {
                 last.formats.clone(),
             ),
         };
+        let shift = full.len() - last.text.len();
+        // `_hasPlainLinkAtBegin`: the first colored range is the first of the
+        // entities (a found word may be further in the line).
+        let colored_first = last.accent.is_some() || !last.marks.is_empty();
+        let colored: Vec<_> = Iterator::chain(
+            colored.into_iter(),
+            last.marks.iter().map(|r| r.start + shift..r.end + shift),
+        )
+        .collect();
         let with_images = !last.images.is_empty();
         let images = with_images.then(|| {
             div()
@@ -5989,7 +6255,7 @@ impl MainView {
         // `dialogsMiniForward`: the arrow, in the link color before a colored
         // start (`_hasPlainLinkAtBegin`), `skipText` / `skipMedia` after it.
         let forward = last.forwarded.then(|| {
-            let color = if last.accent.is_some() && !with_images {
+            let color = if colored_first && !with_images {
                 service_fg
             } else {
                 text_fg
@@ -6031,14 +6297,20 @@ impl MainView {
         div()
             .flex()
             .children(last.prefix.as_ref().map(|name| {
-                // A short first name: plain text (one_line needs a sized parent).
-                div().flex_none().text_color(c(service_fg)).child(
-                    if with_images && !last.forwarded {
-                        format!("{name}:")
-                    } else {
-                        format!("{name}:\u{a0}")
-                    },
-                )
+                // A short first name: plain text (one_line needs a sized parent),
+                // unless it has emoji, which are images.
+                let text = if with_images && !last.forwarded {
+                    format!("{name}:")
+                } else {
+                    format!("{name}:\u{a0}")
+                };
+                let prefix = div().flex_none().text_color(c(service_fg));
+                if crate::emoji::find_all(&text).is_empty() {
+                    prefix.child(text)
+                } else {
+                    let w = text_width_emoji(window, &text, FONT_SIZE, FontWeight::NORMAL);
+                    prefix.w(gpui::px(w.ceil() + 1.)).child(one_line(text))
+                }
             }))
             .children(forward)
             .children(images)
@@ -6429,7 +6701,7 @@ impl MainView {
                 p.history_scroll_bar_bg,
                 p.history_scroll_bar_bg_over,
             ),
-            Area::Dialogs | Area::Settings | Area::Emoji => (
+            Area::Dialogs | Area::Settings | Area::Emoji | Area::Search => (
                 p.scroll_bg,
                 p.scroll_bg_over,
                 p.scroll_bar_bg,
@@ -6455,6 +6727,7 @@ impl MainView {
             Area::Dialogs => "dialogs-scroll",
             Area::Settings => "settings-scrollbar",
             Area::Emoji => "emoji-scrollbar",
+            Area::Search => "search-scrollbar",
         };
         Some(
             div()
@@ -6510,6 +6783,7 @@ impl MainView {
                                 Area::Dialogs => "dialogs-scroll-bar",
                                 Area::Settings => "settings-scroll-bar",
                                 Area::Emoji => "emoji-scroll-bar",
+                                Area::Search => "search-scroll-bar",
                             })
                             .absolute()
                             .top(gpui::px(bar_top))
@@ -6798,6 +7072,7 @@ impl MainView {
             }
             Area::Settings => f32::from(self.layers.settings_scroll.bounds().origin.y),
             Area::Emoji => f32::from(self.emoji_panel.scroll.bounds().origin.y),
+            Area::Search => f32::from(self.search_scroll().bounds().origin.y),
         }
     }
 
@@ -6953,9 +7228,9 @@ impl MainView {
                             .text_color(c(p.window_bold_fg))
                             .child(match &thread_header {
                                 Some((title, _)) => one_line(title.clone()).into_any_element(),
-                                None => self
-                                    .name_with_badge(&chat.name, chat.badge, false, window)
-                                    .into_any_element(),
+                                None => {
+                                    self.name_with_verification(chat, false, CHAT_TYPE_SKIP, window)
+                                }
                             }),
                     )
                     .when(!status.is_empty(), |d| {
@@ -6998,6 +7273,9 @@ impl Render for MainView {
             let _ = self.commands.send(Command::WindowActive(active));
         }
         self.custom_locked.set(self.custom_emoji_locked(cx));
+        self.step_download_bar(window);
+        self.step_search(window, cx);
+        self.step_stories(window);
         self.ask_reactions();
         self.reactions_ui.premium = self
             .accounts
@@ -7112,7 +7390,13 @@ impl MainView {
             }
         }
         // A dragged scrollbar keeps its thumb under the mouse as the list grows.
-        for area in [Area::History, Area::Dialogs, Area::Settings, Area::Emoji] {
+        for area in [
+            Area::History,
+            Area::Dialogs,
+            Area::Settings,
+            Area::Emoji,
+            Area::Search,
+        ] {
             let (_, max, _) = self.scroll_metrics(area);
             if self
                 .bar(area)
@@ -7123,8 +7407,10 @@ impl MainView {
                 self.apply_scrollbar_drag(area);
             }
         }
-        let bars_busy =
-            self.history_bar.tick() | self.dialogs_bar.tick() | self.settings_bar.tick();
+        let bars_busy = self.history_bar.tick()
+            | self.dialogs_bar.tick()
+            | self.settings_bar.tick()
+            | self.search_bar.tick();
         // The floating date: shown while scrolling, hidden a second later, fading.
         let date_on = self
             .history_bar
@@ -7329,15 +7615,55 @@ impl MainView {
             top_bar
         };
         let strip = lg(threads::FORUM_STRIP_WIDTH).min(dialogs_width);
+        let search_panel = if forum_open || self.archive_open {
+            None
+        } else {
+            self.render_search_panel(dialogs_width, window, cx)
+        };
+        let plain = !forum_open && !self.archive_open && !narrow && self.forum.is_none();
+        let stories = (plain && forum_view.is_none())
+            .then(|| self.render_stories(dialogs_width, window, cx))
+            .flatten();
+        // The stories open over the list, that goes down; under the opening
+        // search it goes down too (`Widget::updateSuggestions`).
+        let above = if stories.is_some() {
+            self.stories_ui.height()
+        } else {
+            0.
+        };
+        let shift = if search_panel.is_some() {
+            self.search_list_shift()
+        } else {
+            0.
+        };
         let live_list = div()
+            .relative()
             .when(forum_open, |d| d.w(gpui::px(strip)).flex_none().h_full())
             .when(!forum_open, |d| d.size_full())
             .flex()
             .flex_col()
             .bg(c(p.dialogs_bg))
             .child(top_bar)
-            .children(tabs.filter(|_| !forum_open))
-            .child(dialogs_area);
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(gpui::px(0.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .relative()
+                            .top(gpui::px(shift))
+                            .size_full()
+                            .pt(gpui::px(above))
+                            .flex()
+                            .flex_col()
+                            .children(tabs.filter(|_| !forum_open))
+                            .child(dialogs_area),
+                    )
+                    .children(search_panel),
+            )
+            .children(stories);
         let topics_width = (dialogs_width - strip).max(0.);
         let live_list = match forum_view {
             Some(forum) if forum_open => {
@@ -7383,7 +7709,8 @@ impl MainView {
             .overflow_hidden()
             .bg(c(p.dialogs_bg))
             .when(!one_column, |d| d.border_r_1().border_color(border))
-            .child(list_content);
+            .child(div().flex_1().min_h(gpui::px(0.)).child(list_content))
+            .children(self.render_download_bar(window, cx));
 
         let day = {
             // Under the header and the pinned bar: the background stays
@@ -7404,6 +7731,8 @@ impl MainView {
                 .flex()
                 .items_center()
                 .justify_center()
+                // Over the place of the message field, as in tdesktop.
+                .pb(px(38.))
                 .child(
                     div()
                         .px(px(12.))

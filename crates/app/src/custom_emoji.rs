@@ -985,6 +985,26 @@ pub fn paint_still(id: i64, origin: Point<Pixels>, side: u32, window: &mut Windo
     )
 }
 
+/// `paint_still` where a text colored emoji takes `color`.
+pub fn paint_still_colored(
+    id: i64,
+    origin: Point<Pixels>,
+    side: u32,
+    color: gpui::Hsla,
+    window: &mut Window,
+) -> bool {
+    paint_inner(
+        id,
+        origin,
+        side,
+        color,
+        Loading::Silhouette,
+        Some(0),
+        None,
+        window,
+    )
+}
+
 /// Frame `frame` of `id` rendered at `side` device pixels, drawn into `bounds`
 /// (any size: one-shot animations that grow and shrink keep their frames;
 /// `AnimatedIcon::frame` drawn scaled). False while it is not ready.

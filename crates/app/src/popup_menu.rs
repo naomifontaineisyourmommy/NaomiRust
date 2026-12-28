@@ -115,6 +115,20 @@ pub enum MenuAction {
     /// All the selected messages.
     CopyMessages,
     ForwardSelected,
+    /// A row of a media list (`ui/media_list.rs`).
+    MediaRow(
+        crate::ui::ListId,
+        (tdr_data::tdr_storage::PeerKey, i32),
+        crate::ui::RowAct,
+    ),
+    /// The search's menus (`ui/search.rs`).
+    Search(crate::ui::SearchAct),
+    /// A document's download: stop it, its file, "Save As..." (a message).
+    CancelDownload(String),
+    ShowInFolder(std::path::PathBuf),
+    SaveAs(i32),
+    /// "Delete all files" (the Downloads).
+    DeleteAllDownloads,
     DeleteSelected,
     ClearSelection,
     AddContact,

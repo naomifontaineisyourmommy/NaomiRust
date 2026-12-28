@@ -1,0 +1,1071 @@
+//! The search on the data side: the lists of the empty search
+//! (`Dialogs::Suggestions`), chats matched by name, and the server's answers
+//! made ready to draw. Requests run in tasks that send their answer back as a
+//! command ([`Request::Got`]), so the data loop never waits for them.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tdr_api::Client;
+use tdr_data::search::{self, Cursor, FoundMessages, FoundPeers, PeerScope, Scope};
+use tdr_data::tdr_storage::{DialogRow, DialogView, MessageRow, PeerKey, PeerKind, PeerRow};
+use tdr_data::{Sync, describe};
+use tokio::sync::mpsc;
+use tracing::{debug, error};
+
+use super::{
+    ALL_DIALOGS, ChatKind, Command, Context, DialogItem, LastLine, MessageItem, PeerBadge, Update,
+};
+
+/// `Data::RecentPeers`' `kLimit`.
+const RECENT_LIMIT: usize = 48;
+/// `TopPeers`' `kRequestTimeLimit`; statuses of recent people are asked for
+/// again after a minute.
+const TOP_AGAIN: Duration = Duration::from_secs(10);
+const STATUSES_AGAIN: Duration = Duration::from_secs(60);
+
+const RECENT_KEY: &str = "search_recent";
+const TOP_KEY: &str = "search_top";
+const APPS_KEY: &str = "search_apps";
+const CONTACTS_KEY: &str = "search_contacts";
+
+/// What the window asks for.
+#[derive(Debug, Clone)]
+pub enum Request {
+    /// The search opened: [`Answer::Suggest`] from the cache, then again as
+    /// the server's lists come.
+    Open,
+    /// Chats, channels or apps by a query: [`Answer::Peers`] with what is
+    /// known at once, then with the server's.
+    /// `server`: ask it too (typing asks only what is here).
+    Peers {
+        query: String,
+        scope: PeerScope,
+        server: bool,
+    },
+    /// Messages: the first page, or the one after the last sent.
+    Messages {
+        query: String,
+        scope: Scope,
+        more: bool,
+    },
+    /// More of "Grossing apps".
+    MorePopular,
+    /// A chat was opened from the search (`RecentPeers::bump`).
+    Bump(PeerKey),
+    RemoveRecent(PeerKey),
+    ClearRecent,
+    /// "Remove from Recent" of a frequent contact, or of a used app.
+    RemoveTop {
+        peer: PeerKey,
+        app: bool,
+    },
+    /// "Remove all & Disable" of the frequent contacts.
+    DisableTop,
+    /// Loads the next part of the chat list (the loop's own).
+    LoadChats,
+    /// A task's answer (the loop's own).
+    Got(Arc<Got>),
+}
+
+#[derive(Debug)]
+pub enum Got {
+    /// The frequent contacts or used apps (`None`: turned off).
+    Top {
+        apps: bool,
+        list: Option<(Vec<PeerKey>, Vec<PeerRow>)>,
+    },
+    Recommended(Vec<PeerRow>),
+    Popular(Vec<PeerRow>, String),
+    Contacts(Vec<PeerRow>),
+    Statuses(Vec<PeerRow>),
+    Peers {
+        query: String,
+        scope: PeerScope,
+        found: FoundPeers,
+    },
+    Messages {
+        query: String,
+        scope: Scope,
+        more: bool,
+        /// `None`: the request failed.
+        found: Option<FoundMessages>,
+    },
+}
+
+/// A chat, person or app in the search.
+#[derive(Debug, Clone)]
+pub struct SearchPeer {
+    pub item: DialogItem,
+    pub username: Option<String>,
+    /// A bot's monthly users.
+    pub active_users: Option<i32>,
+    /// It has a row in the chat list (or the archive).
+    pub listed: bool,
+    pub archived: bool,
+    /// New messages, or marked as unread.
+    pub unread: bool,
+    /// A person in the contacts.
+    pub contact: bool,
+}
+
+/// A message in the search: its chat's row with it as the last message.
+#[derive(Debug, Clone)]
+pub struct FoundItem {
+    pub chat: SearchPeer,
+    pub message: Arc<MessageItem>,
+    /// Whose it is, for voice messages: "Sender" and "Sender → Chat".
+    pub from: String,
+}
+
+/// The lists of the empty search.
+#[derive(Debug, Clone, Default)]
+pub struct Suggest {
+    pub top: Vec<SearchPeer>,
+    pub recent: Vec<SearchPeer>,
+    /// The channels we are in, the last written to first.
+    pub channels: Vec<SearchPeer>,
+    pub recommended: Vec<SearchPeer>,
+    pub apps: Vec<SearchPeer>,
+    pub popular: Vec<SearchPeer>,
+    /// More of `popular` can be asked for.
+    pub popular_more: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum Answer {
+    Suggest(Box<Suggest>),
+    Peers {
+        query: String,
+        scope: PeerScope,
+        /// Our chats, those the server found among them included.
+        mine: Vec<SearchPeer>,
+        global: Vec<SearchPeer>,
+        /// The server has answered.
+        done: bool,
+    },
+    Messages {
+        query: String,
+        scope: Scope,
+        more: bool,
+        items: Vec<FoundItem>,
+        total: i32,
+        /// There is a next page.
+        next: bool,
+    },
+}
+
+/// The chats by name, as they stood at `made`.
+struct Index {
+    made: Instant,
+    views: HashMap<PeerKey, DialogView>,
+    /// Main list, archive, then contacts without a chat.
+    order: Vec<(PeerKey, Vec<String>)>,
+}
+
+/// The search's state in the data loop.
+#[derive(Default)]
+pub struct State {
+    recommended: Vec<PeerKey>,
+    popular: Vec<PeerKey>,
+    popular_next: String,
+    popular_asked: bool,
+    contacts_asked: bool,
+    recommended_asked: bool,
+    top_asked: Option<Instant>,
+    statuses_asked: Option<Instant>,
+    loading_chats: bool,
+    index: Option<Index>,
+    cursors: HashMap<(String, Scope), Option<Cursor>>,
+    asking: HashSet<(String, Scope)>,
+}
+
+fn write_keys(keys: &[PeerKey]) -> String {
+    let one = |k: &PeerKey| {
+        let kind = match k.kind {
+            PeerKind::User => 'u',
+            PeerKind::Chat => 'g',
+            PeerKind::Channel => 'c',
+        };
+        format!("{kind}{}", k.id)
+    };
+    keys.iter().map(one).collect::<Vec<_>>().join(" ")
+}
+
+fn read_keys(text: &str) -> Vec<PeerKey> {
+    text.split(' ')
+        .filter_map(|part| {
+            let id = part.get(1..)?.parse().ok()?;
+            Some(match part.as_bytes()[0] {
+                b'u' => PeerKey::user(id),
+                b'g' => PeerKey::chat(id),
+                b'c' => PeerKey::channel(id),
+                _ => return None,
+            })
+        })
+        .collect()
+}
+
+fn load_keys(sync: &Sync, key: &str) -> Vec<PeerKey> {
+    sync.store()
+        .meta(key)
+        .ok()
+        .flatten()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|t| read_keys(&t))
+        .unwrap_or_default()
+}
+
+/// `RecentPeers::bump`: the chat goes to the top.
+fn bump(list: &mut Vec<PeerKey>, peer: PeerKey) {
+    list.retain(|p| *p != peer);
+    list.insert(0, peer);
+    list.truncate(RECENT_LIMIT);
+}
+
+/// A row for a chat that is not in the list.
+fn bare_view(peer: PeerRow) -> DialogView {
+    DialogView {
+        dialog: DialogRow {
+            peer: peer.key,
+            top_message: 0,
+            top_date: 0,
+            pinned: false,
+            folder_id: 0,
+            unread_count: 0,
+            pts: None,
+            read_inbox_max_id: 0,
+            read_outbox_max_id: 0,
+            mute_until: None,
+            unread_mentions: 0,
+            unread_mark: false,
+            unread_reactions: 0,
+        },
+        peer: Some(peer),
+        top: None,
+        draft: None,
+    }
+}
+
+impl State {
+    fn index<'a>(&'a mut self, sync: &Sync) -> anyhow::Result<&'a Index> {
+        /// Names and new chats may have changed since.
+        const FRESH: Duration = Duration::from_secs(20);
+        if self.index.as_ref().is_none_or(|i| i.made.elapsed() > FRESH) {
+            let store = sync.store();
+            let me = store.meta_i64("self_id")?.unwrap_or(0);
+            let words = |p: &PeerRow| {
+                let extra: &[&str] = if p.key == PeerKey::user(me) {
+                    &["Saved messages"]
+                } else if p.key == PeerKey::user(super::REPLIES_ID) {
+                    &["Replies"]
+                } else {
+                    &[]
+                };
+                search::name_words(&p.name, p.username.as_deref(), extra)
+            };
+            let mut views = HashMap::new();
+            let mut order = Vec::new();
+            for folder in [0, tdr_data::ARCHIVE_FOLDER] {
+                for d in store.dialogs(folder, ALL_DIALOGS)? {
+                    let Some(p) = d.peer.as_ref().filter(|_| super::in_chat_list(&d)) else {
+                        continue;
+                    };
+                    order.push((p.key, words(p)));
+                    views.insert(p.key, d);
+                }
+            }
+            // Contacts come by name (`contactsNoChatsList`, sorted by it).
+            let mut contacts: Vec<PeerRow> = load_keys(sync, CONTACTS_KEY)
+                .into_iter()
+                .filter(|k| !views.contains_key(k))
+                .filter_map(|k| store.peer(k).ok().flatten())
+                .collect();
+            contacts.sort_by_key(|p| p.name.to_lowercase());
+            order.extend(contacts.iter().map(|p| (p.key, words(p))));
+            self.index = Some(Index {
+                made: Instant::now(),
+                views,
+                order,
+            });
+        }
+        Ok(self.index.as_ref().expect("made above"))
+    }
+
+    /// Chats changed (moved to the archive, read, ...).
+    pub fn changed(
+        &mut self,
+        sync: &Sync,
+        tx: &mpsc::UnboundedSender<Update>,
+    ) -> anyhow::Result<()> {
+        self.index = None;
+        self.send_suggest(sync, tx)
+    }
+
+    fn peers(&mut self, sync: &Sync, keys: &[PeerKey]) -> anyhow::Result<Vec<SearchPeer>> {
+        let ctx = Context::load(sync.store());
+        let index = self.index(sync)?;
+        Ok(keys
+            .iter()
+            .filter_map(|&key| search_peer(sync, index, &ctx, key))
+            .collect())
+    }
+
+    /// The empty search's lists as they are known now.
+    fn send_suggest(
+        &mut self,
+        sync: &Sync,
+        tx: &mpsc::UnboundedSender<Update>,
+    ) -> anyhow::Result<()> {
+        let index = self.index(sync)?;
+        let mut channels: Vec<(i32, PeerKey)> = index
+            .views
+            .values()
+            .filter(|d| {
+                d.peer
+                    .as_ref()
+                    .is_some_and(|p| describe::peer_info(p).kind == ChatKind::Channel)
+            })
+            .map(|d| (d.dialog.top_date, d.dialog.peer))
+            .collect();
+        channels.sort_by_key(|&(date, peer)| (std::cmp::Reverse(date), peer.id));
+        let channels: Vec<PeerKey> = channels.into_iter().map(|(_, p)| p).collect();
+        let joined: HashSet<PeerKey> = channels.iter().copied().collect();
+        let apps = load_keys(sync, APPS_KEY);
+        let recommended: Vec<PeerKey> = self
+            .recommended
+            .iter()
+            .filter(|p| !joined.contains(p))
+            .copied()
+            .collect();
+        let popular: Vec<PeerKey> = self
+            .popular
+            .iter()
+            .filter(|p| !apps.contains(p))
+            .copied()
+            .collect();
+        let suggest = Suggest {
+            top: self.peers(sync, &load_keys(sync, TOP_KEY))?,
+            recent: self.peers(sync, &load_keys(sync, RECENT_KEY))?,
+            channels: self.peers(sync, &channels)?,
+            recommended: self.peers(sync, &recommended)?,
+            apps: self.peers(sync, &apps)?,
+            popular: self.peers(sync, &popular)?,
+            popular_more: !self.popular_next.is_empty(),
+        };
+        let _ = tx.send(Update::Search(Answer::Suggest(Box::new(suggest))));
+        Ok(())
+    }
+
+    /// `InnerWidget::applySearchState` and `peerSearchReceived`: our chats by
+    /// name, then those the server says are ours; the others under "Global
+    /// search results".
+    fn answer_peers(
+        &mut self,
+        sync: &Sync,
+        query: String,
+        scope: PeerScope,
+        found: Option<&FoundPeers>,
+    ) -> anyhow::Result<Answer> {
+        let ctx = Context::load(sync.store());
+        let words = search::prepare_words(&query);
+        let used = load_keys(sync, APPS_KEY);
+        let index = self.index(sync)?;
+        let fits = |key: PeerKey| {
+            let kind = sync
+                .store()
+                .peer(key)
+                .ok()
+                .flatten()
+                .map(|p| describe::peer_info(&p))
+                .unwrap_or_default();
+            match scope {
+                PeerScope::All => true,
+                PeerScope::Channels => kind.kind == ChatKind::Channel,
+                PeerScope::Bots => kind.main_app,
+            }
+        };
+        let mut mine: Vec<PeerKey> = match scope {
+            // Only the apps used, not every bot chat.
+            PeerScope::Bots => used
+                .iter()
+                .filter_map(|&k| sync.store().peer(k).ok().flatten())
+                .filter(|p| {
+                    let names = search::name_words(&p.name, p.username.as_deref(), &[]);
+                    search::matches(&names, &words)
+                })
+                .map(|p| p.key)
+                .collect(),
+            _ => index
+                .order
+                .iter()
+                .filter(|(_, names)| search::matches(names, &words))
+                .map(|(key, _)| *key)
+                .filter(|&key| fits(key))
+                .collect(),
+        };
+        let mut global = Vec::new();
+        if let Some(found) = found {
+            for &key in &found.mine {
+                if !mine.contains(&key) && fits(key) {
+                    mine.push(key);
+                }
+            }
+            for &key in &found.global {
+                let ours = mine.contains(&key)
+                    || (scope != PeerScope::Bots && index.views.contains_key(&key));
+                if !ours && fits(key) {
+                    global.push(key);
+                }
+            }
+        }
+        let rows = |keys: Vec<PeerKey>| {
+            keys.into_iter()
+                .filter_map(|key| search_peer(sync, index, &ctx, key))
+                .collect()
+        };
+        Ok(Answer::Peers {
+            query,
+            scope,
+            mine: rows(mine),
+            global: rows(global),
+            done: found.is_some(),
+        })
+    }
+
+    fn found_items(
+        &mut self,
+        sync: &Sync,
+        rows: &[MessageRow],
+        query: &str,
+    ) -> anyhow::Result<Vec<FoundItem>> {
+        let store = sync.store();
+        let ctx = Context::load(store);
+        let index = self.index(sync)?;
+        Ok(rows
+            .iter()
+            .filter_map(|m| {
+                let mut chat = search_peer(sync, index, &ctx, m.peer)?;
+                let mut view = match index.views.get(&m.peer) {
+                    Some(d) => d.clone(),
+                    None => bare_view(store.peer(m.peer).ok().flatten()?),
+                };
+                view.top = Some(m.clone());
+                view.draft = None;
+                chat.item = super::dialog_item(store, &view, &ctx);
+                // `RowPainter::Paint(FakeRow)`: no counters, no pin.
+                chat.item.unread = 0;
+                chat.item.unread_reactions = 0;
+                chat.item.pinned = false;
+                // `!context.search`: no badge after the name either.
+                chat.item.badge = PeerBadge::None;
+                if !search::is_tag(query) {
+                    mark_line(&mut chat.item.last, query);
+                }
+                let message = super::message_items(store, m.peer, std::slice::from_ref(m)).pop()?;
+                Some(FoundItem {
+                    from: voice_title(sync, &ctx, m, &chat.item),
+                    chat,
+                    message: Arc::new(message),
+                })
+            })
+            .collect())
+    }
+}
+
+/// The query's words marked in a found message's line, which starts a little
+/// before the first of them (`MessageView::prepare` with the search text).
+fn mark_line(line: &mut LastLine, query: &str) {
+    const BEFORE: usize = 15;
+    let marks = search::highlights(&line.text, query);
+    let Some(first) = marks.first().map(|r| r.start) else {
+        return;
+    };
+    let cut = line.text[..first]
+        .char_indices()
+        .rev()
+        .nth(BEFORE - 1)
+        .map_or(0, |(i, _)| i);
+    if cut == 0 {
+        line.marks = marks;
+        return;
+    }
+    const DOTS: &str = "\u{2026}";
+    let shift = |r: &Range<usize>| {
+        let place = |i: usize| i.saturating_sub(cut) + DOTS.len();
+        (r.end > cut).then(|| place(r.start)..place(r.end))
+    };
+    line.marks = marks.iter().filter_map(shift).collect();
+    line.spoilers = line.spoilers.iter().filter_map(shift).collect();
+    // A custom emoji cut in half is left out.
+    line.custom = line
+        .custom
+        .iter()
+        .filter(|(r, _)| r.start >= cut)
+        .filter_map(|(r, id)| Some((shift(r)?, *id)))
+        .collect();
+    line.formats = line
+        .formats
+        .iter()
+        .filter_map(|(r, f)| Some((shift(r)?, *f)))
+        .collect();
+    line.text = format!("{DOTS}{}", &line.text[cut..]);
+}
+
+/// `Overview::Layout::SearchTitle`: a private chat's voice message is named by
+/// its sender, a group's by the sender's first name and the group.
+fn voice_title(sync: &Sync, ctx: &Context, m: &MessageRow, chat: &DialogItem) -> String {
+    let store = sync.store();
+    let me = PeerKey::user(ctx.self_id);
+    let from = match (m.from, m.out) {
+        (_, true) => me,
+        (Some(from), _) => from,
+        (None, _) => m.peer,
+    };
+    if m.peer.kind == PeerKind::User {
+        if m.peer == me {
+            // Saved from someone: by them.
+            let forward = describe::message_info(m).forward;
+            let saved = forward
+                .and_then(|f| f.original)
+                .map_or(me, |(peer, _)| peer);
+            return super::peer_name(store, saved);
+        }
+        return super::peer_name(store, from);
+    }
+    if from.kind != PeerKind::User {
+        return chat.name.clone();
+    }
+    let row = store.peer(from).ok().flatten();
+    let first = row
+        .as_ref()
+        .and_then(|r| describe::peer_info(r).first_name)
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| super::peer_name(store, from));
+    format!("{first} \u{2192} {}", chat.name)
+}
+
+fn search_peer(sync: &Sync, index: &Index, ctx: &Context, key: PeerKey) -> Option<SearchPeer> {
+    let store = sync.store();
+    let listed = index.views.get(&key);
+    let view = match listed {
+        Some(d) => d.clone(),
+        None => bare_view(store.peer(key).ok().flatten()?),
+    };
+    let info = view.peer.as_ref().map(describe::peer_info)?;
+    Some(SearchPeer {
+        username: view.peer.as_ref().and_then(|p| p.username.clone()),
+        active_users: info.active_users,
+        listed: listed.is_some(),
+        archived: listed.is_some_and(|d| d.dialog.folder_id != 0),
+        unread: view.dialog.unread_count > 0 || view.dialog.unread_mark,
+        contact: info.contact,
+        item: super::dialog_item(store, &view, ctx),
+    })
+}
+
+/// A request's task: its answer goes back to the loop.
+fn spawn(
+    commands: &mpsc::UnboundedSender<Command>,
+    job: impl std::future::Future<Output = Option<Got>> + Send + 'static,
+) {
+    let commands = commands.clone();
+    tokio::spawn(async move {
+        if let Some(got) = job.await {
+            let _ = commands.send(Command::Search(Request::Got(Arc::new(got))));
+        }
+    });
+}
+
+fn or_log<T>(what: &'static str, result: tdr_data::Result<T>) -> Option<T> {
+    result.map_err(|e| debug!("search {what}: {e}")).ok()
+}
+
+/// A search command in the data loop.
+pub async fn handle(
+    request: Request,
+    sync: &mut Sync,
+    state: &mut State,
+    commands: &mpsc::UnboundedSender<Command>,
+    tx: &mpsc::UnboundedSender<Update>,
+) -> anyhow::Result<()> {
+    let client: Client = sync.client().clone();
+    match request {
+        Request::Open => {
+            state.index = None;
+            state.send_suggest(sync, tx)?;
+            ask_suggestions(sync, state, commands);
+            // Everything is searched by name: the whole list is needed
+            // (tdesktop loads it all after the start).
+            let complete = sync.dialogs_complete() && sync.archive_complete();
+            if !complete && !state.loading_chats {
+                state.loading_chats = true;
+                let _ = commands.send(Command::Search(Request::LoadChats));
+            }
+        }
+        Request::LoadChats => {
+            let loaded = if sync.dialogs_complete() {
+                sync.load_more_archive().await
+            } else {
+                sync.load_more_dialogs().await
+            };
+            let complete = sync.dialogs_complete() && sync.archive_complete();
+            match loaded {
+                Ok(_) if !complete => {
+                    let _ = commands.send(Command::Search(Request::LoadChats));
+                }
+                result => {
+                    or_log("chats", result);
+                    state.loading_chats = false;
+                    state.index = None;
+                    state.send_suggest(sync, tx)?;
+                }
+            }
+        }
+        Request::Peers {
+            query,
+            scope,
+            server,
+        } => {
+            let answer = state.answer_peers(sync, query.clone(), scope, None)?;
+            let asked = search::peer_query(&query);
+            let skip = asked.trim().is_empty() || search::is_tag(&query);
+            let answer = match answer {
+                Answer::Peers {
+                    query,
+                    scope,
+                    mine,
+                    global,
+                    ..
+                } => Answer::Peers {
+                    query,
+                    scope,
+                    mine,
+                    global,
+                    done: skip && server,
+                },
+                other => other,
+            };
+            let _ = tx.send(Update::Search(answer));
+            if !skip && server {
+                spawn(commands, async move {
+                    let found = or_log("people", search::peers(&client, &asked, scope).await)
+                        .unwrap_or_default();
+                    Some(Got::Peers {
+                        query,
+                        scope,
+                        found,
+                    })
+                });
+            }
+        }
+        Request::Messages { query, scope, more } => {
+            let key = (query.clone(), scope);
+            let after = if more {
+                match state.cursors.get(&key) {
+                    Some(Some(c)) => Some(c.clone()),
+                    // Nothing more, or never asked.
+                    _ => return Ok(()),
+                }
+            } else {
+                None
+            };
+            if !state.asking.insert(key) {
+                return Ok(());
+            }
+            spawn(commands, async move {
+                let found = search::messages(&client, &query, scope, after).await;
+                Some(Got::Messages {
+                    query,
+                    scope,
+                    more,
+                    found: or_log("messages", found),
+                })
+            });
+        }
+        Request::MorePopular => {
+            if state.popular_asked && !state.popular_next.is_empty() {
+                let offset = std::mem::take(&mut state.popular_next);
+                spawn(commands, ask_popular(client, offset));
+            }
+        }
+        Request::Bump(peer) => {
+            let mut list = load_keys(sync, RECENT_KEY);
+            bump(&mut list, peer);
+            sync.set_meta(RECENT_KEY, write_keys(&list).as_bytes())?;
+            state.send_suggest(sync, tx)?;
+        }
+        Request::RemoveRecent(peer) => {
+            let mut list = load_keys(sync, RECENT_KEY);
+            list.retain(|p| *p != peer);
+            sync.set_meta(RECENT_KEY, write_keys(&list).as_bytes())?;
+            state.send_suggest(sync, tx)?;
+        }
+        Request::ClearRecent => {
+            sync.set_meta(RECENT_KEY, b"")?;
+            state.send_suggest(sync, tx)?;
+        }
+        Request::RemoveTop { peer, app } => {
+            let key = if app { APPS_KEY } else { TOP_KEY };
+            let mut list = load_keys(sync, key);
+            list.retain(|p| *p != peer);
+            sync.set_meta(key, write_keys(&list).as_bytes())?;
+            state.send_suggest(sync, tx)?;
+            if let Some(input) = sync.input_peer(peer) {
+                tokio::spawn(async move {
+                    or_log("top", search::remove_top_peer(&client, input, app).await);
+                });
+            }
+        }
+        Request::DisableTop => {
+            sync.set_meta(TOP_KEY, b"")?;
+            state.send_suggest(sync, tx)?;
+            tokio::spawn(async move {
+                or_log("top", search::disable_top_peers(&client).await);
+            });
+        }
+        Request::Got(got) => {
+            // The only holder: the command was made for this.
+            match Arc::try_unwrap(got) {
+                Ok(got) => received(got, sync, state, tx)?,
+                Err(_) => error!("a search answer is shared"),
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn ask_popular(client: Client, offset: String) -> Option<Got> {
+    let (rows, next) = or_log("apps", search::popular_apps(&client, offset).await)?;
+    Some(Got::Popular(rows, next))
+}
+
+/// The server's lists of the empty search.
+fn ask_suggestions(sync: &Sync, state: &mut State, commands: &mpsc::UnboundedSender<Command>) {
+    let client = sync.client().clone();
+    if state.top_asked.is_none_or(|t| t.elapsed() > TOP_AGAIN) {
+        state.top_asked = Some(Instant::now());
+        for apps in [false, true] {
+            let client = client.clone();
+            spawn(commands, async move {
+                let list = or_log("top", search::top_peers(&client, apps).await)?;
+                Some(Got::Top { apps, list })
+            });
+        }
+    }
+    if !state.recommended_asked {
+        state.recommended_asked = true;
+        let client = client.clone();
+        spawn(commands, async move {
+            or_log("channels", search::recommended_channels(&client).await).map(Got::Recommended)
+        });
+    }
+    if !state.popular_asked {
+        state.popular_asked = true;
+        spawn(commands, ask_popular(client.clone(), String::new()));
+    }
+    if !state.contacts_asked {
+        state.contacts_asked = true;
+        let client = client.clone();
+        spawn(commands, async move {
+            or_log("contacts", search::contacts(&client).await).map(Got::Contacts)
+        });
+    }
+    // `RecentPeers::refreshStatuses`.
+    if state
+        .statuses_asked
+        .is_none_or(|t| t.elapsed() > STATUSES_AGAIN)
+    {
+        let users: Vec<_> = load_keys(sync, RECENT_KEY)
+            .into_iter()
+            .filter(|k| k.kind == PeerKind::User)
+            .filter_map(|k| sync.input_peer(k))
+            .collect();
+        if !users.is_empty() {
+            state.statuses_asked = Some(Instant::now());
+            spawn(commands, async move {
+                or_log("statuses", search::users(&client, &users).await).map(Got::Statuses)
+            });
+        }
+    }
+}
+
+fn received(
+    got: Got,
+    sync: &mut Sync,
+    state: &mut State,
+    tx: &mpsc::UnboundedSender<Update>,
+) -> anyhow::Result<()> {
+    let keys = |rows: &[PeerRow]| rows.iter().map(|p| p.key).collect::<Vec<_>>();
+    match got {
+        Got::Top { apps, list } => {
+            let (keys, rows) = list.unwrap_or_default();
+            sync.store_peers(&rows)?;
+            let key = if apps { APPS_KEY } else { TOP_KEY };
+            sync.set_meta(key, write_keys(&keys).as_bytes())?;
+            state.send_suggest(sync, tx)?;
+        }
+        Got::Recommended(rows) => {
+            sync.store_peers(&rows)?;
+            state.recommended = keys(&rows);
+            state.send_suggest(sync, tx)?;
+        }
+        Got::Popular(rows, next) => {
+            sync.store_peers(&rows)?;
+            for key in keys(&rows) {
+                if !state.popular.contains(&key) {
+                    state.popular.push(key);
+                }
+            }
+            state.popular_next = next;
+            state.send_suggest(sync, tx)?;
+        }
+        Got::Contacts(rows) => {
+            sync.store_peers(&rows)?;
+            sync.set_meta(CONTACTS_KEY, write_keys(&keys(&rows)).as_bytes())?;
+            state.index = None;
+        }
+        Got::Statuses(rows) => {
+            sync.store_peers(&rows)?;
+            state.index = None;
+            state.send_suggest(sync, tx)?;
+        }
+        Got::Peers {
+            query,
+            scope,
+            found,
+        } => {
+            sync.store_peers(&found.peers)?;
+            let answer = state.answer_peers(sync, query, scope, Some(&found))?;
+            let _ = tx.send(Update::Search(answer));
+        }
+        Got::Messages {
+            query,
+            scope,
+            more,
+            found,
+        } => {
+            let key = (query.clone(), scope);
+            state.asking.remove(&key);
+            // A failed page may be asked for again; a failed search is empty.
+            let failed = found.is_none();
+            let found = found.unwrap_or_default();
+            sync.store_peers(&found.peers)?;
+            if !(failed && more) {
+                let next = found.next.map(|mut c| {
+                    c.input = c.input.or_else(|| sync.input_peer(c.peer));
+                    c
+                });
+                state.cursors.insert(key.clone(), next);
+            }
+            // Their files may be downloaded without the cache knowing them.
+            crate::downloads::remember_messages(&found.rows);
+            let items = state.found_items(sync, &found.rows, &key.0)?;
+            let _ = tx.send(Update::Search(Answer::Messages {
+                query,
+                scope,
+                more,
+                items,
+                total: found.total,
+                next: state.cursors.get(&key).is_some_and(Option::is_some) && !failed,
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// The demo's answers: its chats by name, their messages by text.
+pub fn demo(
+    request: Request,
+    chats: &[DialogItem],
+    archived: &[DialogItem],
+    sent: &HashMap<PeerKey, Vec<MessageItem>>,
+    recent: &mut Vec<PeerKey>,
+    tx: &mpsc::UnboundedSender<Update>,
+) {
+    let peer = |d: &DialogItem| SearchPeer {
+        username: (d.kind != ChatKind::Group).then(|| d.name.to_lowercase().replace(' ', "_")),
+        active_users: (d.kind == ChatKind::Bot).then_some(1_234_567),
+        listed: true,
+        archived: archived.iter().any(|a| a.peer == d.peer),
+        unread: d.unread > 0,
+        contact: d.kind == ChatKind::User,
+        item: d.clone(),
+    };
+    let all = || chats.iter().chain(archived);
+    let of_kind = |kind| {
+        all()
+            .filter(|d| d.kind == kind)
+            .map(peer)
+            .collect::<Vec<_>>()
+    };
+    let suggest = |recent: &[PeerKey], tops: bool| {
+        let find = |key: &PeerKey| all().find(|d| d.peer == *key).map(peer);
+        let list = Suggest {
+            top: if tops {
+                all()
+                    .filter(|d| d.kind == ChatKind::User)
+                    .map(peer)
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            recent: recent.iter().filter_map(find).collect(),
+            channels: of_kind(ChatKind::Channel),
+            recommended: Vec::new(),
+            apps: of_kind(ChatKind::Bot),
+            popular: of_kind(ChatKind::Bot),
+            popular_more: false,
+        };
+        let _ = tx.send(Update::Search(Answer::Suggest(Box::new(list))));
+    };
+    match request {
+        Request::Open => suggest(recent, true),
+        Request::Bump(key) => {
+            bump(recent, key);
+            suggest(recent, true);
+        }
+        Request::RemoveRecent(key) => {
+            recent.retain(|k| *k != key);
+            suggest(recent, true);
+        }
+        Request::ClearRecent => {
+            recent.clear();
+            suggest(recent, true);
+        }
+        Request::DisableTop => suggest(recent, false),
+        Request::Peers {
+            query,
+            scope,
+            server,
+        } => {
+            let words = search::prepare_words(&query);
+            let mine = all()
+                .filter(|d| match scope {
+                    PeerScope::All => true,
+                    PeerScope::Channels => d.kind == ChatKind::Channel,
+                    PeerScope::Bots => d.kind == ChatKind::Bot,
+                })
+                .filter(|d| search::matches(&search::name_words(&d.name, None, &[]), &words))
+                .map(peer)
+                .collect();
+            let _ = tx.send(Update::Search(Answer::Peers {
+                query,
+                scope,
+                mine,
+                global: Vec::new(),
+                done: server,
+            }));
+        }
+        Request::Messages { query, scope, more } => {
+            let mut items = Vec::new();
+            for d in all() {
+                for m in sent.get(&d.peer).into_iter().flatten() {
+                    if m.service.is_some() || !demo_fits(scope, &query, d, m) {
+                        continue;
+                    }
+                    let mut chat = peer(d);
+                    chat.item.unread = 0;
+                    chat.item.pinned = false;
+                    chat.item.time = crate::present::dialogs_date(m.date, chrono::Local::now());
+                    chat.item.last = LastLine {
+                        text: m.text.replace('\n', " "),
+                        ..Default::default()
+                    };
+                    mark_line(&mut chat.item.last, &query);
+                    items.push(FoundItem {
+                        from: d.name.clone(),
+                        chat,
+                        message: Arc::new(m.clone()),
+                    });
+                }
+            }
+            items.sort_by_key(|i| std::cmp::Reverse(i.message.date));
+            let _ = tx.send(Update::Search(Answer::Messages {
+                query,
+                scope,
+                more,
+                total: items.len() as i32,
+                items,
+                next: false,
+            }));
+        }
+        _ => {}
+    }
+}
+
+fn demo_fits(scope: Scope, query: &str, chat: &DialogItem, m: &MessageItem) -> bool {
+    use tdr_data::media::{DocKind, MediaView};
+    use tdr_data::search::{ChatFilter, MediaFilter as F};
+    let text = query.is_empty() || !search::highlights(&m.text, query).is_empty();
+    let kind = |want: F| match (m.media_view.as_deref(), want) {
+        (Some(MediaView::Photo { .. }), F::Photo) => true,
+        (Some(MediaView::WebPage(_)), F::Link) => true,
+        (Some(MediaView::Document { doc, .. }), want) => match doc.kind {
+            DocKind::Video => want == F::Video,
+            DocKind::Voice | DocKind::Round => want == F::RoundVoice,
+            DocKind::Audio => want == F::Music,
+            DocKind::File => want == F::File,
+            _ => false,
+        },
+        _ => false,
+    };
+    match scope {
+        Scope::Messages { filter, .. } => {
+            text && !m.text.is_empty()
+                && match filter {
+                    ChatFilter::All => true,
+                    ChatFilter::Private => matches!(chat.kind, ChatKind::User | ChatKind::Bot),
+                    ChatFilter::Groups => chat.kind == ChatKind::Group,
+                    ChatFilter::Channels => chat.kind == ChatKind::Channel,
+                }
+        }
+        Scope::ChannelPosts => text && !m.text.is_empty() && chat.kind == ChatKind::Channel,
+        Scope::Media(f) | Scope::MediaMessages(f) => text && kind(f),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_survive_the_store() {
+        let keys = [PeerKey::user(5), PeerKey::chat(7), PeerKey::channel(9)];
+        assert_eq!(read_keys(&write_keys(&keys)), keys);
+        assert!(read_keys("").is_empty());
+        assert!(read_keys("x5 u").is_empty());
+    }
+
+    #[test]
+    fn found_lines_start_near_the_word() {
+        let mut line = LastLine {
+            text: "a long beginning of the message, then the word".into(),
+            ..Default::default()
+        };
+        mark_line(&mut line, "word");
+        assert!(line.text.starts_with('\u{2026}'));
+        assert_eq!(&line.text[line.marks[0].clone()], "word");
+        let mut short = LastLine {
+            text: "the word".into(),
+            ..Default::default()
+        };
+        mark_line(&mut short, "word");
+        assert_eq!(short.text, "the word");
+        assert_eq!(short.marks.len(), 1);
+        assert_eq!(short.marks[0], 4..8);
+    }
+
+    #[test]
+    fn a_chosen_chat_goes_first() {
+        let mut list: Vec<PeerKey> = (0..RECENT_LIMIT as i64).map(PeerKey::user).collect();
+        bump(&mut list, PeerKey::user(3));
+        assert_eq!(list[0], PeerKey::user(3));
+        assert_eq!(list.len(), RECENT_LIMIT);
+        bump(&mut list, PeerKey::user(1000));
+        assert_eq!(list.len(), RECENT_LIMIT);
+        assert_eq!(list[..2], [PeerKey::user(1000), PeerKey::user(3)]);
+    }
+}

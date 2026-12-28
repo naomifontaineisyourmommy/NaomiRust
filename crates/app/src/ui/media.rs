@@ -353,10 +353,22 @@ type Origin = Option<(PeerKey, i32)>;
 
 /// A document's download state as drawn (`dataLoaded`, `loading`).
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum DocState {
+pub(super) enum DocState {
     Idle,
     Loading(usize),
     Loaded,
+}
+
+/// What a click on a file does (`DocumentOpenClickHandler`,
+/// `DocumentSaveClickHandler`, `DocumentCancelClickHandler`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum MediaAct {
+    /// The round button: cancel, open or download.
+    Toggle,
+    /// Open it (downloaded first): photos, videos, music.
+    Open,
+    /// The corner button: download or cancel, never open.
+    Download,
 }
 
 /// Where the time goes over a picture (`InfoDisplayType`): on a dark pill
@@ -506,7 +518,7 @@ pub(super) fn format_duration(seconds: i64) -> String {
 
 /// Lines of `text` at most `width` wide (words wrapped, long words cut),
 /// `max` lines at most (the last one cut with "…" when it draws).
-fn wrap(
+pub(super) fn wrap(
     window: &Window,
     text: &str,
     size: f32,
@@ -677,6 +689,18 @@ pub(super) fn album_of(messages: &[MessageItem], i: usize) -> Option<Vec<&Messag
 /// `lng_message_unsupported`.
 pub(super) const UNSUPPORTED: &str = "This message is not supported by your version of Telegram. Please update to the latest version in Settings > Advanced, or install it from https://desktop.telegram.org";
 
+impl MediaUi {
+    /// Whose file the next pictures and documents are.
+    pub(super) fn set_origin(&self, origin: Option<(PeerKey, i32)>) {
+        self.origin.set(origin);
+    }
+
+    /// The bytes of a document on its way.
+    pub(super) fn progress_of(&self, key: &str) -> Option<usize> {
+        self.progress.get(key).copied()
+    }
+}
+
 impl MainView {
     /// A media picture: drawn when decoded, asked for once.
     pub(super) fn media_picture(&self, loc: &FileLoc) -> Option<(Arc<RenderImage>, (u32, u32))> {
@@ -763,7 +787,7 @@ impl MainView {
 
     /// Whether a document is in the file cache (`Document::dataLoaded`); one
     /// the rules auto-download is asked for at once.
-    fn document_state(&self, doc: &DocRef) -> DocState {
+    pub(super) fn document_state(&self, doc: &DocRef) -> DocState {
         let loc = doc.file();
         let key = loc.key();
         if self.media_ui.docs.get(&key) == Some(&true) {
@@ -812,6 +836,39 @@ impl MainView {
             ));
         }
         if autoload && !self.media_ui.docs.contains_key(&key) {
+            DocState::Loading(0)
+        } else {
+            DocState::Idle
+        }
+    }
+
+    /// The same for a file in a list (`Overview::Layout::Document`: what the
+    /// rules auto-download loads there too; the other kinds don't).
+    pub(super) fn document_state_in(&self, doc: &DocRef, origin: (PeerKey, i32)) -> DocState {
+        let loc = doc.file();
+        let key = loc.key();
+        if let Some(&bytes) = self.media_ui.progress.get(&key) {
+            return DocState::Loading(bytes);
+        }
+        match self.media_ui.docs.get(&key) {
+            Some(true) => return DocState::Loaded,
+            Some(false) => return DocState::Idle,
+            None => {}
+        }
+        use tdr_data::auto_download::{DocumentKind, Source, document};
+        let source = match self.chat_item(origin.0).map(|c| c.kind) {
+            Some(tdr_data::describe::PeerKind::Channel) => Source::Channel,
+            Some(tdr_data::describe::PeerKind::Group) => Source::Group,
+            _ => Source::User,
+        };
+        let autoload = doc.kind == DocKind::File && document(source, DocumentKind::File, doc.size);
+        if self.media_ui.docs_asked.borrow_mut().insert(key) {
+            self.media_ui
+                .docs_wanted
+                .borrow_mut()
+                .push((loc, Some(origin), autoload));
+        }
+        if autoload {
             DocState::Loading(0)
         } else {
             DocState::Idle
@@ -944,6 +1001,59 @@ impl MainView {
         self.media_ui.docs_asked.borrow_mut().remove(&key);
         self.media_ui.progress.remove(&key);
         self.media_ui.docs.insert(key, loaded);
+    }
+
+    /// A download the user asked for shows its radial at once.
+    pub(super) fn document_loading(&mut self, key: String) {
+        self.media_ui.failed.remove(&key);
+        self.media_ui.progress.entry(key).or_insert(0);
+    }
+
+    /// Whether a document is downloaded (on the disk or in the cache).
+    pub(super) fn document_loaded(&self, key: &str) -> bool {
+        self.media_ui.docs.get(key) == Some(&true)
+    }
+
+    pub(super) fn loading_bytes(&self, key: &str) -> Option<usize> {
+        self.media_ui.progress.get(key).copied()
+    }
+
+    /// The invisible button over a file, a photo or a part of them.
+    fn media_click(&self, loc: FileLoc, name: String, act: MediaAct) -> Option<AnyElement> {
+        let origin = self.media_ui.origin.get().filter(|(_, id)| *id > 0)?;
+        if self.media_ui.uploading.contains(&loc.key()) {
+            return None;
+        }
+        let me = self.me.clone();
+        let id = format!("media-{act:?}-{}-{}", origin.1, loc.key());
+        Some(
+            div()
+                .id(gpui::SharedString::from(id))
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .cursor_pointer()
+                // The corner button lies over the one that opens the file: a
+                // click there must not reach it too.
+                .when(act == MediaAct::Download, |d| {
+                    d.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                })
+                .on_click(move |e, window, cx| {
+                    // A drag over it selects messages.
+                    if let gpui::ClickEvent::Mouse(m) = e
+                        && (m.down.position - m.up.position).magnitude() > 4.
+                    {
+                        return;
+                    }
+                    let _ = me.update(cx, |this, cx| {
+                        if !this.select.any() {
+                            this.media_clicked(&loc, &name, origin, act, window, cx);
+                        }
+                    });
+                })
+                .into_any_element(),
+        )
     }
 
     /// A picture came (or failed).
@@ -1674,7 +1784,7 @@ impl MainView {
     /// A picture of `loc` cropped into the element (`Images::Prepare` with
     /// `PrepareWithBlurredBackground`): the inline thumbnail blurred until it
     /// loads; when too much would be cut, fitted over its blurred self.
-    fn picture_canvas(
+    pub(super) fn picture_canvas(
         &self,
         loc: Option<FileLoc>,
         stripped: Option<(String, Vec<u8>)>,
@@ -1745,6 +1855,57 @@ impl MainView {
         .into_any_element()
     }
 
+    /// A list's thumbnail (`CropMediaFrame`, `Image::pix` of an exact size):
+    /// it always fills the element, cropped at the middle; the inline one
+    /// blurred until it loads. `blur`: blurred for good. `overlay` darkens it
+    /// in the very same pixels.
+    pub(super) fn cover_canvas(
+        &self,
+        loc: Option<FileLoc>,
+        stripped: Option<(String, Vec<u8>)>,
+        fill: Color,
+        corners: Corners<Pixels>,
+        blur: bool,
+        overlay: Option<Color>,
+    ) -> AnyElement {
+        let picture = loc.as_ref().and_then(|l| self.media_picture(l));
+        let blurred = match (&picture, &stripped, &loc) {
+            (Some((image, _)), _, Some(loc)) if blur => {
+                self.blurred_picture(&loc.key(), BlurSource::Picture(image))
+            }
+            (None, Some((key, bytes)), _) => self.blurred_picture(key, BlurSource::Inline(bytes)),
+            _ => None,
+        };
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                // Whole device pixels: an image is moved to them, a filled
+                // shape is not, and a line would show between the two.
+                let k = window.scale_factor();
+                let snap = |v: Pixels| gpui::px((f32::from(v) * k).round() / k);
+                let bounds = Bounds::from_corners(
+                    point(snap(bounds.left()), snap(bounds.top())),
+                    point(snap(bounds.right()), snap(bounds.bottom())),
+                );
+                if let Some(image) = &blurred {
+                    let size = image.size(0);
+                    let size = (size.width.0 as f32, size.height.0 as f32);
+                    paint_cover(window, bounds, corners, image.clone(), size);
+                } else if let Some((image, (w, h))) = &picture {
+                    let size = (*w as f32, *h as f32);
+                    paint_cover(window, bounds, corners, image.clone(), size);
+                } else {
+                    window.paint_quad(gpui::fill(bounds, c(fill)).corner_radii(corners));
+                }
+                if let Some(color) = overlay {
+                    window.paint_quad(gpui::fill(bounds, c(color)).corner_radii(corners));
+                }
+            },
+        )
+        .size_full()
+        .into_any_element()
+    }
+
     fn render_photo(
         &self,
         photo: &PhotoRef,
@@ -1776,12 +1937,15 @@ impl MainView {
             (None, Some(_)) => Some(download_overlay((w, h), p, window)),
             _ => None,
         };
+        let click =
+            large.and_then(|s| self.media_click(photo.file(s), "photo.jpg".into(), MediaAct::Open));
         div()
             .relative()
             .w(gpui::px(w))
             .h(gpui::px(h))
             .child(picture)
             .children(overlay)
+            .children(click)
             .into_any_element()
     }
 
@@ -1821,7 +1985,7 @@ impl MainView {
                     left: Some(left),
                     ..
                 }) => format_duration((*left / 1000) as i64),
-                _ => format_duration(doc.duration.round() as i64),
+                _ => format_duration(doc.duration.floor() as i64),
             };
             match &playing {
                 Some(Playing {
@@ -1884,13 +2048,28 @@ impl MainView {
         // the download button in its status (`downloadInCorner`), the
         // duration over the size; one playing has the mute icon after it.
         let video_file = doc.kind == DocKind::Video;
-        let download = video_file && playing.is_none() && !small;
+        // On its way to the disk: how much came, and the cancel button.
+        let state = self.document_state(doc);
+        let download = video_file && playing.is_none() && !small && state != DocState::Loaded;
         let mute = video_file && playing.as_ref().is_some_and(|p| p.frame.is_some());
         let corner = (!small).then(|| {
             if download {
+                let (loading, size) = match state {
+                    DocState::Loading(bytes) => (Some(bytes), format_download(bytes, size)),
+                    _ => (None, format_size(doc.size)),
+                };
+                let click = self.media_click(doc.file(), file_name(doc), MediaAct::Download);
                 corner_download_status(
-                    format_duration(doc.duration.round() as i64),
-                    format_size(doc.size),
+                    (format_duration(doc.duration.floor() as i64), size),
+                    loading.map(|bytes| (bytes, doc.size.max(0) as usize)),
+                    click,
+                    p,
+                    window,
+                )
+            } else if video_file && state == DocState::Loaded && playing.is_none() {
+                corner_status(
+                    format_duration(doc.duration.floor() as i64),
+                    mute,
                     p,
                     window,
                 )
@@ -1908,6 +2087,7 @@ impl MainView {
             .child(picture)
             .children(mark)
             .children(overlay)
+            .children(self.media_click(doc.file(), file_name(doc), MediaAct::Open))
             .children(corner)
             .when(!gif, |d| {
                 d.child(
@@ -2017,7 +2197,7 @@ impl MainView {
         // `Gif::updateStatusText`: a round video playing by itself (muted,
         // looped) keeps its duration; only the round player (a click, with
         // the sound) counts down.
-        let shown = doc.duration.round() as i64;
+        let shown = doc.duration.floor() as i64;
         let poster = self.media_ui.posters.get(&doc.file().key());
         let picture = match (playing.as_ref().and_then(|p| p.frame.as_ref()), poster) {
             (Some((image, size)), _) => frame_canvas(image.clone(), *size, corners),
@@ -2422,12 +2602,24 @@ impl MainView {
         };
         // Files may be downloaded (`Data::AutoDownload`); voice messages and
         // music are streamed, never downloaded first.
-        let state =
-            if doc.kind == DocKind::File || self.media_ui.uploading.contains(&doc.file().key()) {
-                self.document_state(doc)
-            } else {
-                DocState::Idle
-            };
+        let state = if matches!(doc.kind, DocKind::File | DocKind::Audio)
+            || self.media_ui.uploading.contains(&doc.file().key())
+        {
+            self.document_state(doc)
+        } else {
+            DocState::Idle
+        };
+        let act = if doc.kind == DocKind::Audio {
+            MediaAct::Open
+        } else {
+            MediaAct::Toggle
+        };
+        let clickable = matches!(doc.kind, DocKind::File | DocKind::Audio);
+        let click = |act| {
+            clickable
+                .then(|| self.media_click(doc.file(), file_name(doc), act))
+                .flatten()
+        };
         let thumbed = layout.thumb > FILE.thumb;
         let mut root = div().relative().w(gpui::px(w)).h(gpui::px(h));
         if thumbed {
@@ -2478,7 +2670,8 @@ impl MainView {
                                 .left(gpui::px((thumb - inner) / 2.))
                                 .top(gpui::px((thumb - inner) / 2.))
                                 .child(o)
-                        })),
+                        }))
+                        .children(click(act)),
                 )
                 .child(
                     div()
@@ -2488,11 +2681,12 @@ impl MainView {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(scale::font(FONT).size)
                         .text_color(c(link_fg))
-                        .child(link),
+                        .child(link)
+                        .children(click(MediaAct::Toggle)),
                 );
         } else {
             let circle: AnyElement = match state {
-                DocState::Loading(bytes) => radial_circle(
+                DocState::Loading(bytes) if doc.kind != DocKind::Audio => radial_circle(
                     thumb,
                     bytes,
                     doc.size.max(0) as usize,
@@ -2561,11 +2755,16 @@ impl MainView {
                     .top(gpui::px(ty))
                     .size(gpui::px(thumb))
                     .child(circle)
+                    .children(click(act))
                     .children(self.upload_cancel(doc)),
             );
             // `drawCornerDownload`: music streams, its download is a small
             // button at the corner of the play one.
-            if doc.kind == DocKind::Audio {
+            if doc.kind == DocKind::Audio && state != DocState::Loaded {
+                let glyph = match state {
+                    DocState::Loading(_) => Icon::HistoryAudioCancel,
+                    _ => Icon::HistoryAudioDownload,
+                };
                 let size = lg(AUDIO_DOWNLOAD_SIZE);
                 let shift = lg(AUDIO_DOWNLOAD_SHIFT);
                 root = root.child(
@@ -2581,7 +2780,8 @@ impl MainView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon(Icon::HistoryAudioDownload, icon_fg, window)),
+                        .child(icon(glyph, icon_fg, window))
+                        .children(click(MediaAct::Download)),
                 );
             }
         }
@@ -3782,8 +3982,9 @@ fn corner_status(text: String, mute: bool, p: &tdr_theme::Palette, window: &Wind
 /// `PaintVideoCornerStatus` with `download`: the download button
 /// (`historyVideoDownloadSize`) at its left, the duration over the size.
 fn corner_download_status(
-    time: String,
-    size: String,
+    (time, size): (String, String),
+    loading: Option<(usize, usize)>,
+    click: Option<AnyElement>,
     p: &tdr_theme::Palette,
     window: &Window,
 ) -> AnyElement {
@@ -3803,16 +4004,24 @@ fn corner_download_status(
         .items_center()
         .child(
             div()
+                .relative()
                 .flex_none()
                 .size(gpui::px(side))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(
-                    Icon::VideoDownload,
-                    p.history_file_thumb_icon_fg,
-                    window,
-                )),
+                .child(match loading {
+                    Some((ready, total)) => radial_circle(
+                        side,
+                        ready,
+                        total,
+                        (p.msg_date_img_bg, p.history_file_thumb_icon_fg),
+                        window,
+                    ),
+                    None => icon(Icon::VideoDownload, p.history_file_thumb_icon_fg, window)
+                        .into_any_element(),
+                })
+                .children(click),
         )
         .child(
             div()
@@ -4652,7 +4861,7 @@ fn file_layout(doc: &DocRef) -> &'static FileLayout {
 }
 
 /// The file's name line: music shows "Performer – Title".
-fn file_name(doc: &DocRef) -> String {
+pub(super) fn file_name(doc: &DocRef) -> String {
     if doc.kind == DocKind::Audio && (!doc.title.is_empty() || !doc.performer.is_empty()) {
         match (doc.performer.is_empty(), doc.title.is_empty()) {
             (false, false) => format!("{} – {}", doc.performer, doc.title),
@@ -4669,7 +4878,7 @@ fn file_name(doc: &DocRef) -> String {
 /// `File::setStatusSize` before downloading: music "duration, size", voice
 /// its duration (voice is downloaded at once in tdesktop), files their size.
 fn file_status(doc: &DocRef) -> String {
-    let duration = doc.duration.round() as i64;
+    let duration = doc.duration.floor() as i64;
     match doc.kind {
         // Not downloaded (we never download voice messages first): the
         // duration and the size (`FormatDurationAndSizeText`).
@@ -4742,7 +4951,7 @@ fn format_amount(amount: i64, currency: &str) -> String {
 }
 
 /// `FormatDownloadText`: "1.2 / 4.5 MB".
-fn format_download(ready: usize, total: usize) -> String {
+pub(super) fn format_download(ready: usize, total: usize) -> String {
     let (ready, total) = (ready as i64, total as i64);
     if total >= 1024 * 1024 {
         let (r, t) = (ready * 10 / (1024 * 1024), total * 10 / (1024 * 1024));
@@ -4756,7 +4965,7 @@ fn format_download(ready: usize, total: usize) -> String {
 
 /// A round button `side` wide with the radial of a download (`RadialAnimation`:
 /// the part received, turning slowly) around a cancel cross.
-fn radial_circle(
+pub(super) fn radial_circle(
     side: f32,
     ready: usize,
     total: usize,
@@ -4768,7 +4977,6 @@ fn radial_circle(
     } else {
         0.
     };
-    let fg_rgba = c(fg);
     div()
         .relative()
         .size(gpui::px(side))
@@ -4778,43 +4986,60 @@ fn radial_circle(
         .items_center()
         .justify_center()
         .child(icon(Icon::HistoryFileCancel, fg, window))
-        .child(
-            canvas(
-                |_, _, _| {},
-                move |bounds, _, window, _| {
-                    crate::repaint::after_ms(33);
-                    let line = lg(RADIAL_LINE);
-                    let r = f32::from(bounds.size.width) / 2. - line - line / 2.;
-                    let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) / 2.;
-                    let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) / 2.;
-                    let turn = (std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_millis())
-                        % 2000) as f32
-                        / 2000.;
-                    let start = -std::f32::consts::FRAC_PI_2 + turn * std::f32::consts::TAU;
-                    let length = progress.max(0.05) * std::f32::consts::TAU;
-                    let steps = ((length / std::f32::consts::TAU) * 48.).ceil().max(2.) as usize;
-                    let points: Vec<(f32, f32)> = (0..=steps)
-                        .map(|k| {
-                            let a = start + length * k as f32 / steps as f32;
-                            (cx + r * a.cos(), cy + r * a.sin())
-                        })
-                        .collect();
-                    crate::vector::paint_strokes(
-                        &[points.as_slice()],
-                        crate::vector::Stroke::new(line).cap(crate::vector::Cap::Round),
-                        fg_rgba,
-                        window,
-                    );
-                },
-            )
-            .absolute()
-            .left_0()
-            .top_0()
-            .size_full(),
-        )
+        .child(radial_line(
+            side,
+            lg(RADIAL_LINE),
+            lg(RADIAL_LINE),
+            progress,
+            fg,
+        ))
         .into_any_element()
+}
+
+/// The turning arc of a download over a square `side` wide: `line` thick,
+/// `margin` from the edge.
+pub(super) fn radial_line(
+    side: f32,
+    line: f32,
+    margin: f32,
+    progress: f32,
+    color: Color,
+) -> AnyElement {
+    let color = c(color);
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            crate::repaint::after_ms(33);
+            let r = f32::from(bounds.size.width) / 2. - margin - line / 2.;
+            let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) / 2.;
+            let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) / 2.;
+            let turn = (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis())
+                % 2000) as f32
+                / 2000.;
+            let start = -std::f32::consts::FRAC_PI_2 + turn * std::f32::consts::TAU;
+            let length = progress.max(0.05) * std::f32::consts::TAU;
+            let steps = ((length / std::f32::consts::TAU) * 48.).ceil().max(2.) as usize;
+            let points: Vec<(f32, f32)> = (0..=steps)
+                .map(|k| {
+                    let a = start + length * k as f32 / steps as f32;
+                    (cx + r * a.cos(), cy + r * a.sin())
+                })
+                .collect();
+            crate::vector::paint_strokes(
+                &[points.as_slice()],
+                crate::vector::Stroke::new(line).cap(crate::vector::Cap::Round),
+                color,
+                window,
+            );
+        },
+    )
+    .absolute()
+    .left_0()
+    .top_0()
+    .size(gpui::px(side))
+    .into_any_element()
 }
 
 /// Over a picture that loads: the radial in the middle and, under it, how

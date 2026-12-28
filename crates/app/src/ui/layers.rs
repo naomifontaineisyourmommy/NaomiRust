@@ -61,6 +61,8 @@ pub(super) enum Special {
     Settings,
     /// The login's settings (`Settings::LayerWidget` over the intro).
     IntroSettings,
+    /// "Downloads" (`Info::Downloads`, `ui/downloads.rs`).
+    Downloads,
 }
 
 /// A box over everything.
@@ -116,6 +118,14 @@ pub(super) enum LayerBox {
     ForwardOptions,
     /// "Cancel editing?".
     CancelEdit,
+    /// "Do you want to delete this file?" (the Downloads).
+    DeleteDownloads,
+    /// "Do you want to clear your search history?"
+    ClearRecent,
+    /// "Remove all & Disable" of the frequent contacts.
+    DisableTop,
+    /// "Are you sure you want to open it?" (`LaunchWithWarning`).
+    LaunchFile,
     /// Pin or unpin a message (`PinMessageBox`).
     Pin {
         peer: tdr_data::tdr_storage::PeerKey,
@@ -1046,7 +1056,8 @@ impl MainView {
         let layer_op = self.layers.layer_opacity();
         // In one column Settings is a section over the content, not a layer
         // (`Info::LayerWidget::parentResized` moves it into one): no dim under it.
-        let section = special == Some(Special::Settings) && self.one_column();
+        let section =
+            matches!(special, Some(Special::Settings | Special::Downloads)) && self.one_column();
         let bg = if section && layer.is_none() {
             bg * (1. - special_op)
         } else {
@@ -1119,7 +1130,11 @@ impl MainView {
                         .left(gpui::px(left + coord))
                         .w(gpui::px(width))
                         .h_full()
-                        .child(self.render_settings_section(left, width, window, cx))
+                        .child(if special == Some(Special::Downloads) {
+                            self.render_downloads(true, width, h, window, cx)
+                        } else {
+                            self.render_settings_section(left, width, window, cx)
+                        })
                         .when(over > 0., |d| {
                             d.child(
                                 div()
@@ -1162,6 +1177,9 @@ impl MainView {
                         Special::Settings => self.render_settings(width, max_h, window, cx),
                         Special::IntroSettings => {
                             self.render_intro_settings(width, max_h, window, cx)
+                        }
+                        Special::Downloads => {
+                            self.render_downloads(false, width, max_h, window, cx)
                         }
                     })
                     .when(over > 0., |d| {
@@ -1206,6 +1224,10 @@ impl MainView {
                 LayerBox::Forward => self.render_forward_box(window, cx),
                 LayerBox::ForwardOptions => self.render_forward_options(window, cx),
                 LayerBox::CancelEdit => self.render_cancel_edit(window, cx),
+                LayerBox::DeleteDownloads => self.render_delete_downloads(window, cx),
+                LayerBox::ClearRecent => self.render_search_question(false, window, cx),
+                LayerBox::DisableTop => self.render_search_question(true, window, cx),
+                LayerBox::LaunchFile => self.render_launch_file(window, cx),
                 LayerBox::Pin { peer, id, unpin } => {
                     self.render_pin_box(peer, id, unpin, window, cx)
                 }

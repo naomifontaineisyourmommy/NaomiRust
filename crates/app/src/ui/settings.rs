@@ -340,6 +340,16 @@ impl MainView {
                     !crate::app_settings::keep_local_drafts(),
                 );
             }
+            "naomi-all-media" => {
+                crate::app_settings::set_all_media_in_downloads(
+                    !crate::app_settings::all_media_in_downloads(),
+                );
+            }
+            "naomi-hide-third-party" => {
+                crate::app_settings::set_hide_third_party_verification(
+                    !crate::app_settings::hide_third_party_verification(),
+                );
+            }
             "naomi-transcript-glow" => {
                 crate::app_settings::set_transcript_glow(!crate::app_settings::transcript_glow());
             }
@@ -374,6 +384,23 @@ impl MainView {
                 "While a voice message or a round video is being turned into text on this \
                  computer, a soft moving light shows around it. Without it only the outline \
                  of the transcription button runs.",
+            ),
+            (
+                "naomi-all-media",
+                "Show all media in Downloads folder",
+                crate::app_settings::all_media_in_downloads(),
+                "Photos, videos and music you see in chats are saved to the Downloads \
+                 folder. With this off, only what the original app puts there appears in \
+                 it: files up to 8 MB from private chats and groups, and what you \
+                 download yourself.",
+            ),
+            (
+                "naomi-hide-third-party",
+                "Hide Third-Party Verification",
+                crate::app_settings::hide_third_party_verification(),
+                "Some bots, channels and people have an icon before their name: a mark \
+                 of an organization that verified them, not of Telegram. With this on, \
+                 these icons are not shown.",
             ),
         ];
         let mut content = div().flex().flex_col().child(div().flex_none().h(px(SKIP)));
@@ -1246,6 +1273,120 @@ impl MainView {
             .children(extra.bottom)
             .child(div().flex_none().h(px(BOX_RADIUS)))
             .children(extra.overlay)
+            .into_any_element()
+    }
+
+    /// The Downloads' frame: the layer's top bar with "⋮" and the cross (a
+    /// section's in one column), the search row, the list; `selection` covers
+    /// the top bar.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn downloads_frame(
+        &self,
+        section: bool,
+        width: f32,
+        max_h: f32,
+        field: gpui::Div,
+        content: gpui::Div,
+        selection: Option<AnyElement>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette();
+        self.layers.settings_width.set(width);
+        let bar_h = if section { SECTION_TOP_BAR } else { TOP_BAR };
+        let title_font = scale::font(if section {
+            SECTION_TITLE_FONT
+        } else {
+            TITLE_FONT
+        });
+        let colors = (p.box_title_close_fg, p.box_title_close_fg_over);
+        let ripple = ((0., (bar_h - 40.) / 2.), 40.);
+        let empty = self.downloads_empty();
+        let buttons = div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .flex()
+            .child(
+                self.icon_button(
+                    "downloads-menu",
+                    Icon::MenuDots,
+                    (48., bar_h),
+                    None,
+                    ripple,
+                    colors,
+                    window,
+                    cx,
+                    |this, window, _| this.open_downloads_menu(window.mouse_position()),
+                )
+                .when(empty, |d| d.invisible()),
+            )
+            .when(!section, |d| {
+                d.child(self.icon_button(
+                    "downloads-close",
+                    Icon::InfoClose,
+                    (48., bar_h),
+                    None,
+                    ripple,
+                    colors,
+                    window,
+                    cx,
+                    |this, _, _| this.layers.hide_all(),
+                ))
+            });
+        let title_left = if section {
+            SECTION_BACK_WIDTH
+        } else {
+            TOP_TITLE.0
+        };
+        let top_bar = div()
+            .flex_none()
+            .relative()
+            .h(px(bar_h))
+            .when(section, |d| {
+                d.child(self.icon_button(
+                    "downloads-back",
+                    Icon::Back,
+                    (SECTION_BACK_WIDTH, SECTION_TOP_BAR),
+                    None,
+                    ((6., 6.), 42.),
+                    colors,
+                    window,
+                    cx,
+                    |this, _, _| this.layers.hide_all(),
+                ))
+            })
+            .child(
+                div()
+                    .absolute()
+                    .left(px(title_left))
+                    .top_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .text_size(title_font.size)
+                    .line_height(title_font.line_height())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(p.box_title_fg))
+                    .child("Downloads"),
+            )
+            .child(buttons)
+            .children(selection);
+        div()
+            .id("downloads-layer")
+            .occlude()
+            .w(gpui::px(width))
+            .h(gpui::px(max_h))
+            .flex()
+            .flex_col()
+            .bg(c(p.box_bg))
+            .overflow_hidden()
+            .when(!section, |d| d.rounded(px(BOX_RADIUS)).shadow(box_shadow()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(top_bar)
+            .child(field)
+            .child(self.settings_scroll_area(content, section, cx))
+            .when(!section, |d| d.child(div().flex_none().h(px(BOX_RADIUS))))
             .into_any_element()
     }
 

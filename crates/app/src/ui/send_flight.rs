@@ -298,6 +298,7 @@ impl MainView {
                 initials: String::new(),
                 color: 0,
                 photo: None,
+                verification: None,
             });
         let reply = reply.map(|r| crate::bridge::ReplyLine {
             peer,
@@ -610,6 +611,7 @@ mod tests {
             initials: String::new(),
             color: 0,
             photo: None,
+            verification: None,
         };
         let item = crate::bridge::local_echo(-1, "one", &[], author, None);
         assert!(is_copy_of(&item, Some("one")));

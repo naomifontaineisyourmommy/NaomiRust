@@ -562,6 +562,7 @@ impl MainView {
                 )
             });
         }
+        self.document_entries(item, &mut e);
         if !upon_selected && link_copy.is_none() && !item.text.is_empty() {
             e.push(Entry::action(
                 "Copy Text",
@@ -1107,6 +1108,14 @@ impl MainView {
                 self.clear_messages_selection(window, cx);
             }
             MenuAction::ForwardSelected => self.forward_selected(window, cx),
+            MenuAction::MediaRow(id, key, act) => {
+                self.media_row_action(id, key, act, window, cx);
+            }
+            MenuAction::Search(act) => self.search_act(act, window, cx),
+            MenuAction::CancelDownload(key) => self.cancel_file_download(&key),
+            MenuAction::ShowInFolder(path) => cx.reveal_path(&path),
+            MenuAction::SaveAs(id) => self.save_message_as(id, window, cx),
+            MenuAction::DeleteAllDownloads => self.delete_all_downloads_chosen(),
             MenuAction::DeleteSelected => self.ask_delete_selected(window, cx),
             MenuAction::ClearSelection => {
                 self.clear_messages_selection(window, cx);

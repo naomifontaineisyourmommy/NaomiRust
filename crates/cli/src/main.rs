@@ -120,6 +120,7 @@ async fn main() -> Result<()> {
         ["probe", "entities"] => probe_entities(),
         ["probe", "bank-card", number] => probe_bank_card(number).await,
         ["probe", "folders"] => probe_folders().await,
+        ["probe", "stories"] => probe_stories().await,
         ["probe", "post", channel, from, to] => probe_post(
             channel.parse().context("channel id")?,
             from.parse().context("from id")?,
@@ -1666,6 +1667,53 @@ fn probe_post(channel: i64, from: i32, to: i32) -> Result<()> {
             replies
         );
     }
+    Ok(())
+}
+
+/// Who has stories, as the strip and the rings count them (counts only).
+async fn probe_stories() -> Result<()> {
+    let client = logged_in()?;
+    let mut sync = Sync::new(client.clone(), open_cache()?)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i32;
+    let store = sync.store();
+    let mut peers = Vec::new();
+    for folder in [0, 1] {
+        peers.extend(
+            store
+                .dialogs(folder, 100_000)?
+                .iter()
+                .map(|d| d.dialog.peer),
+        );
+    }
+    let others = sync.story_candidates(peers.iter().copied());
+    println!("{} chats, {} asked one by one", peers.len(), others.len());
+    let started = std::time::Instant::now();
+    let loaded = tdr_data::stories::load_all(&client, others).await?;
+    println!(
+        "loaded {} peers with stories in {} ms",
+        loaded.stories.len(),
+        started.elapsed().as_millis()
+    );
+    sync.apply_loaded_stories(&loaded, now)?;
+    let stories = sync.stories();
+    for (name, hidden) in [("strip", false), ("archive", true)] {
+        let list = stories.list(hidden);
+        println!(
+            "{name}: {} peers, stories/unseen {:?}",
+            list.len(),
+            list.iter()
+                .map(|(_, c)| (c.total, c.unread))
+                .collect::<Vec<_>>()
+        );
+    }
+    let counts = stories.counts();
+    println!(
+        "rings: {} peers, {} of them in the chat lists",
+        counts.len(),
+        peers.iter().filter(|p| counts.contains_key(p)).count()
+    );
     Ok(())
 }
 

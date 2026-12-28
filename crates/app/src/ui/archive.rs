@@ -128,17 +128,23 @@ impl MainView {
             .absolute()
             .left(px(DIALOG_PADDING_X))
             .top(px(DIALOG_PADDING_Y))
-            .size(px(DIALOG_PHOTO))
-            .rounded_full()
-            .bg(c(p.history_peer_archive_userpic_bg))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(icon(
-                Icon::ArchiveUserpic,
-                p.history_peer_userpic_fg,
-                window,
-            ));
+            .child(
+                self.with_story_ring(self.stories_ui.archived(), false, |size| {
+                    div()
+                        .size(px(size))
+                        .rounded_full()
+                        .bg(c(p.history_peer_archive_userpic_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(
+                            Icon::ArchiveUserpic,
+                            p.history_peer_userpic_fg,
+                            window,
+                        ))
+                        .into_any_element()
+                }),
+            );
         let mut row = div()
             .id("archive-row")
             .relative()

@@ -12,12 +12,14 @@
 //! Writes go through [`Storage::write`], one transaction per batch, together with the
 //! update state they correspond to.
 
+pub mod downloads;
 pub mod files;
 
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+pub use downloads::{DownloadRow, DownloadStore, SavedFile};
 pub use files::{FileCache, FileCacheConfig, FileCacheStats};
 pub use rusqlite::Error;
 

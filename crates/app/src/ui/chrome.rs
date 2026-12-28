@@ -56,9 +56,9 @@ const COMPOSE_BUTTON_TEXT_TOP: f32 = 14.;
 const FILTER_MAX_LINES: usize = 3;
 
 // dialogs.style: dialogsFilterPadding, dialogsFilterSkip, dialogsFilter, dialogsMenuToggle.
-const FILTER_PADDING: f32 = 7.;
-const FILTER_SKIP: f32 = 4.;
-const SEARCH_HEIGHT: f32 = 35.;
+pub(super) const FILTER_PADDING: f32 = 7.;
+pub(super) const FILTER_SKIP: f32 = 4.;
+pub(super) const SEARCH_HEIGHT: f32 = 35.;
 const SEARCH_MARGIN_LEFT: f32 = 12.;
 const SEARCH_MARGIN_TOP: f32 = 8.;
 const SEARCH_MARGIN_RIGHT: f32 = 30.;
@@ -1394,12 +1394,12 @@ impl MainView {
         }
     }
 
-    /// `dialogsFilter`: a rounded field with "Search"; searching comes later.
+    /// `dialogsFilter`: a rounded field with "Search" (`ui/search.rs`).
     fn render_search(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         use gpui::Focusable;
         let p = self.palette();
         let focused = self.search.focus_handle(cx).is_focused(window);
-        let has_text = !self.search.read(cx).is_empty();
+        let has_text = !self.search.read(cx).is_empty() || self.search_ui.open;
         let cancel = has_text.then(|| {
             let over = self
                 .button_hovered
@@ -1433,15 +1433,13 @@ impl MainView {
                     cx.listener(|this, _, window, cx| {
                         window.prevent_default();
                         cx.stop_propagation();
-                        this.search
-                            .update(cx, |s, cx| s.set_text(String::new(), cx));
-                        window.focus(&this.search.focus_handle(cx));
+                        this.cancel_search(window, cx);
+                        cx.notify();
                     }),
                 )
         });
-        // `Dialogs::Stories::List` collapsed into the field: with no stories to
-        // show only our own "add a story" (the stories are not here yet).
-        let stories = (!focused && !has_text).then(|| {
+        // With no stories to show (`ui/stories.rs`) only our own "add a story".
+        let stories = (!focused && !has_text && self.stories_ui.empty()).then(|| {
             let color = p.dialogs_menu_icon_fg;
             div()
                 .absolute()

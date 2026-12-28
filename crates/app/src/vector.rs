@@ -141,39 +141,193 @@ pub fn paint_strokes(lines: &[&[(f32, f32)]], stroke: Stroke, color: Rgba, windo
     }
     let key = hasher.finish();
 
-    let image = {
-        let mut s = STATE.lock().unwrap();
-        let counter = s.counter;
-        if let Some(v) = s.images.get_mut(&key) {
-            v.painted = counter;
-            Some(v.image.clone())
-        } else {
-            None
-        }
-    };
-    let image = match image {
-        Some(image) => image,
-        None => {
-            let Some(image) = rasterize(&local, stroke.width * scale, stroke, rgba, w, h) else {
-                return;
-            };
-            let mut s = STATE.lock().unwrap();
-            let counter = s.counter;
-            s.images.insert(
-                key,
-                Cached {
-                    image: image.clone(),
-                    painted: counter,
-                },
-            );
-            image
-        }
+    let image = cached(key, || {
+        rasterize(&local, stroke.width * scale, stroke, rgba, w, h)
+    });
+    let Some(image) = image else {
+        return;
     };
     let bounds = Bounds::new(
         point(px(left / scale), px(top / scale)),
         size(px(w as f32 / scale), px(h as f32 / scale)),
     );
     let _ = window.paint_image(bounds, Corners::default(), image, 0, false);
+}
+
+/// One kind of a story ring's segments (`Ui::OutlineSegment`).
+#[derive(Clone, Copy)]
+pub struct Segments {
+    /// How many of them, from the newest (counterclockwise from the top).
+    pub from: u32,
+    pub till: u32,
+    /// Logical pixels.
+    pub width: f32,
+    /// A gradient from the top right to the bottom left.
+    pub colors: [Rgba; 2],
+}
+
+/// Qt's circle: 1/16 of a degree.
+const RING_FULL: f32 = 5760.;
+/// `kOutlineSegmentsMax`.
+const RING_MAX: u32 = 50;
+
+/// The arcs (start and end, 1/16 of a degree) of the segments `from..till`
+/// of `count` (`PaintOutlineSegments`): `shown` 0 is a whole circle that
+/// opens into the segments at 1.
+fn ring_arcs(count: u32, from: u32, till: u32, shown: f32) -> Vec<(f32, f32)> {
+    let n = count as f32;
+    let separator = if RING_FULL > 1.1 * 160. * n {
+        160.
+    } else {
+        RING_FULL / (n * 1.1)
+    };
+    let length = (RING_FULL - separator * n) / n;
+    let spin = separator * (1. - shown);
+    let start = RING_FULL / 4. + separator / 2. + 3. * spin;
+    (from..till)
+        .map(|i| {
+            let mut added = spin;
+            // The last one of a kind takes the place of the others.
+            if i + 1 == till {
+                added += (count - till) as f32 * (separator + length) * (1. - shown);
+            }
+            let at = start + i as f32 * (length + separator);
+            (at, at + length + added)
+        })
+        .collect()
+}
+
+/// A story ring over the circle inside `bounds` (logical window coordinates):
+/// `count` segments of the `kinds`.
+pub fn paint_ring(
+    bounds: Bounds<gpui::Pixels>,
+    count: u32,
+    kinds: &[Segments],
+    shown: f32,
+    window: &mut Window,
+) {
+    let kinds: Vec<Segments> = (kinds.iter().copied())
+        .filter(|k| k.width > 0. && k.from < k.till)
+        .collect();
+    let Some(widest) = kinds.iter().map(|k| k.width).reduce(f32::max) else {
+        return;
+    };
+    let count = count.clamp(1, RING_MAX);
+    let scale = window.scale_factor();
+    let margin = widest * scale / 2. + 2.;
+    let (x, y) = (
+        f32::from(bounds.left()) * scale,
+        f32::from(bounds.top()) * scale,
+    );
+    let side = f32::from(bounds.size.width) * scale;
+    let (left, top) = ((x - margin).floor(), (y - margin).floor());
+    let w = ((x + side + margin).ceil() - left).max(1.) as u32;
+    let h = ((y + side + margin).ceil() - top).max(1.) as u32;
+    if w > 1024 || h > 1024 {
+        return;
+    }
+    let (x, y) = (x - left, y - top);
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let near = |v: f32| (v * 64.).round() as i32;
+    ("ring", w, h, count, near(x), near(y), near(side)).hash(&mut hasher);
+    near(shown * 16.).hash(&mut hasher);
+    for k in &kinds {
+        (k.from, k.till, near(k.width * scale)).hash(&mut hasher);
+        for color in k.colors {
+            u32::from(color).hash(&mut hasher);
+        }
+    }
+    let image = cached(hasher.finish(), || {
+        let mut pixmap = Pixmap::new(w, h)?;
+        let r = side / 2.;
+        for k in &kinds {
+            let mut pb = PathBuilder::new();
+            if count == 1 {
+                pb.push_circle(x + r, y + r, r);
+            } else {
+                let (from, till) = (k.from.min(count), k.till.min(count));
+                for (from, till) in ring_arcs(count, from, till, shown) {
+                    let steps = ((till - from).abs() / 48.).ceil().max(1.) as usize;
+                    for i in 0..=steps {
+                        let a = from + (till - from) * i as f32 / steps as f32;
+                        let a = (a / 16.).to_radians();
+                        let (px, py) = (x + r + r * a.cos(), y + r - r * a.sin());
+                        if i == 0 {
+                            pb.move_to(px, py);
+                        } else {
+                            pb.line_to(px, py);
+                        }
+                    }
+                }
+            }
+            let Some(path) = pb.finish() else {
+                continue;
+            };
+            let [first, second] = k.colors.map(|color| {
+                tiny_skia::Color::from_rgba(
+                    color.r.clamp(0., 1.),
+                    color.g.clamp(0., 1.),
+                    color.b.clamp(0., 1.),
+                    color.a.clamp(0., 1.),
+                )
+                .unwrap_or(tiny_skia::Color::TRANSPARENT)
+            });
+            let shader = tiny_skia::LinearGradient::new(
+                tiny_skia::Point::from_xy(x + side, y),
+                tiny_skia::Point::from_xy(x, y + side),
+                vec![
+                    tiny_skia::GradientStop::new(0., first),
+                    tiny_skia::GradientStop::new(1., second),
+                ],
+                tiny_skia::SpreadMode::Pad,
+                Transform::identity(),
+            )?;
+            let paint = Paint {
+                anti_alias: true,
+                shader,
+                ..Paint::default()
+            };
+            let stroke = SkStroke {
+                width: k.width * scale,
+                line_cap: SkCap::Round,
+                ..SkStroke::default()
+            };
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+        Some(to_image(&pixmap))
+    });
+    let Some(image) = image else {
+        return;
+    };
+    let bounds = Bounds::new(
+        point(px(left / scale), px(top / scale)),
+        size(px(w as f32 / scale), px(h as f32 / scale)),
+    );
+    let _ = window.paint_image(bounds, Corners::default(), image, 0, false);
+}
+
+/// The drawing of `key`, made on its first use.
+fn cached(key: u64, draw: impl FnOnce() -> Option<Arc<RenderImage>>) -> Option<Arc<RenderImage>> {
+    {
+        let mut s = STATE.lock().unwrap();
+        let counter = s.counter;
+        if let Some(v) = s.images.get_mut(&key) {
+            v.painted = counter;
+            return Some(v.image.clone());
+        }
+    }
+    let image = draw()?;
+    let mut s = STATE.lock().unwrap();
+    let painted = s.counter;
+    s.images.insert(
+        key,
+        Cached {
+            image: image.clone(),
+            painted,
+        },
+    );
+    Some(image)
 }
 
 fn rasterize(
@@ -229,4 +383,26 @@ pub fn to_image(pixmap: &Pixmap) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
         out
     )]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_segments() {
+        // Two whole ones: a gap at the top, one at the bottom.
+        let arcs = ring_arcs(2, 0, 2, 1.);
+        assert_eq!(arcs, [(1520., 4240.), (4400., 7120.)]);
+        // Not opened yet: they meet (a gap's length more each).
+        let arcs = ring_arcs(2, 0, 2, 0.);
+        assert_eq!(arcs[0].1, arcs[1].0);
+        assert_eq!(arcs[1].1 - arcs[0].0, RING_FULL);
+        // The only new one of three is a whole circle at first.
+        let arcs = ring_arcs(3, 0, 1, 0.);
+        assert!((arcs[0].1 - arcs[0].0 - RING_FULL).abs() < 0.1);
+        // A lot of them: the gaps get smaller, never over the circle.
+        let arcs = ring_arcs(50, 0, 50, 1.);
+        assert!(arcs.windows(2).all(|w| w[0].1 < w[1].0));
+    }
 }

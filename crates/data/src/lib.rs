@@ -8,6 +8,7 @@
 
 pub mod ai_compose;
 pub mod auto_download;
+pub mod chat_actions;
 pub mod convert;
 pub mod countries;
 mod countries_fallback;
@@ -21,7 +22,9 @@ pub mod media;
 pub mod message_actions;
 pub mod reactions;
 pub mod rich;
+pub mod search;
 pub mod speech_models;
+pub mod stories;
 
 use std::time::{Duration, Instant};
 
@@ -199,6 +202,8 @@ pub struct Applied {
     pub transcriptions: Vec<(i64, bool, String)>,
     /// Cloud drafts seen while applying; turned into `draft_changes` by `Sync`.
     cloud_drafts: Vec<(PeerKey, drafts::CloudDraft, bool)>,
+    /// `updateStory`, `updateReadStories`: applied to `Sync::stories`.
+    stories: Vec<enums::Update>,
 }
 
 impl Applied {
@@ -217,6 +222,7 @@ impl Applied {
         self.service_notification |= other.service_notification;
         self.draft_changes.extend(other.draft_changes);
         self.cloud_drafts.extend(other.cloud_drafts);
+        self.stories.extend(other.stories);
         for peer in other.pinned_messages {
             if !self.pinned_messages.contains(&peer) {
                 self.pinned_messages.push(peer);
@@ -461,6 +467,12 @@ pub struct Sync {
     pinned_extra: Vec<(usize, enums::InputDialogPeer)>,
     /// Whom we post as in a chat (`SendAsPeers::chosen`), when not ourselves.
     send_as: std::collections::HashMap<PeerKey, PeerKey>,
+    stories: stories::Stories,
+    /// The stories' lists changed: the bridge sends them again.
+    stories_changed: bool,
+    /// Missed updates (or none loaded yet): ask for all of them again.
+    stories_stale: bool,
+    stories_to_ask: std::collections::HashSet<PeerKey>,
 }
 
 /// `messages.getDialogs` offsets: the last chat of the previous page.
@@ -519,6 +531,10 @@ impl Sync {
             listed: Default::default(),
             pinned_extra: Vec::new(),
             send_as: std::collections::HashMap::new(),
+            stories: stories::Stories::default(),
+            stories_changed: false,
+            stories_stale: true,
+            stories_to_ask: Default::default(),
         })
     }
 
@@ -1337,6 +1353,11 @@ impl Sync {
     /// Turns the cloud drafts collected while applying into local draft changes, and
     /// clears drafts that were sent from another device.
     fn apply_drafts(&mut self, applied: &mut Applied) -> Result<()> {
+        self.stories_stale |= applied.reloaded;
+        if !applied.stories.is_empty() {
+            let updates = std::mem::take(&mut applied.stories);
+            self.apply_stories(updates, self.client.server_time());
+        }
         self.drafts.keep_local_on_empty_cloud =
             KEEP_LOCAL_DRAFTS.load(std::sync::atomic::Ordering::Relaxed);
         let mut changes = Vec::new();
@@ -2773,6 +2794,7 @@ fn apply_update(
         U::DialogFilter(_) | U::DialogFilterOrder(_) | U::DialogFilters => {
             applied.filters_changed = true;
         }
+        U::Story(_) | U::ReadStories(_) => applied.stories.push(u.clone()),
         // Statuses, typing, reactions, ... are not cached yet.
         _ => {}
     }

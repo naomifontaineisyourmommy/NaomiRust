@@ -462,3 +462,23 @@
   `ChatRights.send` (`describe::SendBans`). The demo's first group takes no voice messages.
 - The glow around voice messages being transcribed is off by default
   (`app_settings::transcript_glow`, "Glow while transcribing" in NaomiRust Settings).
+- Downloads: `downloads.rs` (the folder `Downloads/NaomiRust Desktop`, names, the store),
+  `ui/downloads.rs` (the bar under the chat list, the Downloads window), rows of files, links,
+  music and grids are `ui/media_list.rs` (`ListId`), shared with the search's tabs. Demo files go
+  to `%TEMP%/naomirust-demo-downloads`.
+- Search: `tdr_data::search` (words, highlights, requests), `bridge/search.rs` (state, answers;
+  requests are tasks that come back as `Request::Got`), `ui/search.rs` (tabs, rows, menus).
+  `render_dialog_row` draws found chats and messages (`RowUse`). A click inside the panel must
+  `prevent_default` so that the field keeps the focus: losing it closes the panel unless
+  `stays()`. `TDR_SEARCH_CHECK=<file>` runs queries on the real account and prints only counts,
+  first letters and times. A chat's server actions: `tdr_data::chat_actions`.
+- Search animations: `SearchUi.shown` (the panel comes from above, `search_list_shift` moves
+  the chat list down), `SearchUi.slide` (a tab's content leaving; `swap_leaving` puts it in the
+  state's place while it is drawn). Lists' thumbnails are `cover_canvas` (cropped, an overlay in
+  the same device pixels), messages' pictures `picture_canvas`.
+- Stories: `tdr_data::stories` (pure state), `bridge/stories.rs` (`Update::Stories`),
+  `ui/stories.rs` (the strip in the search field and open under it, `with_story_ring` for chat
+  rows), rings `vector::paint_ring`. Nothing opens stories yet. The demo has several;
+  `tdr probe stories` loads the real ones (counts only).
+- Third-party verification icons: `MainView::verification`, `author_verification`; hidden by
+  "Hide Third-Party Verification" in NaomiRust Settings.

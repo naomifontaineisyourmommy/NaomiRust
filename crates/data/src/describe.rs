@@ -1018,6 +1018,17 @@ pub struct PeerInfo {
     pub call_empty: bool,
     /// We are its anonymous admin (`amAnonymous`): we post as the group.
     pub anonymous: bool,
+    /// A bot with a main mini app (`hasMainApp`): "Open" in the search.
+    pub main_app: bool,
+    /// A bot's monthly users (`botInfo->activeUsers`).
+    pub active_users: Option<i32>,
+    /// The icon (custom emoji) of an organization's own verification
+    /// (`botVerification`), before the name.
+    pub bot_verification: Option<i64>,
+    /// Its stories are in the archive (`stories_hidden`).
+    pub stories_hidden: bool,
+    /// It had a story when this object came (`stories_max_id`).
+    pub recent_story: bool,
     pub send: SendBans,
 }
 
@@ -1165,6 +1176,11 @@ pub fn peer_info(row: &PeerRow) -> PeerInfo {
                 manage_call: false,
                 call_empty: false,
                 anonymous: false,
+                main_app: u.bot_has_main_app,
+                active_users: u.bot_active_users,
+                bot_verification: u.bot_verification_icon,
+                stories_hidden: u.stories_hidden,
+                recent_story: u.stories_max_id.is_some(),
                 send: SendBans::default(),
             },
             _ => PeerInfo::default(),
@@ -1259,6 +1275,9 @@ pub fn peer_info(row: &PeerRow) -> PeerInfo {
                 photo: chat_photo(&c.photo),
                 verified: c.verified,
                 emoji_status: c.emoji_status.as_ref().and_then(status_document),
+                bot_verification: c.bot_verification_icon,
+                stories_hidden: c.stories_hidden,
+                recent_story: c.stories_max_id.is_some(),
                 ..Default::default()
             },
             // `chatForbidden`, `channelForbidden`: not ours any more.

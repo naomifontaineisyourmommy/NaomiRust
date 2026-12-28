@@ -13,6 +13,18 @@ use tdr_theme::Color;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Icon {
+    // The Downloads bar and the media lists (`overview.style`).
+    DialogsDownloads,
+    FastToOriginal,
+    PlaylistPlay,
+    OverviewVideoPlay,
+    HistoryAudioCancel,
+    MediaFileEmpty,
+    MediaPhotoEmpty,
+    MediaVideoEmpty,
+    MediaLinkEmpty,
+    MediaAudioEmpty,
+    MediaVoiceEmpty,
     DialogsMenu,
     DialogsPinned,
     NightMode,
@@ -75,6 +87,11 @@ pub enum Icon {
     MenuToMainMenu,
     MenuFromMainMenu,
     MenuMarkRead,
+    MenuMarkUnread,
+    MenuArchive,
+    MenuUnarchive,
+    MenuBlock,
+    MenuAddToFolder,
     MenuSearch,
     /// The chat header's back arrow (`infoTopBarBackIcon`).
     Back,
@@ -460,6 +477,17 @@ impl Icon {
             Icon::VoiceOnceInactive => Source::Png(icon_bytes!("chat__audio_once")),
             Icon::RecordDelete => Source::Png(icon_bytes!("voice_lock__recorded_delete")),
             Icon::MenuDownload => Source::Png(icon_bytes!("menu__download")),
+            Icon::DialogsDownloads => Source::Png(icon_bytes!("dialogs__dialogs_downloads")),
+            Icon::FastToOriginal => Source::Png(icon_bytes!("fast_to_original")),
+            Icon::PlaylistPlay => Source::Png(icon_bytes!("player__playlist_play")),
+            Icon::OverviewVideoPlay => Source::Png(icon_bytes!("overview_video_play")),
+            Icon::HistoryAudioCancel => Source::Png(icon_bytes!("history_audio_cancel")),
+            Icon::MediaFileEmpty => Source::Png(icon_bytes!("info__info_media_file_empty")),
+            Icon::MediaPhotoEmpty => Source::Png(icon_bytes!("info__info_media_photo_empty")),
+            Icon::MediaVideoEmpty => Source::Png(icon_bytes!("info__info_media_video_empty")),
+            Icon::MediaLinkEmpty => Source::Png(icon_bytes!("info__info_media_link_empty")),
+            Icon::MediaAudioEmpty => Source::Png(icon_bytes!("info__info_media_audio_empty")),
+            Icon::MediaVoiceEmpty => Source::Png(icon_bytes!("info__info_media_voice_empty")),
             Icon::MoreArrow => Source::Png(icon_bytes!("dialogs__dialogs_topic_arrow")),
             Icon::Understood => svg_bytes!("limits__filled_understood", 20, 20),
             Icon::RightsLock => Source::Png(icon_bytes!("info__info_rights_lock")),
@@ -537,6 +565,11 @@ impl Icon {
             Icon::MenuToMainMenu => Source::Png(icon_bytes!("menu__move_to_menu")),
             Icon::MenuFromMainMenu => Source::Png(icon_bytes!("menu__move_from_menu")),
             Icon::MenuMarkRead => Source::Png(icon_bytes!("menu__read")),
+            Icon::MenuMarkUnread => Source::Png(icon_bytes!("menu__unread")),
+            Icon::MenuArchive => Source::Png(icon_bytes!("menu__archive")),
+            Icon::MenuUnarchive => Source::Png(icon_bytes!("menu__unarchive")),
+            Icon::MenuBlock => Source::Png(icon_bytes!("menu__block")),
+            Icon::MenuAddToFolder => Source::Png(icon_bytes!("menu__add_to_folder")),
             Icon::MenuSearch => Source::Png(icon_bytes!("menu__search")),
             Icon::MenuEmojiObjects => Source::Png(icon_bytes!("emoji__emoji_objects")),
             Icon::EmojiRecent => Source::Png(icon_bytes!("emoji__emoji_recent")),
@@ -911,6 +944,13 @@ pub fn stretched(icon: Icon, color: Color, window: &Window) -> gpui::Img {
         .w(px(t.width / scale))
         .h_full()
         .object_fit(gpui::ObjectFit::Fill)
+}
+
+/// An icon scaled to its parent's size.
+pub fn fitted(icon: Icon, color: Color, window: &Window) -> gpui::Img {
+    img(tinted(icon, color, window.scale_factor()).image.clone())
+        .size_full()
+        .object_fit(gpui::ObjectFit::Contain)
 }
 
 /// `settings/star.svg` filled with a gradient from the bottom left to the top right

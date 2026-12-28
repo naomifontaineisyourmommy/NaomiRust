@@ -886,6 +886,23 @@ pub async fn download_with_progress(
     loc: &FileLoc,
     progress: &mut (dyn FnMut(usize) + Send),
 ) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    download_into(client, loc, &mut |bytes| {
+        data.extend_from_slice(bytes);
+        progress(data.len());
+        true
+    })
+    .await?;
+    Ok(data)
+}
+
+/// Downloads a whole file into `sink`, its parts in order (a file of
+/// gigabytes is never whole in memory); `sink` returning false stops it.
+pub async fn download_into(
+    client: &Client,
+    loc: &FileLoc,
+    sink: &mut (dyn FnMut(&[u8]) -> bool + Send),
+) -> Result<()> {
     const PART: i32 = DOWNLOAD_PART as i32;
     let (location, dc_id): (enums::InputFileLocation, i32) = match loc {
         FileLoc::Photo {
@@ -959,19 +976,18 @@ pub async fn download_with_progress(
                 scale: *scale,
             }
             .into();
-            let mut data = Vec::new();
+            let mut received = 0;
             loop {
                 let request = functions::upload::GetWebFile {
                     location: location.clone(),
-                    offset: data.len() as i32,
+                    offset: received as i32,
                     limit: PART,
                 };
                 let enums::upload::WebFile::WebFile(part) = client.invoke_in(dc, &request).await?;
                 let done = part.bytes.len() < PART as usize;
-                data.extend_from_slice(&part.bytes);
-                progress(data.len());
-                if done {
-                    return Ok(data);
+                received += part.bytes.len();
+                if !sink(&part.bytes) || done {
+                    return Ok(());
                 }
             }
         }
@@ -998,7 +1014,7 @@ pub async fn download_with_progress(
     }
     let mut parts = std::collections::BTreeMap::new();
     let mut ended = false;
-    let mut data = Vec::new();
+    let mut received = 0;
     while let Some(joined) = tasks.join_next().await {
         let Ok((offset, answer)) = joined else {
             return Err(Error::Unsupported("download task"));
@@ -1009,13 +1025,12 @@ pub async fn download_with_progress(
         };
         ended |= part.bytes.len() < DOWNLOAD_PART;
         parts.insert(offset, part.bytes.to_vec());
-        while let Some(bytes) = parts.remove(&data.len()) {
+        while let Some(bytes) = parts.remove(&received) {
             let last = bytes.len() < DOWNLOAD_PART;
-            data.extend_from_slice(&bytes);
-            progress(data.len());
-            if last {
+            received += bytes.len();
+            if !sink(&bytes) || last {
                 tasks.abort_all();
-                return Ok(data);
+                return Ok(());
             }
         }
         if !ended {
@@ -1023,7 +1038,7 @@ pub async fn download_with_progress(
             next += DOWNLOAD_PART;
         }
     }
-    Ok(data)
+    Ok(())
 }
 
 /// Parts of one file asked for at once (tdesktop keeps several requests per
@@ -1060,6 +1075,18 @@ pub fn of_message(raw: &Option<(i32, Vec<u8>)>) -> Option<MediaView> {
             })
         }),
         _ => None,
+    }
+}
+
+/// View-once and self-destructing media (`ttl_seconds`): never saved.
+pub fn self_destructs(raw: &Option<(i32, Vec<u8>)>) -> bool {
+    let Some(enums::Message::Message(m)) = crate::describe::parse::<enums::Message>(raw) else {
+        return false;
+    };
+    match &m.media {
+        Some(enums::MessageMedia::Photo(p)) => p.ttl_seconds.is_some(),
+        Some(enums::MessageMedia::Document(d)) => d.ttl_seconds.is_some(),
+        _ => false,
     }
 }
 
