@@ -108,7 +108,35 @@ pub enum Command {
         text: String,
         entities: Vec<tdr_data::OutEntity>,
         reply_to: Option<tdr_data::OutReply>,
+        /// The user wrote it: not sent, it goes back to the field (a bot's command
+        /// or button text does not).
+        typed: bool,
     },
+    /// Deletes messages (`Histories::deleteMessages`).
+    Delete {
+        peer: PeerKey,
+        ids: Vec<i32>,
+        /// For everyone.
+        revoke: bool,
+    },
+    /// Changes a message's text (`Api::EditTextMessage`), answered by
+    /// `Update::Edited`.
+    Edit {
+        peer: PeerKey,
+        id: i32,
+        text: String,
+        entities: Vec<tdr_data::OutEntity>,
+    },
+    /// Forwards messages to a chat (into its thread `top_id`); `toast` is
+    /// shown once they are sent.
+    Forward {
+        to: PeerKey,
+        forward: tdr_data::message_actions::OutForward,
+        top_id: Option<i32>,
+        toast: Option<String>,
+    },
+    /// The chats messages can be forwarded to (`Update::ForwardTargets`).
+    ForwardTargets,
     /// A recorded voice message or round video (`VoiceRecordBar::sendVoiceRequests`).
     SendRecorded {
         peer: PeerKey,
@@ -321,6 +349,14 @@ pub enum Command {
     OpenForum(PeerKey),
 }
 
+/// The text of a message that was not sent.
+#[derive(Debug, Clone)]
+pub struct FailedText {
+    pub text: String,
+    pub entities: Vec<tdr_data::OutEntity>,
+    pub typed: bool,
+}
+
 /// The list id of the archive in `Update::Dialogs` (folders have positive ids).
 pub const ARCHIVE_LIST: i32 = -1;
 
@@ -367,9 +403,20 @@ pub enum Update {
         left: Option<i32>,
         until: i64,
     },
-    /// A message could not be sent: its local copy goes.
+    /// An edited message was saved, or not.
+    Edited {
+        peer: PeerKey,
+        id: i32,
+        /// Why it was not saved.
+        error: Option<String>,
+    },
+    /// Chats to forward to, Saved Messages first.
+    ForwardTargets(Vec<DialogItem>),
+    /// A message could not be sent: its local copy goes, a written text goes back
+    /// to the field. `text` is `None` for recordings.
     SendFailed {
         peer: PeerKey,
+        text: Option<FailedText>,
     },
     /// The first of a chat's messages with reactions we have not seen,
     /// oldest first (`UnreadThings`: the corner button goes to them).
@@ -614,6 +661,8 @@ pub struct ChatRights {
     pub admin: bool,
     /// `canDeleteMessages`.
     pub delete_messages: bool,
+    /// `canEditMessages`.
+    pub edit_messages: bool,
     /// It has a username.
     pub public: bool,
     /// `!allowsForwarding`.
@@ -626,6 +675,8 @@ pub struct ChatRights {
     pub forum: bool,
     /// The top bar's video chat button (`TopBarWidget::groupCallsEnabled`).
     pub group_call: bool,
+    /// What it doesn't let us send (`RestrictionError`).
+    pub send: describe::SendBans,
 }
 
 /// The bottom of a chat (`HistoryWidget::updateControlsVisibility`): the message
@@ -1015,7 +1066,10 @@ const MAX_PREVIEW_IMAGES: usize = 3;
 
 /// `toPreview`'s images: a photo, a video's or a file's thumbnail (not of
 /// stickers and audio), a link preview's photo or video.
-fn preview_images(view: &tdr_data::media::MediaView, origin: (PeerKey, i32)) -> Vec<PreviewImage> {
+pub fn preview_images(
+    view: &tdr_data::media::MediaView,
+    origin: (PeerKey, i32),
+) -> Vec<PreviewImage> {
     use tdr_data::media::{DocKind, MediaView as V};
     let photo = |photo: &tdr_data::media::PhotoRef, spoiler: bool| PreviewImage {
         loc: photo.small().map(|s| photo.file(s)),
@@ -1312,6 +1366,18 @@ fn last_line_content(
     }
 }
 
+/// What the message's own flags say about its menu's actions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MessagePerms {
+    /// It can't be forwarded or copied (`noforwards`).
+    pub noforwards: bool,
+    /// We sent it (a channel's post too, which is never `out` here).
+    pub mine: bool,
+    /// Its text or caption can be changed (`Media::allowsEditCaption`; not a
+    /// forward, not a bot's).
+    pub editable: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MessageItem {
     pub id: i32,
@@ -1358,6 +1424,7 @@ pub struct MessageItem {
     /// shows the date).
     pub forward_date: Option<i32>,
     pub edit_date: Option<i32>,
+    pub perms: MessagePerms,
     /// A channel post: its own bubble with the channel's name, no userpic.
     pub post: Option<Post>,
     pub reply: Option<ReplyLine>,
@@ -1786,8 +1853,10 @@ async fn load_admins(sync: &mut Sync, peer: PeerKey) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PinnedItem {
     pub id: i32,
-    /// Its first line, or its media's or action's caption.
+    /// Its line, or its media's or action's caption, and how many of its
+    /// first bytes are in the service color.
     pub text: String,
+    pub service: usize,
     pub image: Option<PreviewImage>,
 }
 
@@ -1979,17 +2048,14 @@ fn pinned_items(store: &Storage, peer: PeerKey, rows: &[MessageRow]) -> Vec<Pinn
             let full = row_text(m, &info);
             // `TextUtilities::SingleLine`: the whole text, its line breaks
             // as spaces (cut by the bar's width).
-            let first = full.replace(['\n', '\r'], " ").trim().to_string();
             let image = tdr_data::media::of_message(&m.raw)
                 .as_ref()
                 .and_then(|v| preview_images(v, (peer, m.id)).into_iter().next());
+            let (text, service) = in_reply_text(media.or(service).as_deref(), &full);
             PinnedItem {
                 id: m.id,
-                text: if first.is_empty() {
-                    media.or(service).unwrap_or_default()
-                } else {
-                    first
-                },
+                text,
+                service,
                 image,
             }
         })
@@ -2227,6 +2293,18 @@ fn message_content(
     (media, service, info)
 }
 
+/// `HistoryItem::inReplyText` on one line: the text, or its media's name before
+/// it ("Photo, caption"), and how many bytes are the name, drawn in the
+/// service color (`WithCaptionNotificationText`).
+pub fn in_reply_text(media: Option<&str>, text: &str) -> (String, usize) {
+    let text = text.replace(['\n', '\r'], " ").trim().to_string();
+    match media.filter(|m| !m.is_empty()) {
+        None => (text, 0),
+        Some(media) if text.is_empty() => (media.to_string(), media.len()),
+        Some(media) => (format!("{media}, {text}"), media.len()),
+    }
+}
+
 /// What a pin service message names (`HistoryService::preparePinnedText`).
 enum Pinned {
     /// `Media::pinnedTextSubstring`: "a photo", "«question»".
@@ -2430,12 +2508,25 @@ pub fn local_echo(
         entities,
         forward_date: None,
         edit_date: None,
+        perms: MessagePerms::default(),
         post: None,
         reply,
         thread_root: None,
         media_view: None,
         grouped_id: None,
         reactions: None,
+    }
+}
+
+/// `Media::allowsEditCaption` (a text may have a link preview).
+fn editable_media(media: Option<&tdr_data::media::MediaView>) -> bool {
+    use tdr_data::media::{DocKind, MediaView};
+    match media {
+        None | Some(MediaView::WebPage(_) | MediaView::Photo { .. }) => true,
+        Some(MediaView::Document { doc, .. }) => {
+            !matches!(doc.kind, DocKind::Sticker | DocKind::Round)
+        }
+        _ => false,
     }
 }
 
@@ -2752,12 +2843,14 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
             creator: info.creator,
             admin: info.admin,
             delete_messages: info.delete_messages,
+            edit_messages: info.edit_messages,
             public: info.public,
             noforwards: info.noforwards,
             discussion: full.as_ref().is_some_and(|f| f.linked_chat.is_some()),
             can_post: info.can_post,
             forum: info.forum,
             group_call: peer.kind != PeerKind::User && (info.manage_call || info.call_empty),
+            send: info.send,
         },
         reactions: if peer.kind == PeerKind::User {
             Some(describe::AllowedReactions::all())
@@ -2935,6 +3028,15 @@ fn message_items(store: &Storage, peer: PeerKey, messages: &[MessageRow]) -> Vec
                 entities,
                 forward_date: info.forward.as_ref().map(|f| f.date),
                 edit_date: info.edit_date,
+                perms: MessagePerms {
+                    noforwards: info.noforwards,
+                    mine: m.out,
+                    editable: info.forward.is_none()
+                        && info.via_bot.is_none()
+                        && info.rich_text.is_none()
+                        && info.service.is_none()
+                        && editable_media(tdr_data::media::of_message(&m.raw).as_ref()),
+                },
                 post: post.then(|| Post {
                     views: info.views.map(present::count_short),
                     signature: info.post_author.clone(),
@@ -4101,6 +4203,26 @@ fn chat_info(store: &Storage, peer: PeerKey) -> Option<DialogItem> {
     Some(dialog_item(store, &view, &Context::load(store)))
 }
 
+/// `ChooseRecipientBoxController`'s list: every chat we can write to, Saved
+/// Messages first.
+fn forward_targets(store: &Storage) -> anyhow::Result<Vec<DialogItem>> {
+    let ctx = Context::load(store);
+    let me = PeerKey::user(ctx.self_id);
+    let mut all = store.dialogs(0, ALL_DIALOGS)?;
+    all.extend(store.dialogs(1, ALL_DIALOGS)?);
+    let mut list: Vec<DialogItem> = all
+        .iter()
+        .filter(|d| in_chat_list(d))
+        .map(|d| dialog_item(store, d, &ctx))
+        .filter(|d| d.compose == Compose::Field && !d.is_replies)
+        .collect();
+    match list.iter().position(|d| d.peer == me) {
+        Some(at) => list[..=at].rotate_right(1),
+        None => list.splice(0..0, chat_info(store, me)).for_each(drop),
+    }
+    Ok(list)
+}
+
 /// What part of the open chat's history is shown.
 enum Shown {
     /// The newest messages of the cached segment.
@@ -4380,6 +4502,7 @@ fn send_history(
                         entities: Vec::new(),
                         forward_date: None,
                         edit_date: None,
+                        perms: MessagePerms::default(),
                         post: None,
                         reply: None,
                         thread_root: None,
@@ -4971,6 +5094,101 @@ async fn run(
                         if open == Some(peer) {
                             send_history(sync.store(), peer, &shown, None, &tx)?;
                         }
+                    }
+                    Command::Delete { peer, ids, revoke } => {
+                        let gone: Vec<_> = ids.iter().map(|&id| (peer, id)).collect();
+                        forget_in_thread(&mut shown, &gone);
+                        let at_once = |sync: &Sync, _: &Applied| {
+                            if open == Some(peer) {
+                                let _ = send_history(sync.store(), peer, &shown, None, &tx);
+                            }
+                        };
+                        match sync.delete_messages(peer, &ids, revoke, at_once).await {
+                            Ok(applied) => {
+                                after_applied(
+                                    &mut sync,
+                                    &applied,
+                                    open,
+                                    &mut shown,
+                                    shown_dialogs,
+                                    &mut folders,
+                                    &tx,
+                                )
+                                .await?;
+                            }
+                            Err(e) => {
+                                error!("delete: {e}");
+                                let _ = tx.send(Update::Toast(format!("Couldn't delete: {e}")));
+                                // They are still on the server: back again.
+                                if let Err(e) = sync.fetch_messages(peer, &ids).await {
+                                    error!("messages not deleted: {e}");
+                                }
+                                if let Err(e) = sync.load_dialog_entry(peer).await {
+                                    error!("chat of messages not deleted: {e}");
+                                }
+                                send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
+                                if open == Some(peer) {
+                                    send_history(sync.store(), peer, &shown, None, &tx)?;
+                                }
+                            }
+                        }
+                    }
+                    Command::Edit {
+                        peer,
+                        id,
+                        text,
+                        entities,
+                    } => {
+                        let error = match sync.edit_message(peer, id, &text, &entities).await {
+                            Ok(applied) => {
+                                after_applied(
+                                    &mut sync,
+                                    &applied,
+                                    open,
+                                    &mut shown,
+                                    shown_dialogs,
+                                    &mut folders,
+                                    &tx,
+                                )
+                                .await?;
+                                None
+                            }
+                            Err(e) => {
+                                error!("edit: {e}");
+                                Some(e.to_string())
+                            }
+                        };
+                        let _ = tx.send(Update::Edited { peer, id, error });
+                    }
+                    Command::Forward {
+                        to,
+                        forward,
+                        top_id,
+                        toast,
+                    } => match sync.forward_messages(to, &forward, top_id).await {
+                        Ok(applied) => {
+                            after_applied(
+                                &mut sync,
+                                &applied,
+                                open,
+                                &mut shown,
+                                shown_dialogs,
+                                &mut folders,
+                                &tx,
+                            )
+                            .await?;
+                            if let Some(text) = toast {
+                                let _ = tx.send(Update::Toast(text));
+                            }
+                        }
+                        Err(e) => {
+                            error!("forward: {e}");
+                            let _ = tx.send(Update::Toast(format!("Couldn't forward: {e}")));
+                        }
+                    },
+                    Command::ForwardTargets => {
+                        let list = forward_targets(sync.store())?;
+                        let _ = tx.send(Update::ForwardTargets(list));
                     }
                     Command::SaveSendAs { peer, chosen } => {
                         if let Err(e) = sync.save_send_as(peer, chosen).await {
@@ -5844,6 +6062,7 @@ async fn run(
                         text,
                         entities,
                         reply_to,
+                        typed,
                     } => {
                         match sync.send_text(peer, &text, &entities, reply_to).await {
                             Ok(applied) => {
@@ -5856,7 +6075,14 @@ async fn run(
                             Err(e) => {
                                 error!("send: {e}");
                                 let _ = tx.send(Update::Toast(format!("Not sent: {e}")));
-                                let _ = tx.send(Update::SendFailed { peer });
+                                let _ = tx.send(Update::SendFailed {
+                                    peer,
+                                    text: Some(FailedText {
+                                        text,
+                                        entities,
+                                        typed,
+                                    }),
+                                });
                             }
                         }
                     }
@@ -5900,7 +6126,7 @@ async fn run(
                                 Err(e) => {
                                     error!("upload recorded: {e}");
                                     let _ = tx.send(Update::Toast(format!("Not sent: {e}")));
-                                    let _ = tx.send(Update::SendFailed { peer });
+                                    let _ = tx.send(Update::SendFailed { peer, text: None });
                                 }
                             }
                         });
@@ -5911,7 +6137,7 @@ async fn run(
                     }
                     Command::RecordedFailed { peer } => {
                         let _ = tx.send(Update::Toast("Not sent: the video could not be made".into()));
-                        let _ = tx.send(Update::SendFailed { peer });
+                        let _ = tx.send(Update::SendFailed { peer, text: None });
                     }
                     Command::CancelUpload { key } => {
                         if let Some(task) = uploads.remove(&key) {
@@ -5961,7 +6187,7 @@ async fn run(
                         Err(e) => {
                             error!("send recorded: {e}");
                             let _ = tx.send(Update::Toast(format!("Not sent: {e}")));
-                            let _ = tx.send(Update::SendFailed { peer });
+                            let _ = tx.send(Update::SendFailed { peer, text: None });
                         }
                     },
                     },
@@ -7186,6 +7412,7 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
                 entities,
                 forward_date: None,
                 edit_date: None,
+                perms: MessagePerms::default(),
                 post: None,
                 reply: None,
                 thread_root: None,
@@ -7236,6 +7463,7 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
                     entities: Vec::new(),
                     forward_date: None,
                     edit_date: None,
+                    perms: MessagePerms::default(),
                     post: None,
                     reply: None,
                     thread_root: None,
@@ -7321,6 +7549,7 @@ fn demo_bot_messages(date: i32, id: i32) -> Vec<MessageItem> {
         entities: Vec::new(),
         forward_date: None,
         edit_date: None,
+        perms: MessagePerms::default(),
         post: None,
         reply: None,
         thread_root: None,
@@ -7575,6 +7804,12 @@ pub fn start_demo(
                 mute_until: None,
                 rights: ChatRights {
                     forum: *name == "Design Team",
+                    // The first group takes no voice messages (forwards' checks).
+                    send: if *kind == ChatKind::Group && *name != "Design Team" {
+                        describe::SendBans::everyone(&[describe::SendKind::Voices])
+                    } else {
+                        Default::default()
+                    },
                     ..ChatRights::default()
                 },
                 // The channel allows a few (`chatReactionsSome`).
@@ -7843,6 +8078,7 @@ pub fn start_demo(
                     entities: Vec::new(),
                     forward_date: None,
                     edit_date: None,
+                    perms: MessagePerms::default(),
                     post: None,
                     reply: None,
                     thread_root: None,
@@ -7881,6 +8117,7 @@ pub fn start_demo(
                 entities,
                 forward_date: None,
                 edit_date: None,
+                perms: MessagePerms::default(),
                 post: None,
                 reply: None,
                 thread_root: None,
@@ -7892,6 +8129,12 @@ pub fn start_demo(
         // Older demo messages appear 20 at a time when the user scrolls up.
         let mut older_left = 60;
         let mut next_id = 2000;
+        // Messages deleted, edited and forwarded in the demo.
+        let mut demo_deleted: std::collections::HashSet<(PeerKey, i32)> = Default::default();
+        let mut demo_edited: HashMap<(PeerKey, i32), (String, Vec<TextEntity>)> = HashMap::new();
+        let mut demo_forwarded: Vec<(PeerKey, MessageItem)> = Vec::new();
+        // The chats' messages as they were last sent.
+        let mut demo_sent: HashMap<PeerKey, Vec<MessageItem>> = HashMap::new();
         // A "go to original" target, sent once with the next histories.
         let mut focus: Option<(PeerKey, i32)> = None;
         while let Some(cmd) = cmd_rx.blocking_recv() {
@@ -8094,6 +8337,7 @@ pub fn start_demo(
                             entities: Vec::new(),
                             forward_date: None,
                             edit_date: None,
+                            perms: MessagePerms::default(),
                             post: None,
                             reply: (k == 2).then(|| ReplyLine {
                                 peer: group,
@@ -8224,6 +8468,7 @@ pub fn start_demo(
                         .map(|m| PinnedItem {
                             id: m.id,
                             text: m.text.lines().next().unwrap_or("").to_string(),
+                            service: 0,
                             image: None,
                         })
                         .collect();
@@ -8574,6 +8819,7 @@ pub fn start_demo(
                                 entities: Vec::new(),
                                 forward_date: None,
                                 edit_date: None,
+                                perms: MessagePerms::default(),
                                 post: None,
                                 reply: None,
                                 thread_root: None,
@@ -8587,9 +8833,137 @@ pub fn start_demo(
                     history.splice(0..0, page);
                 }
                 Command::LoadOlder(_) => {}
-                Command::Send { text, entities, .. } => {
+                // `TDR_DEMO_SEND_FAIL=1`: nothing is sent, as with a server error.
+                Command::Send {
+                    peer,
+                    text,
+                    entities,
+                    typed,
+                    ..
+                } if std::env::var_os("TDR_DEMO_SEND_FAIL").is_some() => {
+                    let _ = up_tx.send(Update::Toast("Not sent: demo".into()));
+                    let _ = up_tx.send(Update::SendFailed {
+                        peer,
+                        text: Some(FailedText {
+                            text,
+                            entities,
+                            typed,
+                        }),
+                    });
+                }
+                Command::Delete { peer, ids, .. } => {
+                    demo_deleted.extend(ids.into_iter().map(|id| (peer, id)));
+                }
+                Command::Edit {
+                    peer,
+                    id,
+                    text,
+                    entities,
+                } => {
+                    let new = message_text(&text, &describe_entities(&entities));
+                    demo_edited.insert((peer, id), new);
+                    let _ = up_tx.send(Update::Edited {
+                        peer,
+                        id,
+                        error: None,
+                    });
+                }
+                Command::Forward {
+                    to, forward, toast, ..
+                } => {
+                    for id in &forward.ids {
+                        let Some(m) = demo_sent
+                            .get(&forward.from)
+                            .and_then(|l| l.iter().find(|m| m.id == *id))
+                        else {
+                            continue;
+                        };
+                        next_id += 1;
+                        let now = Local::now().timestamp() as i32;
+                        let name = m.sender.as_ref().map(|(n, _)| n.clone());
+                        let name = name.unwrap_or_else(|| {
+                            if m.out { "Alex Morgan" } else { "Bob Smith" }.into()
+                        });
+                        demo_forwarded.push((
+                            to,
+                            MessageItem {
+                                id: next_id,
+                                out: true,
+                                read: Some(false),
+                                date: now,
+                                time: present::message_time(now),
+                                sender: None,
+                                author: demo_author(true),
+                                reply: None,
+                                post: None,
+                                edited: false,
+                                pinned: false,
+                                perms: MessagePerms {
+                                    mine: true,
+                                    ..Default::default()
+                                },
+                                grouped_id: m.grouped_id.map(|g| g + i64::from(next_id - id)),
+                                // Our own from Saved Messages come without a name
+                                // (`computeDropForwardedInfo`).
+                                forwarded: (!forward.drop_author
+                                    && (forward.from != PeerKey::user(3) || m.forwarded.is_some()))
+                                .then(|| {
+                                    m.forwarded.clone().unwrap_or(ForwardLine {
+                                        link: None,
+                                        name,
+                                        author: Some(m.author.clone()),
+                                    })
+                                }),
+                                text: match &m.media_view {
+                                    Some(_) if forward.drop_captions => String::new(),
+                                    _ => m.text.clone(),
+                                },
+                                ..m.clone()
+                            },
+                        ));
+                    }
+                    if let Some(text) = toast {
+                        let _ = up_tx.send(Update::Toast(text));
+                    }
+                }
+                Command::ForwardTargets => {
+                    let mut list: Vec<DialogItem> = dialogs
+                        .iter()
+                        .filter(|d| d.compose == Compose::Field)
+                        .cloned()
+                        .collect();
+                    if let Some(at) = list.iter().position(|d| d.peer == PeerKey::user(3)) {
+                        list[..=at].rotate_right(1);
+                    }
+                    let _ = up_tx.send(Update::ForwardTargets(list));
+                    continue;
+                }
+                Command::Send {
+                    peer,
+                    text,
+                    entities,
+                    reply_to,
+                    ..
+                } => {
                     next_id += 1;
-                    let mut item = local_echo(next_id, &text, &entities, demo_author(true), None);
+                    let reply = reply_to.and_then(|r| {
+                        let m = demo_sent.get(&peer)?.iter().find(|m| m.id == r.msg_id)?;
+                        let quote = r.quote.is_some();
+                        Some(ReplyLine {
+                            peer,
+                            msg_id: m.id,
+                            name: if m.out { "Alex Morgan" } else { "Bob Smith" }.into(),
+                            color: Some(m.author.color),
+                            text: r.quote.map_or_else(|| m.text.clone(), |q| q.text),
+                            quote,
+                            image: None,
+                            type_icon: None,
+                            multiline: quote,
+                            peer_icon: None,
+                            group: None,
+                        })
+                    });
+                    let mut item = local_echo(next_id, &text, &entities, demo_author(true), reply);
                     item.sending = false;
                     history.push(item);
                 }
@@ -8658,7 +9032,7 @@ pub fn start_demo(
                     demo_cancelled.insert(key);
                 }
                 Command::RecordedFailed { peer } => {
-                    let _ = up_tx.send(Update::SendFailed { peer });
+                    let _ = up_tx.send(Update::SendFailed { peer, text: None });
                 }
                 Command::SendAction { .. } => {}
                 Command::AiCompose { serial, request } => {
@@ -8863,14 +9237,34 @@ pub fn start_demo(
                         });
                     }
                 }
+                let peer = PeerKey::user(i + 1);
+                messages.extend(
+                    demo_forwarded
+                        .iter()
+                        .filter(|(p, _)| *p == peer)
+                        .map(|(_, m)| m.clone()),
+                );
+                messages.sort_by_key(|m| m.id);
+                messages.retain(|m| !demo_deleted.contains(&(peer, m.id)));
                 for m in &mut messages {
+                    if let Some((text, entities)) = demo_edited.get(&(peer, m.id)) {
+                        m.text = text.clone();
+                        m.entities = entities.clone();
+                        m.edited = true;
+                    }
+                    m.perms.mine |= m.out;
+                    m.perms.editable = m.service.is_none()
+                        && m.call.is_none()
+                        && m.forwarded.is_none()
+                        && editable_media(m.media_view.as_deref());
                     m.reactions = match demo_reacted.get(&(i + 1, m.id)) {
                         Some(r) => r.clone(),
                         None => demo_reactions(i + 1, m),
                     };
                 }
+                demo_sent.insert(peer, messages.clone());
                 let _ = up_tx.send(Update::History {
-                    peer: PeerKey::user(i + 1),
+                    peer,
                     messages,
                     complete: older_left == 0,
                     newer: false,

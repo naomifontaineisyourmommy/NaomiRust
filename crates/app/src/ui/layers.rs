@@ -108,6 +108,14 @@ pub(super) enum LayerBox {
     AiHotkey,
     /// A style by its link (`PreviewAiToneBox`).
     AiPreviewTone,
+    /// "Do you want to delete this message?" (`MainView::deleting`).
+    DeleteMessages,
+    /// "Forward to…" (`MainView::forward_box`).
+    Forward,
+    /// "Forward Messages" (`MainView::forward_options`).
+    ForwardOptions,
+    /// "Cancel editing?".
+    CancelEdit,
     /// Pin or unpin a message (`PinMessageBox`).
     Pin {
         peer: tdr_data::tdr_storage::PeerKey,
@@ -284,6 +292,11 @@ impl Layers {
 
     /// Closes the box; a box shown over the Transcription box goes back to it
     /// (the layer stack keeps one box here).
+    /// The box shown now.
+    pub fn current_box(&self) -> Option<LayerBox> {
+        self.layer
+    }
+
     pub fn hide_layer(&mut self) {
         if matches!(
             self.layer,
@@ -1189,6 +1202,10 @@ impl MainView {
                 LayerBox::AiDeleteTone => self.render_ai_delete_tone(window, cx),
                 LayerBox::AiHotkey => self.render_ai_hotkey(window, cx),
                 LayerBox::AiPreviewTone => self.render_ai_preview_tone(window, cx),
+                LayerBox::DeleteMessages => self.render_delete_box(window, cx),
+                LayerBox::Forward => self.render_forward_box(window, cx),
+                LayerBox::ForwardOptions => self.render_forward_options(window, cx),
+                LayerBox::CancelEdit => self.render_cancel_edit(window, cx),
                 LayerBox::Pin { peer, id, unpin } => {
                     self.render_pin_box(peer, id, unpin, window, cx)
                 }

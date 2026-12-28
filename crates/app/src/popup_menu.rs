@@ -104,12 +104,19 @@ pub enum MenuAction {
     /// Reply to this message of this chat.
     Reply(PeerKey, i32),
     QuoteReply,
-    Edit,
+    Edit(i32),
     /// Pin (or with `true` unpin) a message (`PinMessageBox`).
     PinMessage(PeerKey, i32, bool),
-    Forward,
-    Delete,
-    Select,
+    Forward(i32),
+    Delete(i32),
+    Select(i32),
+    /// "Select up to this message".
+    SelectUpTo(i32),
+    /// All the selected messages.
+    CopyMessages,
+    ForwardSelected,
+    DeleteSelected,
+    ClearSelection,
     AddContact,
     AddToCalendar,
     SetReminder,

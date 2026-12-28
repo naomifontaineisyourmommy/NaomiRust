@@ -363,7 +363,7 @@ fn byte_at(text: &str, units: i32) -> usize {
 }
 
 /// The field's tags of a result (links behind text have no tag there).
-fn field_tags(text: &str, entities: &[OutEntity]) -> Vec<TagSpan> {
+pub(super) fn field_tags(text: &str, entities: &[OutEntity]) -> Vec<TagSpan> {
     use tdr_data::OutKind as O;
     entities
         .iter()

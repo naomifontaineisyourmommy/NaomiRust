@@ -100,6 +100,11 @@ impl OneLine {
         self
     }
 
+    /// Draws the first `len` bytes in `color` (a media's name before its caption).
+    pub fn colored_start(self, len: usize, color: tdr_theme::Color) -> Self {
+        self.colored(std::iter::once(0..len).collect(), color)
+    }
+
     /// Draws these byte ranges in semibold and `color`.
     pub fn marked(mut self, ranges: Vec<std::ops::Range<usize>>, color: tdr_theme::Color) -> Self {
         self.marked = ranges;

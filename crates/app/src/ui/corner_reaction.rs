@@ -276,9 +276,14 @@ impl MainView {
         Some((f32::from(b.top()), f32::from(b.bottom())))
     }
 
+    /// No button while messages are being selected.
+    pub(super) fn corner_clear(&mut self) {
+        self.corner_ui.current = None;
+    }
+
     /// The mouse moved over a message's bubble (`Manager::updateButton`).
     pub(super) fn corner_moved(&mut self, peer: PeerKey, msg_id: i32) {
-        if self.text_ui.menu.is_some() {
+        if self.text_ui.menu.is_some() || self.select.active() {
             return;
         }
         let visible = self.corner_visible();

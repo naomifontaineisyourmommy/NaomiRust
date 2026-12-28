@@ -340,6 +340,9 @@ impl MainView {
                     !crate::app_settings::keep_local_drafts(),
                 );
             }
+            "naomi-transcript-glow" => {
+                crate::app_settings::set_transcript_glow(!crate::app_settings::transcript_glow());
+            }
             _ => {}
         }
     }
@@ -363,6 +366,14 @@ impl MainView {
                  typing in here (it just opened the chat), and the original app then \
                  erases your unsent text. With this on, an empty draft from the server \
                  never erases it; it is cleared when the message is sent from anywhere.",
+            ),
+            (
+                "naomi-transcript-glow",
+                "Glow while transcribing",
+                crate::app_settings::transcript_glow(),
+                "While a voice message or a round video is being turned into text on this \
+                 computer, a soft moving light shows around it. Without it only the outline \
+                 of the transcription button runs.",
             ),
         ];
         let mut content = div().flex().flex_col().child(div().flex_none().h(px(SKIP)));

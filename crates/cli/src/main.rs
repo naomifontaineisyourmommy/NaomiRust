@@ -1509,7 +1509,7 @@ async fn probe_transcribe(round: bool, live: bool) -> Result<()> {
         let bytes = tdr_data::media::download(&client, &doc.file()).await?;
         let started = std::time::Instant::now();
         let audio = if round {
-            let (samples, rate) = tdr_webm::audio(&bytes)?;
+            let (samples, rate) = round_audio(&bytes)?;
             let peak = samples.iter().fold(0f32, |m, s| m.max(s.abs()));
             println!(
                 "sound: {} samples at {rate} Hz, peak {peak:.3}",
@@ -1552,6 +1552,17 @@ async fn probe_transcribe(round: bool, live: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// A round video's sound (Media Foundation: only on Windows for now).
+#[cfg(windows)]
+fn round_audio(bytes: &[u8]) -> Result<(Vec<f32>, u32)> {
+    Ok(tdr_webm::audio(bytes)?)
+}
+
+#[cfg(not(windows))]
+fn round_audio(_: &[u8]) -> Result<(Vec<f32>, u32)> {
+    bail!("round videos are decoded only on Windows for now")
 }
 
 /// Live text over a recording pushed in real time (320 ms parts, as the

@@ -145,6 +145,17 @@ impl MainView {
         self.transcripts.get(&(self.selected?, msg_id))
     }
 
+    /// The message with its own text: the shown list has a transcription in it.
+    pub(super) fn own_text(&self, item: &MessageItem) -> MessageItem {
+        let mut own = item.clone();
+        if let Some((text, entities)) = self.transcript_of(item.id).and_then(|t| t.caption.clone())
+        {
+            own.text = text;
+            own.entities = entities;
+        }
+        own
+    }
+
     /// `Transcribes::setOnDevice`: texts made the other way are forgotten
     /// (round videos keep theirs).
     pub(super) fn transcription_route_changed(&mut self) {
@@ -312,6 +323,9 @@ impl MainView {
     /// bubble (`time * 40°/s` in the original, faster here to read as alive),
     /// fading in like the field's glow.
     pub(super) fn transcript_glow(&self, msg_id: i32) -> Option<(Vec<BoxShadow>, Hsla)> {
+        if !crate::app_settings::transcript_glow() {
+            return None;
+        }
         let t = self.transcript_of(msg_id)?;
         if !t.local || !t.running() || !t.shown {
             return None;

@@ -59,7 +59,7 @@ pub(super) struct TextUi {
     pub(super) cache: std::cell::RefCell<HashMap<TextKey, RichEntry>>,
     selection: Option<TextSelection>,
     hover: Option<(TextKey, u16)>,
-    press: Option<TextPress>,
+    pub(super) press: Option<TextPress>,
     /// Messages whose spoilers were clicked open (all of a text at once).
     pub(super) revealed: HashMap<TextKey, Instant>,
     /// Open this chat at the next frame (a resolved username; needs the window).
@@ -398,7 +398,11 @@ impl MainView {
 
     pub(super) fn text_state(&self, key: TextKey) -> (TextState, bool) {
         let t = &self.text_ui;
-        let selection = t.selection.as_ref().filter(|s| s.key == key);
+        // Text and whole messages are never shown selected together.
+        let selection = t
+            .selection
+            .as_ref()
+            .filter(|s| s.key == key && !self.select.active());
         (
             TextState {
                 selection: selection.map(|s| s.range.clone()),
@@ -481,6 +485,21 @@ impl MainView {
                         dragging: true,
                         ..s
                     },
+                    // The third click takes the paragraph
+                    // (`TextSelectType::Paragraphs`).
+                    _ if click_count == 3 => {
+                        let text = &rich.text;
+                        let at = hit.index.min(text.len());
+                        let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+                        let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+                        TextSelection {
+                            key,
+                            anchor: start..end,
+                            range: start..end,
+                            dragging: true,
+                            words: true,
+                        }
+                    }
                     _ if click_count >= 2 => {
                         let word = rich.word_at(hit.index);
                         TextSelection {
@@ -614,6 +633,17 @@ impl MainView {
                 }
             }
         }
+    }
+
+    /// A text is being selected with the mouse.
+    pub(super) fn text_selecting(&self) -> bool {
+        self.text_ui.selection.as_ref().is_some_and(|s| s.dragging)
+    }
+
+    /// The last layout of a message's text.
+    pub(super) fn text_layout(&self, key: TextKey) -> Option<Rc<Layout>> {
+        let cache = self.text_ui.cache.borrow();
+        cache.get(&key)?.layout.as_ref().map(|(_, l)| l.clone())
     }
 
     /// The text selected now (its key), if any.
@@ -752,6 +782,7 @@ impl MainView {
                     text: command,
                     entities: Vec::new(),
                     reply_to: None,
+                    typed: false,
                 });
             }
             Link::Date(date) => self.open_date_menu(date, at),

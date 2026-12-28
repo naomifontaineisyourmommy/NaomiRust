@@ -1106,10 +1106,7 @@ impl MainView {
         entities: Vec<tdr_data::OutEntity>,
         cx: &mut Context<Self>,
     ) {
-        let reply = self
-            .reply_to
-            .get(&peer)
-            .map(|r| (r.msg_id, r.name.clone(), r.text.clone()));
+        let reply = self.reply_line_for_echo(peer);
         let reply_to = self.take_reply_for_send(peer);
         self.stick_to_bottom = true;
         if self.thread.is_none() && !self.newer_available {
@@ -1120,6 +1117,7 @@ impl MainView {
             text,
             entities,
             reply_to,
+            typed: true,
         });
         cx.notify();
     }

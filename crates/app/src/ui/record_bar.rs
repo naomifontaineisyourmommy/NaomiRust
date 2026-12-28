@@ -895,10 +895,12 @@ impl MainView {
             (Some(r), root) => Some(tdr_data::OutReply {
                 msg_id: r.msg_id,
                 top_id: root,
+                quote: r.quote,
             }),
             (None, Some(root)) => Some(tdr_data::OutReply {
                 msg_id: root,
                 top_id: Some(root),
+                quote: None,
             }),
             (None, None) => None,
         }

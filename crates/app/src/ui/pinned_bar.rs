@@ -311,9 +311,10 @@ impl MainView {
                         .child(one_line(title_of(index))),
                 )
                 .child(
-                    div()
-                        .text_color(c(p.history_compose_area_fg))
-                        .child(one_line(m.text.clone())),
+                    div().text_color(c(p.history_compose_area_fg)).child(
+                        one_line(m.text.clone())
+                            .colored_start(m.service, p.history_compose_area_fg_service),
+                    ),
                 )
         };
         let mut layers: Vec<AnyElement> = Vec::new();

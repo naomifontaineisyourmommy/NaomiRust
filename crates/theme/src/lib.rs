@@ -33,6 +33,12 @@ pub fn palette(dark: bool) -> &'static Palette {
     if dark { &NIGHT } else { &DAY }
 }
 
+/// The colors a selected message is painted with (`ChatPaintContext`'s
+/// `selected` styles): `msg_in_bg` is `msgInBgSelected` and so on.
+pub fn palette_selected(dark: bool) -> &'static Palette {
+    if dark { &NIGHT_SELECTED } else { &DAY_SELECTED }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

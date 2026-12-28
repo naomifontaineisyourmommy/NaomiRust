@@ -18,6 +18,7 @@ pub mod emoji_sets;
 pub mod filters;
 pub mod login;
 pub mod media;
+pub mod message_actions;
 pub mod reactions;
 pub mod rich;
 pub mod speech_models;
@@ -246,10 +247,46 @@ pub struct Topic {
 
 /// What a sent message replies to (`FullReplyTo`): the message and, in a thread
 /// (a topic, a post's comments), its root.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutReply {
     pub msg_id: i32,
     pub top_id: Option<i32>,
+    /// A part of the message is replied to ("Quote & Reply").
+    pub quote: Option<OutQuote>,
+}
+
+/// The quoted part of a message: its text, formatting and place in the
+/// message's text (UTF-16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutQuote {
+    pub text: String,
+    pub entities: Vec<OutEntity>,
+    pub offset: i32,
+}
+
+/// `ReplyToForMTP`.
+fn input_reply(r: OutReply) -> enums::InputReplyTo {
+    let (text, entities, offset) = match r.quote {
+        Some(q) => (
+            Some(q.text),
+            (!q.entities.is_empty()).then(|| q.entities.iter().map(out_entity).collect()),
+            Some(q.offset),
+        ),
+        None => (None, None, None),
+    };
+    types::InputReplyToMessage {
+        reply_to_msg_id: r.msg_id,
+        top_msg_id: r.top_id,
+        reply_to_peer_id: None,
+        quote_text: text,
+        quote_entities: entities,
+        quote_offset: offset,
+        monoforum_peer_id: None,
+        todo_item_id: None,
+        poll_option: None,
+        quote_rich: None,
+    }
+    .into()
 }
 
 /// `kTimeOnce`: a view-once message's `ttl_seconds`.
@@ -1789,14 +1826,15 @@ impl Sync {
         entities: &[OutEntity],
         reply_to: Option<OutReply>,
     ) -> Result<Applied> {
-        // Sent with `clear_draft`: the server drops the cloud draft, we drop ours.
+        // Sent with `clear_draft`: the server drops the cloud draft, we drop ours. The
+        // stored one waits for the server's answer: quitting meanwhile keeps the text.
         self.drafts.message_sent(peer);
-        self.store.write(|w| w.set_draft(peer, None))?;
         let access_hash = self.store.access_hash(peer)?;
         let Some(input) = convert::input_peer(peer, access_hash) else {
             return Ok(Applied::default());
         };
         let random_id = i64::from_le_bytes(tdr_crypto_random());
+        let replies = reply_to.is_some();
         let updates = self
             .client
             .invoke(&functions::messages::SendMessage {
@@ -1809,21 +1847,7 @@ impl Sync {
                 invert_media: false,
                 allow_paid_floodskip: false,
                 peer: input,
-                reply_to: reply_to.map(|r| {
-                    types::InputReplyToMessage {
-                        reply_to_msg_id: r.msg_id,
-                        top_msg_id: r.top_id,
-                        reply_to_peer_id: None,
-                        quote_text: None,
-                        quote_entities: None,
-                        quote_offset: None,
-                        monoforum_peer_id: None,
-                        todo_item_id: None,
-                        poll_option: None,
-                        quote_rich: None,
-                    }
-                    .into()
-                }),
+                reply_to: reply_to.map(input_reply),
                 message: text.to_string(),
                 random_id,
                 reply_markup: None,
@@ -1838,6 +1862,7 @@ impl Sync {
                 rich_message: None,
             })
             .await?;
+        self.store.write(|w| w.set_draft(peer, None))?;
         // In private chats the server answers with a compact form that has no text:
         // build the message row ourselves.
         if let enums::Updates::UpdateShortSentMessage(sent) = &updates {
@@ -1861,9 +1886,9 @@ impl Sync {
                 w.message_arrived(&row)
             })?;
             // The short answer has no message object: a formatted one is fetched, so
-            // it shows its formatting (the row keeps the TL object).
+            // it shows its formatting and its reply (the row keeps the TL object).
             let mut row = row;
-            if sent.entities.as_ref().is_some_and(|e| !e.is_empty())
+            if (replies || sent.entities.as_ref().is_some_and(|e| !e.is_empty()))
                 && let Ok(Some(full)) = self.fetch_message(peer, sent.id).await
             {
                 row = full;
@@ -1964,21 +1989,7 @@ impl Sync {
                 invert_media: false,
                 allow_paid_floodskip: false,
                 peer: input,
-                reply_to: reply_to.map(|r| {
-                    types::InputReplyToMessage {
-                        reply_to_msg_id: r.msg_id,
-                        top_msg_id: r.top_id,
-                        reply_to_peer_id: None,
-                        quote_text: None,
-                        quote_entities: None,
-                        quote_offset: None,
-                        monoforum_peer_id: None,
-                        todo_item_id: None,
-                        poll_option: None,
-                        quote_rich: None,
-                    }
-                    .into()
-                }),
+                reply_to: reply_to.map(input_reply),
                 media: media.into(),
                 message: String::new(),
                 random_id,

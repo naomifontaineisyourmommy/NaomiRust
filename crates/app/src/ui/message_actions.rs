@@ -1,0 +1,1164 @@
+//! What a message's menu and the selection do: the delete box
+//! (`DeleteMessagesBox`), "Forward to…" and the forward bar
+//! (`ForwardPanel`), editing (`HistoryWidget::editMessage`) and replying to a
+//! quote.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+use gpui::{
+    AnyElement, AppContext, Context, Entity, Focusable, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, StatefulInteractiveElement, Styled,
+    Window, div, prelude::FluentBuilder,
+};
+use tdr_data::describe::PeerKind as ChatKind;
+use tdr_data::tdr_storage::{PeerKey, PeerKind};
+
+use super::forward_options::{Forwarding, short_name};
+use super::layers::LayerBox;
+use super::message_text::TextKey;
+use super::selection::Marks;
+use super::{FieldLine, MainView, ReplyDraft, TITLE_HEIGHT, c};
+use crate::bridge::{Command, DialogItem, MessageItem};
+use crate::icons::{Icon, icon};
+use crate::one_line::one_line;
+use crate::rich_text::{Kind, TextEntity};
+use crate::scale::{self, lg, px};
+use crate::text_input::{Tag, TagSpan, TextInput};
+
+/// `peerListBoxItem`: the row, its photo, name and status.
+const ROW_HEIGHT: f32 = 56.;
+const ROW_PHOTO: f32 = 42.;
+const ROW_PHOTO_AT: (f32, f32) = (16., 7.);
+const ROW_NAME_AT: (f32, f32) = (74., 9.);
+const ROW_STATUS_TOP: f32 = 30.;
+/// `boxWideWidth`, `boxMaxListHeight`, the title and the search field.
+pub(super) const BOX_WIDTH: f32 = 364.;
+const MAX_LIST_HEIGHT: f32 = 492.;
+pub(super) const TITLE_AT: (f32, f32) = (24., 13.);
+pub(super) const TITLE_HEIGHT_BOX: f32 = 48.;
+pub(super) const BUTTONS_HEIGHT: f32 = 54.;
+const SEARCH_HEIGHT: f32 = 44.;
+const SEARCH_ICON: (f32, f32) = (18., 15.);
+const SEARCH_FIELD: (f32, f32) = (46., 13.);
+const EMPTY_HEIGHT: f32 = 100.;
+
+/// The remembered "Also delete for everyone" (`rememberedDeleteMessageOnlyForYou`).
+const ONLY_FOR_ME: &str = "delete_only_for_me";
+
+/// Messages the delete box asks about.
+pub(super) struct Deleting {
+    peer: PeerKey,
+    marks: BTreeMap<i32, Marks>,
+    /// Its checkbox, and "Remember this choice" once it was changed.
+    revoke: bool,
+    touched: bool,
+    remember: bool,
+}
+
+/// The checkbox of the delete box (`DeleteMessagesBox::revokeText`).
+#[derive(Debug, PartialEq)]
+struct RevokeText {
+    checkbox: String,
+    /// Only a part can be deleted for everyone: said above it.
+    description: Option<String>,
+}
+
+/// `revokeText`: nothing when no message can be deleted for the others.
+fn revoke_text(kind: ChatKind, name: &str, marks: &BTreeMap<i32, Marks>) -> Option<RevokeText> {
+    let first = name.split_whitespace().next().unwrap_or(name);
+    if kind == ChatKind::Bot || marks.is_empty() {
+        return None;
+    }
+    if marks.values().all(|m| m.can_revoke) {
+        return Some(RevokeText {
+            checkbox: if kind == ChatKind::User {
+                format!("Also delete for {first}")
+            } else {
+                "Delete for everyone".into()
+            },
+            description: None,
+        });
+    }
+    let own = marks.values().filter(|m| m.can_revoke && m.out).count();
+    if own == 0 || marks.values().any(|m| m.can_revoke && !m.out) {
+        return None;
+    }
+    let what = if own == 1 {
+        "the message you sent".to_string()
+    } else {
+        format!("the {own} messages you sent")
+    };
+    let whose = if kind == ChatKind::User {
+        format!("from {first}'s inbox")
+    } else {
+        "from the inboxes of other group members".into()
+    };
+    Some(RevokeText {
+        checkbox: "Unsend my messages".into(),
+        description: Some(format!(
+            "You can also delete {what} {whose} by checking \"Unsend my messages\"."
+        )),
+    })
+}
+
+/// The hint of a box without the checkbox (`deleteMessagesBox`'s details).
+fn delete_hint(kind: ChatKind, supergroup: bool, saved: bool, one: bool) -> Option<String> {
+    let it = if one { "it" } else { "them" };
+    match kind {
+        _ if saved => None,
+        ChatKind::Group if supergroup => {
+            Some(format!("This will delete {it} for everyone in this chat."))
+        }
+        ChatKind::Group => Some(format!(
+            "This will delete {it} just for you, not for other participants of the chat."
+        )),
+        ChatKind::User => Some(format!("This will delete {it} just for you.")),
+        ChatKind::Bot | ChatKind::Channel => None,
+    }
+}
+
+/// "Forward to…" (`ShowForwardMessagesBox`).
+pub(super) struct ForwardBox {
+    /// `None` until the data thread answered.
+    list: Option<Vec<DialogItem>>,
+    pending: Forwarding,
+    search: Entity<TextInput>,
+    query: String,
+    filtered: Vec<usize>,
+    selected: Option<usize>,
+    scroll: gpui::UniformListScrollHandle,
+    focus_pending: bool,
+}
+
+/// A message being changed in the field.
+#[derive(Clone)]
+pub(super) struct Editing {
+    pub(super) peer: PeerKey,
+    id: i32,
+    /// The text as it was: unchanged, nothing is sent.
+    was: (String, Vec<TagSpan>),
+    /// Its first line in the bar.
+    line: FieldLine,
+    /// It has media: its caption may be empty.
+    media: bool,
+    /// The field before.
+    pub(super) draft: (String, Vec<TagSpan>),
+}
+
+/// The field's tags for a message's entities (what the field can't hold is
+/// kept by `Sync::edit_message`).
+fn tags_of_entities(entities: &[TextEntity]) -> Vec<TagSpan> {
+    entities
+        .iter()
+        .filter_map(|e| {
+            let tag = match &e.kind {
+                Kind::Bold => Tag::Bold,
+                Kind::Italic => Tag::Italic,
+                Kind::Underline => Tag::Underline,
+                Kind::Strike => Tag::Strike,
+                Kind::Code => Tag::Code,
+                Kind::Pre(_) => Tag::Pre,
+                Kind::Blockquote => Tag::Blockquote,
+                Kind::Spoiler => Tag::Spoiler,
+                Kind::CustomEmoji(id) => Tag::CustomEmoji(*id),
+                _ => return None,
+            };
+            Some(TagSpan {
+                range: e.range.clone(),
+                tag,
+            })
+        })
+        .collect()
+}
+
+/// The quote of a selected part: trimmed, with its formatting and its place in
+/// the message (UTF-16).
+fn quote_of(
+    text: &str,
+    entities: &[TextEntity],
+    range: Range<usize>,
+) -> Option<tdr_data::OutQuote> {
+    let part = text.get(range.clone())?;
+    let start = range.start + part.len() - part.trim_start().len();
+    let end = range.start + part.trim_end().len();
+    if start >= end {
+        return None;
+    }
+    let tags: Vec<TagSpan> = tags_of_entities(entities)
+        .into_iter()
+        .filter_map(|t| {
+            let (s, e) = (t.range.start.max(start), t.range.end.min(end));
+            // Quotes and code blocks can't be in a quote.
+            (s < e && !t.tag.block()).then(|| TagSpan {
+                range: s - start..e - start,
+                tag: t.tag,
+            })
+        })
+        .collect();
+    let quote = &text[start..end];
+    Some(tdr_data::OutQuote {
+        text: quote.to_string(),
+        entities: crate::text_input::out_entities(quote, &tags),
+        offset: text[..start].encode_utf16().count() as i32,
+    })
+}
+
+/// `applyFilter`: every word starts one of the name's.
+fn name_matches(name: &str, query: &str) -> bool {
+    let name = name.to_lowercase();
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|q| name.split_whitespace().any(|w| w.starts_with(q)) || name.starts_with(q))
+}
+
+impl MainView {
+    /// Who a message is from, for copies and the forward bar.
+    pub(super) fn message_author_name(
+        &self,
+        peer: PeerKey,
+        item: &MessageItem,
+        cx: &gpui::App,
+    ) -> String {
+        match &item.sender {
+            Some((name, _)) => name.clone(),
+            None if item.out => self
+                .accounts
+                .read(cx)
+                .active()
+                .and_then(|s| s.me.as_ref().map(|m| m.name.clone()))
+                .unwrap_or_default(),
+            None => self
+                .chat_item(peer)
+                .map(|c| c.name.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The ids of the album a message is in, or its own.
+    fn with_album(&self, id: i32) -> Vec<i32> {
+        let group = self
+            .messages
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| m.grouped_id);
+        match group {
+            None => vec![id],
+            Some(_) => self
+                .messages
+                .iter()
+                .filter(|m| m.grouped_id == group)
+                .map(|m| m.id)
+                .collect(),
+        }
+    }
+
+    // ---- Deleting ----
+
+    /// "Delete" in a message's menu.
+    pub(super) fn ask_delete_message(&mut self, id: i32) {
+        let ids = self.with_album(id);
+        let Some(chat) = self.selected.and_then(|p| self.chat_item(p)) else {
+            return;
+        };
+        let marks = self
+            .messages
+            .iter()
+            .filter(|m| ids.contains(&m.id))
+            .map(|m| (m.id, self.marks_of(chat, m)))
+            .collect();
+        self.show_delete_box(marks);
+    }
+
+    /// "Delete" over the messages, the Delete key.
+    pub(super) fn ask_delete_selected(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.select.can_delete() {
+            self.show_delete_box(self.select.marks().clone());
+            cx.notify();
+        }
+    }
+
+    fn show_delete_box(&mut self, marks: BTreeMap<i32, Marks>) {
+        let Some(peer) = self.selected else { return };
+        self.deleting = Some(Deleting {
+            peer,
+            marks,
+            revoke: !crate::device_settings::flag(ONLY_FOR_ME),
+            touched: false,
+            remember: false,
+        });
+        self.layers.show_layer(LayerBox::DeleteMessages);
+    }
+
+    pub(super) fn delete_confirmed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.deleting.take() else {
+            return;
+        };
+        self.layers.hide_layer();
+        let chat = self.chat_item(d.peer);
+        let kind = chat.map_or(ChatKind::User, |c| c.kind);
+        let name = chat.map(|c| c.name.clone()).unwrap_or_default();
+        let asked = revoke_text(kind, &name, &d.marks).is_some();
+        if d.touched && d.remember {
+            crate::device_settings::set_pref(ONLY_FOR_ME, if d.revoke { "0" } else { "1" });
+        }
+        let _ = self.commands.send(Command::Delete {
+            peer: d.peer,
+            ids: d.marks.keys().copied().collect(),
+            // Bots' chats are always deleted for both.
+            revoke: kind == ChatKind::Bot || (asked && d.revoke),
+        });
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|e| d.marks.contains_key(&e.id))
+        {
+            self.end_editing(cx);
+        }
+        self.clear_messages_selection(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn render_delete_box(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette();
+        let Some(d) = &self.deleting else {
+            return div().into_any_element();
+        };
+        let font = scale::font(14.);
+        let chat = self.chat_item(d.peer);
+        let kind = chat.map_or(ChatKind::User, |c| c.kind);
+        let saved = chat.is_some_and(|c| c.is_saved);
+        let name = chat.map(|c| c.name.clone()).unwrap_or_default();
+        let count = d.marks.len();
+        let question = if count == 1 {
+            "Do you want to delete this message?".to_string()
+        } else {
+            format!("Do you want to delete {count} messages?")
+        };
+        let revoke = revoke_text(kind, &name, &d.marks);
+        let hint = match &revoke {
+            Some(r) => r.description.clone(),
+            None => delete_hint(kind, d.peer.kind == PeerKind::Channel, saved, count == 1),
+        };
+        let checked = d.revoke;
+        let body = div()
+            .px(px(24.))
+            .pt(px(24.))
+            .pb(px(14.))
+            .text_size(font.size)
+            .line_height(px(22.))
+            .text_color(c(p.box_text_fg))
+            .child(question)
+            .children(hint.map(|t| div().mt(px(8.)).child(t)))
+            .children(revoke.map(|r| {
+                div().mt(px(10.)).ml(px(-22.)).child(
+                    self.settings_checkbox("delete-revoke", r.checkbox, checked, window, cx)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(d) = &mut this.deleting {
+                                d.revoke = !d.revoke;
+                                d.touched = true;
+                            }
+                            cx.notify();
+                        })),
+                )
+            }))
+            .when(d.touched, |b| {
+                let label = "Remember this choice";
+                b.child(
+                    div().ml(px(-22.)).child(
+                        self.settings_checkbox("delete-remember", label, d.remember, window, cx)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(d) = &mut this.deleting {
+                                    d.remember = !d.remember;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+                )
+            });
+        let confirm = self.box_button(
+            "delete-confirm",
+            "Delete",
+            true,
+            window,
+            cx,
+            |this, window, cx| this.delete_confirmed(window, cx),
+        );
+        let cancel = self.box_button(
+            "delete-cancel",
+            "Cancel",
+            false,
+            window,
+            cx,
+            |this, _, _| {
+                this.layers.hide_layer();
+            },
+        );
+        self.box_frame(320., body, vec![confirm, cancel])
+            .into_any_element()
+    }
+
+    // ---- Forwarding ----
+
+    /// "Forward" in a message's menu, the round button beside a post.
+    pub(super) fn forward_message(&mut self, id: i32, window: &mut Window, cx: &mut Context<Self>) {
+        self.forward_messages(self.with_album(id), window, cx);
+    }
+
+    /// "Forward" over the messages.
+    pub(super) fn forward_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.select.can_forward() {
+            self.forward_messages(self.select.ids(), window, cx);
+        }
+    }
+
+    fn forward_messages(&mut self, ids: Vec<i32>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(from) = self.selected else { return };
+        let saved = self.chat_item(from).is_some_and(|c| c.is_saved);
+        let messages: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|m| ids.contains(&m.id))
+            .map(|m| {
+                // A forward keeps its first author.
+                let (key, name) = match &m.forwarded {
+                    Some(f) => (f.author.as_ref().and_then(|a| a.key), f.name.clone()),
+                    None => (m.author.key, self.message_author_name(from, m, cx)),
+                };
+                let short = short_name(key, &name);
+                (self.own_text(m), name, short)
+            })
+            .collect();
+        if !messages.is_empty() {
+            self.show_forward_box(Forwarding::new(from, saved, messages), window, cx);
+        }
+    }
+
+    /// "Forward to…" with these messages.
+    pub(super) fn show_forward_box(
+        &mut self,
+        pending: Forwarding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let palette = self.palette();
+        let search = cx.new(|cx| {
+            let mut field = TextInput::new("Search", palette, cx);
+            field.set_single_line(true);
+            field
+        });
+        cx.observe(&search, |this: &mut Self, _, cx| {
+            this.forward_query_changed(cx);
+        })
+        .detach();
+        cx.subscribe_in(
+            &search,
+            window,
+            |this: &mut Self, _, _: &crate::text_input::Submit, window, cx| {
+                if let Some(row) = this.forward_box.as_ref().and_then(|b| b.selected) {
+                    this.forward_to(row, window, cx);
+                }
+            },
+        )
+        .detach();
+        self.forward_box = Some(ForwardBox {
+            list: None,
+            pending,
+            search,
+            query: String::new(),
+            filtered: Vec::new(),
+            selected: None,
+            scroll: gpui::UniformListScrollHandle::new(),
+            focus_pending: true,
+        });
+        let _ = self.commands.send(Command::ForwardTargets);
+        self.layers.show_layer(LayerBox::Forward);
+        cx.notify();
+    }
+
+    pub(super) fn forward_targets_came(&mut self, list: Vec<DialogItem>) {
+        if let Some(b) = &mut self.forward_box {
+            b.filtered = (0..list.len())
+                .filter(|&i| name_matches(&list[i].name, &b.query))
+                .collect();
+            b.list = Some(list);
+        }
+    }
+
+    fn forward_query_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = &mut self.forward_box else {
+            return;
+        };
+        let query = b.search.read(cx).text().trim().to_string();
+        if query == b.query {
+            return;
+        }
+        b.query = query;
+        if let Some(list) = &b.list {
+            b.filtered = (0..list.len())
+                .filter(|&i| name_matches(&list[i].name, &b.query))
+                .collect();
+        }
+        b.selected = (!b.query.is_empty() && !b.filtered.is_empty()).then_some(0);
+        b.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn forward_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(b) = &mut self.forward_box else {
+            return;
+        };
+        let step: i64 = match e.keystroke.key.as_str() {
+            "down" => 1,
+            "up" => -1,
+            "pagedown" => 7,
+            "pageup" => -7,
+            _ => return,
+        };
+        let last = b.filtered.len() as i64 - 1;
+        if last >= 0 {
+            let at = b.selected.map_or(-1, |s| s as i64) + step;
+            let at = at.clamp(0, last) as usize;
+            b.selected = Some(at);
+            b.scroll.scroll_to_item(at, gpui::ScrollStrategy::Top);
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// A chat of the box was chosen: Saved Messages get them at once, another
+    /// chat opens with them over its field (`setForwardDraft`).
+    fn forward_to(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(b) = &self.forward_box else { return };
+        let Some(chat) = b
+            .filtered
+            .get(row)
+            .and_then(|&i| b.list.as_ref()?.get(i))
+            .cloned()
+        else {
+            return;
+        };
+        let pending = b.pending.clone();
+        // The box stays for another choice.
+        if let Some(error) = pending.error_for(&chat) {
+            self.show_long_toast(&error, 3000.);
+            cx.notify();
+            return;
+        }
+        self.forward_box = None;
+        self.layers.hide_layer();
+        self.clear_messages_selection(window, cx);
+        // `ForwardToSelf`; from Saved Messages themselves they wait over the
+        // field as anywhere.
+        if chat.is_saved && pending.from != chat.peer {
+            let what = if pending.count() == 1 {
+                "Message"
+            } else {
+                "Messages"
+            };
+            let _ = self.commands.send(Command::Forward {
+                to: chat.peer,
+                forward: pending.request(),
+                top_id: None,
+                toast: Some(format!("{what} forwarded to Saved Messages.")),
+            });
+            return;
+        }
+        let peer = chat.peer;
+        self.forwarding.insert(peer, pending);
+        self.reply_to.remove(&peer);
+        if self.selected != Some(peer) {
+            if self.chat_item(peer).is_none() {
+                self.extra_chats.insert(peer, chat);
+            }
+            self.open(peer, window, cx);
+        }
+        self.end_editing(cx);
+        window.focus(&self.input.focus_handle(cx));
+        cx.notify();
+    }
+
+    /// The messages over the field go to this chat, after the text sent with
+    /// them.
+    pub(super) fn send_forwards(&mut self, peer: PeerKey) -> bool {
+        let Some(f) = self.forwarding.remove(&peer) else {
+            return false;
+        };
+        let _ = self.commands.send(Command::Forward {
+            to: peer,
+            forward: f.request(),
+            top_id: self.thread.as_ref().and_then(|t| t.root),
+            toast: None,
+        });
+        self.stick_to_bottom = true;
+        true
+    }
+
+    pub(super) fn render_forward_box(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette();
+        let Some(b) = &mut self.forward_box else {
+            return div().into_any_element();
+        };
+        if std::mem::take(&mut b.focus_pending) {
+            window.focus(&b.search.focus_handle(cx));
+        }
+        let font = scale::font(13.);
+        let title_font = scale::font(16.);
+        let window_h = f32::from(window.viewport_size().height) - lg(TITLE_HEIGHT);
+        let room =
+            window_h - lg(TITLE_HEIGHT_BOX) - lg(SEARCH_HEIGHT) - lg(BUTTONS_HEIGHT) - 2. * lg(20.);
+        // As tall as all the chats: the search doesn't resize the box.
+        let all = b.list.as_ref().map_or(8, Vec::len);
+        let list_h = (all as f32 * lg(ROW_HEIGHT))
+            .clamp(lg(EMPTY_HEIGHT), lg(MAX_LIST_HEIGHT))
+            .min(room.max(lg(ROW_HEIGHT)));
+        let count = b.filtered.len();
+        let rows = if count == 0 {
+            div()
+                .h(gpui::px(list_h))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(font.size)
+                .text_color(c(p.window_sub_text_fg))
+                .child(if b.list.is_some() {
+                    "No chats found"
+                } else {
+                    "Loading..."
+                })
+                .into_any_element()
+        } else {
+            gpui::uniform_list(
+                "forward-rows",
+                count,
+                cx.processor(|this, range: Range<usize>, window, cx| {
+                    range
+                        .filter_map(|row| this.render_forward_row(row, window, cx))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(b.scroll.clone())
+            .h(gpui::px(list_h))
+            .into_any_element()
+        };
+        let search = b.search.clone();
+        let select = div()
+            .flex_none()
+            .relative()
+            .h(px(SEARCH_HEIGHT))
+            .bg(c(p.box_search_bg))
+            .cursor(gpui::CursorStyle::IBeam)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(SEARCH_ICON.0))
+                    .top(px(SEARCH_ICON.1))
+                    .child(icon(Icon::BoxSearch, p.menu_icon_fg, window)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(SEARCH_FIELD.0))
+                    .top(px(SEARCH_FIELD.1))
+                    .right(px(10.))
+                    .child(search.clone()),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_, _, window, cx| {
+                    window.focus(&search.focus_handle(cx));
+                }),
+            );
+        let body = div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(TITLE_HEIGHT_BOX))
+                    .pl(px(TITLE_AT.0))
+                    .pt(px(TITLE_AT.1))
+                    .text_size(title_font.size)
+                    .line_height(title_font.line_height())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(p.box_title_fg))
+                    .child("Forward to…"),
+            )
+            .child(select)
+            .child(rows);
+        let cancel = self.box_button(
+            "forward-cancel",
+            "Cancel",
+            false,
+            window,
+            cx,
+            |this, _, _| {
+                this.layers.hide_layer();
+            },
+        );
+        self.box_frame(BOX_WIDTH, body, vec![cancel])
+            .capture_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| this.forward_key(e, cx)))
+            .into_any_element()
+    }
+
+    fn render_forward_row(
+        &self,
+        row: usize,
+        _: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let p = self.palette();
+        let b = self.forward_box.as_ref()?;
+        let chat = b.list.as_ref()?.get(*b.filtered.get(row)?)?;
+        let selected = b.selected == Some(row);
+        let font = scale::font(13.);
+        let name_font = scale::font(14.);
+        let status = match chat.lastseen {
+            _ if chat.is_saved => String::new(),
+            Some(l) => crate::present::lastseen_text(l, chrono::Local::now()),
+            None => chat.status.clone(),
+        };
+        let name_top = if chat.is_saved {
+            (ROW_HEIGHT - 20.) / 2.
+        } else {
+            ROW_NAME_AT.1
+        };
+        Some(
+            div()
+                .id(("forward-row", row))
+                .relative()
+                .w(px(BOX_WIDTH))
+                .h(px(ROW_HEIGHT))
+                .bg(c(if selected {
+                    p.window_bg_over
+                } else {
+                    p.window_bg
+                }))
+                .cursor_pointer()
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(ROW_PHOTO_AT.0))
+                        .top(px(ROW_PHOTO_AT.1))
+                        .child(self.userpic(
+                            ROW_PHOTO,
+                            Some(chat.peer),
+                            chat.photo,
+                            &chat.initials,
+                            chat.color,
+                            chat.is_saved,
+                        )),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(ROW_NAME_AT.0))
+                        .top(px(name_top))
+                        .w(px(BOX_WIDTH - ROW_NAME_AT.0 - ROW_PHOTO_AT.0))
+                        .text_size(name_font.size)
+                        .line_height(name_font.line_height())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(p.window_bold_fg))
+                        .child(one_line(chat.name.clone())),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(ROW_NAME_AT.0))
+                        .top(px(ROW_STATUS_TOP))
+                        .w(px(BOX_WIDTH - ROW_NAME_AT.0 - ROW_PHOTO_AT.0))
+                        .text_size(font.size)
+                        .line_height(font.line_height())
+                        .text_color(c(if status == "online" {
+                            p.window_active_text_fg
+                        } else {
+                            p.window_sub_text_fg
+                        }))
+                        .child(one_line(status)),
+                )
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if let Some(b) = &mut this.forward_box {
+                        if *hovered {
+                            b.selected = Some(row);
+                        } else if b.selected == Some(row) {
+                            b.selected = None;
+                        }
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.forward_to(row, window, cx);
+                })),
+        )
+    }
+
+    /// Not forwarded after all: true when there was something.
+    pub(super) fn cancel_forward(&mut self) -> bool {
+        self.selected
+            .is_some_and(|p| self.forwarding.remove(&p).is_some())
+    }
+
+    // ---- Editing ----
+
+    /// `HistoryWidget::editMessage`: the field takes the message's text, its
+    /// own is back once it is done.
+    pub(super) fn edit_message(&mut self, id: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(peer) = self.selected else { return };
+        if self.record.active() {
+            self.show_toast(
+                "Sorry, you can't edit messages when you have an unsent voice message.",
+                None,
+            );
+            return;
+        }
+        // An album's caption is on one of its messages.
+        let ids = self.with_album(id);
+        let of_album = |m: &&MessageItem| ids.contains(&m.id);
+        let Some(item) = self
+            .messages
+            .iter()
+            .filter(of_album)
+            .find(|m| !m.text.is_empty())
+            .or_else(|| self.messages.iter().find(|m| m.id == id))
+            .cloned()
+        else {
+            return;
+        };
+        self.end_editing(cx);
+        let tags = tags_of_entities(&item.entities);
+        let draft = {
+            let input = self.input.read(cx);
+            (input.text(), input.tags())
+        };
+        // Its timers must not save the message's text as a draft.
+        self.save_draft(cx);
+        self.set_input_text_with_tags(item.text.clone(), tags, cx);
+        let was = {
+            let input = self.input.read(cx);
+            (input.text(), input.tags())
+        };
+        self.editing = Some(Editing {
+            peer,
+            id: item.id,
+            was,
+            line: FieldLine::of(&self.own_text(&item), peer),
+            media: item
+                .media_view
+                .as_deref()
+                .is_some_and(|m| !matches!(m, tdr_data::media::MediaView::WebPage(_))),
+            draft,
+        });
+        window.focus(&self.input.focus_handle(cx));
+        cx.notify();
+    }
+
+    /// The field's own text changed from outside (a cloud draft, a message not
+    /// sent): while a message is edited it waits.
+    pub(super) fn set_draft_text(
+        &mut self,
+        text: String,
+        tags: Vec<TagSpan>,
+        cx: &mut Context<Self>,
+    ) {
+        match &mut self.editing {
+            Some(e) => e.draft = (text, tags),
+            None => self.set_input_text_with_tags(text, tags, cx),
+        }
+    }
+
+    /// The field gets its own text back.
+    pub(super) fn end_editing(&mut self, cx: &mut Context<Self>) -> Option<Editing> {
+        let editing = self.editing.take()?;
+        let (text, tags) = editing.draft.clone();
+        self.set_input_text_with_tags(text, tags, cx);
+        cx.notify();
+        Some(editing)
+    }
+
+    /// Esc and the bar's cross: a changed text asks first.
+    pub(super) fn cancel_editing(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(editing) = &self.editing else {
+            return false;
+        };
+        let input = self.input.read(cx);
+        if input.text() == editing.was.0 && input.tags() == editing.was.1 {
+            self.end_editing(cx);
+        } else {
+            self.layers.show_layer(LayerBox::CancelEdit);
+        }
+        cx.notify();
+        true
+    }
+
+    /// `saveEditMessage`.
+    pub(super) fn save_editing(
+        &mut self,
+        text: &str,
+        tags: &[TagSpan],
+        languages: &[(Range<usize>, String)],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editing) = self.editing.clone() else {
+            return;
+        };
+        if text.is_empty() && !editing.media {
+            // An emptied message: is it to be deleted?
+            self.end_editing(cx);
+            self.ask_delete_message(editing.id);
+            cx.notify();
+            return;
+        }
+        self.end_editing(cx);
+        if text == editing.was.0.trim() && tags == editing.was.1 {
+            return;
+        }
+        let _ = self.commands.send(Command::Edit {
+            peer: editing.peer,
+            id: editing.id,
+            text: text.to_string(),
+            entities: crate::text_input::out_entities_with(text, tags, languages),
+        });
+        self.edits_sent
+            .push((editing, text.to_string(), tags.to_vec()));
+    }
+
+    /// The server's answer to an edit: one not saved comes back to the field.
+    pub(super) fn edited(
+        &mut self,
+        peer: PeerKey,
+        id: i32,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let at = self
+            .edits_sent
+            .iter()
+            .position(|(e, _, _)| e.peer == peer && e.id == id);
+        let Some(at) = at else { return };
+        let (mut editing, text, tags) = self.edits_sent.remove(at);
+        let Some(error) = error.filter(|e| !e.contains("MESSAGE_NOT_MODIFIED")) else {
+            return;
+        };
+        let forbidden = [
+            "MESSAGE_ID_INVALID",
+            "CHAT_ADMIN_REQUIRED",
+            "MESSAGE_EDIT_TIME_EXPIRED",
+        ]
+        .iter()
+        .any(|k| error.contains(k));
+        if forbidden {
+            self.show_toast("You can't edit this message.", None);
+        } else {
+            self.show_toast(&format!("Couldn't save the message: {error}"), None);
+        }
+        if self.selected == Some(peer) && self.editing.is_none() {
+            let input = self.input.read(cx);
+            editing.draft = (input.text(), input.tags());
+            self.set_input_text_with_tags(text, tags, cx);
+            self.editing = Some(editing);
+        }
+    }
+
+    pub(super) fn render_cancel_edit(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette();
+        let font = scale::font(14.);
+        let body = div()
+            .px(px(24.))
+            .pt(px(24.))
+            .pb(px(14.))
+            .text_size(font.size)
+            .line_height(px(22.))
+            .text_color(c(p.box_text_fg))
+            .child("Cancel editing?");
+        let yes = self.box_button("edit-drop", "Yes", false, window, cx, |this, _, cx| {
+            this.layers.hide_layer();
+            this.end_editing(cx);
+        });
+        let no = self.box_button("edit-keep", "No", false, window, cx, |this, _, _| {
+            this.layers.hide_layer();
+        });
+        self.box_frame(320., body, vec![yes, no]).into_any_element()
+    }
+
+    /// Something is sent though the field is empty (`SendButton`'s state).
+    pub(super) fn sends_empty(&self) -> bool {
+        self.editing.is_some()
+            || self
+                .selected
+                .is_some_and(|p| self.forwarding.contains_key(&p))
+    }
+
+    // ---- The field's bars ----
+
+    /// "Quote & Reply": the selected part of a message is replied to.
+    pub(super) fn quote_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((peer, id)) = self.text_ui_selection_key() else {
+            return;
+        };
+        let key: TextKey = (peer, id);
+        let Some(range) = self.text_selection_range(key) else {
+            return;
+        };
+        let quote = self
+            .messages
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| quote_of(&m.text, &m.entities, range));
+        self.start_reply(peer, id, window, cx);
+        if let (Some(quote), Some(r)) = (quote, self.reply_to.get_mut(&peer)) {
+            r.text = FieldLine::plain(quote.text.split_whitespace().collect::<Vec<_>>().join(" "));
+            r.quote = Some(quote);
+        }
+        self.clear_text_selection();
+        cx.notify();
+    }
+
+    /// The bar over the field: the message being edited, the ones to forward,
+    /// or the one replied to.
+    pub(super) fn render_field_bar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let peer = self.selected?;
+        if let Some(e) = &self.editing {
+            return Some(
+                self.field_bar(
+                    Icon::InputEdit,
+                    (None, "Edit message".into()),
+                    e.line.clone(),
+                    window,
+                    cx,
+                    |this, cx| {
+                        this.cancel_editing(cx);
+                    },
+                )
+                .into_any_element(),
+            );
+        }
+        if let Some(f) = self.forwarding.get(&peer) {
+            let (title, text) = f.lines();
+            let bar = self
+                .field_bar(
+                    Icon::InputForward,
+                    (None, title),
+                    text,
+                    window,
+                    cx,
+                    |this, _| {
+                        this.cancel_forward();
+                    },
+                )
+                .id("forward-bar")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.open_forward_options(cx)))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.next_forward_option();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                );
+            return Some(bar.into_any_element());
+        }
+        let ReplyDraft {
+            name, text, quote, ..
+        } = self.reply_to.get(&peer)?;
+        let (glyph, prefix) = if quote.is_some() {
+            (Icon::InputReplyQuote, "Reply to quote from\u{a0}")
+        } else {
+            (Icon::InputReply, "Reply to\u{a0}")
+        };
+        Some(
+            self.field_bar(
+                glyph,
+                (Some(prefix), name.clone()),
+                text.clone(),
+                window,
+                cx,
+                move |this, _| {
+                    this.reply_to.remove(&peer);
+                },
+            )
+            .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn marks(list: &[(bool, bool)]) -> BTreeMap<i32, Marks> {
+        list.iter()
+            .enumerate()
+            .map(|(i, &(out, can_revoke))| {
+                let m = Marks {
+                    out,
+                    can_revoke,
+                    can_delete: true,
+                    can_forward: true,
+                };
+                (i as i32 + 1, m)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn who_messages_are_deleted_for() {
+        let all = marks(&[(true, true), (false, true)]);
+        assert_eq!(
+            revoke_text(ChatKind::User, "Alice Johnson", &all),
+            Some(RevokeText {
+                checkbox: "Also delete for Alice".into(),
+                description: None
+            })
+        );
+        assert_eq!(
+            revoke_text(ChatKind::Group, "Team", &all).map(|r| r.checkbox),
+            Some("Delete for everyone".into())
+        );
+        // A group where only ours can go for everyone.
+        let part = marks(&[(true, true), (false, false), (true, true)]);
+        let text = revoke_text(ChatKind::Group, "Team", &part).unwrap();
+        assert_eq!(text.checkbox, "Unsend my messages");
+        assert!(
+            text.description
+                .unwrap()
+                .contains("the 2 messages you sent")
+        );
+        // Nothing of ours, Saved Messages, a bot: no checkbox.
+        assert_eq!(
+            revoke_text(ChatKind::Group, "Team", &marks(&[(false, false)])),
+            None
+        );
+        assert_eq!(revoke_text(ChatKind::Bot, "Bot", &all), None);
+    }
+
+    #[test]
+    fn quotes_are_trimmed_and_counted_in_utf16() {
+        let text = "😀 one two three";
+        let start = text.find(" two").unwrap();
+        let bold = TextEntity {
+            range: text.find("one").unwrap()..text.find(" three").unwrap(),
+            kind: Kind::Bold,
+        };
+        let quote = quote_of(text, &[bold], start..start + 5).unwrap();
+        assert_eq!((quote.text.as_str(), quote.offset), ("two", 7));
+        assert_eq!(quote.entities.len(), 1);
+        assert_eq!((quote.entities[0].offset, quote.entities[0].length), (0, 3));
+        assert_eq!(quote_of(text, &[], start..start + 1), None);
+    }
+
+    #[test]
+    fn chats_are_found_by_word_starts() {
+        assert!(name_matches("Alice Johnson", "jo al"));
+        assert!(name_matches("Saved Messages", ""));
+        assert!(!name_matches("Alice Johnson", "ohn"));
+    }
+}

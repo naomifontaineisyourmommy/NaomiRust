@@ -330,6 +330,8 @@ pub struct MessageInfo {
     pub markup: Option<Markup>,
     /// A voice or round video message not played yet (`media_unread`).
     pub media_unread: bool,
+    /// It can't be forwarded or saved (`noforwards`).
+    pub noforwards: bool,
     /// The sender's tag in the group (`from_rank`).
     pub from_rank: Option<String>,
     /// Sent through an inline bot (`via_bot_id`).
@@ -757,6 +759,7 @@ fn message_info_of(m: &tdr_tl::types::Message) -> MessageInfo {
             reactions: m.reactions.as_ref().and_then(reactions_of),
             invert_media: m.invert_media,
             pinned: m.pinned,
+            noforwards: m.noforwards,
             markup: m.reply_markup.as_ref().map(markup),
             media_unread: m.media_unread,
             from_rank: m.from_rank.clone(),
@@ -998,6 +1001,8 @@ pub struct PeerInfo {
     pub admin: bool,
     /// `canDeleteMessages`: the creator, or an admin with `delete_messages`.
     pub delete_messages: bool,
+    /// `canEditMessages`: the same with `edit_messages`.
+    pub edit_messages: bool,
     /// It has a username (`isPublic`).
     pub public: bool,
     /// Its content can't be forwarded or saved (`noforwards`).
@@ -1013,6 +1018,100 @@ pub struct PeerInfo {
     pub call_empty: bool,
     /// We are its anonymous admin (`amAnonymous`): we post as the group.
     pub anonymous: bool,
+    pub send: SendBans,
+}
+
+/// What can be sent to a chat (`ChatRestriction::Send...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendKind {
+    /// Texts, and what has no right of its own (`SendOther`).
+    Other,
+    Photos,
+    Videos,
+    Rounds,
+    Music,
+    Voices,
+    Files,
+    Stickers,
+    Gifs,
+    Games,
+    Inline,
+    Polls,
+}
+
+/// Whom a ban is for (`RestrictionCheckResult`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Banned {
+    Everyone,
+    /// Us alone, until then (`None`: forever).
+    Us(Option<i32>),
+}
+
+/// What a group doesn't let us send (`PeerData::amRestricted`): its members'
+/// rights and our own restrictions. Its admins may send everything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SendBans {
+    all: u16,
+    ours: u16,
+    until: i32,
+    /// Slow mode is on for us (`slowmodeApplied`).
+    pub slowmode: bool,
+}
+
+impl SendBans {
+    pub fn new(
+        all: Option<&enums::ChatBannedRights>,
+        ours: Option<&enums::ChatBannedRights>,
+        slowmode: bool,
+    ) -> Self {
+        let bits = |r: Option<&enums::ChatBannedRights>| {
+            r.map_or(0, |enums::ChatBannedRights::ChatBannedRights(r)| {
+                [
+                    (r.send_plain || r.send_messages, SendKind::Other),
+                    (r.send_photos, SendKind::Photos),
+                    (r.send_videos, SendKind::Videos),
+                    (r.send_roundvideos, SendKind::Rounds),
+                    (r.send_audios, SendKind::Music),
+                    (r.send_voices, SendKind::Voices),
+                    (r.send_docs, SendKind::Files),
+                    (r.send_stickers, SendKind::Stickers),
+                    (r.send_gifs, SendKind::Gifs),
+                    (r.send_games, SendKind::Games),
+                    (r.send_inline, SendKind::Inline),
+                    (r.send_polls, SendKind::Polls),
+                ]
+                .into_iter()
+                .filter(|(banned, _)| *banned)
+                .fold(0, |bits, (_, kind)| bits | 1 << kind as u16)
+            })
+        };
+        SendBans {
+            all: bits(all),
+            ours: bits(ours),
+            until: ours.map_or(0, |enums::ChatBannedRights::ChatBannedRights(r)| {
+                r.until_date
+            }),
+            slowmode,
+        }
+    }
+
+    /// Everyone's bans of these kinds.
+    pub fn everyone(kinds: &[SendKind]) -> Self {
+        SendBans {
+            all: kinds.iter().fold(0, |bits, k| bits | 1 << *k as u16),
+            ..Default::default()
+        }
+    }
+
+    pub fn of(&self, kind: SendKind) -> Option<Banned> {
+        let bit = 1 << kind as u16;
+        if self.all & bit != 0 {
+            return Some(Banned::Everyone);
+        }
+        // `IsRestrictedForever`.
+        (self.ours & bit != 0)
+            .then(|| Banned::Us(Some(self.until).filter(|u| *u > 0 && *u != i32::MAX)))
+    }
 }
 
 fn color(c: &Option<enums::PeerColor>) -> Option<u8> {
@@ -1058,6 +1157,7 @@ pub fn peer_info(row: &PeerRow) -> PeerInfo {
                 creator: false,
                 admin: false,
                 delete_messages: false,
+                edit_messages: false,
                 public: u.username.is_some() || u.usernames.as_ref().is_some_and(|l| !l.is_empty()),
                 noforwards: false,
                 join_request: false,
@@ -1065,6 +1165,7 @@ pub fn peer_info(row: &PeerRow) -> PeerInfo {
                 manage_call: false,
                 call_empty: false,
                 anonymous: false,
+                send: SendBans::default(),
             },
             _ => PeerInfo::default(),
         },
@@ -1083,7 +1184,17 @@ pub fn peer_info(row: &PeerRow) -> PeerInfo {
                         let enums::ChatAdminRights::ChatAdminRights(r) = r;
                         r.delete_messages
                     }),
+                edit_messages: c.creator
+                    || c.admin_rights.as_ref().is_some_and(|r| {
+                        let enums::ChatAdminRights::ChatAdminRights(r) = r;
+                        r.edit_messages
+                    }),
                 noforwards: c.noforwards,
+                send: if c.creator || c.admin_rights.is_some() {
+                    SendBans::default()
+                } else {
+                    SendBans::new(c.default_banned_rights.as_ref(), None, false)
+                },
                 manage_call: c.creator
                     || c.admin_rights.as_ref().is_some_and(|r| {
                         let enums::ChatAdminRights::ChatAdminRights(r) = r;
@@ -1116,8 +1227,22 @@ pub fn peer_info(row: &PeerRow) -> PeerInfo {
                         let enums::ChatAdminRights::ChatAdminRights(r) = r;
                         r.delete_messages
                     }),
+                edit_messages: c.creator
+                    || c.admin_rights.as_ref().is_some_and(|r| {
+                        let enums::ChatAdminRights::ChatAdminRights(r) = r;
+                        r.edit_messages
+                    }),
                 public: c.username.is_some() || c.usernames.as_ref().is_some_and(|u| !u.is_empty()),
                 noforwards: c.noforwards,
+                send: if c.broadcast || c.creator || c.admin_rights.is_some() {
+                    SendBans::default()
+                } else {
+                    SendBans::new(
+                        c.default_banned_rights.as_ref(),
+                        c.banned_rights.as_ref(),
+                        c.slowmode_enabled,
+                    )
+                },
                 join_request: c.join_request,
                 forum: c.forum,
                 anonymous: c.admin_rights.as_ref().is_some_and(|r| {

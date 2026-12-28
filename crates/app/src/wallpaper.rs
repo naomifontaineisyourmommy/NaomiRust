@@ -243,11 +243,15 @@ fn colors_image(colors: &[u32], rotation: i32, width: u32, height: u32) -> image
     }
 }
 
+/// `kMaxSize` of a blurred background.
+const BLUR_SIDE: f32 = 900.;
+
 /// A chat's own background for `width` x `height` device pixels
 /// (`CacheBackgroundByRequest`): a picture covering the area (blurred when
 /// asked), or its colors with the pattern tiled over them at its intensity
-/// (a negative one shows the colors through the pattern on black).
-pub fn render_chat(w: &ChatWallpaper, width: u32, height: u32) -> RenderImage {
+/// (a negative one shows the colors through the pattern on black). In the dark
+/// theme a picture is dimmed by its intensity (`darkModeDimming`).
+pub fn render_chat(w: &ChatWallpaper, dark: bool, width: u32, height: u32) -> RenderImage {
     let (width, height) = (width.max(1), height.max(1));
     let to_bgra = |rgb: &image::RgbImage| {
         let mut out = image::RgbaImage::new(rgb.width(), rgb.height());
@@ -259,18 +263,36 @@ pub fn render_chat(w: &ChatWallpaper, width: u32, height: u32) -> RenderImage {
     if let Some(bytes) = &w.picture
         && let Ok(picture) = image::load_from_memory(bytes)
     {
-        let picture = picture.to_rgb8();
+        let mut picture = picture.to_rgb8();
+        if w.blur {
+            // `PrepareBlurredBackground`: shrunk to 900 px, then blurred by 24.
+            let (pw, ph) = picture.dimensions();
+            let k = BLUR_SIDE / pw.max(ph).max(1) as f32;
+            if k < 1. {
+                let side = |v: u32| ((v as f32 * k).round() as u32).max(1);
+                picture = image::imageops::resize(
+                    &picture,
+                    side(pw),
+                    side(ph),
+                    image::imageops::FilterType::Triangle,
+                );
+            }
+            picture = image::imageops::fast_blur(&picture, 12.);
+        }
+        if dark {
+            let keep = 1. - w.intensity.clamp(0, 100) as f32 / 100.;
+            for v in picture.iter_mut() {
+                *v = (*v as f32 * keep).round() as u8;
+            }
+        }
         let (pw, ph) = (
             picture.width().max(1) as f32,
             picture.height().max(1) as f32,
         );
         let k = (width as f32 / pw).max(height as f32 / ph);
         let (sw, sh) = ((pw * k).ceil() as u32, (ph * k).ceil() as u32);
-        let mut scaled =
+        let scaled =
             image::imageops::resize(&picture, sw, sh, image::imageops::FilterType::Triangle);
-        if w.blur {
-            scaled = image::imageops::fast_blur(&scaled, 12.);
-        }
         let cut =
             image::imageops::crop_imm(&scaled, (sw - width) / 2, (sh - height) / 2, width, height)
                 .to_image();
@@ -356,5 +378,25 @@ mod tests {
         assert!(covered > alpha.len() / 50 && covered < alpha.len() / 2);
         let image = day_background(300, 296);
         assert_eq!(image.size(0), gpui::size(300.into(), 296.into()));
+    }
+
+    /// A picture is dimmed by its intensity in the dark theme only.
+    #[test]
+    fn pictures_are_dimmed_in_the_dark() {
+        let mut picture = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(8, 8, image::Rgb([200, 100, 40]))
+            .write_to(&mut picture, image::ImageFormat::Png)
+            .unwrap();
+        let w = ChatWallpaper {
+            colors: Vec::new(),
+            rotation: 0,
+            intensity: 75,
+            pattern: None,
+            picture: Some(picture.into_inner()),
+            blur: true,
+        };
+        let pixel = |dark| render_chat(&w, dark, 4, 6).as_bytes(0).unwrap()[..4].to_vec();
+        assert_eq!(pixel(false), [40, 100, 200, 255]);
+        assert_eq!(pixel(true), [10, 25, 50, 255]);
     }
 }

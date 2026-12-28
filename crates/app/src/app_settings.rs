@@ -8,6 +8,9 @@ static DEMO: AtomicBool = AtomicBool::new(false);
 /// "Highlight monospaced text": the band under one-line code at the mouse and
 /// its "Click to copy" hint.
 static HIGHLIGHT_MONO: AtomicBool = AtomicBool::new(true);
+/// "Glow while transcribing": the light around a voice message or a round
+/// video the local recognizer is working on. Off by default.
+static TRANSCRIPT_GLOW: AtomicBool = AtomicBool::new(false);
 
 fn path() -> std::path::PathBuf {
     crate::data_dir().join(if DEMO.load(Ordering::Relaxed) {
@@ -31,6 +34,7 @@ pub fn load(demo: bool) {
             "keep_local_drafts" => {
                 tdr_data::KEEP_LOCAL_DRAFTS.store(on, Ordering::Relaxed);
             }
+            "transcript_glow" => TRANSCRIPT_GLOW.store(on, Ordering::Relaxed),
             _ => {}
         }
     }
@@ -38,9 +42,10 @@ pub fn load(demo: bool) {
 
 fn save() {
     let text = format!(
-        "highlight_mono={}\nkeep_local_drafts={}\n",
+        "highlight_mono={}\nkeep_local_drafts={}\ntranscript_glow={}\n",
         u8::from(highlight_mono()),
         u8::from(keep_local_drafts()),
+        u8::from(transcript_glow()),
     );
     if let Err(e) = tdr_api::write_atomic(&path(), text.as_bytes()) {
         tracing::error!("settings: {e}");
@@ -64,5 +69,14 @@ pub fn keep_local_drafts() -> bool {
 
 pub fn set_keep_local_drafts(on: bool) {
     tdr_data::KEEP_LOCAL_DRAFTS.store(on, Ordering::Relaxed);
+    save();
+}
+
+pub fn transcript_glow() -> bool {
+    TRANSCRIPT_GLOW.load(Ordering::Relaxed)
+}
+
+pub fn set_transcript_glow(on: bool) {
+    TRANSCRIPT_GLOW.store(on, Ordering::Relaxed);
     save();
 }

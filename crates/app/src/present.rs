@@ -253,6 +253,23 @@ pub fn formatted_date(date: i32, flags: DateFlags, now: i32) -> String {
     }
 }
 
+/// The system's short date, and time.
+pub fn short_date_and_time(date: i32) -> (String, String) {
+    local(date)
+        .map(|t| {
+            let date = t.format(&FORMATS.date).to_string();
+            (date, t.format(&FORMATS.time).to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// A copied message's time: the system's short date and time.
+pub fn full_date_time(date: i32) -> String {
+    local(date)
+        .map(|t| format!("{} {}", t.format(&FORMATS.date), t.format(&FORMATS.time)))
+        .unwrap_or_default()
+}
+
 /// "Copy Date": the date and time in the system's long formats.
 pub fn long_date_time(date: i32) -> String {
     local(date)

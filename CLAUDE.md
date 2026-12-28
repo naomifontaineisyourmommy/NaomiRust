@@ -443,3 +443,22 @@
 - Round videos get tdesktop's frame overlay plus our NAOMIRUST arc when encoded
   (`round_overlay.rs`, logo frames `round_logo.rs`); check with the ignored test
   `round_overlay::tests::sample_png` (`ROUND_OVERLAY_PNG`).
+- A text that was not sent comes back to the field (`MainView::send_failed` in
+  `ui/send_flight.rs`, `Command::Send.typed`); `TDR_DEMO_SEND_FAIL=1` makes the demo
+  fail every text.
+- CI also runs clippy on Linux and macOS: code only Windows uses (Media Foundation,
+  WASAPI) needs `#[cfg(windows)]`, callers in `tdr-cli` included.
+- Selecting messages: `ui/selection.rs` (`HistoryInner`'s mouse rules; the pure
+  `drag_range`/`apply` are tested). Every drawn row reports its bounds with
+  `Selection::track(id, Part::..)` (an album's key is its last message); a selected
+  bubble is drawn inside `with_selected_colors`, so `palette()` gives the `...Selected`
+  colors (`tdr_theme::palette_selected`). The delete and "Forward to..." boxes, editing,
+  the forward bar and quotes are `ui/message_actions.rs` over
+  `tdr_data::message_actions`. While a message is edited the field's own text lives in
+  `Editing.draft`: change it through `set_draft_text`.
+- Forward options: `ui/forward_options.rs` (`Forwarding`: the draft over the field, its
+  rules and tests; the "Forward Messages" box draws its preview with `render_bubble` on a
+  `PaneRef` that is not `live`, ids from `PREVIEW_IDS`). What a chat doesn't take is
+  `ChatRights.send` (`describe::SendBans`). The demo's first group takes no voice messages.
+- The glow around voice messages being transcribed is off by default
+  (`app_settings::transcript_glow`, "Glow while transcribing" in NaomiRust Settings).

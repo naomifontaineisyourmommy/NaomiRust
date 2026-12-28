@@ -480,7 +480,9 @@ impl MainView {
                                     reply_to: (!is_user).then_some(tdr_data::OutReply {
                                         msg_id,
                                         top_id: None,
+                                        quote: None,
                                     }),
+                                    typed: false,
                                 });
                                 this.stick_to_bottom = true;
                                 if single_use {

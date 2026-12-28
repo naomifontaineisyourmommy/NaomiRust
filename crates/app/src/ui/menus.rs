@@ -346,7 +346,7 @@ impl MainView {
         });
     }
 
-    fn open_menu(&mut self, entries: Vec<Entry>, at: Point<Pixels>, tag: MenuTag) {
+    pub(super) fn open_menu(&mut self, entries: Vec<Entry>, at: Point<Pixels>, tag: MenuTag) {
         if entries.is_empty() {
             return;
         }
@@ -476,20 +476,26 @@ impl MainView {
         let is_saved = chat.is_some_and(|d| d.is_saved);
         let kind = chat.map(|d| d.kind);
         let is_channel = kind == Some(tdr_data::describe::PeerKind::Channel);
-        let is_group = kind == Some(tdr_data::describe::PeerKind::Group);
         let now = chrono::Local::now().timestamp();
         // `canReply`: where we can write (`CanSendAnything`).
         let can_reply = item.service.is_none()
             && self
                 .chat_item(key.0)
                 .is_some_and(|c| c.compose == crate::bridge::Compose::Field);
-        let can_edit = item.out
-            && item.forwarded.is_none()
-            && (is_saved || now - i64::from(item.date) < EDIT_TIME_LIMIT);
+        let marks = chat.map(|c| self.marks_of(c, item)).unwrap_or_default();
+        // `HistoryItem::canBeEdited`, `allowsEdit`.
+        let fresh = now - i64::from(item.date) < EDIT_TIME_LIMIT;
+        let can_edit = item.id > 0
+            && item.perms.editable
+            && chat.is_some_and(|c| {
+                if is_channel {
+                    c.rights.edit_messages || (item.perms.mine && c.rights.can_post && fresh)
+                } else {
+                    is_saved || (item.perms.mine && fresh)
+                }
+            });
         // `canPin`: private chats, the groups and channels we manage.
         let can_pin = item.service.is_none() && chat.is_some_and(Self::can_pin);
-        let _ = is_group;
-        let can_delete = (!is_group && !is_channel) || item.out;
         let selection = self.text_selection_range(key);
         let upon_selected = match (&selection, hit) {
             (Some(s), Some(h)) => s.start <= h.index && h.index <= s.end,
@@ -508,6 +514,11 @@ impl MainView {
             }
             _ => None,
         };
+        if self.select.any() {
+            let e = self.selection_entries(item, can_reply);
+            self.open_menu(e, at, MenuTag::Other);
+            return;
+        }
         let mut e = Vec::new();
         if upon_selected {
             if can_reply {
@@ -530,7 +541,11 @@ impl MainView {
             ));
         }
         if can_edit {
-            e.push(Entry::action("Edit", Icon::MenuEdit, MenuAction::Edit));
+            e.push(Entry::action(
+                "Edit",
+                Icon::MenuEdit,
+                MenuAction::Edit(key.1),
+            ));
         }
         if can_pin {
             e.push(if item.pinned {
@@ -561,23 +576,27 @@ impl MainView {
                 MenuAction::Copy(text, None),
             ));
         }
-        e.push(Entry::action(
-            "Forward",
-            Icon::MenuForward,
-            MenuAction::Forward,
-        ));
-        if can_delete {
+        if marks.can_forward {
+            e.push(Entry::action(
+                "Forward",
+                Icon::MenuForward,
+                MenuAction::Forward(key.1),
+            ));
+        }
+        if marks.can_delete {
             e.push(Entry::action(
                 "Delete",
                 Icon::MenuDelete,
-                MenuAction::Delete,
+                MenuAction::Delete(key.1),
             ));
         }
-        e.push(Entry::action(
-            "Select",
-            Icon::MenuSelect,
-            MenuAction::Select,
-        ));
+        if self.can_be_selected(item) {
+            e.push(Entry::action(
+                "Select",
+                Icon::MenuSelect,
+                MenuAction::Select(key.1),
+            ));
+        }
         // `MaybeAddWhenEditedForwardedAction`.
         let when = item
             .forward_date
@@ -634,6 +653,60 @@ impl MainView {
                 open.strip = Some(super::reactions::StripState::new(key.0, key.1, possible));
             }
         }
+    }
+
+    /// The menu while messages are selected: over one of them what can be done
+    /// with all, over another one selecting it too.
+    fn selection_entries(&self, item: &crate::bridge::MessageItem, can_reply: bool) -> Vec<Entry> {
+        let mut e = Vec::new();
+        if can_reply && item.id > 0 {
+            let peer = self.selected.unwrap_or(PeerKey::user(0));
+            e.push(Entry::action(
+                "Reply",
+                Icon::MenuReply,
+                MenuAction::Reply(peer, item.id),
+            ));
+        }
+        if !self.select.contains(item.id) {
+            if self.can_be_selected(item) {
+                e.push(Entry::action(
+                    "Select",
+                    Icon::MenuSelect,
+                    MenuAction::Select(item.id),
+                ));
+                e.push(Entry::action(
+                    "Select up to this message",
+                    Icon::MenuSelect,
+                    MenuAction::SelectUpTo(item.id),
+                ));
+            }
+        } else {
+            e.push(Entry::action(
+                "Copy Selected as Text",
+                Icon::MenuCopy,
+                MenuAction::CopyMessages,
+            ));
+            if self.select.can_forward() {
+                e.push(Entry::action(
+                    "Forward Selected",
+                    Icon::MenuForward,
+                    MenuAction::ForwardSelected,
+                ));
+            }
+            if self.select.can_delete() {
+                e.push(Entry::action(
+                    "Delete Selected",
+                    Icon::MenuDelete,
+                    MenuAction::DeleteSelected,
+                ));
+            }
+        }
+        e.push(Entry::action(
+            "Clear Selection",
+            Icon::MenuSelect,
+            MenuAction::ClearSelection,
+        ));
+        e
     }
 
     /// `PhoneClickHandler::onClick`.
@@ -1020,16 +1093,25 @@ impl MainView {
                 let id = self.accounts.read(cx).registry.active;
                 self.layers.show_layer(super::layers::LayerBox::LogOut(id));
             }
-            // Replies, editing, pins, forwarding, deleting, selecting messages,
-            // contacts, calendar export, profiles and notifications come later.
+            // Contacts, calendar export, profiles and notifications come later.
             MenuAction::Reply(peer, msg_id) => self.start_reply(peer, msg_id, window, cx),
             MenuAction::PinMessage(peer, id, unpin) => self.show_pin_box(peer, id, unpin),
-            MenuAction::QuoteReply
-            | MenuAction::Edit
-            | MenuAction::Forward
-            | MenuAction::Delete
-            | MenuAction::Select
-            | MenuAction::AddContact
+            MenuAction::QuoteReply => self.quote_reply(window, cx),
+            MenuAction::Edit(id) => self.edit_message(id, window, cx),
+            MenuAction::Forward(id) => self.forward_message(id, window, cx),
+            MenuAction::Delete(id) => self.ask_delete_message(id),
+            MenuAction::Select(id) => self.select_message(id, window, cx),
+            MenuAction::SelectUpTo(id) => self.select_up_to(id, window, cx),
+            MenuAction::CopyMessages => {
+                self.copy_selected_messages(cx);
+                self.clear_messages_selection(window, cx);
+            }
+            MenuAction::ForwardSelected => self.forward_selected(window, cx),
+            MenuAction::DeleteSelected => self.ask_delete_selected(window, cx),
+            MenuAction::ClearSelection => {
+                self.clear_messages_selection(window, cx);
+            }
+            MenuAction::AddContact
             | MenuAction::AddToCalendar
             | MenuAction::ViewProfile(_)
             | MenuAction::ToggleNotifications

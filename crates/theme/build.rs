@@ -184,6 +184,23 @@ fn main() {
             let _ = writeln!(out, "    {}: Color({:#010x}),", snake(name), r.get(name, 0));
         }
         out.push_str("};\n\n");
+        // What a selected message is painted with: every color that has a
+        // `...Selected` one is that one.
+        let _ = writeln!(
+            out,
+            "/// The same for a selected message.\n\
+             pub static {const_name}_SELECTED: Palette = Palette {{"
+        );
+        for (name, _) in &palette_list {
+            let selected = format!("{name}Selected");
+            let from = if palette.contains_key(&selected) {
+                &selected
+            } else {
+                name
+            };
+            let _ = writeln!(out, "    {}: Color({:#010x}),", snake(name), r.get(from, 0));
+        }
+        out.push_str("};\n\n");
     }
     let _ = writeln!(
         out,

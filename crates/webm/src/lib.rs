@@ -71,7 +71,8 @@ pub fn decode(bytes: &[u8], max_frames: usize) -> Result<Decoded, Error> {
 }
 
 /// Planar 4:2:0 (NV12 layout: Y plane, then interleaved UV) to RGB, BT.601 limited
-/// range as libvpx streams are tagged.
+/// range as libvpx streams are tagged. Only Media Foundation's decoder needs it.
+#[cfg(windows)]
 pub(crate) fn nv12_to_rgba(
     data: &[u8],
     stride: usize,

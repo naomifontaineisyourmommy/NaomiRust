@@ -19,6 +19,7 @@ use tdr_data::tdr_storage::PeerKey;
 
 use super::{MainView, PaneRef, c};
 use crate::scale;
+use crate::text_input::TagSpan;
 
 /// `kDuration`, `kSlideDuration`, `kFadeDuration`, `kGiveUpTimeout`.
 pub(super) const DURATION: Duration = Duration::from_millis(280);
@@ -109,17 +110,15 @@ impl MainView {
         peer: PeerKey,
         text: &str,
         entities: &[tdr_data::OutEntity],
-        reply: Option<(i32, String, String)>,
+        reply: Option<super::ReplyDraft>,
     ) {
         let item = self.echo_item(peer, text, entities, reply);
         self.push_echo(peer, item);
     }
 
     /// The reply of the field as the local copy shows it.
-    pub(super) fn reply_line_for_echo(&self, peer: PeerKey) -> Option<(i32, String, String)> {
-        self.reply_to
-            .get(&peer)
-            .map(|r| (r.msg_id, r.name.clone(), r.text.clone()))
+    pub(super) fn reply_line_for_echo(&self, peer: PeerKey) -> Option<super::ReplyDraft> {
+        self.reply_to.get(&peer).cloned()
     }
 
     /// A voice message or a round video in the history at once, with the
@@ -134,7 +133,7 @@ impl MainView {
         waveform: &[u8],
         side: u32,
         size: usize,
-        reply: Option<(i32, String, String)>,
+        reply: Option<super::ReplyDraft>,
     ) -> Option<String> {
         if self.thread.is_some() || self.newer_available || self.selected != Some(peer) {
             return None;
@@ -193,6 +192,86 @@ impl MainView {
         }
     }
 
+    /// A message was not sent: its local copy goes away, and a text the user wrote
+    /// goes back to the field (with its formatting and reply), before whatever was
+    /// written there since.
+    pub(super) fn send_failed(
+        &mut self,
+        peer: PeerKey,
+        failed: Option<crate::bridge::FailedText>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        // The copy of this very message: others may still be on their way.
+        let shown = failed
+            .as_ref()
+            .map(|f| crate::bridge::out_text(&f.text, &f.entities).0);
+        let at = self
+            .pending_sends
+            .iter()
+            .position(|(p, item, _)| *p == peer && is_copy_of(item, shown.as_deref()));
+        let mut reply = None;
+        if let Some(at) = at {
+            let (_, item, _) = self.pending_sends.remove(at);
+            self.forget_upload(&item);
+            if self
+                .send_flight
+                .as_ref()
+                .is_some_and(|f| f.msg_id == Some(item.id))
+            {
+                self.send_flight = None;
+            }
+            if self.selected == Some(peer) {
+                let list: Vec<_> = self
+                    .messages
+                    .iter()
+                    .filter(|m| m.id != item.id)
+                    .cloned()
+                    .collect();
+                self.set_messages(list);
+            }
+            reply = item.reply;
+        }
+        let Some(failed) = failed.filter(|f| f.typed) else {
+            return;
+        };
+        let open = self.selected == Some(peer);
+        let (now, now_tags) = if let Some(e) = self.editing.as_ref().filter(|_| open) {
+            e.draft.clone()
+        } else if open {
+            let input = self.input.read(cx);
+            (input.text(), input.tags())
+        } else {
+            let text = self.draft_of(peer).unwrap_or_default();
+            let tags = self.tags_of(peer, &text);
+            (text, tags)
+        };
+        let tags = super::ai_compose::field_tags(&failed.text, &failed.entities);
+        let (text, tags) = put_before(failed.text, tags, &now, now_tags);
+        if let Some(reply) = reply {
+            self.reply_to
+                .entry(peer)
+                .or_insert_with(|| super::ReplyDraft {
+                    msg_id: reply.msg_id,
+                    name: reply.name,
+                    text: super::FieldLine::plain(reply.text),
+                    quote: None,
+                });
+        }
+        self.drafts.insert(peer, Some(text.clone()));
+        self.draft_tags.insert(peer, (text.clone(), tags.clone()));
+        if open {
+            self.draft_generation += 1;
+            self.draft_dirty_since = None;
+            self.set_draft_text(text.clone(), tags, cx);
+        }
+        let _ = self.commands.send(crate::bridge::Command::SaveDraft {
+            peer,
+            text,
+            cloud: true,
+        });
+        cx.notify();
+    }
+
     fn push_echo(&mut self, peer: PeerKey, item: crate::bridge::MessageItem) {
         self.pending_sends
             .push((peer, item.clone(), Instant::now()));
@@ -206,7 +285,7 @@ impl MainView {
         peer: PeerKey,
         text: &str,
         entities: &[tdr_data::OutEntity],
-        reply: Option<(i32, String, String)>,
+        reply: Option<super::ReplyDraft>,
     ) -> crate::bridge::MessageItem {
         let author = self
             .messages
@@ -220,17 +299,17 @@ impl MainView {
                 color: 0,
                 photo: None,
             });
-        let reply = reply.map(|(msg_id, name, text)| crate::bridge::ReplyLine {
+        let reply = reply.map(|r| crate::bridge::ReplyLine {
             peer,
-            msg_id,
+            msg_id: r.msg_id,
             color: self
                 .messages
                 .iter()
-                .find(|m| m.id == msg_id)
+                .find(|m| m.id == r.msg_id)
                 .map(|m| m.author.color),
-            name,
-            text,
-            quote: false,
+            name: r.name,
+            text: r.text.reply_text(),
+            quote: r.quote.is_some(),
             image: None,
             type_icon: None,
             multiline: false,
@@ -466,5 +545,75 @@ fn same_kind(real: &crate::bridge::MessageItem, echo: &crate::bridge::MessageIte
         (_, None) => true,
         (Some(V::Document { doc: a, .. }), Some(V::Document { doc: b, .. })) => a.kind == b.kind,
         _ => false,
+    }
+}
+
+/// Whether `item` is the local copy of the message that failed: a text (as shown), or
+/// a recording (`None`).
+fn is_copy_of(item: &crate::bridge::MessageItem, text: Option<&str>) -> bool {
+    match text {
+        Some(text) => item.media_view.is_none() && item.text == text,
+        None => item.media_view.is_some(),
+    }
+}
+
+/// A text that comes back to the field: on its own lines before what is there now.
+fn put_before(
+    text: String,
+    mut tags: Vec<TagSpan>,
+    now: &str,
+    now_tags: Vec<TagSpan>,
+) -> (String, Vec<TagSpan>) {
+    if now.trim().is_empty() {
+        return (text, tags);
+    }
+    let shift = text.len() + 1;
+    tags.extend(now_tags.into_iter().map(|t| TagSpan {
+        range: t.range.start + shift..t.range.end + shift,
+        tag: t.tag,
+    }));
+    (format!("{text}\n{now}"), tags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text_input::Tag;
+
+    fn bold(range: std::ops::Range<usize>) -> TagSpan {
+        TagSpan {
+            range,
+            tag: Tag::Bold,
+        }
+    }
+
+    #[test]
+    fn a_failed_text_returns_to_an_empty_field() {
+        let (text, tags) = put_before("Привет".into(), vec![bold(0..12)], " ", Vec::new());
+        assert_eq!(text, "Привет");
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].range, 0..12);
+    }
+
+    #[test]
+    fn a_failed_text_keeps_what_was_written_since() {
+        let (text, tags) = put_before("one".into(), vec![bold(0..3)], "two", vec![bold(0..3)]);
+        assert_eq!(text, "one\ntwo");
+        let shown: Vec<&str> = tags.iter().map(|t| &text[t.range.clone()]).collect();
+        assert_eq!(shown, ["one", "two"]);
+    }
+
+    #[test]
+    fn the_failed_copy_is_found_by_its_text() {
+        let author = crate::bridge::Author {
+            key: None,
+            initials: String::new(),
+            color: 0,
+            photo: None,
+        };
+        let item = crate::bridge::local_echo(-1, "one", &[], author, None);
+        assert!(is_copy_of(&item, Some("one")));
+        assert!(!is_copy_of(&item, Some("two")));
+        assert!(!is_copy_of(&item, None));
     }
 }

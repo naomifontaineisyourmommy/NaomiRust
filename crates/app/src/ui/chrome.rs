@@ -1904,10 +1904,16 @@ impl MainView {
         } else {
             p.history_compose_icon_fg
         };
-        let (now_icon, now_color, was_icon, was_color) = if has_text {
-            (Icon::Send, send_color, Icon::InputRecord, record_color)
+        // `SendButton::Type::Save` while a message is edited.
+        let send = if self.editing.is_some() {
+            Icon::InputSave
         } else {
-            (Icon::InputRecord, record_color, Icon::Send, send_color)
+            Icon::Send
+        };
+        let (now_icon, now_color, was_icon, was_color) = if has_text {
+            (send, send_color, Icon::InputRecord, record_color)
+        } else {
+            (Icon::InputRecord, record_color, send, send_color)
         };
         // The record icon is a lottie (`voice_to_video.tgs`): its first frame,
         // or the switch playing (`SendButton::setState`).
@@ -1990,7 +1996,10 @@ impl MainView {
                     this.press_button("compose-send".into(), (0., 0.));
                     // An empty field records (`VoiceRecordBar`'s start timer);
                     // the window takes the keys (Enter, Esc) meanwhile.
-                    if !this.input.read(cx).has_text() && !this.record.active() {
+                    if !this.input.read(cx).has_text()
+                        && !this.sends_empty()
+                        && !this.record.active()
+                    {
                         window.focus(&this.focus);
                         this.record_press(cx);
                     }
@@ -2010,7 +2019,7 @@ impl MainView {
                     use gpui::Focusable;
                     this.release_buttons();
                     if this.record_send_clicked(cx) {
-                    } else if this.input.read(cx).has_text() {
+                    } else if this.input.read(cx).has_text() || this.sends_empty() {
                         let focus = this.input.focus_handle(cx);
                         window.focus(&focus);
                         window.dispatch_action(Box::new(crate::text_input::Enter), cx);

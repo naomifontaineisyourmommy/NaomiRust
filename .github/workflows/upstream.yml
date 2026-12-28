@@ -78,6 +78,7 @@ jobs:
           add-paths: |
             schema/**
             upstream/**
+            assets/**
 
       - name: Notify in Telegram
         if: steps.check.outputs.update == 'true' && steps.pr.outputs.pull-request-url != ''

@@ -44,6 +44,7 @@ mod emoji_panel;
 mod emoji_preview;
 mod emoji_set_box;
 mod emoji_suggest_box;
+mod forward_options;
 mod important_tooltip;
 mod kira;
 mod layers;
@@ -52,12 +53,14 @@ mod live_text;
 mod main_menu;
 mod media;
 mod menus;
+mod message_actions;
 mod message_text;
 mod pinned_bar;
 mod premium;
 mod reactions;
 mod reactions_panel;
 mod record_bar;
+mod selection;
 mod send_as_box;
 mod send_flight;
 mod settings;
@@ -462,7 +465,51 @@ struct Slide {
 struct ReplyDraft {
     msg_id: i32,
     name: String,
+    text: FieldLine,
+    /// A part of the message ("Quote & Reply"): `text` shows it.
+    quote: Option<tdr_data::OutQuote>,
+}
+
+/// What a message is in the bar over the field (`HistoryItem::inReplyText`):
+/// its line, how many of its first bytes are in the service color (the media's
+/// name), its picture (`historyReplyPreview`).
+#[derive(Clone, Default)]
+struct FieldLine {
     text: String,
+    service: usize,
+    image: Option<crate::bridge::PreviewImage>,
+}
+
+impl FieldLine {
+    fn plain(text: String) -> Self {
+        FieldLine {
+            text,
+            ..Default::default()
+        }
+    }
+
+    /// As a reply's box in a message shows it (`bridge::reply_line`): a
+    /// caption without the media's name.
+    fn reply_text(self) -> String {
+        match self.text.get(self.service + ", ".len()..) {
+            Some(caption) if self.service > 0 => caption.to_string(),
+            _ => self.text,
+        }
+    }
+
+    fn of(item: &MessageItem, peer: PeerKey) -> Self {
+        let (text, service) = crate::bridge::in_reply_text(item.media.as_deref(), &item.text);
+        let image = item.media_view.as_deref().and_then(|v| {
+            crate::bridge::preview_images(v, (peer, item.id))
+                .into_iter()
+                .next()
+        });
+        FieldLine {
+            text,
+            service,
+            image,
+        }
+    }
 }
 
 /// `historyReplyPadding`, `historyReplyTop` / `historyReplyBottom`: a reply's box in
@@ -500,6 +547,9 @@ const REPLY_BOTTOM: f32 = 2.;
 /// `historyReplyHeight`, `historyReplySkip`, `historyReplyIconPosition`,
 /// `msgReplyPadding.top`: the bar over the field.
 const REPLY_BAR_HEIGHT: f32 = 49.;
+/// `historyReplyPreview` and `msgReplyBarSkip`: the message's picture there.
+const REPLY_BAR_PREVIEW: f32 = 32.;
+const REPLY_BAR_PREVIEW_SKIP: f32 = 10.;
 const REPLY_BAR_SKIP: f32 = 53.;
 const REPLY_BAR_ICON: (f32, f32) = (7., 7.);
 const REPLY_BAR_TEXT_TOP: f32 = 6.;
@@ -622,6 +672,8 @@ impl PinDrag {
 struct ChatBackgroundImage {
     peer: PeerKey,
     size: (u32, u32),
+    /// Drawn for the dark theme (pictures are dimmed there).
+    dark: bool,
     image: Arc<RenderImage>,
 }
 
@@ -1053,6 +1105,17 @@ pub struct MainView {
     forum_hiding: Option<(threads::ForumView, Instant, f32)>,
     /// The message each chat's field replies to (`FullReplyTo` of the draft).
     reply_to: HashMap<PeerKey, ReplyDraft>,
+    /// Messages selected with the mouse (`ui/selection.rs`).
+    select: selection::Selection,
+    /// The delete box, "Forward to…", the messages waiting over the fields and
+    /// the message being edited (`ui/message_actions.rs`).
+    deleting: Option<message_actions::Deleting>,
+    forward_box: Option<message_actions::ForwardBox>,
+    forwarding: HashMap<PeerKey, forward_options::Forwarding>,
+    forward_options: Option<forward_options::ForwardOptionsBox>,
+    editing: Option<message_actions::Editing>,
+    /// Edits the server has not answered yet, as they were in the field.
+    edits_sent: Vec<(message_actions::Editing, String, Vec<TagSpan>)>,
     /// The login screens sliding in over the account or out under it, with the
     /// leaving login view while it goes.
     pub(crate) intro_slide: Option<IntroSlide>,
@@ -1154,6 +1217,10 @@ impl MainView {
                  languages,
              },
              cx| {
+                if this.editing.is_some() {
+                    this.save_editing(text, tags, languages, cx);
+                    return;
+                }
                 if let Some(peer) = this.selected {
                     // `PrepareTextSending`: the text flies from where it was.
                     this.send_flight = this
@@ -1181,18 +1248,17 @@ impl MainView {
                     });
                     // In a thread every message replies to its root, or under it.
                     let root = this.thread.as_ref().and_then(|t| t.root);
-                    let draft = this
-                        .reply_to
-                        .get(&peer)
-                        .map(|r| (r.msg_id, r.name.clone(), r.text.clone()));
+                    let draft = this.reply_line_for_echo(peer);
                     let reply_to = match (this.reply_to.remove(&peer), root) {
                         (Some(r), root) => Some(tdr_data::OutReply {
                             msg_id: r.msg_id,
                             top_id: root,
+                            quote: r.quote,
                         }),
                         (None, Some(root)) => Some(tdr_data::OutReply {
                             msg_id: root,
                             top_id: Some(root),
+                            quote: None,
                         }),
                         (None, None) => None,
                     };
@@ -1207,7 +1273,21 @@ impl MainView {
                         text: text.clone(),
                         entities,
                         reply_to,
+                        typed: true,
                     });
+                    this.send_forwards(peer);
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &input,
+            |this: &mut Self, _, _: &crate::text_input::SubmitEmpty, cx| {
+                if this.editing.is_some() {
+                    this.save_editing("", &[], &[], cx);
+                } else if let Some(peer) = this.selected {
+                    this.send_forwards(peer);
                 }
                 cx.notify();
             },
@@ -1374,6 +1454,13 @@ impl MainView {
             intro: None,
             intro_slide: None,
             reply_to: HashMap::new(),
+            select: Default::default(),
+            deleting: None,
+            forward_box: None,
+            forward_options: None,
+            forwarding: HashMap::new(),
+            editing: None,
+            edits_sent: Vec::new(),
             thread: None,
             forum: None,
             forum_hiding: None,
@@ -1397,6 +1484,9 @@ impl MainView {
     }
 
     fn palette(&self) -> &'static Palette {
+        if self.select.painting() {
+            return tdr_theme::palette_selected(self.dark);
+        }
         tdr_theme::palette(self.dark)
     }
 
@@ -2234,13 +2324,19 @@ impl MainView {
             .chat_wallpaper_images
             .iter()
             .position(|i| i.peer == peer);
-        let fresh = found.is_some_and(|ix| self.chat_wallpaper_images[ix].size == size);
+        let dark = self.dark;
+        let fresh = found.is_some_and(|ix| {
+            let drawn = &self.chat_wallpaper_images[ix];
+            drawn.size == size && drawn.dark == dark
+        });
         if !fresh && !self.chat_wallpaper_busy {
             self.chat_wallpaper_busy = true;
             cx.spawn(async move |this, cx| {
                 let image = cx
                     .background_executor()
-                    .spawn(async move { crate::wallpaper::render_chat(&wallpaper, size.0, size.1) })
+                    .spawn(async move {
+                        crate::wallpaper::render_chat(&wallpaper, dark, size.0, size.1)
+                    })
                     .await;
                 let _ = this.update(cx, |view, cx| {
                     view.chat_wallpaper_busy = false;
@@ -2252,6 +2348,7 @@ impl MainView {
                     images.push(ChatBackgroundImage {
                         peer,
                         size,
+                        dark,
                         image: Arc::new(image),
                     });
                     while images.len() > CHAT_BACKGROUNDS_KEPT {
@@ -2349,6 +2446,21 @@ impl MainView {
                 .into_any_element(),
         };
         Some(element)
+    }
+
+    /// The day wallpaper as last drawn, from its top left, one to one.
+    fn day_background_image(&self, window: &Window) -> Option<gpui::Img> {
+        let (size, image) = self.day_background.as_ref()?;
+        let scale = window.scale_factor();
+        Some(
+            img(image.clone())
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(gpui::px(size.0 as f32 / scale))
+                .h(gpui::px(size.1 as f32 / scale))
+                .object_fit(gpui::ObjectFit::Fill),
+        )
     }
 
     /// The window gained or lost focus: messages count as seen only in an active window.
@@ -2597,7 +2709,7 @@ impl MainView {
                     self.draft_dirty_since = None;
                     let text = text.unwrap_or_default();
                     let tags = self.tags_of(peer, &text);
-                    self.set_input_text_with_tags(text, tags, cx);
+                    self.set_draft_text(text, tags, cx);
                 }
             }
             Update::ChatInfo(item) => {
@@ -2614,21 +2726,9 @@ impl MainView {
                 state,
             } => self.transcript_came(peer, msg_id, state),
             Update::TranscribeTrials { left, until } => self.trials_came(left, until),
-            Update::SendFailed { peer } => {
-                if let Some(at) = self.pending_sends.iter().position(|(p, ..)| *p == peer) {
-                    let (_, item, _) = self.pending_sends.remove(at);
-                    self.forget_upload(&item);
-                    if self.selected == Some(peer) {
-                        let list: Vec<MessageItem> = self
-                            .messages
-                            .iter()
-                            .filter(|m| m.id != item.id)
-                            .cloned()
-                            .collect();
-                        self.set_messages(list);
-                    }
-                }
-            }
+            Update::SendFailed { peer, text } => self.send_failed(peer, text, cx),
+            Update::Edited { peer, id, error } => self.edited(peer, id, error, cx),
+            Update::ForwardTargets(list) => self.forward_targets_came(list),
             Update::UnreadReactions { peer, ids } => {
                 let seen = &self.reactions_seen;
                 let ids: Vec<i32> = ids
@@ -2943,6 +3043,7 @@ impl MainView {
                 offset_in_item,
             });
         }
+        self.forget_deleted_selected();
     }
 
     fn splice_list(&mut self, mut old: Vec<MessageItem>, new: Vec<MessageItem>) {
@@ -3141,6 +3242,8 @@ impl MainView {
     /// Keeps the unsent text of the open chat as its draft, locally and (shortly) in
     /// the cloud: tdesktop saves both when a chat is left.
     fn save_draft(&mut self, cx: &mut Context<Self>) {
+        // A message's text being edited is not a draft.
+        self.end_editing(cx);
         let text = self.input.read(cx).text();
         if let Some(prev) = self.selected {
             let tags = self.input.read(cx).tags();
@@ -3208,7 +3311,7 @@ impl MainView {
         const SAVE_DRAFT_ANYWAY: Duration = Duration::from_secs(5); // kSaveDraftAnywayTimeout
         const SAVE_CLOUD_DRAFT_IDLE: Duration = Duration::from_secs(14); // kSaveCloudDraftIdleTimeout
         let text = self.input.read(cx).text();
-        self.update_send_state(!text.is_empty());
+        self.update_send_state(!text.is_empty() || self.sends_empty());
         if !text.is_empty() {
             self.refresh_emoji_keywords();
         }
@@ -3216,6 +3319,9 @@ impl MainView {
             return;
         }
         self.input_text = text.clone();
+        if self.editing.is_some() {
+            return;
+        }
         let Some(peer) = self.selected else { return };
         self.drafts
             .insert(peer, (!text.trim().is_empty()).then(|| text.clone()));
@@ -3256,9 +3362,15 @@ impl MainView {
             cx.notify();
             return;
         }
-        if self.hide_menu() || self.clear_text_selection() {
+        if self.hide_menu() {
         } else if self.layers.any() {
             self.layers.hide_current();
+        } else if self.clear_messages_selection(window, cx)
+            || self.clear_text_selection()
+            || self.cancel_editing(cx)
+            || self.cancel_forward()
+        {
+            // `HistoryWidget::escape`: the selection, then the field's bars.
         } else if self.record_escape() {
             // `VoiceRecordBar::showDiscardBox`.
         } else if let Some(peer) = self.selected
@@ -4213,15 +4325,24 @@ impl MainView {
                     .min(max)
                     .ceil();
                 div()
+                    .relative()
                     .w(px(column))
                     .flex()
                     .justify_center()
                     .pt(px(SERVICE_MARGIN_TOP))
                     .pb(px(SERVICE_MARGIN_BOTTOM))
                     .child(service_pill(p, text.clone(), w))
+                    .when(pane.live, |d| {
+                        d.child(self.select.track(item.id, selection::Part::Row))
+                    })
                     .into_any_element()
             }
-            None => self.render_bubble(pane, i, item, chat_width, window, view),
+            None => {
+                let selected = pane.live && self.select.shows(item.id);
+                self.with_selected_colors(selected, || {
+                    self.render_bubble(pane, i, item, chat_width, window, view)
+                })
+            }
         };
         div()
             .w_full()
@@ -4258,6 +4379,9 @@ impl MainView {
             return div().into_any_element();
         };
         let start = i + 1 - group.len();
+        // The row's key for the mouse: its last message.
+        let row_id = item.id;
+        let selected = self.select.painting();
         let item: &MessageItem = group.first().copied().unwrap_or(item);
         let chat = pane.peer.and_then(|peer| self.chat_item(peer));
         let is_group = chat.is_some_and(|d| d.is_group());
@@ -4756,14 +4880,44 @@ impl MainView {
                 } else {
                     media::InfoOver::Image
                 });
-                media_above = Some(self.render_media(
+                let element = self.render_media(
                     plan,
                     media_key,
                     (w, h),
                     corners,
                     (item.out, true, true),
                     window,
-                ));
+                );
+                let round = matches!(plan, media::Plan::Round(_));
+                media_above = Some(match (selected, unwrapped && !round) {
+                    (false, _) => element,
+                    // Stickers and large emoji are tinted (`msgStickerOverlay`):
+                    // paler here.
+                    (true, true) => div().opacity(0.6).child(element).into_any_element(),
+                    (true, false) => div()
+                        .relative()
+                        .child(element)
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w(gpui::px(w))
+                                .h(gpui::px(if round { w } else { h }))
+                                .bg(c(p.msg_select_overlay))
+                                .map(|d| {
+                                    if round {
+                                        d.rounded_full()
+                                    } else {
+                                        d.rounded_tl(corners.top_left)
+                                            .rounded_tr(corners.top_right)
+                                            .rounded_bl(corners.bottom_left)
+                                            .rounded_br(corners.bottom_right)
+                                    }
+                                }),
+                        )
+                        .into_any_element(),
+                });
             } else {
                 let above = media_on_top.unwrap_or(true);
                 let has_text = !text.is_empty();
@@ -4820,7 +4974,22 @@ impl MainView {
                                 corners,
                                 (item.out, top, bottom),
                                 window,
-                            )),
+                            ))
+                            // `FillRoundRect` of `msgSelectOverlay` on pictures.
+                            .when(selected && plan.bubble_optional(), |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .size_full()
+                                        .rounded_tl(corners.top_left)
+                                        .rounded_tr(corners.top_right)
+                                        .rounded_bl(corners.bottom_left)
+                                        .rounded_br(corners.bottom_right)
+                                        .bg(c(p.msg_select_overlay)),
+                                )
+                            }),
                     )
                     .into_any_element();
                 if above {
@@ -4868,7 +5037,11 @@ impl MainView {
             .then(|| (media_sticker_w + info_w - text_font.height).min(round_max_right));
         let hover_row = pane.live && info_over.is_some();
         let info_pill = info_over.filter(|_| show_pill).map(|kind| {
-            let pill = media::render_info_pill(&info_line, kind, p, window).absolute();
+            let pill = media::render_info_pill(&info_line, kind, p, window)
+                .absolute()
+                .when(pane.live, |d| {
+                    d.child(self.select.track(row_id, selection::Part::Date))
+                });
             match kind {
                 // Over the picture: above the reactions under it when there is
                 // no bubble.
@@ -4961,6 +5134,9 @@ impl MainView {
                 )
             })
             .child(time_text)
+            .when(pane.live, |d| {
+                d.child(self.select.track(row_id, selection::Part::Date))
+            })
             .children(item.read.map(|read| {
                 // historyReceivedIcon / historySentIcon are offset by (2, 4),
                 // the clock of one being sent (`historySendingIcon`) by (5, 5).
@@ -5006,6 +5182,10 @@ impl MainView {
                 },
             )
         };
+        let text_view = div().relative().child(text_view).when(pane.live, |d| {
+            let part = selection::Part::Text(text_key);
+            d.child(self.select.track(row_id, part))
+        });
         let unwrapped = plan.as_ref().is_some_and(|p| p.unwrapped());
         let bubble_w = bubbleless_size.map_or(inner + 2. * pad_x, |(w, _)| w);
         // The local recognizer at work: the dictation glow around the bubble.
@@ -5267,8 +5447,7 @@ impl MainView {
                 * (name_line as u8 + forwarded.is_some() as u8 + media_line.is_some() as u8) as f32;
         // "Go to original" (`drawRightAction`): a round button beside the bubble, at
         // its bottom (`historyFastShareBottom` up, centered on short bubbles).
-        // `displayFastShare`: channel posts get the round "share" button there
-        // (forwarding is not done yet: a stub).
+        // `displayFastShare`: channel posts get the round "share" button there.
         let side_panel = (side_forwarded.is_some() || side_reply.is_some()).then(|| {
             let pad = lg(MSG_REPLY_PADDING_LEFT);
             let pad_r = lg(MSG_REPLY_PADDING_RIGHT);
@@ -5459,6 +5638,16 @@ impl MainView {
                     .justify_center()
                     .cursor_pointer()
                     .child(icon(Icon::FastShare, p.msg_service_fg, window))
+                    .on_click({
+                        let view = view.clone();
+                        let (id, live) = (item.id, pane.live);
+                        move |_, window, cx| {
+                            if live {
+                                let _ = view
+                                    .update(cx, |this, cx| this.forward_message(id, window, cx));
+                            }
+                        }
+                    })
             });
         let go_to = original.map(|(peer, msg_id)| {
             let size = lg(FAST_SHARE_SIZE);
@@ -5563,19 +5752,20 @@ impl MainView {
             .children(code_pill)
             .children(corner)
             .when(live, |d| {
-                d.on_mouse_move(move |_, _, cx| {
-                    if let Some(peer) = corner_peer {
-                        let _ = move_view.update(cx, |this, _| this.corner_moved(peer, msg_id));
-                    }
-                })
-                .on_hover(move |over, _, cx| {
-                    if !*over && let Some(peer) = corner_peer {
-                        let _ = leave_view.update(cx, |this, cx| {
-                            this.corner_left(peer, msg_id);
-                            cx.notify();
-                        });
-                    }
-                })
+                d.child(self.select.track(row_id, selection::Part::Bubble))
+                    .on_mouse_move(move |_, _, cx| {
+                        if let Some(peer) = corner_peer {
+                            let _ = move_view.update(cx, |this, _| this.corner_moved(peer, msg_id));
+                        }
+                    })
+                    .on_hover(move |over, _, cx| {
+                        if !*over && let Some(peer) = corner_peer {
+                            let _ = leave_view.update(cx, |this, cx| {
+                                this.corner_left(peer, msg_id);
+                                cx.notify();
+                            });
+                        }
+                    })
             })
             // The message's menu (over the text the text answers it, with links).
             .on_mouse_down(MouseButton::Right, move |e, _, cx| {
@@ -5608,6 +5798,21 @@ impl MainView {
                     .opacity(opacity)
             });
 
+        // The selection's round check at the bubble's bottom, and the place our
+        // messages make for it.
+        let under = lg(MSG_MARGIN_BOTTOM)
+            + outside_reactions
+                .as_ref()
+                .map_or(0., |(_, l)| lg(reactions::MEDIA_IN_BUBBLE_SKIP) + l.height);
+        let check = pane
+            .live
+            .then(|| self.render_selection_check(item, chat_width, under, window))
+            .flatten();
+        let check_shift = if pane.live && right_side {
+            self.selection_shift(item)
+        } else {
+            0.
+        };
         // `!embedReactionsInBubble`: the reactions under the bubble, at its
         // left, `mediaInBubbleSkip` below it.
         let bubble = match outside_reactions {
@@ -5682,7 +5887,17 @@ impl MainView {
                     .max_w(gpui::px(service_column(chat_width)))
             })
             .children(avatar_slot)
-            .child(bubble);
+            .child(
+                div()
+                    .flex_none()
+                    .relative()
+                    .left(gpui::px(-check_shift))
+                    .child(bubble),
+            )
+            .children(check)
+            .when(live, |d| {
+                d.child(self.select.track(row_id, selection::Part::Row))
+            });
         if !hover_row {
             return row.into_any_element();
         }
@@ -6017,25 +6232,36 @@ impl MainView {
                 .map(|c| c.name.clone())
                 .unwrap_or_default(),
         };
-        let text = item
-            .text
-            .lines()
-            .next()
-            .filter(|t| !t.is_empty())
-            .map(str::to_string)
-            .or_else(|| item.media.clone())
-            .unwrap_or_default();
-        self.reply_to
-            .insert(peer, ReplyDraft { msg_id, name, text });
+        let text = FieldLine::of(&self.own_text(item), peer);
+        self.reply_to.insert(
+            peer,
+            ReplyDraft {
+                msg_id,
+                name,
+                text,
+                quote: None,
+            },
+        );
+        self.forwarding.remove(&peer);
+        self.end_editing(cx);
+        self.clear_messages_selection(window, cx);
         window.focus(&self.input.focus_handle(cx));
         cx.notify();
     }
 
-    /// The bar over the field while it replies (`HistoryWidget::drawField`): the
-    /// reply icon, "Reply to Name", the message's first line, the cancel cross.
-    fn render_reply_bar(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let peer = self.selected?;
-        let draft = self.reply_to.get(&peer)?;
+    /// A bar over the field (`HistoryWidget::drawField`): its icon, a line in the
+    /// active color (its start in the regular weight), a line of the message and
+    /// the cancel cross.
+    #[allow(clippy::too_many_arguments)]
+    fn field_bar(
+        &self,
+        glyph: Icon,
+        (prefix, title): (Option<&'static str>, String),
+        line: FieldLine,
+        window: &Window,
+        cx: &mut Context<Self>,
+        on_cancel: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> gpui::Div {
         let p = self.palette();
         let font = scale::font(FONT_SIZE);
         let close = self
@@ -6049,59 +6275,73 @@ impl MainView {
                 window,
                 cx,
                 move |this, _, cx| {
-                    this.reply_to.remove(&peer);
+                    on_cancel(this, cx);
+                    cx.stop_propagation();
                     cx.notify();
                 },
             )
             .absolute()
             .right_0()
             .top_0();
-        Some(
+        let service = p.history_compose_area_fg_service;
+        let left = REPLY_BAR_SKIP
+            + if line.image.is_some() {
+                REPLY_BAR_PREVIEW + REPLY_BAR_PREVIEW_SKIP
+            } else {
+                0.
+            };
+        let image = line.image.as_ref().map(|image| {
             div()
-                .relative()
-                .flex_none()
-                .w_full()
-                .h(px(REPLY_BAR_HEIGHT))
-                .bg(c(p.history_reply_bg))
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(REPLY_BAR_ICON.0))
-                        .top(px(REPLY_BAR_ICON.1))
-                        .child(icon(Icon::InputReply, p.history_reply_icon_fg, window)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(REPLY_BAR_SKIP))
-                        .right(px(REPLY_BAR_HEIGHT))
-                        .top(px(REPLY_BAR_TEXT_TOP))
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .h(font.line_height())
-                                .flex()
-                                .text_color(c(p.window_active_text_fg))
-                                .child(div().flex_none().child("Reply to\u{a0}"))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(one_line(draft.name.clone())),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .h(font.line_height())
-                                .text_color(c(p.history_compose_area_fg))
-                                .child(one_line(draft.text.clone())),
-                        ),
-                )
-                .child(close)
-                .into_any_element(),
-        )
+                .absolute()
+                .left(px(REPLY_BAR_SKIP))
+                .top(px((REPLY_BAR_HEIGHT - REPLY_BAR_PREVIEW) / 2.))
+                .size(px(REPLY_BAR_PREVIEW))
+                .child(self.reply_preview(image, window))
+        });
+        div()
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(px(REPLY_BAR_HEIGHT))
+            .bg(c(p.history_reply_bg))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(REPLY_BAR_ICON.0))
+                    .top(px(REPLY_BAR_ICON.1))
+                    .child(icon(glyph, p.history_reply_icon_fg, window)),
+            )
+            .children(image)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(left))
+                    .right(px(REPLY_BAR_HEIGHT))
+                    .top(px(REPLY_BAR_TEXT_TOP))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(font.line_height())
+                            .flex()
+                            .text_color(c(p.window_active_text_fg))
+                            .children(prefix.map(|t| div().flex_none().child(t)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(one_line(title)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(font.line_height())
+                            .text_color(c(p.history_compose_area_fg))
+                            .child(one_line(line.text).colored_start(line.service, service)),
+                    ),
+            )
+            .child(close)
     }
 
     /// A post's comments button (`Message::paintCommentsButton`): a faint line over
@@ -6687,13 +6927,15 @@ impl MainView {
                 .children(unread)
                 .on_click(cx.listener(|this, _, window, cx| this.header_back(window, cx)))
         });
-        div()
-            .h(px(TOP_BAR_HEIGHT))
-            .flex_none()
+        // The selection's buttons come from above and push the rest down
+        // (`TopBarWidget::toggleSelectedControls`).
+        let shown = self.selection_bar_shown();
+        let selection = self.render_selection_bar(self.chat_width(window), window, cx);
+        let contents = div()
+            .relative()
+            .top(gpui::px(shown * lg(TOP_BAR_HEIGHT)))
+            .size_full()
             .flex()
-            .bg(c(p.window_bg))
-            .border_b_1()
-            .border_color(border)
             .children(back_button)
             .child(
                 div()
@@ -6720,7 +6962,17 @@ impl MainView {
                         d.child(div().text_color(c(status_fg)).child(one_line(status)))
                     }),
             )
-            .child(self.render_top_bar_buttons(chat, window, cx))
+            .child(self.render_top_bar_buttons(chat, window, cx));
+        div()
+            .relative()
+            .h(px(TOP_BAR_HEIGHT))
+            .flex_none()
+            .overflow_hidden()
+            .bg(c(p.window_bg))
+            .border_b_1()
+            .border_color(border)
+            .when(shown < 1., |d| d.child(contents))
+            .children(selection)
     }
 }
 
@@ -7173,6 +7425,7 @@ impl MainView {
                 self.step_item_scroll(window);
                 self.step_send_flight(window);
                 self.step_transcripts();
+                self.step_selection(window);
                 self.scan_visible();
                 let view = cx.entity();
                 let weak = view.downgrade();
@@ -7241,7 +7494,14 @@ impl MainView {
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                         this.area_hovered(Area::History, *hovered, cx);
                     }))
-                    .child(messages)
+                    .child(
+                        self.with_selection_mouse(
+                            div().id("history-messages").relative().size_full(),
+                            cx,
+                        )
+                        .child(messages),
+                    )
+                    .children(self.render_selection_layer(cx))
                     .children(floating_date)
                     .children(scrollbar)
                     .children(to_down)
@@ -7252,11 +7512,13 @@ impl MainView {
                 self.input
                     .update(cx, |i, cx| i.set_placeholder(placeholder, cx));
                 let has_text = !self.input.read(cx).is_empty();
+                self.update_send_state(has_text || self.sends_empty());
                 let record_els = self.render_record(window, cx);
                 let field_extras = self.render_field_extras(self.chat_width(window), window, cx);
                 let listening = self.record.listening();
-                let mut send_button = Some(self.render_send(has_text || listening, window, cx));
-                let reply_bar = self.render_reply_bar(window, cx);
+                let mut send_button =
+                    Some(self.render_send(has_text || listening || self.sends_empty(), window, cx));
+                let reply_bar = self.render_field_bar(window, cx);
                 let reply_keyboard =
                     self.render_reply_keyboard(self.chat_width(window), window, cx);
                 let replying = reply_bar.is_some();
@@ -7430,8 +7692,15 @@ impl MainView {
                     .flex()
                     .track_focus(&self.focus)
                     // Enter sends a locked recording (the field is not focused then).
-                    .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
+                    .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
                         if this.record_key(e, cx) {
+                            cx.stop_propagation();
+                        } else if e.keystroke.key == "delete"
+                            && this.select.any()
+                            && !this.layers.any()
+                        {
+                            // `HistoryInner::keyPressEvent`.
+                            this.ask_delete_selected(window, cx);
                             cx.stop_propagation();
                         }
                     }))
@@ -7528,10 +7797,22 @@ impl MainView {
             .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
                 if this.ai_hotkey_key(e, window, cx) {
                     cx.stop_propagation();
+                } else if e.keystroke.key == "enter"
+                    && this.layers.current_box() == Some(layers::LayerBox::DeleteMessages)
+                {
+                    this.delete_confirmed(window, cx);
+                    cx.stop_propagation();
+                } else if e.keystroke.key == "enter"
+                    && this.layers.current_box() == Some(layers::LayerBox::ForwardOptions)
+                {
+                    this.save_forward_options(cx);
+                    cx.stop_propagation();
                 }
             }))
             .on_action(cx.listener(|this, _: &crate::text_input::Copy, _, cx| {
-                this.copy_selected_text(cx);
+                if !this.copy_selected_messages(cx) {
+                    this.copy_selected_text(cx);
+                }
             }))
             .child(self.render_title_bar(window, cx))
             .child(body)

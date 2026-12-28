@@ -135,6 +135,10 @@ pub struct Submit {
     pub languages: Vec<(Range<usize>, String)>,
 }
 
+/// Enter with nothing written: messages to forward go, an edited caption is
+/// emptied.
+pub struct SubmitEmpty;
+
 /// The right button in the field: its menu at this window point.
 pub struct FieldMenu(pub Point<Pixels>);
 
@@ -296,6 +300,7 @@ fn shift_object(
 }
 
 impl EventEmitter<Submit> for TextInput {}
+impl EventEmitter<SubmitEmpty> for TextInput {}
 impl EventEmitter<FieldMenu> for TextInput {}
 
 /// The line height of the field's font (`historyComposeField`: the 13 px font, Qt's
@@ -1062,8 +1067,13 @@ impl TextInput {
     }
 
     fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
-        // The chat search: Enter opens the first result (search comes later).
+        // A search field: the list under it chooses its row.
         if self.single_line {
+            cx.emit(Submit {
+                text: self.content.trim().to_string(),
+                tags: Vec::new(),
+                languages: Vec::new(),
+            });
             return;
         }
         if self.suggest_key(crate::emoji_suggest::Key::Enter, cx) {
@@ -1071,6 +1081,7 @@ impl TextInput {
         }
         let trimmed = self.content.trim();
         if trimmed.is_empty() {
+            cx.emit(SubmitEmpty);
             return;
         }
         let lead = self.content.len() - self.content.trim_start().len();
@@ -1143,6 +1154,11 @@ impl TextInput {
     }
 
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        // The keys go on to the list under a search field.
+        if self.single_line {
+            cx.propagate();
+            return;
+        }
         if self.suggest_key(crate::emoji_suggest::Key::Arrow(-1), cx) {
             return;
         }
@@ -1151,6 +1167,11 @@ impl TextInput {
     }
 
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        // The keys go on to the list under a search field.
+        if self.single_line {
+            cx.propagate();
+            return;
+        }
         if self.suggest_key(crate::emoji_suggest::Key::Arrow(1), cx) {
             return;
         }
