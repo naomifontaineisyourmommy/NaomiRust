@@ -343,7 +343,7 @@ impl MainView {
             entries.push(Entry::action(
                 "Search",
                 Icon::MenuSearch,
-                MenuAction::ArchiveStub,
+                MenuAction::ArchiveSearch,
             ));
         } else {
             entries.push(Entry::action(

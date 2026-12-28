@@ -27,7 +27,7 @@ use crate::one_line::one_line;
 use crate::placement::{COLUMN_MIN_LEFT, COLUMN_MIN_MAIN, Columns};
 use crate::present;
 use crate::scale::{self, dpx, lg, px};
-use crate::text_input::{FieldMenu, Submit, TagSpan, TextInput};
+use crate::text_input::{EmptyArrow, FieldMenu, Submit, TagSpan, TextInput};
 
 pub(crate) use chrome::paint_radial;
 
@@ -63,6 +63,7 @@ mod reactions;
 mod reactions_panel;
 mod record_bar;
 mod search;
+mod search_in;
 mod selection;
 mod send_as_box;
 mod send_flight;
@@ -75,7 +76,7 @@ mod transcripts;
 pub(crate) use media_list::{ListId, RowAct};
 pub(crate) use search::SearchAct;
 
-gpui::actions!(main_view, [Escape]);
+gpui::actions!(main_view, [Escape, SearchHere]);
 
 /// Window-wide keys (the text field's own keys are in `text_input::bind_keys`).
 /// Ctrl+C anywhere copies selected message text; in the text field it copies the
@@ -83,6 +84,7 @@ gpui::actions!(main_view, [Escape]);
 pub fn bind_keys(cx: &mut gpui::App) {
     cx.bind_keys([
         gpui::KeyBinding::new("escape", Escape, None),
+        gpui::KeyBinding::new("secondary-f", SearchHere, None),
         gpui::KeyBinding::new("secondary-c", crate::text_input::Copy, None),
     ]);
 }
@@ -474,6 +476,23 @@ const FWD_USERPIC_SKIP: f32 = 3.;
 // basic.style: activeFadeInDuration, activeFadeOutDuration (a jumped-to message)
 const HIGHLIGHT_IN: Duration = Duration::from_millis(500);
 const HIGHLIGHT_OUT: Duration = Duration::from_millis(3000);
+/// `fadeWrapDuration`: the highlight gathers into the found words.
+const HIGHLIGHT_COLLAPSE: Duration = Duration::from_millis(200);
+
+/// `ElementHighlighter::AnimationManager` with a part of the text: how much the
+/// highlight has gathered there and its opacity (`None`: over).
+fn found_progress(t: Duration) -> Option<(f32, f32)> {
+    let part = |from: Duration, long: Duration| {
+        (t.saturating_sub(from).as_secs_f32() / long.as_secs_f32()).min(1.)
+    };
+    let gather = 2 * HIGHLIGHT_IN;
+    let leave = gather + HIGHLIGHT_COLLAPSE + HIGHLIGHT_OUT;
+    if t >= leave + HIGHLIGHT_IN {
+        return None;
+    }
+    let shown = part(Duration::ZERO, HIGHLIGHT_IN) - part(leave, HIGHLIGHT_IN);
+    Some((part(gather, HIGHLIGHT_COLLAPSE), shown))
+}
 /// basic.style: slideShift, how far the chat underneath moves while another slides in.
 const SLIDE_SHIFT: f32 = 100.;
 /// `historyTopBarBack`: 52 px wide, the arrow at `infoTopBarBack`'s 11 px.
@@ -1071,6 +1090,8 @@ pub struct MainView {
     newer_available: bool,
     loading_newer: bool,
     /// Show this message when the history arrives, and the highlighted one.
+    /// What a message opened from the search was found by.
+    highlight_query: Option<(i32, String)>,
     pending_focus: Option<i32>,
     highlight: Option<(i32, Instant)>,
     /// Center this list item once it is laid out.
@@ -1214,6 +1235,10 @@ pub struct MainView {
     pub open_on_start: Option<usize>,
 }
 
+/// The message field's margin and how much lower its lines stand.
+const FIELD_MARGIN: f32 = crate::text_input::MARGIN;
+const FIELD_LOWER: f32 = 2.;
+
 impl MainView {
     /// The view of one account: `commands` go to its data thread; its updates come
     /// through `accounts` ([`Self::apply`]).
@@ -1231,7 +1256,8 @@ impl MainView {
         ));
         let custom_locked = std::rc::Rc::new(std::cell::Cell::new(true));
         input.update(cx, |i, _| {
-            i.enable_emoji_helpers(emoji_suggest.clone(), custom_locked.clone())
+            i.enable_emoji_helpers(emoji_suggest.clone(), custom_locked.clone());
+            i.enable_spelling();
         });
         if let Some(dir) = accounts
             .read(cx)
@@ -1273,6 +1299,10 @@ impl MainView {
             .detach();
         cx.subscribe(&input, |this: &mut Self, _, FieldMenu(at), cx| {
             this.open_field_menu(*at, cx);
+        })
+        .detach();
+        cx.subscribe(&input, |this: &mut Self, _, EmptyArrow(by), cx| {
+            this.empty_field_arrow(*by, cx);
         })
         .detach();
         cx.subscribe(
@@ -1477,6 +1507,7 @@ impl MainView {
             slide: None,
             newer_available: false,
             loading_newer: false,
+            highlight_query: None,
             pending_focus: None,
             highlight: None,
             center_on: None,
@@ -1797,15 +1828,27 @@ impl MainView {
         if let Some(peer) = self.selected {
             self.stick_to_bottom = true;
             self.newer_available = false;
-            let _ = self.commands.send(Command::OpenChat(peer));
+            let root = self.thread.as_ref().and_then(|t| t.root);
+            let _ = self.commands.send(match root {
+                Some(root) => Command::OpenThread {
+                    peer,
+                    root,
+                    msg_id: None,
+                },
+                None => Command::OpenChat(peer),
+            });
         }
     }
 
     /// The highlight of a jumped-to message (`ElementHighlighter`): fades in, then
-    /// slowly out.
+    /// slowly out; a found message's gathers into the found words (`found_part`).
     fn highlight_opacity(&self) -> Option<(i32, f32)> {
         let (id, start) = self.highlight?;
         let t = start.elapsed();
+        if self.found_range(id).is_some() {
+            let (collapsion, opacity) = found_progress(t)?;
+            return Some((id, opacity * (1. - collapsion)));
+        }
         let opacity = if t < HIGHLIGHT_IN {
             t.as_secs_f32() / HIGHLIGHT_IN.as_secs_f32()
         } else if t < HIGHLIGHT_IN + HIGHLIGHT_OUT {
@@ -1814,6 +1857,26 @@ impl MainView {
             return None;
         };
         Some((id, opacity))
+    }
+
+    /// The words the message was found by (`SearchHighlightId`).
+    fn found_range(&self, id: i32) -> Option<std::ops::Range<usize>> {
+        let (_, query) = self.highlight_query.as_ref().filter(|q| q.0 == id)?;
+        let item = self.messages.iter().find(|m| m.id == id)?;
+        tdr_data::search::first_highlight(&item.text, query)
+    }
+
+    fn found_part(&self, id: i32) -> Option<crate::rich_text::FoundPart> {
+        let (_, start) = self.highlight.filter(|h| h.0 == id)?;
+        let (collapsion, opacity) = found_progress(start.elapsed())?;
+        if collapsion <= 0. {
+            return None;
+        }
+        Some(crate::rich_text::FoundPart {
+            range: self.found_range(id)?,
+            collapsion,
+            opacity,
+        })
     }
 
     /// Where the chat list widths are kept; loads them.
@@ -3464,7 +3527,7 @@ impl MainView {
             cx.notify();
             return;
         }
-        if self.hide_menu() {
+        if self.hide_menu() || (!self.layers.any() && self.hide_place_menu()) {
         } else if self.layers.any() {
             self.layers.hide_current();
         } else if self.search_focused() {
@@ -3512,7 +3575,10 @@ impl MainView {
         self.history_bar.drag = None;
         self.unread_target = None;
         let _ = self.commands.send(Command::CloseChat);
-        window.focus(&self.focus);
+        // One column: the search in it took its place.
+        if !self.search_focused() {
+            window.focus(&self.focus);
+        }
     }
 
     /// Selects a chat and asks for its history.
@@ -4066,12 +4132,18 @@ impl MainView {
             return div().h(px(DIALOG_ROW_HEIGHT)).w_full().into_any_element();
         }
         let p = self.palette();
-        let active = self.selected == Some(item.peer)
-            && match place {
-                RowUse::List => true,
-                RowUse::Filtered(_) => self.search_opened().is_none(),
-                RowUse::Found(f) => self.search_opened() == Some((item.peer, f.message.id)),
-            };
+        // A found message's row may show its sender: it is told by its chat.
+        let opened = |f: &crate::bridge::search::FoundItem| {
+            let chat = f.chat.item.peer;
+            self.selected == Some(chat) && self.search_opened() == Some((chat, f.message.id))
+        };
+        let active = matches!(place, RowUse::Found(f) if opened(f))
+            || self.selected == Some(item.peer)
+                && match place {
+                    RowUse::List => true,
+                    RowUse::Filtered(_) => self.search_opened().is_none(),
+                    RowUse::Found(_) => false,
+                };
         let (bg, name_fg, text_fg, date_fg, draft_fg, service_fg, icon_fg, sent_fg) = if active {
             (
                 p.dialogs_bg_active,
@@ -5435,7 +5507,8 @@ impl MainView {
             }));
         // Captions stand in for media: in the date color when they are the whole text.
         let text_colors = self.text_colors(item, item.text.is_empty() && media.is_some());
-        let (text_state, text_dragging) = self.text_state(text_key);
+        let (mut text_state, text_dragging) = self.text_state(text_key);
+        text_state.found = self.found_part(item.id);
         let text_view = {
             let view = view.clone();
             let layout = text_layout.clone();
@@ -7407,6 +7480,7 @@ impl MainView {
                 window.request_animation_frame();
             } else {
                 self.highlight = None;
+                self.highlight_query = None;
             }
         }
         // A jumped-to message goes to the middle once it is laid out
@@ -7696,7 +7770,8 @@ impl MainView {
                     )
                     .children(search_panel),
             )
-            .children(stories);
+            .children(stories)
+            .children(self.render_place_menu(lg(TOP_BAR_HEIGHT), window, cx));
         let topics_width = (dialogs_width - strip).max(0.);
         let live_list = match forum_view {
             Some(forum) if forum_open => {
@@ -7912,7 +7987,11 @@ impl MainView {
                             .id("composer-field")
                             .flex_1()
                             .min_w(px(0.))
-                            .py(gpui::px((lg(46.) - scale::font(FONT_SIZE).height) / 2.))
+                            // `historySendPadding` and the field's margin; Qt's
+                            // lines stand a little lower in the height they have.
+                            .pt(gpui::px(lg(9.) + lg(FIELD_MARGIN) + lg(FIELD_LOWER)))
+                            .pb(gpui::px(lg(9.) + lg(FIELD_MARGIN) - lg(FIELD_LOWER)))
+                            .px(px(FIELD_MARGIN))
                             .cursor(gpui::CursorStyle::IBeam)
                             // The whole field area takes presses, not just its text
                             // lines (tdesktop's field fills the composer's height). The
@@ -8155,6 +8234,11 @@ impl MainView {
             .text_color(c(p.window_fg))
             // On the root: with nothing focused, GPUI dispatches keys to the root only.
             .on_action(cx.listener(Self::escape))
+            .on_action(cx.listener(|this, _: &SearchHere, window, cx| {
+                if !this.layers.any() {
+                    this.search_in_open_chat(window, cx);
+                }
+            }))
             // The AI apply hotkey (and its recorder) before the field sees the keys.
             .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
                 if this.ai_hotkey_key(e, window, cx) {

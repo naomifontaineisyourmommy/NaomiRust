@@ -373,6 +373,31 @@ impl MainView {
         at: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        let field = target.as_ref().unwrap_or(&self.input);
+        let Some((range, word)) = field.read(cx).spelling_word_at(at) else {
+            self.show_field_menu(target, at, Vec::new(), cx);
+            return;
+        };
+        // The spelling is asked for in its thread, the menu waits for it
+        // (`addSpellcheckerActions`).
+        let looked = crate::spelling::look_up(word.clone());
+        cx.spawn(async move |this, cx| {
+            let found = looked.await.ok();
+            let _ = this.update(cx, |this, cx| {
+                let entries = found.map_or_else(Vec::new, |f| spelling_entries(range, word, f));
+                this.show_field_menu(target, at, entries, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn show_field_menu(
+        &mut self,
+        target: Option<gpui::Entity<crate::text_input::TextInput>>,
+        at: Point<Pixels>,
+        spelling: Vec<Entry>,
+        cx: &mut Context<Self>,
+    ) {
         use crate::text_input::Tag;
         let can_paste = cx
             .read_from_clipboard()
@@ -447,6 +472,11 @@ impl MainView {
             // No "Formatting" and the separator after it.
             entries.drain(7..9);
         }
+        // The menu opens upwards: the nearest to the mouse.
+        if !spelling.is_empty() {
+            entries.push(Entry::Separator);
+            entries.push(Entry::submenu("Spelling", true, spelling));
+        }
         self.text_ui.field_target = target;
         self.text_ui.menu = Some(OpenMenu {
             menu: PopupMenu::new(entries, false, at),
@@ -455,6 +485,20 @@ impl MainView {
             strip: None,
         });
         cx.notify();
+    }
+
+    /// `HistoryItem::canBeEdited`, `allowsEdit`.
+    pub(super) fn can_edit(&self, peer: PeerKey, item: &crate::bridge::MessageItem) -> bool {
+        let fresh = crate::present::server_now() - i64::from(item.date) < EDIT_TIME_LIMIT;
+        item.id > 0
+            && item.perms.editable
+            && self.chat_item(peer).is_some_and(|c| {
+                if c.kind == tdr_data::describe::PeerKind::Channel {
+                    c.rights.edit_messages || (item.perms.mine && c.rights.can_post && fresh)
+                } else {
+                    c.is_saved || (item.perms.mine && fresh)
+                }
+            })
     }
 
     /// The menu of a message (`HistoryInner::showContextMenu`): over its text `hit`
@@ -473,27 +517,13 @@ impl MainView {
             return;
         }
         let chat = self.chat_item(key.0);
-        let is_saved = chat.is_some_and(|d| d.is_saved);
-        let kind = chat.map(|d| d.kind);
-        let is_channel = kind == Some(tdr_data::describe::PeerKind::Channel);
-        let now = chrono::Local::now().timestamp();
         // `canReply`: where we can write (`CanSendAnything`).
         let can_reply = item.service.is_none()
             && self
                 .chat_item(key.0)
                 .is_some_and(|c| c.compose == crate::bridge::Compose::Field);
         let marks = chat.map(|c| self.marks_of(c, item)).unwrap_or_default();
-        // `HistoryItem::canBeEdited`, `allowsEdit`.
-        let fresh = now - i64::from(item.date) < EDIT_TIME_LIMIT;
-        let can_edit = item.id > 0
-            && item.perms.editable
-            && chat.is_some_and(|c| {
-                if is_channel {
-                    c.rights.edit_messages || (item.perms.mine && c.rights.can_post && fresh)
-                } else {
-                    is_saved || (item.perms.mine && fresh)
-                }
-            });
+        let can_edit = self.can_edit(key.0, item);
         // `canPin`: private chats, the groups and channels we manage.
         let can_pin = item.service.is_none() && chat.is_some_and(Self::can_pin);
         let selection = self.text_selection_range(key);
@@ -1022,6 +1052,21 @@ impl MainView {
             MenuAction::FieldClearFormat => {
                 field(window, cx).update(cx, |i, cx| i.clear_format(cx))
             }
+            MenuAction::SpellReplace(range, word, with) => {
+                field(window, cx).update(cx, |i, cx| i.replace_word(range, &word, &with, cx))
+            }
+            MenuAction::SpellAdd(word) => {
+                crate::spelling::add(word);
+                field(window, cx).update(cx, |i, cx| i.recheck_spelling(cx));
+            }
+            MenuAction::SpellRemove(word) => {
+                crate::spelling::remove(word);
+                field(window, cx).update(cx, |i, cx| i.recheck_spelling(cx));
+            }
+            MenuAction::SpellIgnore(word) => {
+                crate::spelling::ignore(word);
+                field(window, cx).update(cx, |i, cx| i.recheck_spelling(cx));
+            }
             // Links and dates in the field come later (their boxes).
             MenuAction::FieldLink | MenuAction::FieldDate => {
                 field(window, cx);
@@ -1120,6 +1165,7 @@ impl MainView {
             MenuAction::ClearSelection => {
                 self.clear_messages_selection(window, cx);
             }
+            MenuAction::ArchiveSearch => self.search_in_archive(window, cx),
             MenuAction::AddContact
             | MenuAction::AddToCalendar
             | MenuAction::ViewProfile(_)
@@ -1303,4 +1349,37 @@ impl MainView {
             .into_any_element(),
         )
     }
+}
+
+/// `SpellingHighlighter::fillSpellcheckerMenu`.
+fn spelling_entries(
+    range: std::ops::Range<usize>,
+    word: String,
+    found: crate::spelling::Lookup,
+) -> Vec<Entry> {
+    let item = |label: &str, action| Entry::item(label, None, true, action);
+    if found.correct {
+        return if crate::spelling::in_dictionary(&word) {
+            vec![item(
+                "Remove from Dictionary",
+                MenuAction::SpellRemove(word),
+            )]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut out = vec![
+        item("Add to Dictionary", MenuAction::SpellAdd(word.clone())),
+        item("Ignore word", MenuAction::SpellIgnore(word.clone())),
+    ];
+    if !found.suggestions.is_empty() {
+        out.push(Entry::Separator);
+    }
+    out.extend(found.suggestions.into_iter().map(|with| {
+        item(
+            &with,
+            MenuAction::SpellReplace(range.clone(), word.clone(), with.clone()),
+        )
+    }));
+    out
 }

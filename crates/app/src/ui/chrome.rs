@@ -577,13 +577,40 @@ impl MainView {
         glyph: Icon,
         (w, h): (f32, f32),
         icon_at: Option<(f32, f32)>,
-        (ripple_at, ripple_size): ((f32, f32), f32),
-        (fg, fg_over): (Color, Color),
+        ripple: ((f32, f32), f32),
+        colors: (Color, Color),
         window: &Window,
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> gpui::Stateful<Div> {
-        let p = self.palette();
+        let over = self.palette().window_bg_over;
+        self.icon_button_rippled(
+            id,
+            glyph,
+            (w, h),
+            icon_at,
+            ripple,
+            (colors, over),
+            window,
+            cx,
+            on_click,
+        )
+    }
+
+    /// [`Self::icon_button`] with a ripple of its own color.
+    #[allow(clippy::too_many_arguments)]
+    fn icon_button_rippled(
+        &self,
+        id: &'static str,
+        glyph: Icon,
+        (w, h): (f32, f32),
+        icon_at: Option<(f32, f32)>,
+        (ripple_at, ripple_size): ((f32, f32), f32),
+        ((fg, fg_over), ripple_color): ((Color, Color), Color),
+        window: &Window,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<Div> {
         let over = self
             .button_hovered
             .as_ref()
@@ -604,7 +631,7 @@ impl MainView {
             .left(px(ripple_at.0))
             .top(px(ripple_at.1))
             .size(px(ripple_size))
-            .children(self.ripple_layer(id, ripple_size, ripple_size, p.window_bg_over, true));
+            .children(self.ripple_layer(id, ripple_size, ripple_size, ripple_color, true));
         div()
             .id(id)
             .relative()
@@ -1399,7 +1426,8 @@ impl MainView {
         use gpui::Focusable;
         let p = self.palette();
         let focused = self.search.focus_handle(cx).is_focused(window);
-        let has_text = !self.search.read(cx).is_empty() || self.search_ui.open;
+        let typed = !self.search.read(cx).is_empty();
+        let has_text = typed || (self.search_ui.open && self.search_ui.in_chat.is_none());
         let cancel = has_text.then(|| {
             let over = self
                 .button_hovered
@@ -1439,23 +1467,24 @@ impl MainView {
                 )
         });
         // With no stories to show (`ui/stories.rs`) only our own "add a story".
-        let stories = (!focused && !has_text && self.stories_ui.empty()).then(|| {
-            let color = p.dialogs_menu_icon_fg;
-            div()
-                .absolute()
-                .right(px(STORIES_ADD_RIGHT))
-                .top_0()
-                .h_full()
-                .flex()
-                .items_center()
-                .child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, _| paint_story_add(bounds, color, window),
+        let stories =
+            (!focused && !self.search_ui.open && !typed && self.stories_ui.empty()).then(|| {
+                let color = p.dialogs_menu_icon_fg;
+                div()
+                    .absolute()
+                    .right(px(STORIES_ADD_RIGHT))
+                    .top_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| paint_story_add(bounds, color, window),
+                        )
+                        .size(px(STORIES_ADD_SIZE)),
                     )
-                    .size(px(STORIES_ADD_SIZE)),
-                )
-        });
+            });
         div()
             .id("search-field")
             .relative()
@@ -1470,7 +1499,11 @@ impl MainView {
                 d.border_1().border_color(c(p.window_bg_ripple))
             })
             .pl(px(SEARCH_MARGIN_LEFT))
-            .pr(px(SEARCH_MARGIN_RIGHT))
+            .pr(px(if self.search_from_available() {
+                SEARCH_MARGIN_RIGHT + super::search_in::FIELD_FROM
+            } else {
+                SEARCH_MARGIN_RIGHT
+            }))
             .pt(px(SEARCH_MARGIN_TOP))
             .cursor(gpui::CursorStyle::IBeam)
             .on_mouse_down(
@@ -1485,6 +1518,7 @@ impl MainView {
             )
             .child(self.search.clone())
             .children(cancel)
+            .children(self.render_search_field_buttons(typed, window, cx))
             .children(stories)
     }
 
@@ -1651,7 +1685,7 @@ impl MainView {
     // ----- The chat header -----
 
     /// `TopBarWidget`'s buttons on the right: search, call (users), the info panel
-    /// toggle (not in one column), the menu. None of them works yet.
+    /// toggle (not in one column), the menu. Calls and the panel don't work yet.
     pub(super) fn render_top_bar_buttons(
         &self,
         chat: &DialogItem,
@@ -1679,7 +1713,7 @@ impl MainView {
             colors,
             window,
             cx,
-            |_, _, _| {},
+            |this, window, cx| this.search_in_open_chat(window, cx),
         ));
         row = row.child(div().w(px(TOP_BAR_CALL_SKIP)));
         if calls {
@@ -1746,23 +1780,41 @@ impl MainView {
     // ----- The message field -----
 
     /// `historyAttach`: on the left of the field.
-    pub(super) fn render_attach(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<Div> {
+    pub(super) fn render_attach(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        use super::message_actions::EditAttach;
         let p = self.palette();
-        self.icon_button(
+        let grey = (p.history_compose_icon_fg, p.history_compose_icon_fg_over);
+        // A message being edited: blue, `historyAddMedia` / `historyReplaceMedia`.
+        let blue = (p.window_bg_active, p.window_bg_active);
+        let attach = self.editing.as_ref().map(|e| e.attach);
+        let (glyph, colors, ripple) = match attach {
+            None => (Icon::InputAttach, grey, p.window_bg_over),
+            Some(EditAttach::Add) => (Icon::InputAttach, blue, p.light_button_bg_over),
+            Some(EditAttach::Replace) => (Icon::InputReplace, blue, p.light_button_bg_over),
+            Some(EditAttach::No) => {
+                return div()
+                    .flex_none()
+                    .w(px(COMPOSE_BUTTON_WIDTH))
+                    .h(px(COMPOSE_BUTTON_HEIGHT))
+                    .into_any_element();
+            }
+        };
+        self.icon_button_rippled(
             "compose-attach",
-            Icon::InputAttach,
+            glyph,
             (COMPOSE_BUTTON_WIDTH, COMPOSE_BUTTON_HEIGHT),
             None,
             (COMPOSE_RIPPLE, 40.),
-            (p.history_compose_icon_fg, p.history_compose_icon_fg_over),
+            (colors, ripple),
             window,
             cx,
-            |_, _, _| {},
+            move |this, _, _| {
+                if attach.is_some() {
+                    this.show_toast("Sending files isn't supported yet.", None);
+                }
+            },
         )
+        .into_any_element()
     }
 
     /// `historySilentToggle` (`HistoryWidget::hasSilentToggle`): a channel we

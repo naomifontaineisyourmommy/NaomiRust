@@ -1143,6 +1143,25 @@ impl Layout {
         out
     }
 
+    /// Where a part of the text is on its lines.
+    pub fn range_rects(&self, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
+        (self.lines.iter())
+            .filter_map(|line| {
+                let from = range.start.max(line.range.start);
+                let till = range.end.min(line.range.end);
+                (from < till).then(|| {
+                    Bounds::from_corners(
+                        point(px(line.x + self.line_x(line, from)), px(line.y)),
+                        point(
+                            px(line.x + self.line_x(line, till)),
+                            px(line.y + self.line_height),
+                        ),
+                    )
+                })
+            })
+            .collect()
+    }
+
     /// A code block's header (it copies the code).
     pub fn pre_header_rect(&self, quote: usize) -> Option<Bounds<Pixels>> {
         let b = self.boxes.iter().find(|b| b.quote == quote)?;
@@ -1346,6 +1365,17 @@ pub struct TextState {
     /// Colors (with their alpha) over ranges of the text, instead of the
     /// spans' own (the live text's word fades).
     pub tints: Option<std::rc::Rc<Tints>>,
+    /// The found words of a message opened from the search.
+    pub found: Option<FoundPart>,
+}
+
+/// `ChatPaintHighlight` of a text's part: the message's highlight gathers
+/// (`collapsion`, 0..1) into the part and fades with `opacity`.
+#[derive(Clone, Debug)]
+pub struct FoundPart {
+    pub range: Range<usize>,
+    pub collapsion: f32,
+    pub opacity: f32,
 }
 
 /// `Message::_linkRipple`: a ripple from the press point, inside the pressed link's
@@ -1547,6 +1577,29 @@ impl Element for RichText {
         }
 
         self.paint_quotes(bounds, window, cx);
+        if let Some(found) = &self.state.found {
+            let color = with_alpha(self.colors.link, 0.25 * found.collapsion * found.opacity);
+            let whole = Bounds::new(point(px(0.), px(0.)), bounds.size);
+            let t = found.collapsion;
+            let between = |a: Pixels, b: Pixels| a + (b - a) * t;
+            for r in self.layout.range_rects(&found.range) {
+                let r = Bounds::from_corners(
+                    point(
+                        bounds.origin.x + between(whole.left(), r.left()),
+                        bounds.origin.y + between(whole.top(), r.top()),
+                    ),
+                    point(
+                        bounds.origin.x + between(whole.right(), r.right()),
+                        bounds.origin.y + between(whole.bottom(), r.bottom()),
+                    ),
+                );
+                window.paint_quad(gpui::fill(r, color));
+                if t < 1. {
+                    // All of its lines come from the same place.
+                    break;
+                }
+            }
+        }
         // "Click to copy" under one-line code: a soft rounded band (ours).
         if let Some((rect, level)) = self.state.code_highlight
             && level > 0.

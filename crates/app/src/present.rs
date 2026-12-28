@@ -16,6 +16,12 @@ pub fn set_server_time_offset(offset: i32) {
     SERVER_TIME_OFFSET.store(offset, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The server's time now.
+pub fn server_now() -> i64 {
+    let offset = SERVER_TIME_OFFSET.load(std::sync::atomic::Ordering::Relaxed);
+    Local::now().timestamp() + i64::from(offset)
+}
+
 /// A server timestamp as local time on this computer's clock.
 fn local(date: i32) -> Option<DateTime<Local>> {
     let offset = SERVER_TIME_OFFSET.load(std::sync::atomic::Ordering::Relaxed);
@@ -302,6 +308,44 @@ pub fn read_date(date: i32, now: DateTime<Local>) -> String {
 /// The local calendar day of a message (for date dividers).
 pub fn day_of(date: i32) -> Option<chrono::NaiveDate> {
     local(date).map(|t| t.date_naive())
+}
+
+/// When a local day starts, by the server's clock.
+pub fn start_of_day(day: chrono::NaiveDate) -> i32 {
+    let offset = SERVER_TIME_OFFSET.load(std::sync::atomic::Ordering::Relaxed);
+    let midnight = day.and_time(chrono::NaiveTime::MIN);
+    // A day without a midnight (the clock moved over it) starts an hour later.
+    let start = Local
+        .from_local_datetime(&midnight)
+        .earliest()
+        .or_else(|| {
+            Local
+                .from_local_datetime(&(midnight + chrono::Duration::hours(1)))
+                .earliest()
+        })
+        .map_or(0, |t| t.timestamp());
+    (start + i64::from(offset)) as i32
+}
+
+/// `QLocale().firstDayOfWeek()`: 0 is Monday.
+pub fn first_weekday() -> u32 {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_IFIRSTDAYOFWEEK};
+        let mut buffer = [0u16; 4];
+        // SAFETY: a null locale name is the user default; the buffer is ours.
+        let n = unsafe {
+            GetLocaleInfoEx(
+                windows::core::PCWSTR::null(),
+                LOCALE_IFIRSTDAYOFWEEK,
+                Some(&mut buffer),
+            )
+        };
+        if n > 1 {
+            return (u32::from(buffer[0]).saturating_sub(u32::from(b'0'))).min(6);
+        }
+    }
+    0
 }
 
 /// Date divider text (`langDayOfMonthFull`): "November 13", with the year when it is

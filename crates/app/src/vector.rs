@@ -154,6 +154,65 @@ pub fn paint_strokes(lines: &[&[(f32, f32)]], stroke: Stroke, color: Rgba, windo
     let _ = window.paint_image(bounds, Corners::default(), image, 0, false);
 }
 
+/// Chrome's mark of a misspelled word (`MisspelledMarker`): a wave `width` long
+/// from `at`, on the bottom of `descent`; `factor` is a tenth of the font's
+/// size. All in device pixels.
+pub fn paint_wave(
+    at: (f32, f32),
+    (width, descent): (f32, f32),
+    factor: f32,
+    color: Rgba,
+    window: &mut Window,
+) {
+    let scale = window.scale_factor();
+    let (w, h) = (width.round().max(1.) as u32, descent.round().max(1.) as u32);
+    if w > 4096 || color.a <= 0. {
+        return;
+    }
+    let to = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+    let rgba = [to(color.r), to(color.g), to(color.b), to(color.a)];
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    ("wave", w, h, rgba, (factor * 64.).round() as i32).hash(&mut hasher);
+    let image = cached(hasher.finish(), || {
+        // `kMarkerWidth` and `kMarkerHeight`: a period is whole pixels.
+        let period = (4. * factor).round().max(1.);
+        let (low, high) = (1.5 * factor, 0.5 * factor);
+        let top = h as f32 - 2. * factor;
+        let mut pb = PathBuilder::new();
+        let mut x = -3. / 8. * period;
+        pb.move_to(x, top + low);
+        let (mut from, mut till) = (low, high);
+        while x < w as f32 + period {
+            let next = x + period / 2.;
+            let middle = x + period / 4.;
+            pb.cubic_to(middle, top + from, middle, top + till, next, top + till);
+            (from, till) = (till, from);
+            x = next;
+        }
+        let mut pixmap = Pixmap::new(w, h)?;
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+        let stroke = SkStroke {
+            width: factor,
+            line_cap: SkCap::Round,
+            line_join: SkJoin::Round,
+            ..SkStroke::default()
+        };
+        pixmap.stroke_path(&pb.finish()?, &paint, &stroke, Transform::identity(), None);
+        Some(to_image(&pixmap))
+    });
+    if let Some(image) = image {
+        let bounds = Bounds::new(
+            point(px(at.0.round() / scale), px(at.1.round() / scale)),
+            size(px(w as f32 / scale), px(h as f32 / scale)),
+        );
+        let _ = window.paint_image(bounds, Corners::default(), image, 0, false);
+    }
+}
+
 /// One kind of a story ring's segments (`Ui::OutlineSegment`).
 #[derive(Clone, Copy)]
 pub struct Segments {

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tdr_api::Client;
-use tdr_data::search::{self, Cursor, FoundMessages, FoundPeers, PeerScope, Scope};
+use tdr_data::search::{self, Cursor, FoundMessages, FoundPeers, PeerScope, PostsFlood, Scope};
 use tdr_data::tdr_storage::{DialogRow, DialogView, MessageRow, PeerKey, PeerKind, PeerRow};
 use tdr_data::{Sync, describe};
 use tokio::sync::mpsc;
@@ -50,6 +50,30 @@ pub enum Request {
         query: String,
         scope: Scope,
         more: bool,
+    },
+    /// The calendar's pictures from `since` to `till`.
+    Days {
+        peer: PeerKey,
+        since: i32,
+        till: i32,
+    },
+    /// How many global posts searches are left; a search that costs nothing
+    /// (`free`: allowed to) starts at once.
+    PostsState {
+        query: String,
+        free: bool,
+    },
+    /// A group's members by a query, for "Show messages from".
+    Members {
+        peer: PeerKey,
+        query: String,
+    },
+    /// The first message since a day (the calendar over the chat).
+    Date {
+        peer: PeerKey,
+        topic: Option<i32>,
+        /// When the day starts.
+        date: i32,
     },
     /// More of "Grossing apps".
     MorePopular,
@@ -97,6 +121,25 @@ pub enum Got {
         /// `None`: the request failed.
         found: Option<FoundMessages>,
     },
+    PostsState {
+        query: String,
+        free: bool,
+        flood: Option<PostsFlood>,
+    },
+    Days {
+        peer: PeerKey,
+        days: Vec<search::DayPicture>,
+    },
+    Members {
+        peer: PeerKey,
+        query: String,
+        rows: Vec<PeerRow>,
+    },
+    Date {
+        peer: PeerKey,
+        topic: Option<i32>,
+        id: Option<i32>,
+    },
 }
 
 /// A chat, person or app in the search.
@@ -120,6 +163,9 @@ pub struct SearchPeer {
 pub struct FoundItem {
     pub chat: SearchPeer,
     pub message: Arc<MessageItem>,
+    /// In one chat's search: the row with its sender in the chat's place
+    /// (`HistoryItem::displayFrom`).
+    pub sender: Option<Box<DialogItem>>,
     /// Whose it is, for voice messages: "Sender" and "Sender → Chat".
     pub from: String,
 }
@@ -164,6 +210,29 @@ pub enum Answer {
         /// There is a next page.
         next: bool,
     },
+    /// The global posts search's state (`None`: it could not be asked).
+    /// `searching`: the messages follow.
+    PostsState {
+        query: String,
+        flood: Option<PostsFlood>,
+        searching: bool,
+    },
+    /// Days of the calendar with their pictures, the newest first.
+    Days {
+        peer: PeerKey,
+        days: Vec<search::DayPicture>,
+    },
+    Members {
+        peer: PeerKey,
+        query: String,
+        list: Vec<DialogItem>,
+    },
+    /// The day's message (`None`: there is nothing since).
+    Date {
+        peer: PeerKey,
+        topic: Option<i32>,
+        id: Option<i32>,
+    },
 }
 
 /// The chats by name, as they stood at `made`.
@@ -191,6 +260,9 @@ pub struct State {
     index: Option<Index>,
     cursors: HashMap<(String, Scope), Option<Cursor>>,
     asking: HashSet<(String, Scope)>,
+    /// How many messages a supergroup's search found, before the search went
+    /// on to the group it was made from.
+    before_old: HashMap<(String, Scope), i32>,
 }
 
 fn write_keys(keys: &[PeerKey]) -> String {
@@ -451,6 +523,7 @@ impl State {
         sync: &Sync,
         rows: &[MessageRow],
         query: &str,
+        in_chat: bool,
     ) -> anyhow::Result<Vec<FoundItem>> {
         let store = sync.store();
         let ctx = Context::load(store);
@@ -472,18 +545,94 @@ impl State {
                 chat.item.pinned = false;
                 // `!context.search`: no badge after the name either.
                 chat.item.badge = PeerBadge::None;
+                let mut sender = in_chat
+                    .then(|| sender_row(sync, index, &ctx, m, &chat.item))
+                    .flatten();
+                let row = sender.as_mut().unwrap_or(&mut chat.item);
                 if !search::is_tag(query) {
-                    mark_line(&mut chat.item.last, query);
+                    mark_line(&mut row.last, query);
                 }
                 let message = super::message_items(store, m.peer, std::slice::from_ref(m)).pop()?;
                 Some(FoundItem {
                     from: voice_title(sync, &ctx, m, &chat.item),
                     chat,
+                    sender: sender.map(Box::new),
                     message: Arc::new(message),
                 })
             })
             .collect())
     }
+}
+
+/// A found message's row in one chat's search: whose it is, by
+/// `HistoryItem::displayFrom` (in Saved Messages the original sender), without
+/// the sender in its line (`hideSender`).
+fn sender_row(
+    sync: &Sync,
+    index: &Index,
+    ctx: &Context,
+    m: &MessageRow,
+    chat: &DialogItem,
+) -> Option<DialogItem> {
+    let store = sync.store();
+    let me = PeerKey::user(ctx.self_id);
+    if chat.kind == ChatKind::Channel {
+        return None;
+    }
+    let forward = (chat.is_saved || chat.is_replies)
+        .then(|| describe::message_info(m).forward)
+        .flatten();
+    let mut row = chat.clone();
+    row.is_saved = false;
+    plain_sender(&mut row);
+    row.is_replies = false;
+    row.verification = None;
+    row.rights.forum = false;
+    row.last.prefix = None;
+    let hidden = forward
+        .as_ref()
+        .filter(|f| f.from.is_none())
+        .and_then(|f| f.from_name.clone());
+    if let Some(name) = hidden {
+        let author = super::hidden_author(&name);
+        (row.name, row.initials) = (name, author.initials);
+        (row.color, row.photo) = (author.color, None);
+        row.kind = ChatKind::User;
+        return Some(row);
+    }
+    let from = match (forward.and_then(|f| f.from), m.from, m.out) {
+        (Some(from), ..) | (None, Some(from), _) => from,
+        (None, None, true) => me,
+        (None, None, false) => m.peer,
+    };
+    if from == me {
+        // Not "Saved Messages": the account's own name and photo.
+        let peer = store.peer(me).ok().flatten()?;
+        let info = describe::peer_info(&peer);
+        row.initials = super::initials_of(&peer.name, &info);
+        row.color = info.color.unwrap_or_else(|| super::color_index(me.id));
+        row.photo = info.photo;
+        row.name = peer.name;
+        row.kind = ChatKind::User;
+    } else {
+        let peer = search_peer(sync, index, ctx, from)?.item;
+        (row.name, row.initials) = (peer.name, peer.initials);
+        (row.color, row.photo, row.kind) = (peer.color, peer.photo, peer.kind);
+        (row.badge, row.verification) = (peer.badge, peer.verification);
+    }
+    row.peer = from;
+    Some(row)
+}
+
+/// Nothing of the chat stays on its sender's row: counters, status, badge.
+fn plain_sender(row: &mut DialogItem) {
+    row.badge = Default::default();
+    row.lastseen = None;
+    row.unread = 0;
+    row.unread_reactions = 0;
+    row.pinned = false;
+    row.muted = false;
+    row.draft = None;
 }
 
 /// The query's words marked in a found message's line, which starts a little
@@ -727,7 +876,7 @@ pub async fn handle(
             }
         }
         Request::Messages { query, scope, more } => {
-            let key = (query.clone(), scope);
+            let key = (query.clone(), scope.clone());
             let after = if more {
                 match state.cursors.get(&key) {
                     Some(Some(c)) => Some(c.clone()),
@@ -740,8 +889,64 @@ pub async fn handle(
             if !state.asking.insert(key) {
                 return Ok(());
             }
+            if scope == Scope::Posts {
+                spawn(commands, async move {
+                    let asked = search::posts(&client, &query, after).await;
+                    let flood = asked
+                        .as_ref()
+                        .is_err_and(|e| super::flood_seconds(e).is_some());
+                    if flood && !more {
+                        // No free search after all: how many are left?
+                        let flood = search::posts_flood(&client, &query).await;
+                        return Some(Got::PostsState {
+                            query,
+                            free: false,
+                            flood: or_log("posts state", flood),
+                        });
+                    }
+                    Some(Got::Messages {
+                        query,
+                        scope,
+                        more,
+                        found: or_log("posts", asked),
+                    })
+                });
+                return Ok(());
+            }
+            if let Scope::InChat {
+                peer,
+                topic,
+                from,
+                tags,
+            } = scope.clone()
+            {
+                // The cursor of the old group (`migrateFrom`) names it.
+                let peer = after.as_ref().map_or(peer, |c| c.peer);
+                let input = sync.input_peer(peer);
+                let from = from.map(|f| sync.input_peer(f));
+                let offset = after.map_or(0, |c| c.id);
+                spawn(commands, async move {
+                    let found = match (input, from) {
+                        (Some(input), from) if from != Some(None) => {
+                            let from = from.flatten();
+                            let asked =
+                                search::in_chat(&client, input, from, topic, &tags, &query, offset)
+                                    .await;
+                            or_log("chat", asked)
+                        }
+                        _ => None,
+                    };
+                    Some(Got::Messages {
+                        query,
+                        scope,
+                        more,
+                        found,
+                    })
+                });
+                return Ok(());
+            }
             spawn(commands, async move {
-                let found = search::messages(&client, &query, scope, after).await;
+                let found = search::messages(&client, &query, scope.clone(), after).await;
                 Some(Got::Messages {
                     query,
                     scope,
@@ -749,6 +954,45 @@ pub async fn handle(
                     found: or_log("messages", found),
                 })
             });
+        }
+        Request::PostsState { query, free } => {
+            spawn(commands, async move {
+                let flood = search::posts_flood(&client, &query).await;
+                Some(Got::PostsState {
+                    query,
+                    free,
+                    flood: or_log("posts state", flood),
+                })
+            });
+        }
+        Request::Members { peer, query } => {
+            if let Some(input) = sync.input_peer(peer) {
+                spawn(commands, async move {
+                    let found = search::members(&client, &input, &query).await;
+                    let rows = or_log("members", found).unwrap_or_default();
+                    Some(Got::Members { peer, query, rows })
+                });
+            }
+        }
+        Request::Date { peer, topic, date } => {
+            if let Some(input) = sync.input_peer(peer) {
+                spawn(commands, async move {
+                    let found = search::first_since(&client, input, topic, date).await;
+                    let id = or_log("date", found)?;
+                    Some(Got::Date { peer, topic, id })
+                });
+            }
+        }
+        Request::Days { peer, since, till } => {
+            if let Some(input) = sync.input_peer(peer) {
+                spawn(commands, async move {
+                    let days = search::day_pictures(&client, input, since, till).await;
+                    Some(Got::Days {
+                        peer,
+                        days: or_log("days", days)?,
+                    })
+                });
+            }
         }
         Request::MorePopular => {
             if state.popular_asked && !state.popular_next.is_empty() {
@@ -800,6 +1044,11 @@ pub async fn handle(
         }
     }
     Ok(())
+}
+
+/// The basic group a supergroup was made from, by its full info.
+fn migrated_from(sync: &Sync, peer: PeerKey) -> Option<PeerKey> {
+    describe::full_info(&sync.store().peer_full(peer).ok()?)?.migrated_from
 }
 
 async fn ask_popular(client: Client, offset: String) -> Option<Got> {
@@ -935,18 +1184,88 @@ fn received(
             let answer = state.answer_peers(sync, query, scope, Some(&found))?;
             let _ = tx.send(Update::Search(answer));
         }
+        Got::PostsState { query, free, flood } => {
+            state.asking.remove(&(query.clone(), Scope::Posts));
+            let searching = free && flood.is_some_and(|f| f.query_is_free);
+            let _ = tx.send(Update::Search(Answer::PostsState {
+                query: query.clone(),
+                flood,
+                searching,
+            }));
+            if searching {
+                let _ = commands.send(Command::Search(Request::Messages {
+                    query,
+                    scope: Scope::Posts,
+                    more: false,
+                }));
+            }
+        }
+        Got::Days { peer, days } => {
+            let _ = tx.send(Update::Search(Answer::Days { peer, days }));
+        }
+        Got::Members { peer, query, rows } => {
+            sync.store_peers(&rows)?;
+            let list = state.peers(sync, &keys(&rows))?;
+            let _ = tx.send(Update::Search(Answer::Members {
+                peer,
+                query,
+                list: list.into_iter().map(|p| p.item).collect(),
+            }));
+        }
+        Got::Date { peer, topic, id } => {
+            let _ = tx.send(Update::Search(Answer::Date { peer, topic, id }));
+        }
         Got::Messages {
             query,
             scope,
             more,
             found,
         } => {
-            let key = (query.clone(), scope);
+            let key = (query.clone(), scope.clone());
             state.asking.remove(&key);
             // A failed page may be asked for again; a failed search is empty.
             let failed = found.is_none();
-            let found = found.unwrap_or_default();
+            let mut found = found.unwrap_or_default();
             sync.store_peers(&found.peers)?;
+            if !more {
+                state.before_old.remove(&key);
+            }
+            // After a supergroup's own messages come those of the basic group
+            // it was made from (`_migrated`).
+            if let Some(before) = state.before_old.get(&key) {
+                found.total += before;
+            } else if !failed
+                && found.next.is_none()
+                && let Scope::InChat {
+                    peer, topic: None, ..
+                } = scope
+                && let Some(old) = migrated_from(sync, peer)
+            {
+                state.before_old.insert(key.clone(), found.total);
+                found.next = Some(Cursor {
+                    rate: 0,
+                    peer: old,
+                    input: None,
+                    id: 0,
+                });
+                if found.rows.is_empty() {
+                    // Nothing to show yet: on to the old group at once.
+                    state.cursors.insert(key.clone(), found.next);
+                    let _ = commands.send(Command::Search(Request::Messages {
+                        query,
+                        scope,
+                        more: true,
+                    }));
+                    return Ok(());
+                }
+            }
+            if let Some(flood) = found.flood {
+                let _ = tx.send(Update::Search(Answer::PostsState {
+                    query: query.clone(),
+                    flood: Some(flood),
+                    searching: true,
+                }));
+            }
             if !(failed && more) {
                 let next = found.next.map(|mut c| {
                     c.input = c.input.or_else(|| sync.input_peer(c.peer));
@@ -956,7 +1275,8 @@ fn received(
             }
             // Their files may be downloaded without the cache knowing them.
             crate::downloads::remember_messages(&found.rows);
-            let items = state.found_items(sync, &found.rows, &key.0)?;
+            let in_chat = matches!(scope, Scope::InChat { .. });
+            let items = state.found_items(sync, &found.rows, &key.0, in_chat)?;
             let _ = tx.send(Update::Search(Answer::Messages {
                 query,
                 scope,
@@ -1057,7 +1377,12 @@ pub fn demo(
             let mut items = Vec::new();
             for d in all() {
                 for m in sent.get(&d.peer).into_iter().flatten() {
-                    if m.service.is_some() || !demo_fits(scope, &query, d, m) {
+                    let hidden =
+                        scope == Scope::Archive && !archived.iter().any(|a| a.peer == d.peer);
+                    // Only the server knows a thread's messages: a few stand in.
+                    let threaded = matches!(scope, Scope::InChat { topic: Some(_), .. });
+                    let hidden = hidden || (threaded && items.len() >= 3);
+                    if m.service.is_some() || hidden || !demo_fits(&scope, &query, d, m) {
                         continue;
                     }
                     let mut chat = peer(d);
@@ -1069,14 +1394,22 @@ pub fn demo(
                         ..Default::default()
                     };
                     mark_line(&mut chat.item.last, &query);
+                    let sender = matches!(scope, Scope::InChat { .. })
+                        .then(|| demo_sender(&chat.item, m))
+                        .flatten();
                     items.push(FoundItem {
                         from: d.name.clone(),
                         chat,
+                        sender,
                         message: Arc::new(m.clone()),
                     });
                 }
             }
             items.sort_by_key(|i| std::cmp::Reverse(i.message.date));
+            if scope == Scope::Posts && query.is_empty() {
+                // No news: the introduction shows.
+                items.clear();
+            }
             let _ = tx.send(Update::Search(Answer::Messages {
                 query,
                 scope,
@@ -1086,11 +1419,82 @@ pub fn demo(
                 next: false,
             }));
         }
+        Request::PostsState { query, .. } => {
+            let _ = tx.send(Update::Search(Answer::PostsState {
+                query,
+                flood: Some(PostsFlood {
+                    per_day: 10,
+                    left: 9,
+                    next_free: 0,
+                    stars: 10,
+                    query_is_free: false,
+                }),
+                searching: false,
+            }));
+        }
+        Request::Members { peer, query } => {
+            // Those who wrote there, then the demo's other people.
+            let chat = all().find(|d| d.peer == peer);
+            let wrote = sent.get(&peer).into_iter().flatten();
+            let mut list: Vec<DialogItem> = Vec::new();
+            for m in wrote {
+                let who = chat.and_then(|c| demo_sender(c, m));
+                if let Some(who) = who
+                    && !list.iter().any(|d| d.peer == who.peer)
+                {
+                    list.push(*who);
+                }
+            }
+            let people = all().filter(|d| d.kind == ChatKind::User && !d.is_saved);
+            list.extend(people.cloned());
+            let _ = tx.send(Update::Search(Answer::Members { peer, query, list }));
+        }
+        Request::Days { peer, since, till } => {
+            // The demo's pictures are all of one day: one goes to each day back.
+            let list = sent.get(&peer).into_iter().flatten().rev();
+            let days = list
+                .filter_map(|m| search::DayPicture::of(m.id, m.date, m.media_view.as_deref()?))
+                .zip(0..)
+                .map(|(mut day, back)| {
+                    day.date -= back * 86_400;
+                    day
+                })
+                .filter(|day| (since..=till).contains(&day.date))
+                .collect();
+            let _ = tx.send(Update::Search(Answer::Days { peer, days }));
+        }
+        Request::Date { peer, topic, date } => {
+            let list = sent.get(&peer).into_iter().flatten();
+            let id = list.filter(|m| m.date >= date).map(|m| m.id).min();
+            let _ = tx.send(Update::Search(Answer::Date { peer, topic, id }));
+        }
         _ => {}
     }
 }
 
-fn demo_fits(scope: Scope, query: &str, chat: &DialogItem, m: &MessageItem) -> bool {
+fn demo_sender(chat: &DialogItem, m: &MessageItem) -> Option<Box<DialogItem>> {
+    if chat.kind == ChatKind::Channel {
+        return None;
+    }
+    let mut row = chat.clone();
+    plain_sender(&mut row);
+    let (name, _) = match &m.sender {
+        Some((name, color)) => (name.clone(), *color),
+        None if m.out => ("You".into(), 0),
+        None => return Some(Box::new(chat.clone())),
+    };
+    row.is_saved = false;
+    row.peer = m.author.key.unwrap_or(chat.peer);
+    row.name = name;
+    row.initials = m.author.initials.clone();
+    row.color = m.author.color;
+    row.photo = None;
+    row.kind = ChatKind::User;
+    row.rights.forum = false;
+    Some(Box::new(row))
+}
+
+fn demo_fits(scope: &Scope, query: &str, chat: &DialogItem, m: &MessageItem) -> bool {
     use tdr_data::media::{DocKind, MediaView};
     use tdr_data::search::{ChatFilter, MediaFilter as F};
     let text = query.is_empty() || !search::highlights(&m.text, query).is_empty();
@@ -1106,7 +1510,8 @@ fn demo_fits(scope: Scope, query: &str, chat: &DialogItem, m: &MessageItem) -> b
         },
         _ => false,
     };
-    match scope {
+    match *scope {
+        Scope::Archive => text && !m.text.is_empty(),
         Scope::Messages { filter, .. } => {
             text && !m.text.is_empty()
                 && match filter {
@@ -1116,7 +1521,24 @@ fn demo_fits(scope: Scope, query: &str, chat: &DialogItem, m: &MessageItem) -> b
                     ChatFilter::Channels => chat.kind == ChatKind::Channel,
                 }
         }
-        Scope::ChannelPosts => text && !m.text.is_empty() && chat.kind == ChatKind::Channel,
+        Scope::InChat {
+            peer,
+            from,
+            ref tags,
+            ..
+        } => {
+            let has = |tag: &describe::ReactionKey| {
+                m.reactions
+                    .as_ref()
+                    .is_some_and(|r| r.buttons.iter().any(|x| x.key == *tag))
+            };
+            text && chat.peer == peer
+                && from.is_none_or(|f| m.author.key == Some(f))
+                && tags.iter().all(has)
+        }
+        Scope::ChannelPosts | Scope::Posts => {
+            text && !m.text.is_empty() && chat.kind == ChatKind::Channel
+        }
         Scope::Media(f) | Scope::MediaMessages(f) => text && kind(f),
     }
 }

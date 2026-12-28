@@ -3052,6 +3052,7 @@ impl Sync {
         peer: PeerKey,
         root: i32,
         offset_id: i32,
+        add_offset: i32,
         limit: i32,
     ) -> Result<(Vec<MessageRow>, i32)> {
         let access_hash = self.store.access_hash(peer)?;
@@ -3065,7 +3066,7 @@ impl Sync {
                 msg_id: root,
                 offset_id,
                 offset_date: 0,
-                add_offset: 0,
+                add_offset,
                 limit,
                 max_id: 0,
                 min_id: 0,

@@ -121,6 +121,7 @@ async fn main() -> Result<()> {
         ["probe", "bank-card", number] => probe_bank_card(number).await,
         ["probe", "folders"] => probe_folders().await,
         ["probe", "stories"] => probe_stories().await,
+        ["probe", "members"] => probe_members().await,
         ["probe", "post", channel, from, to] => probe_post(
             channel.parse().context("channel id")?,
             from.parse().context("from id")?,
@@ -1665,6 +1666,53 @@ fn probe_post(channel: i64, from: i32, to: i32) -> Result<()> {
             m.fwd_from.is_some(),
             m.post,
             replies
+        );
+    }
+    Ok(())
+}
+
+/// `tdr probe members`: how many members "Show messages from" gets in the
+/// largest cached supergroups, and whether each hides them. Counts only.
+async fn probe_members() -> Result<()> {
+    use tdr_data::tdr_tl::{enums, functions, types};
+    let client = logged_in()?;
+    let sync = Sync::new(client.clone(), open_cache()?)?;
+    let dialogs = sync.store().dialogs(0, 100_000)?;
+    let mut groups: Vec<_> = (dialogs.iter())
+        .filter_map(|d| d.peer.as_ref().filter(|p| p.is_megagroup))
+        .collect();
+    groups.sort_by_key(|p| std::cmp::Reverse(p.members));
+    // The largest ones.
+    for input in groups
+        .iter()
+        .take(12)
+        .filter_map(|p| sync.input_peer(p.key))
+    {
+        let enums::InputPeer::Channel(c) = &input else {
+            continue;
+        };
+        let channel = types::InputChannel {
+            channel_id: c.channel_id,
+            access_hash: c.access_hash,
+        };
+        let full = client
+            .invoke(&functions::channels::GetFullChannel {
+                channel: channel.into(),
+            })
+            .await?;
+        let enums::messages::ChatFull::ChatFull(full) = full;
+        let (count, hidden, visible) = match &full.full_chat {
+            enums::ChatFull::ChannelFull(c) => (
+                c.participants_count,
+                c.participants_hidden,
+                c.can_view_participants,
+            ),
+            _ => continue,
+        };
+        let got = tdr_data::search::members(&client, &input, "").await;
+        println!(
+            "members={count:?} hidden={hidden} can_view={visible} got={:?}",
+            got.map(|l| l.len())
         );
     }
     Ok(())

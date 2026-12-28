@@ -177,8 +177,66 @@ impl MainView {
         let _ = self.commands.send(Command::OpenThread {
             peer,
             root: topic.id,
+            msg_id: None,
         });
         window.focus(&self.input.focus_handle(cx));
+        cx.notify();
+    }
+
+    /// A message of a chat, or of its topic `root` (`None`: the latest ones),
+    /// chosen in the chat's search or calendar.
+    pub(super) fn open_place(
+        &mut self,
+        peer: PeerKey,
+        root: Option<i32>,
+        id: Option<i32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shown =
+            self.selected == Some(peer) && self.thread.as_ref().and_then(|t| t.root) == root;
+        // Already loaded there.
+        if shown && let Some(id) = id.filter(|id| self.messages.iter().any(|m| m.id == *id)) {
+            self.show_message(peer, id, window, cx);
+            return;
+        }
+        let Some(root) = root else {
+            if !shown && self.selected == Some(peer) {
+                // A thread of the same chat makes place for the chat itself.
+                self.save_draft(cx);
+                self.leave_current(cx);
+            }
+            self.go_to_original(peer, id, window, cx);
+            return;
+        };
+        if !shown {
+            let topic = (self.search_ui.in_chat.as_ref()).and_then(|i| i.topic.as_ref());
+            let kind = match topic {
+                Some(t) if t.comments => ThreadKind::Comments,
+                t => ThreadKind::Topic {
+                    title: t.map(|t| t.title.clone()).unwrap_or_default(),
+                },
+            };
+            for pane in std::mem::take(&mut self.back_stack) {
+                self.remember(pane);
+            }
+            self.slide = None;
+            self.save_draft(cx);
+            self.leave_current(cx);
+            self.reset_for_thread(peer);
+            self.thread = Some(ThreadView {
+                root: Some(root),
+                kind,
+                count: None,
+            });
+        }
+        self.pending_focus = id;
+        self.stick_to_bottom = id.is_none();
+        let _ = self.commands.send(Command::OpenThread {
+            peer,
+            root,
+            msg_id: id,
+        });
         cx.notify();
     }
 

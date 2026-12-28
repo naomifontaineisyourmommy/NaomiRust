@@ -14,17 +14,20 @@ use gpui::{
 };
 use tdr_data::chat_actions::ChatAction;
 use tdr_data::describe::PeerKind as ChatKind;
-use tdr_data::search::{ChatFilter, MediaFilter, PeerScope, Scope, is_tag};
+use tdr_data::search::{
+    ChatFilter, MediaFilter, PeerScope, PostsFlood, Scope, is_tag, posts_query,
+};
 use tdr_data::tdr_storage::{PeerKey, PeerKind};
 
 use super::layers::LayerBox;
 use super::media_list::{ListId, MediaKind, MediaList, message_row};
 use super::menus::MenuTag;
+use super::search_in::{self, CalendarBox, FromBox, InChat, Place};
 use super::{Area, MainView, RowUse, c, px, skeleton, text_width};
 use crate::anim::{Simple, ease_in_circ, ease_out_circ, ease_out_quint, linear, mix, value};
 use crate::bridge::Command;
 use crate::bridge::search::{Answer, FoundItem, Request, SearchPeer, Suggest};
-use crate::icons::Icon;
+use crate::icons::{Icon, icon};
 use crate::one_line::one_line;
 use crate::popup_menu::{Entry, MenuAction, PopupMenu};
 use crate::present;
@@ -32,6 +35,8 @@ use crate::scale::{self, lg};
 
 /// `kSearchQueryDelay`: how long a query rests before the server is asked.
 const QUERY_DELAY: Duration = Duration::from_millis(900);
+/// `PostsSearch`'s `kQueryDelay`.
+const POSTS_DELAY: Duration = Duration::from_millis(500);
 /// `slideDuration` and `dialogsFilterSlideDuration`-like tab slides.
 const SLIDE: f32 = 240.;
 const TAB_SLIDE: f32 = 200.;
@@ -50,7 +55,7 @@ const TABS_BAR_TOP: f32 = 30.;
 const TABS_BAR_STROKE: f32 = 6.;
 const TABS_BAR_RADIUS: f32 = 2.;
 /// `searchedBarHeight`, `searchedBarPosition`.
-const HEADER_HEIGHT: f32 = 28.;
+pub(super) const HEADER_HEIGHT: f32 = 28.;
 const HEADER_AT: (f32, f32) = (14., 5.);
 /// `topPeers`.
 const TOP_PHOTO: f32 = 46.;
@@ -205,6 +210,14 @@ enum Row<'a> {
     Loading,
     AppsAbout,
     NoResults,
+    /// Saved Messages' tags, "Search messages in", where, and whose
+    /// (`ui/search_in.rs`).
+    Tags,
+    SearchIn,
+    Place,
+    From,
+    /// Nothing asked in the chat yet.
+    Waiting,
     /// An empty list's text.
     Empty(&'static str),
     PostsIntro,
@@ -221,6 +234,12 @@ pub(super) struct SearchUi {
     refocus: bool,
     /// Stays open without the focus (`Suggestions::persist`).
     persist: bool,
+    /// One chat is searched (`SearchState::inChat`).
+    pub(super) in_chat: Option<InChat>,
+    pub(super) from_box: Option<FromBox>,
+    pub(super) calendar: Option<CalendarBox>,
+    /// The day's message came (`Answer::Date`): it opens with the next frame.
+    jump: Option<(PeerKey, Option<i32>, Option<i32>)>,
     tab: Tab,
     query: String,
     /// The last typing; an older timer does nothing.
@@ -250,6 +269,15 @@ pub(super) struct SearchUi {
     /// "No Results" plays once from here.
     empty_since: Cell<Option<Instant>>,
     empty_image: KeptFrame,
+    /// So does the lens of a search in a chat.
+    waiting_since: Cell<Option<Instant>>,
+    waiting_image: KeptFrame,
+    /// The account has Premium (set each frame).
+    pub(super) premium: bool,
+    /// How many global posts searches are left.
+    flood: Option<PostsFlood>,
+    /// The posts wait for the button (`PostsSearchIntro`).
+    posts_intro: bool,
     /// Channels whose subscribers were asked for.
     counted: RefCell<HashSet<PeerKey>>,
 }
@@ -285,17 +313,54 @@ impl SearchUi {
     }
 
     fn stays(&self) -> bool {
-        self.persist || self.filtered()
+        self.persist || self.filtered() || self.in_chat.is_some()
+    }
+
+    /// Only this chat's messages are searched, not all chats.
+    fn inside(&self) -> Option<&InChat> {
+        self.in_chat.as_ref().filter(|i| i.chat().is_some())
+    }
+
+    /// The chats searched by name in the tab: none once a chat is searched, in
+    /// "My Messages" too (`SearchState::filterChatsList`).
+    fn peer_scope(&self) -> Option<PeerScope> {
+        match &self.in_chat {
+            Some(_) => None,
+            None => self.tab.peers(),
+        }
+    }
+
+    /// Another place or sender: no row is the open one.
+    pub(super) fn forget_opened(&mut self) {
+        self.opened = None;
     }
 
     fn scope(&self) -> Option<Scope> {
         let some = !self.query.is_empty();
+        if let Some(inside) = self.inside() {
+            let from = inside.from.as_ref().map(|d| d.peer);
+            let asked = some || from.is_some() || !inside.tags.is_empty();
+            return asked
+                .then(|| {
+                    Some(Scope::InChat {
+                        peer: inside.peer?,
+                        topic: inside.topic_root(),
+                        from,
+                        tags: inside.tags.clone(),
+                    })
+                })
+                .flatten();
+        }
+        if (self.in_chat.as_ref()).is_some_and(|i| i.place == Place::Archive) {
+            return some.then_some(Scope::Archive);
+        }
         Some(match self.tab {
             Tab::Chats if some => Scope::Messages {
                 filter: self.filter,
                 from_archive: !self.not_archive,
             },
             Tab::Channels if some => Scope::ChannelPosts,
+            Tab::Posts if self.premium => Scope::Posts,
             Tab::Media(kind) => {
                 let filter = match kind {
                     MediaKind::Photo => MediaFilter::Photo,
@@ -366,6 +431,22 @@ impl SearchUi {
             rows.push(Row::Header(title.into(), link));
             if open { count } else { count.min(COLLAPSED) }
         };
+        if let Some(inside) = &self.in_chat {
+            rows.push(Row::Tags);
+            rows.push(Row::SearchIn);
+            rows.push(Row::Place);
+            if inside.from.is_some() {
+                rows.push(Row::From);
+            }
+            if self.scope().is_none() {
+                rows.push(Row::Waiting);
+                return rows;
+            }
+            if inside.place != Place::Mine {
+                self.message_rows(&mut rows);
+                return rows;
+            }
+        }
         match self.tab {
             Tab::Chats if !some => {
                 let s = &self.suggest;
@@ -453,7 +534,20 @@ impl SearchUi {
                     rows.push(Row::AppsAbout);
                 }
             }
-            Tab::Posts => rows.push(Row::PostsIntro),
+            Tab::Posts => match &self.found {
+                Some(m) if m.loading && m.items.is_empty() => rows.push(Row::Loading),
+                Some(m) if !m.items.is_empty() => {
+                    let title = if m.query.is_empty() {
+                        "Telegram News"
+                    } else {
+                        "Public posts"
+                    };
+                    rows.push(Row::Header(title.into(), None));
+                    rows.extend(m.items.iter().map(Row::Found));
+                }
+                Some(m) if !self.posts_intro && !m.query.is_empty() => rows.push(Row::NoResults),
+                _ => rows.push(Row::PostsIntro),
+            },
             Tab::Media(_) => self.message_rows(&mut rows),
             Tab::Downloads => {}
         }
@@ -467,14 +561,17 @@ impl SearchUi {
             .found
             .as_ref()
             .filter(|m| !m.loading || !m.items.is_empty());
-        let peers_done = self.peers.done || self.tab.peers().is_none();
+        let peers_done = self.peers.done || self.peer_scope().is_none();
+        let nothing = !rows
+            .iter()
+            .any(|r| !matches!(r, Row::Tags | Row::SearchIn | Row::Place | Row::From));
         match found {
             Some(m) if !m.items.is_empty() => {
                 // The wording of Telegram's own language pack: the built-in
                 // strings of tdesktop still say "Found N messages".
                 let noun = if m.total == 1 { "message" } else { "messages" };
                 let text = format!("{} {noun} found", m.total);
-                let link = (self.tab == Tab::Chats).then(|| {
+                let link = matches!(m.scope, Scope::Messages { .. }).then(|| {
                     let label = if self.filter == ChatFilter::All && self.not_archive {
                         "Non archived"
                     } else {
@@ -486,7 +583,7 @@ impl SearchUi {
                 rows.extend(m.items.iter().map(Row::Found));
             }
             Some(_) if peers_done => {
-                if rows.is_empty() {
+                if nothing {
                     rows.push(Row::NoResults);
                 }
             }
@@ -495,6 +592,47 @@ impl SearchUi {
                 rows.push(Row::Loading);
             }
         }
+    }
+}
+
+/// `PostsSearchIntro`'s button.
+const POSTS_BUTTON: &str = "posts-button";
+const POSTS_BUTTON_SIZE: (f32, f32) = (200., 42.);
+
+/// What the Posts tab offers while it has no messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostsIntro {
+    /// The account needs Premium.
+    Premium,
+    /// Nothing typed: no button.
+    Start,
+    Search,
+    /// No free searches left today.
+    Limit,
+}
+
+impl PostsIntro {
+    fn of(premium: bool, flood: Option<PostsFlood>, query: &str) -> Self {
+        if !premium {
+            Self::Premium
+        } else if flood.is_some_and(|f| f.left == 0) {
+            Self::Limit
+        } else if query.is_empty() {
+            Self::Start
+        } else {
+            Self::Search
+        }
+    }
+}
+
+/// `FormatCountdownTill`.
+fn countdown(seconds: i64) -> String {
+    let s = seconds.max(0);
+    let (h, m, s) = (s / 3600, s % 3600 / 60, s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
     }
 }
 
@@ -553,6 +691,13 @@ impl MainView {
     /// panel needs before it is drawn.
     pub(super) fn step_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use gpui::Focusable;
+        let premium = self.reactions_ui.premium;
+        if std::mem::replace(&mut self.search_ui.premium, premium) != premium
+            && self.search_ui.open
+            && self.search_ui.tab == Tab::Posts
+        {
+            self.ask_search(false, cx);
+        }
         let focused = self.search.focus_handle(cx).is_focused(window);
         if self.layers.any() {
             if self.search_ui.focused && !focused {
@@ -593,6 +738,10 @@ impl MainView {
         {
             window.request_animation_frame();
         }
+        if let Some((peer, topic, id)) = ui.jump.take() {
+            self.open_place(peer, topic, id, window, cx);
+        }
+        let ui = &mut self.search_ui;
         if !ui.open {
             return;
         }
@@ -600,6 +749,22 @@ impl MainView {
         if ui.tab == Tab::Downloads && !self.layers.any() && self.downloads_ui.query != ui.query {
             self.downloads_ui.query = ui.query.clone();
             self.refresh_downloads_list();
+        }
+        let ui = &mut self.search_ui;
+        // The next free search came (`PostsSearch::recheck`).
+        if ui.tab == Tab::Posts
+            && ui.posts_intro
+            && let Some(flood) = &mut ui.flood
+            && flood.left == 0
+            && flood.next_free > 0
+            && i64::from(flood.next_free) <= present::server_now()
+            && let Some(m) = &ui.found
+        {
+            flood.next_free = 0;
+            let _ = self.commands.send(Command::Search(Request::PostsState {
+                query: m.query.clone(),
+                free: false,
+            }));
         }
         // More when the end is near.
         let (viewport, max, offset) = self.scroll_metrics(Area::Search);
@@ -617,7 +782,7 @@ impl MainView {
             m.loading = true;
             let _ = self.commands.send(Command::Search(Request::Messages {
                 query: m.query.clone(),
-                scope: m.scope,
+                scope: m.scope.clone(),
                 more: true,
             }));
         }
@@ -650,19 +815,32 @@ impl MainView {
         let _ = self.commands.send(Command::Search(Request::Open));
     }
 
+    /// The search of one chat takes the panel at once, without the
+    /// suggestions; the query stays.
+    pub(super) fn start_search_in(&mut self, inside: InChat) {
+        self.open_search();
+        let ui = &mut self.search_ui;
+        ui.shown = None;
+        ui.slide = None;
+        ui.persist = false;
+        ui.opened = None;
+        ui.tab = Tab::Chats;
+        ui.waiting_since.set(None);
+        ui.in_chat = Some(inside);
+    }
+
     fn close_search(&mut self, cx: &mut Context<Self>) {
         let ui = &mut self.search_ui;
         if !ui.open {
             return;
         }
+        let inside = ui.in_chat.take().is_some();
         ui.open = false;
         ui.persist = false;
         ui.opened = None;
         let from = value(&ui.shown, 1.);
-        ui.shown = ui
-            .query
-            .is_empty()
-            .then(|| Simple::new(from, 0., SLIDE, ease_out_quint));
+        ui.shown =
+            (ui.query.is_empty() && !inside).then(|| Simple::new(from, 0., SLIDE, ease_out_quint));
         // Its lists go with the animation (`Suggestions::hide`).
         if ui.shown.is_none() {
             ui.forget();
@@ -691,14 +869,24 @@ impl MainView {
     }
 
     /// The search closed, the focus back in the chat.
-    fn leave_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn leave_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use gpui::Focusable;
         self.search_ui.focused = false;
+        let inside = self.search_ui.in_chat.take();
+        if inside.is_some() {
+            // Without the slide of the suggestions.
+            self.search_ui.shown = None;
+        }
         self.close_search(cx);
         if self.selected.is_some() {
             window.focus(&self.input.focus_handle(cx));
         } else {
             window.focus(&self.focus);
+        }
+        if let Some(inside) = inside {
+            self.search_ui.shown = None;
+            self.search_ui.forget();
+            self.search_in_left(inside, window, cx);
         }
     }
 
@@ -728,14 +916,21 @@ impl MainView {
 
     /// Asks for what the tab shows: chats that are here at once, the server
     /// after a pause in typing.
-    fn ask_search(&mut self, typed: bool, cx: &mut Context<Self>) {
+    pub(super) fn ask_search(&mut self, typed: bool, cx: &mut Context<Self>) {
         let ui = &mut self.search_ui;
         ui.typed += 1;
         ui.scroll.set_offset(Default::default());
         ui.empty_since.set(None);
+        if !ui.query.is_empty() {
+            ui.waiting_since.set(None);
+        }
         ui.media.clear();
+        ui.posts_intro = false;
         ui.found = ui.scope().map(|scope| Messages {
-            query: ui.query.clone(),
+            query: match scope {
+                Scope::Posts => posts_query(&ui.query),
+                _ => ui.query.clone(),
+            },
             scope,
             items: Vec::new(),
             total: 0,
@@ -745,7 +940,7 @@ impl MainView {
         ui.peers.done = false;
         if ui.query.is_empty() {
             ui.peers = Peers::default();
-        } else if let Some(scope) = ui.tab.peers() {
+        } else if let Some(scope) = ui.peer_scope() {
             if !typed {
                 ui.peers = Peers::default();
             }
@@ -754,6 +949,8 @@ impl MainView {
                 scope,
                 server: false,
             }));
+        } else {
+            ui.peers = Peers::default();
         }
         let now = !typed || ui.query.is_empty();
         if now {
@@ -762,8 +959,13 @@ impl MainView {
             return;
         }
         let typed = ui.typed;
+        let delay = if ui.tab == Tab::Posts {
+            POSTS_DELAY
+        } else {
+            QUERY_DELAY
+        };
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(QUERY_DELAY).await;
+            cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |this, _| {
                 if this.search_ui.typed == typed {
                     this.ask_search_server();
@@ -777,13 +979,20 @@ impl MainView {
     fn ask_search_server(&mut self) {
         let ui = &self.search_ui;
         if let Some(m) = &ui.found {
-            let _ = self.commands.send(Command::Search(Request::Messages {
-                query: m.query.clone(),
-                scope: m.scope,
-                more: false,
-            }));
+            let query = m.query.clone();
+            // A posts search is counted: first, does this one cost nothing?
+            let request = if m.scope == Scope::Posts && !query.is_empty() {
+                Request::PostsState { query, free: true }
+            } else {
+                Request::Messages {
+                    query,
+                    scope: m.scope.clone(),
+                    more: false,
+                }
+            };
+            let _ = self.commands.send(Command::Search(request));
         }
-        if let Some(scope) = ui.tab.peers()
+        if let Some(scope) = ui.peer_scope()
             && !ui.query.is_empty()
         {
             let _ = self.commands.send(Command::Search(Request::Peers {
@@ -811,7 +1020,7 @@ impl MainView {
                 global,
                 done,
             } => {
-                if ui.query != query || ui.tab.peers() != Some(scope) || (ui.peers.done && !done) {
+                if ui.query != query || ui.peer_scope() != Some(scope) || (ui.peers.done && !done) {
                     return;
                 }
                 // Until the server answers, its last results stay.
@@ -844,7 +1053,11 @@ impl MainView {
                     }
                 }
                 m.total = total.max(m.items.len() as i32);
-                if !next && !matches!(scope, Scope::Messages { .. }) {
+                let counted = matches!(
+                    scope,
+                    Scope::Messages { .. } | Scope::InChat { .. } | Scope::Archive
+                );
+                if !next && !counted {
                     // Loaded to the end (`searchListReceived`).
                     m.total = m.items.len() as i32;
                 }
@@ -869,6 +1082,27 @@ impl MainView {
                     }
                 }
             }
+            Answer::PostsState {
+                query,
+                flood,
+                searching,
+            } => {
+                let known = flood.is_some();
+                if known {
+                    ui.flood = flood;
+                }
+                if let Some(m) = &mut ui.found
+                    && m.scope == Scope::Posts
+                    && m.query == query
+                    && !searching
+                {
+                    m.loading = false;
+                    ui.posts_intro = known;
+                }
+            }
+            Answer::Members { peer, query, list } => self.members_came(peer, &query, list),
+            Answer::Days { peer, days } => self.calendar_days_came(peer, days),
+            Answer::Date { peer, topic, id } => ui.jump = Some((peer, topic, id)),
         }
     }
 
@@ -1126,6 +1360,8 @@ impl MainView {
                         .child(old),
                 )
         });
+        let tabs =
+            (self.search_ui.in_chat.is_none()).then(|| self.render_search_tabs(width, window, cx));
         let ui = &self.search_ui;
         let area = div()
             .id("search-area")
@@ -1176,7 +1412,7 @@ impl MainView {
                         .overflow_hidden()
                         .bg(c(p.dialogs_bg))
                         .opacity(shown)
-                        .child(self.render_search_tabs(width, window, cx))
+                        .children(tabs)
                         .child(area)
                         .children(selection),
                 ),
@@ -1234,16 +1470,24 @@ impl MainView {
         lg(TOP_HEIGHT) * mix(1., lines, open)
     }
 
-    fn search_row_height(&self, row: &Row<'_>, width: f32, viewport: f32, used: f32) -> f32 {
+    fn search_row_height(
+        &self,
+        row: &Row<'_>,
+        (width, viewport): (f32, f32),
+        used: f32,
+        window: &Window,
+    ) -> f32 {
         match row {
+            Row::Tags => self.search_tags_height(width, window),
             Row::Strip => self.strip_height(width),
-            Row::Header(..) => lg(HEADER_HEIGHT),
+            Row::Header(..) | Row::SearchIn => lg(HEADER_HEIGHT),
+            Row::Place | Row::From => lg(search_in::ROW_HEIGHT) + lg(search_in::LINE),
             Row::Chat(_) | Row::Global(_) | Row::Found(_) => lg(super::DIALOG_ROW_HEIGHT),
             Row::Recent(..) => lg(RECENT_HEIGHT),
             Row::Skip => lg(LIST_SKIP),
             Row::Loading => 2. * lg(super::DIALOG_ROW_HEIGHT),
             Row::AppsAbout => lg(38.),
-            Row::NoResults | Row::Empty(_) | Row::PostsIntro => {
+            Row::NoResults | Row::Waiting | Row::Empty(_) | Row::PostsIntro => {
                 (viewport - used).max(lg(EMPTY_MIN))
             }
         }
@@ -1260,8 +1504,8 @@ impl MainView {
         let mut y = 0.;
         let mut root = div().relative().w(gpui::px(width)).flex_none();
         for row in self.search_ui.rows() {
-            let h = self.search_row_height(&row, width, viewport, y);
-            if y + h >= from && y <= till {
+            let h = self.search_row_height(&row, (width, viewport), y, window);
+            if h > 0. && y + h >= from && y <= till {
                 root = root.child(
                     div()
                         .absolute()
@@ -1301,7 +1545,8 @@ impl MainView {
                 self.render_dialog_row(&peer.item, false, RowUse::Filtered(peer), window, cx)
             }
             Row::Found(found) => {
-                self.render_dialog_row(&found.chat.item, false, RowUse::Found(found), window, cx)
+                let row = found.sender.as_deref().unwrap_or(&found.chat.item);
+                self.render_dialog_row(row, false, RowUse::Found(found), window, cx)
             }
             Row::Global(peer) => self.render_global_peer(peer, window, cx),
             Row::Recent(peer, kind) => self.render_recent(peer, *kind, window, cx),
@@ -1345,6 +1590,11 @@ impl MainView {
                     .children(lines)
                     .into_any_element()
             }
+            Row::Tags => self.render_search_tags(width, window, cx),
+            Row::SearchIn => self.render_search_header("Search messages in", None, window, cx),
+            Row::Place => self.render_search_in_row(false, width, window, cx),
+            Row::From => self.render_search_in_row(true, width, window, cx),
+            Row::Waiting => self.render_waiting(height),
             Row::NoResults => self.render_no_results(height, window, cx),
             Row::PostsIntro => self.render_posts_intro(height, window, cx),
         }
@@ -1897,6 +2147,31 @@ impl MainView {
     }
 
     /// `MakeSearchEmpty`: the animation once, "No Results" and what to try.
+    /// `SearchEmptyIcon::Search`: the lens looking for tracks.
+    fn render_waiting(&self, height: f32) -> AnyElement {
+        let p = self.palette();
+        let ui = &self.search_ui;
+        let font = scale::font(FONT);
+        let since = ui.waiting_since.get().unwrap_or_else(|| {
+            let now = Instant::now();
+            ui.waiting_since.set(Some(now));
+            now
+        });
+        let top = ((height - lg(EMPTY_SIZE)) / 3.).max(0.).floor();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(gpui::px(top))
+            .text_size(font.size)
+            .line_height(font.line_height())
+            .text_color(c(p.window_sub_text_fg))
+            .child(empty_picture(&LENS, since, ui.waiting_image.clone()))
+            .child(div().mt(px(EMPTY_SKIP)).child("Search for messages"))
+            .into_any_element()
+    }
+
     fn render_no_results(
         &self,
         height: f32,
@@ -1911,8 +2186,14 @@ impl MainView {
             ui.empty_since.set(Some(now));
             now
         });
-        let restricted = ui.tab == Tab::Chats && (ui.filter != ChatFilter::All || ui.not_archive);
-        let about = if is_tag(&ui.query) {
+        let restricted = ui
+            .scope()
+            .is_some_and(|s| matches!(s, Scope::Messages { .. }))
+            && (ui.filter != ChatFilter::All || ui.not_archive);
+        let about = if ui.query.is_empty() {
+            // Only whose messages was asked.
+            String::new()
+        } else if is_tag(&ui.query) {
             "Try another hashtag.".to_string()
         } else {
             format!(
@@ -1931,7 +2212,7 @@ impl MainView {
             .text_size(font.size)
             .line_height(font.line_height())
             .text_color(c(p.window_sub_text_fg))
-            .child(no_results_picture(since, ui.empty_image.clone()))
+            .child(empty_picture(&NO_RESULTS, since, ui.empty_image.clone()))
             .child(
                 div()
                     .mt(px(EMPTY_SKIP))
@@ -1966,26 +2247,146 @@ impl MainView {
             .into_any_element()
     }
 
-    /// `PostsSearchIntro` for accounts without Premium.
+    /// `PostsSearchIntro`: what the search needs, or how many are left today.
     fn render_posts_intro(
         &self,
         height: f32,
-        _window: &Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette();
+        let ui = &self.search_ui;
+        let intro = PostsIntro::of(ui.premium, ui.flood, &ui.query);
         let font = scale::font(FONT);
         let title = scale::font(16.);
-        let footer = scale::font(12.);
+        let small = scale::font(12.);
         let over = self
             .button_hovered
             .as_ref()
-            .is_some_and(|h| h.as_ref() == "posts-premium");
+            .is_some_and(|h| h.as_ref() == POSTS_BUTTON);
+        let left = ui.flood.map_or(0, |f| f.left);
+        let (head, lines) = match (&intro, ui.flood) {
+            (PostsIntro::Limit, Some(f)) => {
+                let noun = if f.per_day == 1 { "query" } else { "queries" };
+                (
+                    "Limit Reached",
+                    [
+                        format!("You can make up to {}", f.per_day),
+                        format!("search {noun} per day."),
+                    ],
+                )
+            }
+            _ => (
+                "Global Search",
+                [
+                    "Type a keyword to search for".to_string(),
+                    "posts from public channels.".to_string(),
+                ],
+            ),
+        };
+        let footer = match intro {
+            PostsIntro::Premium => "Global search is a Premium feature.".to_string(),
+            PostsIntro::Limit => String::new(),
+            _ if ui.flood.is_none() => String::new(),
+            _ => {
+                let noun = if left == 1 { "search" } else { "searches" };
+                format!("{left} free {noun} remaining today")
+            }
+        };
+        let fg = c(if over {
+            p.active_button_fg_over
+        } else {
+            p.active_button_fg
+        });
+        let label = |text: &str| div().whitespace_nowrap().child(text.to_string());
+        let button = match intro {
+            PostsIntro::Start => None,
+            PostsIntro::Premium => Some(label("Subscribe to Premium").into_any_element()),
+            PostsIntro::Search => {
+                // `SetSearchButtonLabel`: the lens, the query, an arrow.
+                let mut faded = fg;
+                faded.a *= 0.6;
+                let glyph = p.window_fg_active;
+                let icons = crate::icons::icon_width(Icon::BoxSearch, window)
+                    + crate::icons::icon_width(Icon::MiniArrow, window)
+                    + lg(12.)
+                    + lg(6.)
+                    + lg(2.)
+                    + lg(8.);
+                let word = text_width(window, "Search ", FONT, FontWeight::SEMIBOLD).ceil();
+                let room = lg(POSTS_BUTTON_SIZE.0) - icons - word;
+                let w = text_width(window, &ui.query, FONT, FontWeight::SEMIBOLD).ceil() + 1.;
+                Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(div().ml(px(12.)).mr(px(6.)).mt(px(1.)).child(icon(
+                            Icon::BoxSearch,
+                            glyph,
+                            window,
+                        )))
+                        .child(div().flex_none().w(gpui::px(word)).child(label("Search ")))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(gpui::px(w.min(room)))
+                                .h(font.line_height())
+                                .text_color(faded)
+                                .child(one_line(ui.query.clone())),
+                        )
+                        .child(div().ml(px(2.)).mr(px(8.)).mt(px(1.)).child(icon(
+                            Icon::MiniArrow,
+                            glyph,
+                            window,
+                        )))
+                        .into_any_element(),
+                )
+            }
+            PostsIntro::Limit => {
+                let flood = ui.flood.unwrap_or_default();
+                let wait = i64::from(flood.next_free) - present::server_now();
+                if wait > 0 {
+                    crate::repaint::after_ms(1000);
+                }
+                let mut faded = fg;
+                faded.a *= 0.7;
+                Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .child(label("Search for "))
+                                .child(icon(Icon::PremiumStar, p.window_fg_active, window))
+                                .child(label(&format!(" {}", flood.stars))),
+                        )
+                        .child(
+                            div()
+                                .text_size(scale::font(11.).size)
+                                .line_height(scale::font(11.).line_height())
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(faded)
+                                .child(label(&format!(
+                                    "free search unlocks in {}",
+                                    countdown(wait)
+                                ))),
+                        )
+                        .into_any_element(),
+                )
+            }
+        };
         let content = f32::from(title.line_height())
             + 2. * f32::from(font.line_height())
-            + lg(4. + 4. + 16. + 42. + 12.)
-            + f32::from(footer.line_height());
-        let line = |text: &'static str| div().whitespace_nowrap().child(text);
+            + lg(4. + 4. + 16. + 12.)
+            + if button.is_some() {
+                lg(POSTS_BUTTON_SIZE.1)
+            } else {
+                0.
+            }
+            + f32::from(small.line_height());
         div()
             .size_full()
             .flex()
@@ -2001,63 +2402,87 @@ impl MainView {
                     .line_height(title.line_height())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(p.window_bold_fg))
-                    .child(line("Global Search")),
+                    .child(label(head)),
             )
             // `setTryMakeSimilarLines`.
             .child(
                 div()
                     .mt(px(8.))
+                    .mb(px(16.))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .child(line("Type a keyword to search for"))
-                    .child(line("posts from public channels.")),
+                    .children(lines.iter().map(|l| label(l))),
             )
-            .child(
+            .children(button.map(|content| {
                 // `defaultActiveButton`.
                 div()
-                    .id("posts-premium")
-                    .mt(px(16.))
-                    .w(px(200.))
-                    .h(px(42.))
+                    .id(POSTS_BUTTON)
+                    .w(px(POSTS_BUTTON_SIZE.0))
+                    .h(px(POSTS_BUTTON_SIZE.1))
                     .rounded(px(4.))
+                    .overflow_hidden()
                     .flex()
                     .justify_center()
-                    .pt(px(12.))
+                    .items_center()
                     .cursor_pointer()
                     .bg(c(if over {
                         p.active_button_bg_over
                     } else {
                         p.active_button_bg
                     }))
-                    .text_color(c(if over {
-                        p.active_button_fg_over
-                    } else {
-                        p.active_button_fg
-                    }))
+                    .text_color(fg)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(line("Subscribe to Premium"))
+                    .child(content)
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        this.button_hovered = hovered.then(|| "posts-premium".into());
+                        this.button_hovered = hovered.then(|| POSTS_BUTTON.into());
                         cx.notify();
                     }))
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_premium();
-                        cx.notify();
-                    })),
-            )
+                    .on_click(cx.listener(|this, _, _, cx| this.posts_button_clicked(cx)))
+            }))
             .child(
                 div()
                     .mt(px(12.))
-                    .text_size(footer.size)
-                    .line_height(footer.line_height())
-                    .child(line("Global search is a Premium feature.")),
+                    .text_size(small.size)
+                    .line_height(small.line_height())
+                    .child(label(&footer)),
             )
             .into_any_element()
     }
 
     // ----- Clicks -----
+
+    /// "Subscribe to Premium", or the search itself.
+    fn posts_button_clicked(&mut self, cx: &mut Context<Self>) {
+        let ui = &mut self.search_ui;
+        match PostsIntro::of(ui.premium, ui.flood, &ui.query) {
+            PostsIntro::Premium => self.show_premium(),
+            PostsIntro::Search => self.search_posts_now(),
+            // Stars are never spent from here.
+            PostsIntro::Limit => {
+                self.show_toast("Paid searches are not supported yet.", None);
+            }
+            PostsIntro::Start => {}
+        }
+        cx.notify();
+    }
+
+    /// `PostsSearch::requestSearch`: one of the day's searches is used.
+    fn search_posts_now(&mut self) {
+        let ui = &mut self.search_ui;
+        let Some(m) = &mut ui.found else { return };
+        if m.scope != Scope::Posts || m.loading {
+            return;
+        }
+        m.loading = true;
+        ui.posts_intro = false;
+        let _ = self.commands.send(Command::Search(Request::Messages {
+            query: m.query.clone(),
+            scope: Scope::Posts,
+            more: false,
+        }));
+    }
 
     fn remember_found(&mut self, peer: &SearchPeer) {
         if self.chat_item(peer.item.peer).is_none() {
@@ -2105,6 +2530,14 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         let key = found.chat.item.peer;
+        let query = self.search_ui.query.clone();
+        self.highlight_query = (!query.is_empty()).then_some((found.message.id, query));
+        if let Some(inside) = self.search_ui.inside() {
+            let topic = inside.topic_root();
+            self.search_ui.opened = Some((key, found.message.id));
+            self.open_place(key, topic, Some(found.message.id), window, cx);
+            return;
+        }
         if self.chat_item(key).is_none() {
             // The row's item has the found message as its last one: good enough
             // for the header; the chat's own comes when it opens.
@@ -2372,7 +2805,7 @@ impl MainView {
         ui.empty_since.set(None);
         ui.found = Some(Messages {
             query: ui.query.clone(),
-            scope,
+            scope: scope.clone(),
             items: Vec::new(),
             total: 0,
             next: false,
@@ -2473,20 +2906,55 @@ fn recent_status(peer: &SearchPeer, kind: Kind) -> (String, bool) {
     }
 }
 
-/// `noresults.tgs`, played once from `since`; only the frame on screen is kept.
-fn no_results_picture(since: Instant, kept: KeptFrame) -> AnyElement {
-    use std::sync::LazyLock;
-    static ANIMATION: LazyLock<Option<tdr_lottie::Animation>> = LazyLock::new(|| {
-        tdr_lottie::Animation::from_tgs(include_bytes!(
-            "../../../../assets/tdesktop-animations/noresults.tgs"
-        ))
-        .ok()
-    });
+/// An animation of the empty states.
+type Picture = std::sync::LazyLock<Option<tdr_lottie::Animation>>;
+
+static NO_RESULTS: Picture = Picture::new(|| {
+    tdr_lottie::Animation::from_tgs(include_bytes!(
+        "../../../../assets/tdesktop-animations/noresults.tgs"
+    ))
+    .ok()
+});
+
+/// Our cleaned copy of tdesktop's `search.tgs` (`assets/README.md`).
+static LENS: Picture = Picture::new(|| {
+    tdr_lottie::Animation::from_tgs(include_bytes!("../../../../assets/animations/search.tgs")).ok()
+});
+
+/// A frame drawn [`FINER`] times larger and averaged: these drawings repeat
+/// the same outline in several layers, and their half covered edge pixels add
+/// up to a jagged edge otherwise.
+fn smooth_frame(
+    animation: &tdr_lottie::Animation,
+    index: usize,
+    side: u32,
+) -> Option<image::RgbaImage> {
+    const FINER: u32 = 3;
+    let large = animation.render(index, side * FINER, side * FINER)?;
+    let (data, line) = (large.data(), (side * FINER * 4) as usize);
+    Some(image::RgbaImage::from_fn(side, side, |x, y| {
+        let mut sum = [0u32; 4];
+        for row in 0..FINER {
+            let start = (y * FINER + row) as usize * line + (x * FINER * 4) as usize;
+            for pixel in data[start..start + (FINER * 4) as usize].as_chunks::<4>().0 {
+                for (to, from) in sum.iter_mut().zip(pixel) {
+                    *to += u32::from(*from);
+                }
+            }
+        }
+        let [r, g, b, a] = sum.map(|v| ((v + FINER * FINER / 2) / (FINER * FINER)) as u8);
+        // GPUI's images are BGRA.
+        image::Rgba([b, g, r, a])
+    }))
+}
+
+/// A picture played once from `since`; only the frame on screen is kept.
+fn empty_picture(picture: &'static Picture, since: Instant, kept: KeptFrame) -> AnyElement {
     const FPS: f32 = 30.;
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
-            let Some(animation) = ANIMATION.as_ref() else {
+            let Some(animation) = picture.as_ref() else {
                 return;
             };
             let last = animation.frame_count().saturating_sub(1);
@@ -2499,13 +2967,9 @@ fn no_results_picture(since: Instant, kept: KeptFrame) -> AnyElement {
             let mut kept = kept.borrow_mut();
             if kept.as_ref().is_none_or(|k| k.0 != index) {
                 let side = (f32::from(bounds.size.width) * window.scale_factor()).round() as u32;
-                let Some(pixels) = animation.render(index, side, side) else {
+                let Some(image) = smooth_frame(animation, index, side) else {
                     return;
                 };
-                let mut image = image::RgbaImage::new(side, side);
-                for (to, from) in image.pixels_mut().zip(pixels.pixels()) {
-                    to.0 = [from.blue(), from.green(), from.red(), from.alpha()];
-                }
                 let frame = image::Frame::new(image);
                 let made = Arc::new(gpui::RenderImage::new(smallvec::smallvec![frame]));
                 if let Some((_, old)) = kept.replace((index, made)) {
@@ -2524,6 +2988,24 @@ fn no_results_picture(since: Instant, kept: KeptFrame) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn posts_wait_for_a_free_search() {
+        let flood = |left| {
+            Some(PostsFlood {
+                per_day: 10,
+                left,
+                ..Default::default()
+            })
+        };
+        assert_eq!(PostsIntro::of(false, flood(3), "a"), PostsIntro::Premium);
+        assert_eq!(PostsIntro::of(true, flood(3), ""), PostsIntro::Start);
+        assert_eq!(PostsIntro::of(true, flood(3), "a"), PostsIntro::Search);
+        assert_eq!(PostsIntro::of(true, flood(0), "a"), PostsIntro::Limit);
+        assert_eq!(countdown(3725), "1:02:05");
+        assert_eq!(countdown(65), "1:05");
+        assert_eq!(countdown(-4), "0:00");
+    }
 
     #[test]
     fn strip_shows_its_toggle_when_it_does_not_fit() {

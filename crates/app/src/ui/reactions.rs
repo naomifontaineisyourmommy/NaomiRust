@@ -69,6 +69,15 @@ const COUNT_MS: f32 = 200.;
 const FLY_MS: f32 = 300.;
 const FLY_UP: f32 = 50.;
 
+/// `reactionInlineTag*`: a tag without its name.
+pub(super) fn tag_base_width() -> f32 {
+    lg(PADDING[0]) + lg(SIZE) + lg(TAG_SKIP) + lg(PADDING[2])
+}
+
+pub(super) fn tag_height() -> f32 {
+    lg(PADDING[1]) + lg(SIZE) + lg(PADDING[3])
+}
+
 /// The server's reactions as the window needs them.
 #[derive(Default)]
 pub(super) struct ReactionsUi {
@@ -851,13 +860,22 @@ impl MainView {
                                 });
                             }
                         })
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             let key = key.clone();
                             let _ = click.update(cx, |this, cx| {
                                 if let Some(peer) = peer {
-                                    // Tags filter the chat in tdesktop (not here
-                                    // yet); custom emoji may need Premium.
-                                    if tags || this.react_premium_error(msg_id, &key, false) {
+                                    // A tag searches (`searchMessages`); custom
+                                    // emoji may need Premium.
+                                    if tags {
+                                        if this.reactions_ui.premium {
+                                            this.search_tag(key, window, cx);
+                                        } else {
+                                            this.show_premium();
+                                        }
+                                        cx.notify();
+                                        return;
+                                    }
+                                    if this.react_premium_error(msg_id, &key, false) {
                                         cx.notify();
                                         return;
                                     }
@@ -882,7 +900,12 @@ impl MainView {
 
     /// `InlineList::paintSingleBg` for a tag `fill_w` x `h`: its left end,
     /// a plain middle, its right end with the arrow and the dot.
-    fn render_tag_shape(color: gpui::Rgba, opacity: f32, fill_w: f32, h: f32) -> AnyElement {
+    pub(super) fn render_tag_shape(
+        color: gpui::Rgba,
+        opacity: f32,
+        fill_w: f32,
+        h: f32,
+    ) -> AnyElement {
         canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
@@ -1074,7 +1097,7 @@ impl MainView {
     /// The reaction's icon in its pill: an emoji reaction's first frame at
     /// `reactionInlineImage` centered on the `reactionInlineSize` square, a
     /// custom emoji at the custom emoji size in the text's color.
-    fn reaction_icon(&self, key: &ReactionKey, text_fg: gpui::Rgba) -> AnyElement {
+    pub(super) fn reaction_icon(&self, key: &ReactionKey, text_fg: gpui::Rgba) -> AnyElement {
         let key = key.clone();
         let icon = match &key {
             ReactionKey::Emoji(e) => self.reactions_ui.icons.get(e).copied(),

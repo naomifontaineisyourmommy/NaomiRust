@@ -90,6 +90,11 @@ pub enum Icon {
     MenuMarkRead,
     MenuMarkUnread,
     MenuArchive,
+    MenuNews,
+    /// `dialogsSearchTagArrow`, `postsSearchArrow`.
+    MiniArrow,
+    /// `dialogsSearchTagLocked`.
+    MiniTagLock,
     MenuUnarchive,
     MenuBlock,
     MenuAddToFolder,
@@ -120,6 +125,16 @@ pub enum Icon {
     MenuSelect,
     MenuInvite,
     MenuCalendar,
+    /// The search field's calendar and "from" (`dialogsCalendar`,
+    /// `dialogsSearchFrom`), the cross of "Search messages in"
+    /// (`dialogsCancelSearchInPeer`), `menuIconChats`.
+    DialogsCalendar,
+    DialogsSearchFrom,
+    DialogsCancelSearch,
+    MenuChats,
+    /// `calendarNext`, `calendarPrevious` (flipped).
+    CalendarDown,
+    CalendarUp,
     MenuPayment,
     MenuEdited,
     MenuForwarded,
@@ -135,6 +150,8 @@ pub enum Icon {
     MenuDots,
     // The message field (`historyAttach`, `historyAttachEmoji`, the record button).
     InputAttach,
+    /// `historyReplaceMedia`.
+    InputReplace,
     InputSmile,
     InputRecord,
     // `historyAiComposeButton` (three layers) and `historyExpandComposeButton`: SVGs.
@@ -448,6 +465,7 @@ impl Icon {
             Icon::TopBarProfile => Source::Png(icon_bytes!("top_bar_profile")),
             Icon::MenuDots => Source::Png(icon_bytes!("title_menu_dots")),
             Icon::InputAttach => Source::Png(icon_bytes!("chat__input_attach")),
+            Icon::InputReplace => Source::Png(icon_bytes!("chat__input_replace")),
             Icon::InputSmile => Source::Png(icon_bytes!("chat__input_smile_face")),
             Icon::InputRecord => Source::Png(icon_bytes!("chat__input_record")),
             Icon::AiLetters => svg_bytes!("chat__ai_letters", 20, 20),
@@ -569,6 +587,9 @@ impl Icon {
             Icon::MenuFromMainMenu => Source::Png(icon_bytes!("menu__move_from_menu")),
             Icon::MenuMarkRead => Source::Png(icon_bytes!("menu__read")),
             Icon::MenuMarkUnread => Source::Png(icon_bytes!("menu__unread")),
+            Icon::MenuNews => svg_bytes!("menu__news", 24, 24),
+            Icon::MiniArrow => Source::Png(icon_bytes!("dialogs__mini_arrow")),
+            Icon::MiniTagLock => Source::Png(icon_bytes!("dialogs__mini_tag_lock")),
             Icon::MenuArchive => Source::Png(icon_bytes!("menu__archive")),
             Icon::MenuUnarchive => Source::Png(icon_bytes!("menu__unarchive")),
             Icon::MenuBlock => Source::Png(icon_bytes!("menu__block")),
@@ -723,6 +744,11 @@ impl Icon {
             Icon::MenuSelect => icon_bytes!("menu__select"),
             Icon::MenuInvite => icon_bytes!("menu__invite"),
             Icon::MenuCalendar => icon_bytes!("menu__calendar"),
+            Icon::DialogsCalendar => icon_bytes!("dialogs__dialogs_calendar"),
+            Icon::DialogsSearchFrom => icon_bytes!("dialogs__dialogs_search_from"),
+            Icon::DialogsCancelSearch => icon_bytes!("dialogs__dialogs_cancel_search"),
+            Icon::MenuChats => icon_bytes!("menu__chats"),
+            Icon::CalendarDown | Icon::CalendarUp => icon_bytes!("calendar_down"),
             Icon::MenuPayment => icon_bytes!("payments__payment_card"),
             Icon::MenuEdited => icon_bytes!("menu__edited_status"),
             Icon::MenuForwarded => icon_bytes!("menu__forwarded_status"),
@@ -847,7 +873,10 @@ fn tinted(icon: Icon, color: Color, scale_factor: f32) -> Arc<Tinted> {
             image::imageops::FilterType::Triangle,
         );
     }
-    if matches!(icon, Icon::UpArrow | Icon::ExpandArrowSmall) {
+    if matches!(
+        icon,
+        Icon::UpArrow | Icon::ExpandArrowSmall | Icon::CalendarUp
+    ) {
         image::imageops::flip_vertical_in_place(&mut mask);
     }
     let rgba = color.rgba();

@@ -101,6 +101,12 @@ pub enum MenuAction {
     FieldClearFormat,
     FieldLink,
     FieldDate,
+    /// "Spelling": a suggestion instead of the word at its place, the
+    /// dictionary, "Ignore word".
+    SpellReplace(std::ops::Range<usize>, String, String),
+    SpellAdd(String),
+    SpellRemove(String),
+    SpellIgnore(String),
     /// Reply to this message of this chat.
     Reply(PeerKey, i32),
     QuoteReply,
@@ -154,6 +160,8 @@ pub enum MenuAction {
     /// The archive menu's other items (a new window, collapsing, marking read, its
     /// settings and the hint box come later).
     ArchiveStub,
+    /// "Search" of the open archive.
+    ArchiveSearch,
     // Settings' "⋮" menu.
     AddAccount,
     EditProfile,

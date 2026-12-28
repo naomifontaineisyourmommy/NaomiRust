@@ -350,6 +350,9 @@ impl MainView {
                     !crate::app_settings::hide_third_party_verification(),
                 );
             }
+            "naomi-hide-news" => {
+                crate::app_settings::set_hide_news(!crate::app_settings::hide_news());
+            }
             "naomi-transcript-glow" => {
                 crate::app_settings::set_transcript_glow(!crate::app_settings::transcript_glow());
             }
@@ -401,6 +404,13 @@ impl MainView {
                 "Some bots, channels and people have an icon before their name: a mark \
                  of an organization that verified them, not of Telegram. With this on, \
                  these icons are not shown.",
+            ),
+            (
+                "naomi-hide-news",
+                "Hide News in main menu",
+                crate::app_settings::hide_news(),
+                "Accounts with Telegram Premium have \"News\" in the main menu. With \
+                 this on, the menu doesn't show it.",
             ),
         ];
         let mut content = div().flex().flex_col().child(div().flex_none().h(px(SKIP)));
@@ -1890,7 +1900,7 @@ const SCHEMES: [Scheme; 4] = [
 
 /// A setting's explanation under the mouse (`Ui::Tooltip`'s look: `tooltipBg`,
 /// `tooltipFg`, `tooltipBorderFg`), shown after GPUI's tooltip delay.
-struct SettingTip(&'static str);
+pub(super) struct SettingTip(pub(super) &'static str);
 
 impl gpui::Render for SettingTip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

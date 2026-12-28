@@ -142,8 +142,38 @@ pub(super) struct Editing {
     line: FieldLine,
     /// It has media: its caption may be empty.
     media: bool,
+    /// What the attach button does meanwhile.
+    pub(super) attach: EditAttach,
     /// The field before.
     pub(super) draft: (String, Vec<TagSpan>),
+}
+
+/// The attach button of a message being edited (`updateReplaceMediaButton`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EditAttach {
+    /// A text gets a photo or a file.
+    Add,
+    /// Its photo or file changes to another one.
+    Replace,
+    /// Neither (stickers, voice messages, polls, ...).
+    No,
+}
+
+impl EditAttach {
+    /// `Media::allowsEditMedia`.
+    fn of(media: Option<&tdr_data::media::MediaView>) -> Self {
+        use tdr_data::media::{DocKind, MediaView};
+        match media {
+            None | Some(MediaView::WebPage(_)) => EditAttach::Add,
+            Some(MediaView::Photo { .. }) => EditAttach::Replace,
+            Some(MediaView::Document { doc, .. })
+                if !matches!(doc.kind, DocKind::Round | DocKind::Voice | DocKind::Sticker) =>
+            {
+                EditAttach::Replace
+            }
+            _ => EditAttach::No,
+        }
+    }
 }
 
 /// The field's tags for a message's entities (what the field can't hold is
@@ -205,7 +235,7 @@ fn quote_of(
 }
 
 /// `applyFilter`: every word starts one of the name's.
-fn name_matches(name: &str, query: &str) -> bool {
+pub(super) fn name_matches(name: &str, query: &str) -> bool {
     let name = name.to_lowercase();
     query
         .to_lowercase()
@@ -644,53 +674,80 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let p = self.palette();
         let Some(b) = &mut self.forward_box else {
             return div().into_any_element();
         };
         if std::mem::take(&mut b.focus_pending) {
             window.focus(&b.search.focus_handle(cx));
         }
+        let count = b.filtered.len();
+        let all = b.list.as_ref().map_or(8, Vec::len);
+        let empty = if b.list.is_some() {
+            "No chats found"
+        } else {
+            "Loading..."
+        };
+        let (scroll, search) = (b.scroll.clone(), b.search.clone());
+        let rows = cx.processor(|this: &mut Self, range: Range<usize>, window, cx| {
+            range
+                .filter_map(|row| this.render_forward_row(row, window, cx))
+                .collect::<Vec<_>>()
+        });
+        let list = self.peer_box_list("forward-rows", (count, all), empty, &scroll, rows, window);
+        self.peer_box(("Forward to…", "forward-cancel"), search, list, window, cx)
+            .capture_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| this.forward_key(e, cx)))
+            .into_any_element()
+    }
+
+    /// A `PeerListBox`'s rows: `count` shown of `all`, as tall as all of them
+    /// (the search doesn't resize the box); `empty` is said without any.
+    pub(super) fn peer_box_list(
+        &self,
+        id: &'static str,
+        (count, all): (usize, usize),
+        empty: &'static str,
+        scroll: &gpui::UniformListScrollHandle,
+        rows: impl Fn(Range<usize>, &mut Window, &mut gpui::App) -> Vec<gpui::Stateful<gpui::Div>>
+        + 'static,
+        window: &Window,
+    ) -> AnyElement {
+        let p = self.palette();
         let font = scale::font(13.);
-        let title_font = scale::font(16.);
         let window_h = f32::from(window.viewport_size().height) - lg(TITLE_HEIGHT);
         let room =
             window_h - lg(TITLE_HEIGHT_BOX) - lg(SEARCH_HEIGHT) - lg(BUTTONS_HEIGHT) - 2. * lg(20.);
-        // As tall as all the chats: the search doesn't resize the box.
-        let all = b.list.as_ref().map_or(8, Vec::len);
         let list_h = (all as f32 * lg(ROW_HEIGHT))
             .clamp(lg(EMPTY_HEIGHT), lg(MAX_LIST_HEIGHT))
             .min(room.max(lg(ROW_HEIGHT)));
-        let count = b.filtered.len();
-        let rows = if count == 0 {
-            div()
+        if count == 0 {
+            return div()
                 .h(gpui::px(list_h))
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_size(font.size)
                 .text_color(c(p.window_sub_text_fg))
-                .child(if b.list.is_some() {
-                    "No chats found"
-                } else {
-                    "Loading..."
-                })
-                .into_any_element()
-        } else {
-            gpui::uniform_list(
-                "forward-rows",
-                count,
-                cx.processor(|this, range: Range<usize>, window, cx| {
-                    range
-                        .filter_map(|row| this.render_forward_row(row, window, cx))
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .track_scroll(b.scroll.clone())
+                .child(empty)
+                .into_any_element();
+        }
+        gpui::uniform_list(id, count, rows)
+            .track_scroll(scroll.clone())
             .h(gpui::px(list_h))
             .into_any_element()
-        };
-        let search = b.search.clone();
+    }
+
+    /// The box itself: its title, the search field, the rows and "Cancel"
+    /// (`cancel` is the button's id).
+    pub(super) fn peer_box(
+        &self,
+        (title, cancel): (&'static str, &'static str),
+        search: Entity<TextInput>,
+        rows: AnyElement,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let p = self.palette();
+        let title_font = scale::font(16.);
         let select = div()
             .flex_none()
             .relative()
@@ -730,23 +787,14 @@ impl MainView {
                     .line_height(title_font.line_height())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(p.box_title_fg))
-                    .child("Forward to…"),
+                    .child(title),
             )
             .child(select)
             .child(rows);
-        let cancel = self.box_button(
-            "forward-cancel",
-            "Cancel",
-            false,
-            window,
-            cx,
-            |this, _, _| {
-                this.layers.hide_layer();
-            },
-        );
+        let cancel = self.box_button(cancel, "Cancel", false, window, cx, |this, _, _| {
+            this.layers.hide_layer();
+        });
         self.box_frame(BOX_WIDTH, body, vec![cancel])
-            .capture_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| this.forward_key(e, cx)))
-            .into_any_element()
     }
 
     fn render_forward_row(
@@ -755,68 +803,10 @@ impl MainView {
         _: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Stateful<gpui::Div>> {
-        let p = self.palette();
         let b = self.forward_box.as_ref()?;
         let chat = b.list.as_ref()?.get(*b.filtered.get(row)?)?;
-        let selected = b.selected == Some(row);
-        let font = scale::font(13.);
-        let name_font = scale::font(14.);
-        let status = match chat.lastseen {
-            _ if chat.is_saved => String::new(),
-            Some(l) => crate::present::lastseen_text(l, chrono::Local::now()),
-            None => chat.status.clone(),
-        };
-        let name_top = if chat.is_saved {
-            (ROW_HEIGHT - 20.) / 2.
-        } else {
-            ROW_NAME_AT.1
-        };
         Some(
-            div()
-                .id(("forward-row", row))
-                .relative()
-                .w(px(BOX_WIDTH))
-                .h(px(ROW_HEIGHT))
-                .bg(c(if selected {
-                    p.window_bg_over
-                } else {
-                    p.window_bg
-                }))
-                .cursor_pointer()
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(ROW_PHOTO_AT.0))
-                        .top(px(ROW_PHOTO_AT.1))
-                        .child(self.chat_userpic(ROW_PHOTO, chat)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(ROW_NAME_AT.0))
-                        .top(px(name_top))
-                        .w(px(BOX_WIDTH - ROW_NAME_AT.0 - ROW_PHOTO_AT.0))
-                        .text_size(name_font.size)
-                        .line_height(name_font.line_height())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(c(p.window_bold_fg))
-                        .child(one_line(chat.name.clone())),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(ROW_NAME_AT.0))
-                        .top(px(ROW_STATUS_TOP))
-                        .w(px(BOX_WIDTH - ROW_NAME_AT.0 - ROW_PHOTO_AT.0))
-                        .text_size(font.size)
-                        .line_height(font.line_height())
-                        .text_color(c(if status == "online" {
-                            p.window_active_text_fg
-                        } else {
-                            p.window_sub_text_fg
-                        }))
-                        .child(one_line(status)),
-                )
+            self.peer_box_row("forward-row", row, chat, b.selected == Some(row))
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     if let Some(b) = &mut this.forward_box {
                         if *hovered {
@@ -833,6 +823,74 @@ impl MainView {
         )
     }
 
+    /// A row of a peers box (`PeerListRow`), without what it does.
+    pub(super) fn peer_box_row(
+        &self,
+        id: &'static str,
+        row: usize,
+        chat: &DialogItem,
+        selected: bool,
+    ) -> gpui::Stateful<gpui::Div> {
+        let p = self.palette();
+        let font = scale::font(13.);
+        let name_font = scale::font(14.);
+        let status = match chat.lastseen {
+            _ if chat.is_saved => String::new(),
+            Some(l) => crate::present::lastseen_text(l, chrono::Local::now()),
+            None => chat.status.clone(),
+        };
+        let name_top = if chat.is_saved {
+            (ROW_HEIGHT - 20.) / 2.
+        } else {
+            ROW_NAME_AT.1
+        };
+        div()
+            .id((id, row))
+            .relative()
+            .w(px(BOX_WIDTH))
+            .h(px(ROW_HEIGHT))
+            .bg(c(if selected {
+                p.window_bg_over
+            } else {
+                p.window_bg
+            }))
+            .cursor_pointer()
+            .child(
+                div()
+                    .absolute()
+                    .left(px(ROW_PHOTO_AT.0))
+                    .top(px(ROW_PHOTO_AT.1))
+                    .child(self.chat_userpic(ROW_PHOTO, chat)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(ROW_NAME_AT.0))
+                    .top(px(name_top))
+                    .w(px(BOX_WIDTH - ROW_NAME_AT.0 - ROW_PHOTO_AT.0))
+                    .text_size(name_font.size)
+                    .line_height(name_font.line_height())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(p.window_bold_fg))
+                    .child(one_line(chat.name.clone())),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(ROW_NAME_AT.0))
+                    .top(px(ROW_STATUS_TOP))
+                    .w(px(BOX_WIDTH - ROW_NAME_AT.0 - ROW_PHOTO_AT.0))
+                    .text_size(font.size)
+                    .line_height(font.line_height())
+                    .text_color(c(if status == "online" {
+                        p.window_active_text_fg
+                    } else {
+                        p.window_sub_text_fg
+                    }))
+                    .child(one_line(status)),
+            )
+    }
+
     /// Not forwarded after all: true when there was something.
     pub(super) fn cancel_forward(&mut self) -> bool {
         self.selected
@@ -843,7 +901,37 @@ impl MainView {
 
     /// `HistoryWidget::editMessage`: the field takes the message's text, its
     /// own is back once it is done.
+    /// Up in the empty field: the last message of ours that can still be
+    /// edited (`History::lastEditableMessage`), else the chat scrolls.
+    pub(super) fn empty_field_arrow(&mut self, by: i32, cx: &mut Context<Self>) {
+        // `ScrollArea`'s single step.
+        const STEP: f32 = 20.;
+        let idle = self.editing.is_none() && !self.newer_available;
+        let peer = (self.selected).filter(|p| by < 0 && idle && !self.reply_to.contains_key(p));
+        let last = peer.and_then(|peer| {
+            // A message still being sent is the last one: nothing to edit.
+            if self.messages.last().is_some_and(|m| m.id < 0) {
+                return None;
+            }
+            (self.messages.iter().rev())
+                .find(|m| self.can_edit(peer, m))
+                .map(|m| m.id)
+        });
+        match last {
+            Some(id) => self.start_editing(id, cx),
+            None => self.messages_state.scroll_by(px(by as f32 * STEP)),
+        }
+        cx.notify();
+    }
+
     pub(super) fn edit_message(&mut self, id: i32, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_editing(id, cx);
+        if self.editing.is_some() {
+            window.focus(&self.input.focus_handle(cx));
+        }
+    }
+
+    fn start_editing(&mut self, id: i32, cx: &mut Context<Self>) {
         let Some(peer) = self.selected else { return };
         if self.record.active() {
             self.show_toast(
@@ -887,9 +975,9 @@ impl MainView {
                 .media_view
                 .as_deref()
                 .is_some_and(|m| !matches!(m, tdr_data::media::MediaView::WebPage(_))),
+            attach: EditAttach::of(item.media_view.as_deref()),
             draft,
         });
-        window.focus(&self.input.focus_handle(cx));
         cx.notify();
     }
 

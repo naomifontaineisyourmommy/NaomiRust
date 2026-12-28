@@ -151,21 +151,27 @@ pub fn run(config: Config, paths: Paths, file: &str) {
                     from_archive: true,
                 },
             );
+            scopes.push(Scope::Messages {
+                filter: ChatFilter::All,
+                from_archive: false,
+            });
+            scopes.push(Scope::Archive);
         }
         // Photos by a query twice: the server counts again with the second page.
         let photos = Scope::MediaMessages(F::Photo);
-        let pages = scopes.iter().flat_map(|&s| {
-            let second = (s == photos).then_some((s, true));
+        let pages = scopes.iter().cloned().flat_map(|s| {
+            let second = (s == photos).then(|| (s.clone(), true));
             std::iter::once((s, false)).chain(second)
         });
         let mut has_next = false;
+        let mut found: Vec<FoundItem> = Vec::new();
         for (scope, more) in pages {
             if more && !has_next {
                 continue;
             }
             let _ = commands.send(Command::Search(Request::Messages {
                 query: query.into(),
-                scope,
+                scope: scope.clone(),
                 more,
             }));
             next(
@@ -178,7 +184,134 @@ pub fn run(config: Config, paths: Paths, file: &str) {
                         ..
                     } if s == scope => {
                         has_next = next;
+                        if matches!(scope, Scope::Messages { .. }) && found.is_empty() {
+                            found = items.clone();
+                        }
                         println!("{scope:?} {total} {}", messages(&items));
+                        let archived = items.iter().filter(|i| i.chat.archived).count();
+                        println!("  archived {archived} of {}", items.len());
+                        true
+                    }
+                    _ => false,
+                },
+                WAIT,
+            );
+        }
+        // Inside the threads (comments, topics) of found messages: every row
+        // must belong to the thread.
+        let threads = found.iter().filter_map(|f| {
+            let root = f.message.thread_root?;
+            Some((f, root))
+        });
+        for (f, root) in threads.take(3) {
+            let peer = f.chat.item.peer;
+            let scope = Scope::InChat {
+                peer,
+                topic: Some(root),
+                from: None,
+                tags: Vec::new(),
+            };
+            let _ = commands.send(Command::Search(Request::Messages {
+                query: query.into(),
+                scope: scope.clone(),
+                more: false,
+            }));
+            next(
+                &mut |a| match a {
+                    Answer::Messages {
+                        scope: s,
+                        items,
+                        total,
+                        ..
+                    } if s == scope => {
+                        let inside = |i: &&FoundItem| {
+                            i.message.thread_root == Some(root) || i.message.id == root
+                        };
+                        println!(
+                            "in a thread total={total} loaded={} inside={} has_it={}",
+                            items.len(),
+                            items.iter().filter(inside).count(),
+                            items.iter().any(|i| i.message.id == f.message.id),
+                        );
+                        true
+                    }
+                    _ => false,
+                },
+                WAIT,
+            );
+        }
+        // The same words inside the first chats they were found in: the found
+        // message must be there, with its sender. Kinds and counts only.
+        let mut seen = Vec::new();
+        for f in &found {
+            let peer = f.chat.item.peer;
+            if seen.len() == 4 || seen.contains(&peer) {
+                continue;
+            }
+            seen.push(peer);
+            let kind = f.chat.item.kind;
+            let _ = commands.send(Command::Search(Request::Members {
+                peer,
+                query: String::new(),
+            }));
+            let mut members = 0;
+            if matches!(kind, tdr_data::describe::PeerKind::Group) {
+                next(
+                    &mut |a| match a {
+                        Answer::Members { peer: p, list, .. } if p == peer => {
+                            members = list.len();
+                            true
+                        }
+                        _ => false,
+                    },
+                    WAIT,
+                );
+            }
+            let author = f.message.author.key;
+            for from in [None, author] {
+                let scope = Scope::InChat {
+                    peer,
+                    topic: None,
+                    from,
+                    tags: Vec::new(),
+                };
+                let _ = commands.send(Command::Search(Request::Messages {
+                    query: query.into(),
+                    scope: scope.clone(),
+                    more: false,
+                }));
+                next(
+                    &mut |a| match a {
+                        Answer::Messages {
+                            scope: s,
+                            items,
+                            total,
+                            ..
+                        } if s == scope => {
+                            println!(
+                                "in {kind:?} from={} total={total} loaded={} has_it={} senders={} members={members} of {:?}",
+                                from.is_some(),
+                                items.len(),
+                                items.iter().any(|i| i.message.id == f.message.id),
+                                items.iter().filter(|i| i.sender.is_some()).count(),
+                                f.chat.item.status,
+                            );
+                            true
+                        }
+                        _ => false,
+                    },
+                    WAIT,
+                );
+            }
+            let _ = commands.send(Command::Search(Request::Date {
+                peer,
+                topic: None,
+                date: f.message.date,
+            }));
+            next(
+                &mut |a| match a {
+                    Answer::Date { peer: p, id, .. } if p == peer => {
+                        println!("  date finds it: {}", id == Some(f.message.id));
                         true
                     }
                     _ => false,

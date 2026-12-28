@@ -142,10 +142,18 @@ pub struct SubmitEmpty;
 /// The right button in the field: its menu at this window point.
 pub struct FieldMenu(pub Point<Pixels>);
 
+/// Up (-1) or Down (1) in the empty message field: it has nowhere to go, the
+/// chat takes it (`HistoryWidget::keyPressEvent`).
+pub struct EmptyArrow(pub i32);
+
 const CONTEXT: &str = "TextInput";
 /// chat_helpers.style: historyComposeFieldMaxHeight. Not a whole number of lines:
 /// scrolled down, the top line shows in part, under the fade.
-const MAX_HEIGHT: f32 = 224.;
+const MAX_HEIGHT: f32 = 224. - 2. * MARGIN;
+/// The message field's own margin (`setDocumentMargin(4.)`), around the text.
+pub const MARGIN: f32 = 4.;
+/// `historyComposeField.placeholderMargins`.
+const PLACEHOLDER_SKIP: f32 = 2.;
 /// historyComposeFieldFadeHeight: the fades over a scrolled field's edges.
 const FADE_HEIGHT: f32 = 6.;
 /// At most this many undo steps.
@@ -273,6 +281,8 @@ pub struct TextInput {
     /// The height it grows to before scrolling (logical px; `None`: the
     /// message field's).
     max_height: Option<f32>,
+    /// The misspelled words are underlined (`InitSpellchecker`).
+    spelling: Option<Spelling>,
 }
 
 /// One replacement made while typing.
@@ -302,6 +312,54 @@ fn shift_object(
 impl EventEmitter<Submit> for TextInput {}
 impl EventEmitter<SubmitEmpty> for TextInput {}
 impl EventEmitter<FieldMenu> for TextInput {}
+impl EventEmitter<EmptyArrow> for TextInput {}
+
+/// `kColdSpellcheckingTimeout`: a word being typed is checked after a pause.
+const SPELLING_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// `SpellingHighlighter`: the misspelled words.
+#[derive(Default)]
+struct Spelling {
+    /// The text `ranges` are places in.
+    text: SharedString,
+    ranges: Vec<Range<usize>>,
+    /// Links, mentions and such, not checked.
+    entities: Vec<Range<usize>>,
+    /// The check under way; another one takes its place.
+    check: Option<gpui::Task<()>>,
+}
+
+impl Spelling {
+    /// The text became `new`: the words move along, the edited one goes. Says
+    /// how long to wait before the check.
+    fn follow(&mut self, new: &SharedString) -> std::time::Duration {
+        let old = std::mem::replace(&mut self.text, new.clone());
+        let start = (old.char_indices().zip(new.chars()))
+            .find(|((_, a), b)| a != b)
+            .map_or(old.len().min(new.len()), |((i, _), _)| i);
+        let same_end: usize = (old[start..].chars().rev())
+            .zip(new[start..].chars().rev())
+            .take_while(|(a, b)| a == b)
+            .map(|(a, _)| a.len_utf8())
+            .sum();
+        let edit = start..old.len() - same_end;
+        let added = &new[start..new.len() - same_end];
+        // A letter typed at a word's edge is the word's, a space is not.
+        let joins = added.is_empty() || added.chars().any(char::is_alphanumeric);
+        self.ranges = std::mem::take(&mut self.ranges)
+            .iter()
+            .filter(|r| !joins || edit.end < r.start || edit.start > r.end)
+            .filter_map(|r| shift_object(r, &edit, added.len()))
+            .collect();
+        let typed = added.chars().count() == 1 && joins;
+        let erased = added.is_empty() && old[edit].chars().count() == 1;
+        if typed || erased {
+            SPELLING_PAUSE
+        } else {
+            std::time::Duration::ZERO
+        }
+    }
+}
 
 /// The line height of the field's font (`historyComposeField`: the 13 px font, Qt's
 /// rounded metrics at the current scale).
@@ -495,6 +553,7 @@ impl TextInput {
             suggest: None,
             rich_paste: None,
             max_height: None,
+            spelling: None,
         }
     }
 
@@ -507,6 +566,110 @@ impl TextInput {
         self.instant_replaces = true;
         self.suggest = Some(suggest);
         self.rich_paste = Some(custom_locked);
+    }
+
+    pub fn enable_spelling(&mut self) {
+        self.spelling = Some(Spelling::default());
+    }
+
+    /// The text changed since the last frame: its words are checked.
+    fn follow_spelling(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = &mut self.spelling else { return };
+        if s.text != self.content {
+            let wait = s.follow(&self.content);
+            self.check_spelling(wait, cx);
+        }
+    }
+
+    /// The dictionary changed: all the words again.
+    pub fn recheck_spelling(&mut self, cx: &mut Context<Self>) {
+        self.check_spelling(std::time::Duration::ZERO, cx);
+    }
+
+    fn check_spelling(&mut self, wait: std::time::Duration, cx: &mut Context<Self>) {
+        let Some(s) = &mut self.spelling else { return };
+        let text = self.content.clone();
+        if text.is_empty() {
+            *s = Spelling::default();
+            return;
+        }
+        s.check = Some(cx.spawn(async move |this, cx| {
+            if !wait.is_zero() {
+                cx.background_executor().timer(wait).await;
+            }
+            let Ok(ranges) = crate::spelling::check(text.to_string()).await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.content != text {
+                    return;
+                }
+                if let Some(s) = &mut this.spelling {
+                    s.text = text.clone();
+                    s.entities = crate::spelling::entities(&text);
+                    s.ranges = ranges;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Not checked: code, underlined text, links and names
+    /// (`IsTagUnspellcheckable`, `FindEntities`).
+    fn spelling_skips(&self, word: &Range<usize>) -> bool {
+        let over = |r: &Range<usize>| r.start < word.end && word.start < r.end;
+        let tagged = self
+            .tags
+            .iter()
+            .any(|t| matches!(t.tag, Tag::Code | Tag::Pre | Tag::Underline) && over(&t.range));
+        tagged || (self.spelling.as_ref()).is_some_and(|s| s.entities.iter().any(over))
+    }
+
+    /// The words to underline.
+    fn misspelled(&self) -> Vec<Range<usize>> {
+        let Some(s) = &self.spelling else {
+            return Vec::new();
+        };
+        if s.text != self.content {
+            return Vec::new();
+        }
+        (s.ranges.iter())
+            .filter(|r| !self.spelling_skips(r))
+            .cloned()
+            .collect()
+    }
+
+    /// The word under a window point, if its spelling is checked.
+    pub fn spelling_word_at(&self, position: Point<Pixels>) -> Option<(Range<usize>, String)> {
+        self.spelling.as_ref()?;
+        let index = self.index_for_mouse_position(position);
+        let (start, word) = (self.content.split_word_bound_indices()).find(|(i, w)| {
+            *i <= index && index <= i + w.len() && w.chars().any(char::is_alphabetic)
+        })?;
+        let range = start..start + word.len();
+        (!self.spelling_skips(&range)).then(|| (range, word.to_string()))
+    }
+
+    /// A suggestion takes the word's place, the caret stays.
+    pub fn replace_word(
+        &mut self,
+        range: Range<usize>,
+        word: &str,
+        with: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.content.get(range.clone()) != Some(word) {
+            return;
+        }
+        let caret = self.cursor_offset();
+        self.edit(range.clone(), with, EditKind::Other);
+        let caret = if caret >= range.end {
+            caret - range.len() + with.len()
+        } else {
+            caret.min(range.start)
+        };
+        self.move_to(caret, cx);
+        self.last_edit = None;
     }
 
     /// The caret's place in the window for a byte offset (the suggestions point
@@ -1162,6 +1325,10 @@ impl TextInput {
         if self.suggest_key(crate::emoji_suggest::Key::Arrow(-1), cx) {
             return;
         }
+        if self.content.is_empty() {
+            cx.emit(EmptyArrow(-1));
+            return;
+        }
         let target = self.vertical_target(self.cursor_offset(), -1.).unwrap_or(0);
         self.move_to(target, cx);
     }
@@ -1173,6 +1340,10 @@ impl TextInput {
             return;
         }
         if self.suggest_key(crate::emoji_suggest::Key::Arrow(1), cx) {
+            return;
+        }
+        if self.content.is_empty() {
+            cx.emit(EmptyArrow(1));
             return;
         }
         let target = self
@@ -2154,6 +2325,9 @@ impl Element for TextElement {
             layout.point_for_index(input.cursor_offset())
         };
         let caret_color = input.palette.active_line_fg;
+        let underline = input.palette.spell_underline;
+        let misspelled = input.misspelled();
+        let message_field = input.suggest.is_some();
         let bg = input.palette.history_compose_area_bg.rgba();
         window.handle_input(
             &focus_handle,
@@ -2169,7 +2343,37 @@ impl Element for TextElement {
                 shown_spoilers: (!placeholder).then_some(selected.clone()),
                 ..Default::default()
             };
-            RichText::paint_at(layout.clone(), colors, state, text_bounds, window, cx);
+            // `placeholderMargins`, for the message field alone.
+            let shown = if placeholder && message_field {
+                Bounds::new(
+                    point(origin.x + crate::scale::px(PLACEHOLDER_SKIP), origin.y),
+                    text_bounds.size,
+                )
+            } else {
+                text_bounds
+            };
+            RichText::paint_at(layout.clone(), colors, state, shown, window, cx);
+            // `InputField::paintMisspelled`: under the letters, in the place of
+            // the descenders.
+            let scale = window.scale_factor();
+            let font = crate::scale::font(13.);
+            for rect in misspelled.iter().flat_map(|r| layout.range_rects(r)) {
+                let top = (f32::from(origin.y + rect.top()) + font.ascent) * scale + 1.;
+                let visible = origin.y + rect.bottom() > bounds.top()
+                    && origin.y + rect.top() < bounds.bottom();
+                if visible {
+                    crate::vector::paint_wave(
+                        (f32::from(origin.x + rect.left()) * scale, top),
+                        (
+                            f32::from(rect.size.width) * scale,
+                            (font.descent * scale - 1.).max(1.),
+                        ),
+                        f32::from(font.size) * scale / 10.,
+                        rgba(underline.rgba()),
+                        window,
+                    );
+                }
+            }
             // Qt's default caret: one device pixel wide.
             if focus_handle.is_focused(window) && selected.is_empty() && caret_on {
                 window.paint_quad(fill(
@@ -2217,6 +2421,7 @@ impl Element for TextElement {
 
 impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.follow_spelling(cx);
         div()
             .flex()
             .w_full()
@@ -2366,6 +2571,28 @@ pub fn out_entities(text: &str, tags: &[TagSpan]) -> Vec<tdr_data::OutEntity> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn misspelled_words_move_with_the_text() {
+        let mut s = Spelling {
+            text: "one wrold two".into(),
+            ranges: std::iter::once(4..9).collect(),
+            ..Default::default()
+        };
+        // A letter before it.
+        assert_eq!(s.follow(&"ones wrold two".into()), SPELLING_PAUSE);
+        assert_eq!(s.ranges, vec![5..10]);
+        // A space right after it leaves the mark.
+        assert!(s.follow(&"ones wrold, two".into()).is_zero());
+        assert_eq!(s.ranges, vec![5..10]);
+        // A letter at its end takes it off until the check.
+        assert_eq!(s.follow(&"ones wrolds, two".into()), SPELLING_PAUSE);
+        assert!(s.ranges.is_empty());
+        // Pasted text is checked at once.
+        assert!(s.follow(&"ones слова wrolds, two".into()).is_zero());
+        // Erasing waits as typing does.
+        assert_eq!(s.follow(&"ones слов wrolds, two".into()), SPELLING_PAUSE);
+    }
 
     fn span(range: Range<usize>, tag: Tag) -> TagSpan {
         TagSpan { range, tag }

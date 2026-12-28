@@ -1355,6 +1355,8 @@ pub struct FullInfo {
     pub paid_messages: bool,
     /// The discussion group of a channel (or the channel of a group).
     pub linked_chat: Option<i64>,
+    /// The basic group a supergroup was made from (`PeerData::migrateFrom`).
+    pub migrated_from: Option<tdr_storage::PeerKey>,
     pub pinned_msg_id: Option<i32>,
     pub online: Option<i32>,
     /// `canViewMembers`.
@@ -1429,6 +1431,7 @@ pub fn full_info(raw: &Option<(i32, Vec<u8>)>) -> Option<FullInfo> {
             stargifts: c.stargifts_available,
             paid_messages: c.paid_messages_available,
             linked_chat: c.linked_chat_id,
+            migrated_from: c.migrated_from_chat_id.map(tdr_storage::PeerKey::chat),
             pinned_msg_id: c.pinned_msg_id,
             online: c.online_count,
             can_view_participants: c.can_view_participants,

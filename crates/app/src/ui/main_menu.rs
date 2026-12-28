@@ -84,6 +84,8 @@ enum RowAction {
     AddAccount,
     Settings,
     Archive,
+    /// The feed of the channels' news: only its row is here.
+    News,
     /// `showPeerHistory(self)`: the menu closes, Saved Messages opens.
     Saved,
 }
@@ -225,6 +227,10 @@ impl MainView {
                 self.layers.show_special(super::layers::Special::Settings)
             }
             RowAction::Archive => self.archive_from_main_menu(cx),
+            RowAction::News => {
+                self.layers.hide_all();
+                self.show_toast("News isn't supported yet.", None);
+            }
             RowAction::Saved => {
                 self.layers.hide_all();
                 let me = self
@@ -238,6 +244,32 @@ impl MainView {
             }
         }
         cx.notify();
+    }
+
+    /// "NEW" right after a row's text (`Ui::NewBadge::AddAfterButtonText`).
+    fn new_badge(&self, text: &str, window: &Window) -> Div {
+        let p = self.palette();
+        let row = scale::font(13.);
+        let font = scale::font(10.);
+        let text_w = super::text_width(window, text, 13., FontWeight::SEMIBOLD).ceil();
+        let space = super::text_width(window, "\u{a0}", 13., FontWeight::SEMIBOLD);
+        let top =
+            (scale::lg(ROW_HEIGHT) - row.height) / 2. + row.ascent - font.ascent - scale::lg(1.);
+        div()
+            .absolute()
+            .left(gpui::px(
+                scale::lg(ROW_TEXT_LEFT) + scale::lg(text_w + space),
+            ))
+            .top(gpui::px(top))
+            .px(px(4.))
+            .py(px(1.))
+            .rounded(px(4.))
+            .bg(c(p.window_bg_active))
+            .text_size(font.size)
+            .line_height(font.line_height())
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c(p.window_fg_active))
+            .child("NEW")
     }
 
     fn row_icon(&self, glyph: Icon, over: bool, window: &Window) -> AnyElement {
@@ -442,6 +474,9 @@ impl MainView {
         .w(px(width))
         .h(px(COVER_HEIGHT - NAME_TOP));
         let name = me.as_ref().map(|m| m.name.clone()).unwrap_or_default();
+        let badge_after_name = me.as_ref().map(|m| m.badge).unwrap_or_default();
+        // `Api::NewsAvailable`.
+        let news = me.as_ref().is_some_and(|m| m.premium) && !crate::app_settings::hide_news();
         let toggle_area = div()
             .id("menu-accounts-toggle")
             .absolute()
@@ -475,16 +510,22 @@ impl MainView {
                     .w(px(width - NAME_LEFT - right_skip))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(p.window_bold_fg))
-                    .child(one_line(name)),
+                    .child(self.name_with_badge(&name, badge_after_name, false, window)),
             )
             .child(
-                // "Set Emoji Status": the emoji status panel comes later.
+                // The emoji status panel comes later.
                 div()
                     .absolute()
                     .left(px(NAME_LEFT))
                     .top(px(STATUS_TOP))
                     .text_color(c(p.window_active_text_fg))
-                    .child("Set Emoji Status"),
+                    .child(
+                        if matches!(badge_after_name, crate::bridge::PeerBadge::Status { .. }) {
+                            "Change Emoji Status"
+                        } else {
+                            "Set Emoji Status"
+                        },
+                    ),
             )
             .children(badge.map(|b| {
                 div()
@@ -648,22 +689,34 @@ impl MainView {
             ("menu-contacts", Icon::MenuContacts, "Contacts"),
             ("menu-calls", Icon::MenuPhone, "Calls"),
             ("menu-saved", Icon::MenuSaved, "Saved Messages"),
+            ("menu-news", Icon::MenuNews, "News"),
             ("menu-settings", Icon::MenuSettings, "Settings"),
         ];
         for (id, glyph, text) in items {
+            if id == "menu-news" && !news {
+                continue;
+            }
             let action = match id {
                 "menu-settings" => RowAction::Settings,
                 "menu-saved" => RowAction::Saved,
+                "menu-news" => RowAction::News,
                 _ => RowAction::None,
             };
-            list = list.child(self.menu_row(
-                id.into(),
-                self.row_icon(glyph, hovered(id), window),
-                text.into(),
-                None,
-                action,
-                cx,
-            ));
+            // Two months after the release (`firstPublicReleaseDateWithBadge`).
+            let new = id == "menu-news"
+                && chrono::Local::now().date_naive()
+                    < chrono::NaiveDate::from_ymd_opt(2027, 2, 3).unwrap_or_default();
+            list = list.child(
+                self.menu_row(
+                    id.into(),
+                    self.row_icon(glyph, hovered(id), window),
+                    text.into(),
+                    None,
+                    action,
+                    cx,
+                )
+                .children(new.then(|| self.new_badge(text, window))),
+            );
         }
         list = list.child(self.menu_row(
             "menu-night-mode".into(),

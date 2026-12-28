@@ -7,6 +7,7 @@ use tdr_api::Client;
 use tdr_storage::{MessageRow, PeerKey, PeerRow};
 use tdr_tl::{enums, functions, types};
 
+use crate::describe::ReactionKey;
 use crate::{Result, Sync, convert};
 
 /// `kSearchPerPage`.
@@ -139,6 +140,15 @@ pub fn prepare_words(query: &str) -> Vec<String> {
         .filter(|w| !w.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// The words of a global posts search (`SearchSplitter`), joined: the same
+/// search is asked for once.
+pub fn posts_query(query: &str) -> String {
+    let split = |ch: char| ch.is_whitespace() || "-+()[]{}<>,.!_;\"'\0".contains(ch);
+    let text = remove_accents(&query.trim().to_lowercase());
+    let words: Vec<&str> = text.split(split).filter(|w| !w.is_empty()).collect();
+    words.join(" ")
 }
 
 /// `translitRusEng`: names people know in another spelling.
@@ -360,10 +370,9 @@ fn highlight(text: &str, word: &str) -> Option<std::ops::Range<usize>> {
     Some(at..at + len)
 }
 
-/// `FindSearchQueryHighlight` for each word of `query`: byte ranges of `text`.
-pub fn highlights(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+/// `text` in lower case, and where each byte of it came from.
+fn lowered(text: &str) -> (String, Vec<usize>) {
     let mut lower = String::with_capacity(text.len());
-    // Where each byte of `lower` came from.
     let mut from = Vec::with_capacity(text.len() + 1);
     for (at, ch) in text.char_indices() {
         for l in ch.to_lowercase() {
@@ -372,6 +381,35 @@ pub fn highlights(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
         }
     }
     from.push(text.len());
+    (lower, from)
+}
+
+/// `FindSearchQueryHighlight`: the part of a message its search highlights,
+/// the whole query or the first of its words that is there.
+pub fn first_highlight(text: &str, query: &str) -> Option<std::ops::Range<usize>> {
+    let (lower, from) = lowered(text);
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return None;
+    }
+    let alone = |r: &std::ops::Range<usize>| {
+        let outside = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+        outside(lower[..r.start].chars().next_back()) && outside(lower[r.end..].chars().next())
+    };
+    let whole = (lower.match_indices(&query))
+        .map(|(at, _)| at..at + query.len())
+        .find(alone);
+    let r = whole.or_else(|| {
+        (query.split(|c: char| !c.is_alphanumeric()))
+            .filter(|w| !w.is_empty())
+            .find_map(|word| highlight(&lower, word))
+    })?;
+    Some(from[r.start]..from[r.end])
+}
+
+/// `FindSearchQueryHighlight` for each word of `query`: byte ranges of `text`.
+pub fn highlights(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let (lower, from) = lowered(text);
     let mut found: Vec<std::ops::Range<usize>> = query
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
@@ -413,7 +451,7 @@ pub enum ChatFilter {
 }
 
 /// What `messages.searchGlobal` is asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Scope {
     Messages {
         filter: ChatFilter,
@@ -426,6 +464,45 @@ pub enum Scope {
     /// Photos or videos by a query: `Media`'s request, shown as messages in a
     /// list (`Suggestions::requestSearchList`).
     MediaMessages(MediaFilter),
+    /// Only the archive's chats (`ChatSearchTab::Archive`).
+    Archive,
+    /// Posts of all public channels (`PostsSearch`): [`posts`].
+    Posts,
+    /// One chat (`ChatSearchTab::ThisPeer`), its topic (`ThisTopic`), only
+    /// what `from` wrote: [`in_chat`].
+    InChat {
+        peer: PeerKey,
+        topic: Option<i32>,
+        from: Option<PeerKey>,
+        /// Saved Messages with all of these tags.
+        tags: Vec<ReactionKey>,
+    },
+}
+
+/// `searchPostsFlood`: how many global searches are left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PostsFlood {
+    pub per_day: i32,
+    pub left: i32,
+    /// When the next free one comes (0: not known).
+    pub next_free: i32,
+    /// What one more costs.
+    pub stars: i64,
+    /// This query was searched before: it costs nothing.
+    pub query_is_free: bool,
+}
+
+impl PostsFlood {
+    fn of(flood: &enums::SearchPostsFlood) -> Self {
+        let enums::SearchPostsFlood::SearchPostsFlood(f) = flood;
+        Self {
+            per_day: f.total_daily,
+            left: f.remains.max(0),
+            next_free: f.wait_till.unwrap_or(0),
+            stars: f.stars_amount,
+            query_is_free: f.query_is_free,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -456,6 +533,8 @@ pub struct FoundMessages {
     /// `None`: that was all.
     pub next: Option<Cursor>,
     pub peers: Vec<PeerRow>,
+    /// What a global posts search left.
+    pub flood: Option<PostsFlood>,
 }
 
 #[derive(Debug, Default)]
@@ -513,7 +592,8 @@ pub async fn messages(
     let folder_id = match scope {
         Scope::Messages { from_archive, .. } => (!from_archive).then_some(0),
         Scope::ChannelPosts => None,
-        Scope::Media(_) | Scope::MediaMessages(_) => Some(0),
+        Scope::Archive => Some(crate::ARCHIVE_FOLDER),
+        Scope::Media(_) | Scope::MediaMessages(_) | Scope::Posts | Scope::InChat { .. } => Some(0),
     };
     let filter = match scope {
         Scope::Media(f) | Scope::MediaMessages(f) => match f {
@@ -556,8 +636,66 @@ pub async fn messages(
     Ok(found(
         answer,
         after,
-        !matches!(scope, Scope::Messages { .. }),
+        !matches!(scope, Scope::Messages { .. } | Scope::Archive),
     ))
+}
+
+/// `channels.checkSearchPostsFlood`.
+pub async fn posts_flood(client: &Client, query: &str) -> Result<PostsFlood> {
+    let flood = client
+        .invoke(&functions::channels::CheckSearchPostsFlood {
+            query: Some(query.to_string()),
+        })
+        .await?;
+    Ok(PostsFlood::of(&flood))
+}
+
+/// `channels.searchPosts` (`PostsSearch::requestSearch`): a page after `after`.
+/// Only free searches: paid ones are never allowed here.
+pub async fn posts(client: &Client, query: &str, after: Option<Cursor>) -> Result<FoundMessages> {
+    let was = after.as_ref().map_or(0, |c| c.rate);
+    let answer = client
+        .invoke(&functions::channels::SearchPosts {
+            hashtag: None,
+            query: Some(query.to_string()),
+            offset_rate: was,
+            offset_peer: after
+                .as_ref()
+                .and_then(|c| c.input.clone())
+                .unwrap_or(enums::InputPeer::Empty),
+            offset_id: after.as_ref().map_or(0, |c| c.id),
+            limit: PER_PAGE,
+            allow_paid_stars: None,
+        })
+        .await?;
+    // Until an empty page, whatever the rate says.
+    let (rate, flood) = match &answer {
+        enums::messages::Messages::Slice(m) => (
+            Some(m.next_rate.unwrap_or(was)),
+            m.search_flood.as_ref().map(PostsFlood::of),
+        ),
+        enums::messages::Messages::ChannelMessages(_) => (Some(was), None),
+        _ => (None, None),
+    };
+    let mut found = found(answer, after.clone(), true);
+    found.flood = flood;
+    found.next = rate
+        .zip(found.rows.last())
+        .map(|(rate, last)| cursor(rate, last, &found.peers))
+        .filter(|c| after.as_ref() != Some(c));
+    Ok(found)
+}
+
+fn cursor(rate: i32, last: &MessageRow, peers: &[PeerRow]) -> Cursor {
+    Cursor {
+        rate,
+        peer: last.peer,
+        input: peers
+            .iter()
+            .find(|p| p.key == last.peer)
+            .and_then(|p| convert::input_peer(p.key, p.access_hash)),
+        id: last.id,
+    }
 }
 
 /// `Widget::searchReceived` / `ParseGlobalMediaResult`: the messages and
@@ -582,15 +720,7 @@ fn found(answer: enums::messages::Messages, after: Option<Cursor>, media: bool) 
     let next = rate
         .filter(|&r| if media { r != 0 } else { r != was })
         .zip(rows.last())
-        .map(|(rate, last)| Cursor {
-            rate,
-            peer: last.peer,
-            input: peers
-                .iter()
-                .find(|p| p.key == last.peer)
-                .and_then(|p| convert::input_peer(p.key, p.access_hash)),
-            id: last.id,
-        })
+        .map(|(rate, last)| cursor(rate, last, &peers))
         // The same page again: the list has ended (`requestCursors`).
         .filter(|c| after.as_ref() != Some(c));
     FoundMessages {
@@ -598,7 +728,245 @@ fn found(answer: enums::messages::Messages, after: Option<Cursor>, media: bool) 
         total,
         next,
         peers,
+        flood: None,
     }
+}
+
+/// The chat's messages by a query (`messages.search`, `Widget::searchInPeer`),
+/// a page older than `offset_id` (0: the newest).
+#[allow(clippy::too_many_arguments)]
+pub async fn in_chat(
+    client: &Client,
+    input: enums::InputPeer,
+    from: Option<enums::InputPeer>,
+    topic: Option<i32>,
+    tags: &[ReactionKey],
+    query: &str,
+    offset_id: i32,
+) -> Result<FoundMessages> {
+    let answer = client
+        .invoke(&functions::messages::Search {
+            peer: input.clone(),
+            q: query.to_string(),
+            from_id: from,
+            saved_peer_id: None,
+            saved_reaction: (!tags.is_empty()).then(|| tags.iter().map(ReactionKey::tl).collect()),
+            top_msg_id: topic,
+            filter: enums::MessagesFilter::InputMessagesFilterEmpty,
+            min_date: 0,
+            max_date: 0,
+            offset_id,
+            add_offset: 0,
+            limit: PER_PAGE,
+            max_id: 0,
+            min_id: 0,
+            hash: 0,
+        })
+        .await?;
+    // Everything in one answer: there is no next page.
+    let whole = matches!(answer, enums::messages::Messages::Messages(_));
+    let mut found = found(answer, None, false);
+    let more = !whole && (offset_id > 0 || found.total > found.rows.len() as i32);
+    found.next = found.rows.last().filter(|_| more).map(|last| Cursor {
+        rate: 0,
+        peer: last.peer,
+        input: Some(input),
+        id: last.id,
+    });
+    Ok(found)
+}
+
+/// How many members "Show messages from" loads at once
+/// (`kParticipantsPerPage`).
+const MEMBERS_LIMIT: i32 = 200;
+
+/// A group's members for "Show messages from": a supergroup's by a query (the
+/// recent ones without it), all of a basic group's.
+pub async fn members(
+    client: &Client,
+    group: &enums::InputPeer,
+    query: &str,
+) -> Result<Vec<PeerRow>> {
+    let users = match group {
+        enums::InputPeer::Chat(c) => {
+            let enums::messages::ChatFull::ChatFull(full) = client
+                .invoke(&functions::messages::GetFullChat { chat_id: c.chat_id })
+                .await?;
+            // `users` may bring others too (whoever invited).
+            let ids: Vec<i64> = match &full.full_chat {
+                enums::ChatFull::ChatFull(c) => match &c.participants {
+                    enums::ChatParticipants::ChatParticipants(p) => {
+                        p.participants.iter().map(participant_id).collect()
+                    }
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+            let rows: Vec<PeerRow> = full.users.iter().filter_map(convert::user_row).collect();
+            return Ok(rows
+                .into_iter()
+                .filter(|r| ids.contains(&r.key.id))
+                .collect());
+        }
+        enums::InputPeer::Channel(c) => {
+            let filter = if query.is_empty() {
+                enums::ChannelParticipantsFilter::ChannelParticipantsRecent
+            } else {
+                types::ChannelParticipantsSearch { q: query.into() }.into()
+            };
+            let answer = client
+                .invoke(&functions::channels::GetParticipants {
+                    channel: types::InputChannel {
+                        channel_id: c.channel_id,
+                        access_hash: c.access_hash,
+                    }
+                    .into(),
+                    filter,
+                    offset: 0,
+                    limit: MEMBERS_LIMIT,
+                    hash: 0,
+                })
+                .await?;
+            match answer {
+                enums::channels::ChannelParticipants::ChannelParticipants(p) => p.users,
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    };
+    Ok(users.iter().filter_map(convert::user_row).collect())
+}
+
+fn participant_id(p: &enums::ChatParticipant) -> i64 {
+    match p {
+        enums::ChatParticipant::ChatParticipant(p) => p.user_id,
+        enums::ChatParticipant::Creator(p) => p.user_id,
+        enums::ChatParticipant::Admin(p) => p.user_id,
+    }
+}
+
+/// A day's picture in the calendar: the first photo or video the server
+/// names for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DayPicture {
+    /// The message and its date.
+    pub id: i32,
+    pub date: i32,
+    pub file: Option<crate::media::FileLoc>,
+    /// The tiny inline picture, with the photo's or the document's id.
+    pub stripped: Option<(i64, Vec<u8>)>,
+}
+
+impl DayPicture {
+    /// `SearchCalendarController::collectDayMedia`: photos and video files.
+    pub fn of(id: i32, date: i32, media: &crate::media::MediaView) -> Option<Self> {
+        use crate::media::{DocKind, MediaView};
+        let (file, stripped) = match media {
+            MediaView::Photo { photo, .. } => (
+                photo.small().map(|s| photo.file(s)),
+                photo.stripped.clone().map(|b| (photo.id, b)),
+            ),
+            MediaView::Document { doc, .. } if doc.kind == DocKind::Video => (
+                doc.thumb().map(|t| doc.thumb_file(t)),
+                doc.stripped.clone().map(|b| (doc.id, b)),
+            ),
+            _ => return None,
+        };
+        (file.is_some() || stripped.is_some()).then_some(Self {
+            id,
+            date,
+            file,
+            stripped,
+        })
+    }
+}
+
+/// How many pages of a month are asked for at most.
+const CALENDAR_PAGES: usize = 12;
+
+/// `messages.getSearchResultsCalendar` for photos and videos from `since` to
+/// `till`, the newest first (`SearchCalendarController::performMonthRequest`).
+pub async fn day_pictures(
+    client: &Client,
+    input: enums::InputPeer,
+    since: i32,
+    till: i32,
+) -> Result<Vec<DayPicture>> {
+    let mut found = Vec::new();
+    let (mut offset_id, mut offset_date) = (0, till);
+    for _ in 0..CALENDAR_PAGES {
+        let enums::messages::SearchResultsCalendar::SearchResultsCalendar(page) = client
+            .invoke(&functions::messages::GetSearchResultsCalendar {
+                peer: input.clone(),
+                saved_peer_id: None,
+                filter: enums::MessagesFilter::InputMessagesFilterPhotoVideo,
+                offset_id,
+                offset_date,
+            })
+            .await?;
+        found.extend(page.messages.iter().filter_map(|m| {
+            let enums::Message::Message(m) = m else {
+                return None;
+            };
+            let media = crate::media::media_view(m.media.as_ref()?)?;
+            DayPicture::of(m.id, m.date, &media)
+        }));
+        let next = (page.min_msg_id, page.min_date);
+        if next.0 == 0 || next == (offset_id, offset_date) || next.1 < since {
+            break;
+        }
+        (offset_id, offset_date) = next;
+    }
+    found.retain(|d| (since..=till).contains(&d.date));
+    Ok(found)
+}
+
+/// The chat's (or the topic's) first message since `date`
+/// (`ApiWrap::resolveJumpToHistoryDate`): its id.
+pub async fn first_since(
+    client: &Client,
+    input: enums::InputPeer,
+    topic: Option<i32>,
+    date: i32,
+) -> Result<Option<i32>> {
+    let offset_date = date - 1;
+    let answer = match topic {
+        Some(msg_id) => {
+            client
+                .invoke(&functions::messages::GetReplies {
+                    peer: input,
+                    msg_id,
+                    offset_id: 0,
+                    offset_date,
+                    add_offset: -1,
+                    limit: 1,
+                    max_id: 0,
+                    min_id: 0,
+                    hash: 0,
+                })
+                .await?
+        }
+        None => {
+            client
+                .invoke(&functions::messages::GetHistory {
+                    peer: input,
+                    offset_id: 0,
+                    offset_date,
+                    add_offset: -1,
+                    limit: 1,
+                    max_id: 0,
+                    min_id: 0,
+                    hash: 0,
+                })
+                .await?
+        }
+    };
+    let found = found(answer, None, false);
+    Ok(found
+        .rows
+        .iter()
+        .find(|m| m.date >= offset_date)
+        .map(|m| m.id))
 }
 
 /// `contacts.getTopPeers`: the correspondents or the mini apps used, by
@@ -806,6 +1174,13 @@ mod tests {
     }
 
     #[test]
+    fn posts_queries_are_words() {
+        assert_eq!(posts_query("  Rust-lang,  (news)! "), "rust lang news");
+        assert_eq!(posts_query("#tag"), "#tag");
+        assert_eq!(posts_query("..."), "");
+    }
+
+    #[test]
     fn highlights_are_word_beginnings() {
         let marked = |text: &str, query: &str| -> Vec<(usize, usize)> {
             let found = highlights(text, query);
@@ -819,6 +1194,17 @@ mod tests {
         assert_eq!(marked("новую песню", "песня"), [(11, 21)]);
         assert_eq!(marked("the runner runs", "running"), [(4, 10)]);
         assert_eq!(marked("rough", "running"), []);
+    }
+
+    #[test]
+    fn a_found_message_shows_the_phrase() {
+        fn marked<'a>(text: &'a str, query: &str) -> Option<&'a str> {
+            first_highlight(text, query).map(|r| &text[r])
+        }
+        assert_eq!(marked("two, one two three", "One two"), Some("one two"));
+        assert_eq!(marked("Два слова подряд", "слова, два"), Some("слова"));
+        assert_eq!(marked("nothing here", "rust"), None);
+        assert_eq!(marked("nothing here", " "), None);
     }
 
     fn slice(ids: &[i32], next_rate: Option<i32>) -> enums::messages::Messages {

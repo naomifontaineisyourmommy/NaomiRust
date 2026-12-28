@@ -1285,6 +1285,7 @@ impl MainView {
         let field = cx.new(|cx| {
             let mut field = TextInput::new("", palette, cx);
             field.set_max_height(MAX_LINES * line);
+            field.enable_spelling();
             field.set_text(shown.clone(), cx);
             field.set_cursor(index, cx);
             field

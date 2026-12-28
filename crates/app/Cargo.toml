@@ -27,6 +27,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "ma
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 anyhow = "1.0.104"
 tracing = "0.1.44"
+unicode-script = "0.5.9"
 unicode-segmentation = "1.13.3"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 memmap2 = "0.9"

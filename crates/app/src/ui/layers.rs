@@ -114,6 +114,12 @@ pub(super) enum LayerBox {
     DeleteMessages,
     /// "Forward to…" (`MainView::forward_box`).
     Forward,
+    /// "Show messages from" (`SearchUi::from_box`).
+    SearchFrom,
+    /// The calendar over the chat (`SearchUi::calendar`).
+    Calendar,
+    /// Its month and year (`FillMonthYearPicker`), back to it when closed.
+    CalendarMonth,
     /// "Forward Messages" (`MainView::forward_options`).
     ForwardOptions,
     /// "Cancel editing?".
@@ -327,6 +333,10 @@ impl Layers {
         ) && self.ai_editor_open
         {
             self.start(Action::ShowLayer(LayerBox::AiCompose));
+            return;
+        }
+        if self.layer == Some(LayerBox::CalendarMonth) {
+            self.start(Action::ShowLayer(LayerBox::Calendar));
             return;
         }
         if self.layer == Some(LayerBox::AiToneIcon) {
@@ -1213,6 +1223,9 @@ impl MainView {
                 LayerBox::AiPreviewTone => self.render_ai_preview_tone(window, cx),
                 LayerBox::DeleteMessages => self.render_delete_box(window, cx),
                 LayerBox::Forward => self.render_forward_box(window, cx),
+                LayerBox::SearchFrom => self.render_from_box(window, cx),
+                LayerBox::Calendar => self.render_calendar(window, cx),
+                LayerBox::CalendarMonth => self.render_calendar_month(window, cx),
                 LayerBox::ForwardOptions => self.render_forward_options(window, cx),
                 LayerBox::CancelEdit => self.render_cancel_edit(window, cx),
                 LayerBox::DeleteDownloads => self.render_delete_downloads(window, cx),

@@ -5695,6 +5695,7 @@ dependencies = [
  "tracing-subscriber",
  "ttf-parser 0.25.1",
  "unicode-linebreak",
+ "unicode-script",
  "unicode-segmentation",
  "windows 0.61.3",
 ]

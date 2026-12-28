@@ -44,6 +44,7 @@ mod round_overlay;
 mod scale;
 mod search_check;
 mod speech;
+mod spelling;
 mod spoiler;
 mod stream;
 mod text_input;

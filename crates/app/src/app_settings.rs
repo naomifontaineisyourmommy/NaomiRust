@@ -20,6 +20,8 @@ static ALL_MEDIA_IN_DOWNLOADS: AtomicBool = AtomicBool::new(true);
 /// "Hide Third-Party Verification": no icons of organizations' own
 /// verification (`botVerification`) by the names. Off by default.
 static HIDE_THIRD_PARTY_VERIFICATION: AtomicBool = AtomicBool::new(false);
+/// "Hide News in main menu". Off by default.
+static HIDE_NEWS: AtomicBool = AtomicBool::new(false);
 
 fn path() -> std::path::PathBuf {
     crate::data_dir().join(if DEMO.load(Ordering::Relaxed) {
@@ -48,6 +50,7 @@ pub fn load(demo: bool) {
             "hide_third_party_verification" => {
                 HIDE_THIRD_PARTY_VERIFICATION.store(on, Ordering::Relaxed);
             }
+            "hide_news" => HIDE_NEWS.store(on, Ordering::Relaxed),
             _ => {}
         }
     }
@@ -56,12 +59,13 @@ pub fn load(demo: bool) {
 fn save() {
     let text = format!(
         "highlight_mono={}\nkeep_local_drafts={}\ntranscript_glow={}\n\
-         all_media_in_downloads={}\nhide_third_party_verification={}\n",
+         all_media_in_downloads={}\nhide_third_party_verification={}\nhide_news={}\n",
         u8::from(highlight_mono()),
         u8::from(keep_local_drafts()),
         u8::from(transcript_glow()),
         u8::from(all_media_in_downloads()),
         u8::from(hide_third_party_verification()),
+        u8::from(hide_news()),
     );
     if let Err(e) = tdr_api::write_atomic(&path(), text.as_bytes()) {
         tracing::error!("settings: {e}");
@@ -112,5 +116,14 @@ pub fn hide_third_party_verification() -> bool {
 
 pub fn set_hide_third_party_verification(on: bool) {
     HIDE_THIRD_PARTY_VERIFICATION.store(on, Ordering::Relaxed);
+    save();
+}
+
+pub fn hide_news() -> bool {
+    HIDE_NEWS.load(Ordering::Relaxed)
+}
+
+pub fn set_hide_news(on: bool) {
+    HIDE_NEWS.store(on, Ordering::Relaxed);
     save();
 }

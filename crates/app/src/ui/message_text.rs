@@ -415,6 +415,7 @@ impl MainView {
                 revealed: t.revealed.get(&key).copied(),
                 shown_spoilers: None,
                 tints: None,
+                found: None,
                 code_highlight: self.code_highlight(key),
                 ripple: t.ripple.as_ref().filter(|r| r.key == key).map(|r| {
                     let t = (r.start.elapsed().as_secs_f32() * 1000. / RIPPLE_SHOW_MS).min(1.) - 1.;

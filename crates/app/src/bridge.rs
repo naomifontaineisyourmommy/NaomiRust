@@ -372,9 +372,11 @@ pub enum Command {
         post: i32,
     },
     /// A forum topic's messages, as a thread (Back returns).
+    /// `msg_id`: open at this message of it.
     OpenThread {
         peer: PeerKey,
         root: i32,
+        msg_id: Option<i32>,
     },
     /// A forum's topics list.
     OpenForum(PeerKey),
@@ -851,6 +853,8 @@ pub struct MeInfo {
     pub color: u8,
     pub photo: Option<(i64, i32)>,
     pub premium: bool,
+    /// What stands after the name: an emoji status, the Premium star.
+    pub badge: PeerBadge,
     /// "+7 900 123 45 67" (`Ui::FormatPhone`), and the username without "@".
     pub phone: Option<String>,
     pub username: Option<String>,
@@ -928,6 +932,7 @@ fn me_info(store: &Storage) -> Option<MeInfo> {
         name: row.name,
         photo: info.photo,
         premium: info.premium,
+        badge: PeerBadge::of(&info),
         phone: info
             .phone
             .filter(|p| !p.is_empty())
@@ -4749,6 +4754,8 @@ enum Shown {
         root: i32,
         rows: Vec<MessageRow>,
         older_done: bool,
+        /// The rows reach its newest message (not opened at an older one).
+        newer_done: bool,
         /// The roots of a post's comments (shown first, "Discussion started").
         roots: Vec<MessageRow>,
     },
@@ -4781,7 +4788,14 @@ fn keep_shown(shown: Shown) -> Shown {
 /// New messages of an open thread join it (they belong to it by their reply
 /// header: `reply_to_top_id`, or a reply to the root itself).
 fn absorb_into_thread(shown: &mut Shown, peer: PeerKey, new: &[MessageRow]) {
-    let Shown::Thread { root, rows, .. } = shown else {
+    // Not at its end: they come when it is scrolled there.
+    let Shown::Thread {
+        root,
+        rows,
+        newer_done: true,
+        ..
+    } = shown
+    else {
         return;
     };
     for m in new.iter().filter(|m| m.peer == peer) {
@@ -4975,6 +4989,7 @@ fn send_history(
             root,
             rows,
             older_done,
+            newer_done,
             roots,
         } => {
             // Edited ones as the cache has them now. A row the cache lost stays:
@@ -5033,7 +5048,7 @@ fn send_history(
                 peer,
                 messages,
                 complete: *older_done,
-                newer: false,
+                newer: !*newer_done,
                 focus,
                 thread: Some(*root),
             }
@@ -5414,7 +5429,7 @@ async fn run(
                                 if let Some(item) = chat_info(sync.store(), group) {
                                     let _ = tx.send(Update::ChatInfo(Box::new(item)));
                                 }
-                                let (rows, count, done) = match sync.replies_page(group, root, 0, WINDOW_PAGE).await {
+                                let (rows, count, done) = match sync.replies_page(group, root, 0, 0, WINDOW_PAGE).await {
                                     Ok((rows, count)) => {
                                         let done = (rows.len() as i32) < WINDOW_PAGE;
                                         (rows, count, done)
@@ -5429,6 +5444,7 @@ async fn run(
                                     root,
                                     rows,
                                     older_done: done,
+                                    newer_done: true,
                                     roots,
                                 };
                                 send_history(sync.store(), group, &shown, None, &tx)?;
@@ -5466,23 +5482,43 @@ async fn run(
                             }
                         }
                     }
-                    Command::OpenThread { peer, root } => {
+                    Command::OpenThread { peer, root, msg_id } => {
+                        // The thread open already, at another message: a post's
+                        // comments keep their way back and the post over them.
+                        let mut roots_were = Vec::new();
+                        let same = open == Some(peer)
+                            && match &mut shown {
+                                Shown::Thread { root: r, roots, .. } if *r == root => {
+                                    roots_were = std::mem::take(roots);
+                                    true
+                                }
+                                _ => false,
+                            };
                         // From the topics list, like a chat from the chat list: no
                         // way back to the chat open before.
-                        if let Some(previous) = open.take() {
+                        if !same && let Some(previous) = open.take() {
                             remembered.insert(
                                 previous,
                                 keep_shown(std::mem::replace(&mut shown, Shown::Latest(HISTORY))),
                             );
                         }
-                        back.clear();
+                        if !same {
+                            back.clear();
+                        }
                         open = Some(peer);
                         if let Some(item) = chat_info(sync.store(), peer) {
                             let _ = tx.send(Update::ChatInfo(Box::new(item)));
                         }
-                        let (rows, count, done) = match sync.replies_page(peer, root, 0, WINDOW_PAGE).await {
+                        // Around the asked message, or from the newest ones.
+                        let page = match msg_id {
+                            Some(id) => {
+                                sync.replies_page(peer, root, id, -WINDOW_PAGE, WINDOW_PAGE * 2).await
+                            }
+                            None => sync.replies_page(peer, root, 0, 0, WINDOW_PAGE).await,
+                        };
+                        let (rows, count, done) = match page {
                             Ok((rows, count)) => {
-                                let done = (rows.len() as i32) < WINDOW_PAGE;
+                                let done = msg_id.is_none() && (rows.len() as i32) < WINDOW_PAGE;
                                 (rows, count, done)
                             }
                             Err(e) => {
@@ -5493,11 +5529,12 @@ async fn run(
                         let _ = tx.send(Update::ThreadCount { peer, root, count });
                         shown = Shown::Thread {
                             root,
+                            newer_done: msg_id.is_none() || rows.is_empty(),
                             rows,
                             older_done: done,
-                            roots: Vec::new(),
+                            roots: roots_were,
                         };
-                        send_history(sync.store(), peer, &shown, None, &tx)?;
+                        send_history(sync.store(), peer, &shown, msg_id, &tx)?;
                     }
                     Command::OpenForum(peer) => match sync.forum_topics(peer, TOPICS_PAGE).await {
                         Ok(topics) => {
@@ -6411,7 +6448,7 @@ async fn run(
                         } => {
                             if !*older_done {
                                 let oldest = rows.last().map_or(0, |m| m.id);
-                                match sync.replies_page(peer, *root, oldest, WINDOW_PAGE).await {
+                                match sync.replies_page(peer, *root, oldest, 0, WINDOW_PAGE).await {
                                     Ok((page, _)) => {
                                         *older_done = page.is_empty();
                                         let before = rows.len();
@@ -6459,7 +6496,29 @@ async fn run(
                         }
                     }
                     Command::LoadNewer(peer) if open == Some(peer) => {
-                        if let Shown::Window {
+                        if let Shown::Thread {
+                            root,
+                            rows,
+                            newer_done,
+                            ..
+                        } = &mut shown
+                        {
+                            let newest = rows.first().map_or(0, |m| m.id);
+                            match sync
+                                .replies_page(peer, *root, newest, -WINDOW_PAGE, WINDOW_PAGE)
+                                .await
+                            {
+                                Ok((page, _)) => {
+                                    let mut newer: Vec<MessageRow> =
+                                        page.into_iter().filter(|m| m.id > newest).collect();
+                                    *newer_done = newer.is_empty();
+                                    newer.append(rows);
+                                    *rows = newer;
+                                }
+                                Err(e) => error!("thread: {e}"),
+                            }
+                            send_history(sync.store(), peer, &shown, None, &tx)?;
+                        } else if let Shown::Window {
                             rows, newer_done, ..
                         } = &mut shown
                             && let Some(newest) = rows.first().map(|m| m.id)
@@ -8198,7 +8257,7 @@ fn demo_author(out: bool) -> Author {
         }
     } else {
         Author {
-            key: Some(PeerKey::user(2)),
+            key: Some(PeerKey::user(202)),
             initials: "BO".into(),
             color: color_index(2),
             photo: None,
@@ -8600,7 +8659,15 @@ pub fn start_demo(
         initials: initials(names[account % names.len()]),
         color: color_index(103 + account as i64),
         photo: None,
-        premium: false,
+        // The second account has Premium and an emoji status.
+        premium: account == 1,
+        badge: match account {
+            1 => PeerBadge::Status {
+                id: DEMO_CUSTOM_EMOJI[2].0,
+                verified: false,
+            },
+            _ => PeerBadge::None,
+        },
         phone: Some(
             ["+1 555 010 0001", "+44 7700 900123", "+49 151 2345 6789"][account % 3].into(),
         ),
@@ -8892,7 +8959,7 @@ pub fn start_demo(
                     let _ = up_tx.send(Update::Topics { peer, topics });
                     continue;
                 }
-                Command::OpenThread { peer, root } => {
+                Command::OpenThread { peer, root, msg_id } => {
                     let mut messages: Vec<MessageItem> =
                         history.iter().rev().take(6).rev().cloned().collect();
                     for m in &mut messages {
@@ -8908,7 +8975,7 @@ pub fn start_demo(
                         messages,
                         complete: true,
                         newer: false,
-                        focus: None,
+                        focus: msg_id,
                         thread: Some(root),
                     });
                     continue;
