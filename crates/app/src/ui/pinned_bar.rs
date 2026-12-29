@@ -312,7 +312,7 @@ impl MainView {
                 )
                 .child(
                     div().text_color(c(p.history_compose_area_fg)).child(
-                        one_line(m.text.clone())
+                        one_line(crate::bridge::without_objects(&m.text))
                             .colored_start(m.service, p.history_compose_area_fg_service),
                     ),
                 )

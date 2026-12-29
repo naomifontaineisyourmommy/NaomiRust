@@ -870,7 +870,6 @@ impl MainView {
 
     /// The search closed, the focus back in the chat.
     pub(super) fn leave_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use gpui::Focusable;
         self.search_ui.focused = false;
         let inside = self.search_ui.in_chat.take();
         if inside.is_some() {
@@ -879,7 +878,7 @@ impl MainView {
         }
         self.close_search(cx);
         if self.selected.is_some() {
-            window.focus(&self.input.focus_handle(cx));
+            self.focus_chat(window, cx);
         } else {
             window.focus(&self.focus);
         }
@@ -888,6 +887,11 @@ impl MainView {
             self.search_ui.forget();
             self.search_in_left(inside, window, cx);
         }
+    }
+
+    /// The keys are the search's, or will be again once the layers close.
+    pub(super) fn search_wants_focus(&self) -> bool {
+        self.search_ui.open && (self.search_ui.focused || self.search_ui.refocus)
     }
 
     pub(super) fn search_focused(&self) -> bool {
@@ -1596,7 +1600,7 @@ impl MainView {
             Row::From => self.render_search_in_row(true, width, window, cx),
             Row::Waiting => self.render_waiting(height),
             Row::NoResults => self.render_no_results(height, window, cx),
-            Row::PostsIntro => self.render_posts_intro(height, window, cx),
+            Row::PostsIntro => self.render_posts_intro(width, height, window, cx),
         }
     }
 
@@ -2250,6 +2254,7 @@ impl MainView {
     /// `PostsSearchIntro`: what the search needs, or how many are left today.
     fn render_posts_intro(
         &self,
+        width: f32,
         height: f32,
         window: &Window,
         cx: &mut Context<Self>,
@@ -2283,6 +2288,14 @@ impl MainView {
                     "posts from public channels.".to_string(),
                 ],
             ),
+        };
+        // `setTryMakeSimilarLines`: two lines only when one is not enough.
+        let one = lines.join(" ");
+        let room = width - 2. * lg(20.);
+        let lines = if text_width(window, &one, FONT, FontWeight::NORMAL).ceil() <= room {
+            vec![one]
+        } else {
+            lines.to_vec()
         };
         let footer = match intro {
             PostsIntro::Premium => "Global search is a Premium feature.".to_string(),
@@ -2379,7 +2392,7 @@ impl MainView {
             }
         };
         let content = f32::from(title.line_height())
-            + 2. * f32::from(font.line_height())
+            + lines.len() as f32 * f32::from(font.line_height())
             + lg(4. + 4. + 16. + 12.)
             + if button.is_some() {
                 lg(POSTS_BUTTON_SIZE.1)
@@ -2404,7 +2417,6 @@ impl MainView {
                     .text_color(c(p.window_bold_fg))
                     .child(label(head)),
             )
-            // `setTryMakeSimilarLines`.
             .child(
                 div()
                     .mt(px(8.))

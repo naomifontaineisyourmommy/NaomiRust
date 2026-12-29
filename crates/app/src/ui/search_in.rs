@@ -823,7 +823,13 @@ impl MainView {
         }
     }
 
-    fn place_picture(&self, inside: &InChat, place: Place, window: &Window) -> AnyElement {
+    fn place_picture(
+        &self,
+        inside: &InChat,
+        place: Place,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let p = self.palette();
         match (place, &inside.topic) {
             (Place::Topic, Some(topic)) => match topic.emoji {
@@ -863,6 +869,8 @@ impl MainView {
                     .into_any_element()
             }
             _ => match inside.peer.and_then(|p| self.chat_item(p)) {
+                // `MakeUserpicThumbnail`: our own photo for Saved Messages.
+                Some(chat) if chat.is_saved => self.active_userpic(PHOTO, cx),
                 Some(chat) => self.chat_userpic(PHOTO, chat),
                 None => div().size(px(PHOTO)).into_any_element(),
             },
@@ -884,7 +892,7 @@ impl MainView {
         let (picture, before, name) = match &inside.from {
             Some(who) if from => (self.chat_userpic(PHOTO, who), "From: ", who.name.clone()),
             _ => (
-                self.place_picture(inside, inside.place, window),
+                self.place_picture(inside, inside.place, window, cx),
                 "",
                 self.place_label(inside, inside.place).to_string(),
             ),
@@ -1050,7 +1058,7 @@ impl MainView {
                             .absolute()
                             .left(px(PHOTO_LEFT))
                             .top(px((ROW_HEIGHT - PHOTO) / 2.))
-                            .child(self.place_picture(inside, place, window)),
+                            .child(self.place_picture(inside, place, window, cx)),
                     )
                     .child(
                         div()

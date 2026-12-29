@@ -44,6 +44,16 @@ pub(super) struct ArchiveSlide {
     pub old_row: bool,
 }
 
+/// `Dialogs::ArchiveSlide`: the archive's row comes to the list or leaves it, the
+/// chats under it move along. It waits until no layer covers the list.
+pub(super) struct RowSlide {
+    appears: bool,
+    start: Option<Instant>,
+}
+
+/// `slideWrapDuration`.
+const ROW_SLIDE_MS: f32 = 150.;
+
 /// Where the archive's menu was opened from: `Section::ContextMenu` in the chat
 /// list or the main menu, `Section::ChatsList` from the archive's own top bar.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -251,8 +261,8 @@ impl MainView {
             .read(cx)
             .active()
             .map(|s| s.state)
-            .filter(|s| s.unread > 0 && !s.unread_muted)
-            .map(|s| (s.unread, s.unread_muted));
+            .map(|s| (s.unread.saturating_sub(s.archive), s.unread_muted))
+            .filter(|(unread, muted)| *unread > 0 && !muted);
         div()
             .flex_none()
             .relative()
@@ -351,6 +361,7 @@ impl MainView {
                 Icon::MenuNewWindow,
                 MenuAction::ArchiveStub,
             ));
+            entries.push(Entry::WideSeparator);
             if !in_menu {
                 entries.push(Entry::action(
                     "Collapse",
@@ -374,7 +385,7 @@ impl MainView {
             // `MarkAsReadMenu::AddChatListAction`: while something is unread.
             if info.unread > 0 {
                 entries.push(Entry::action(
-                    "Mark as read",
+                    "Mark all chats as read",
                     Icon::MenuMarkRead,
                     MenuAction::ArchiveStub,
                 ));
@@ -395,7 +406,7 @@ impl MainView {
         let menu = if from == ArchiveMenu::TopBar {
             menu.top_right_origin()
         } else {
-            menu
+            menu.first_separator_origin()
         };
         self.open_popup(menu);
     }
@@ -403,9 +414,18 @@ impl MainView {
     /// "Move to main menu" / "Move to chat list": the account's setting, the main
     /// menu and layers hidden (`hideSettingsAndLayer`), a toast when it moves there.
     pub(super) fn set_archive_in_menu(&mut self, in_menu: bool) {
+        let was = self.archive_row_shown();
         if let Some(info) = &mut self.archive {
             info.in_menu = in_menu;
         }
+        // `InnerWidget::refreshWithArchiveSlide`: only when the row is in view.
+        let (_, _, offset) = self.scroll_metrics(Area::Dialogs);
+        let shown = self.archive_row_shown();
+        self.archive_row_slide =
+            (was != shown && offset < lg(DIALOG_ROW_HEIGHT)).then_some(RowSlide {
+                appears: shown,
+                start: None,
+            });
         let _ = self.commands.send(Command::ArchiveInMenu(in_menu));
         if in_menu {
             self.show_long_toast(
@@ -414,6 +434,64 @@ impl MainView {
             );
         }
         self.layers.hide_all();
+    }
+
+    /// The chat list while the archive's row comes or leaves
+    /// (`ArchiveSlide::shift`, `paintBand`).
+    pub(super) fn archive_row_slide_view(
+        &mut self,
+        list: AnyElement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let covered = self.layers.any();
+        let row_shown = self.archive_row_shown();
+        let Some(slide) = &mut self.archive_row_slide else {
+            return list;
+        };
+        if slide.start.is_none() && !covered {
+            slide.start = Some(Instant::now());
+        }
+        let t = slide
+            .start
+            .map_or(0., |s| s.elapsed().as_secs_f32() * 1000. / ROW_SLIDE_MS);
+        let appears = slide.appears;
+        // Something else changed the list meanwhile.
+        if t >= 1. || appears != row_shown {
+            self.archive_row_slide = None;
+            return list;
+        }
+        window.request_animation_frame();
+        let row = lg(DIALOG_ROW_HEIGHT);
+        let p = crate::anim::ease_out_cubic(t);
+        // The row's part in view now, and how far the list is from its place.
+        let now = if appears { row * p } else { row * (1. - p) };
+        let shift = if appears { now - row } else { now };
+        let leaving = (!appears).then(|| {
+            let (_, _, offset) = self.scroll_metrics(Area::Dialogs);
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(gpui::px(now - row - offset))
+                .h(gpui::px(row))
+                .child(self.render_archive_row(window, cx))
+        });
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(gpui::px(shift))
+                    .bottom_0()
+                    .child(list),
+            )
+            .children(leaving)
+            .into_any_element()
     }
 
     /// Opens the archive: its list slides in from the right over the chats.

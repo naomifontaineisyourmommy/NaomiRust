@@ -300,8 +300,20 @@
   it (`MainView::media_bubble_width`). Reactions of media with the time over it
   go under the bubble (`reactions_outside`); unwrapped posts with comments get
   the round button (`right_comments`). `invert_media` puts captions above.
-- Rich messages (`rich_message`) are flattened by `tdr_data::rich` into text,
-  entities and the first photo (`MessageInfo.rich_text`, `media::of_message`).
+- Rich messages (`rich_message`, articles): `tdr_data::rich::flatten` is the plain
+  text for previews (`MessageInfo.rich_text`, the first photo in `media::of_message`),
+  `rich::article` the bubble's text: every paragraph has an `EntityKind::Block` (style,
+  gap, list depth, marker), pictures and buttons stand for an `OBJECT` character.
+  `rich_text` lays the blocks out (a line has its own height), `ui/article.rs` draws the
+  objects over it. One-line previews of an item's text go through
+  `bridge::without_objects`. Demo: the last post of `--open=4`.
+- Links that ask first ("Open this link?"): rules in `links.rs`, `Link::HiddenUrl`,
+  `open_hidden_url` (`ui/message_text.rs`), the box `LayerBox::OpenLink`.
+- Unread counters: `AccountState::menu_count` (accounts), forums by their topics
+  (`forum_unread`). `tdr probe folders` compares them (counts only).
+- Floating dates are drawn over the list by `ui/dates.rs`, like the userpics.
+- The three switches of 12-29 in `app_settings`: `menu_skips_muted`,
+  `open_links_silently` (both off), `show_download_sizes` (on; off is tdesktop's look).
 - Link previews open their URL on click (`MainView::me` gives media handlers
   the view). New tdesktop icons: add them to `upstream/upstream.lock.toml`
   (path, upstream path, sha256) and `assets/tdesktop-icons`.
@@ -503,3 +515,18 @@
 - Up in the empty message field edits the last message (`EmptyArrow`, `empty_field_arrow`).
 - "News" in the main menu is a stub for Premium accounts (`RowAction::News`), hidden by
   `app_settings::hide_news`. The second demo account (`--accounts`) has Premium.
+- Focus as in tdesktop: `ui/focus.rs` (`setInnerFocus`: the field has the caret whenever
+  nothing else needs it; `keep_focus_layer` keeps it on clicks; `StrayInput` gives typed
+  text to the field, `stray_key` Up / PageUp / arrows to the chat). Carets are hidden under menus and in an
+  inactive window (`text_input::hide_carets`).
+- "typing..." and the like: `tdr_data::UserAction` -> `Update::SendAction` ->
+  `ui/send_action.rs` (texts and animations, in the chat list and the header). Demo: `--typing`.
+- Userpics beside messages float (`ui/userpics.rs`, `enumerateUserpics`): rows only say where
+  they stand (`userpic_slots`), a canvas over the list draws them. A copy of a row outside the
+  open list (slides, previews) draws its own.
+- A reply's box is `ui/reply_box.rs` (`layout` for a width, then `render_reply_box` with a
+  `ReplyLook`); media without a bubble has its forward and reply in `Surrounding`, beside it or
+  over it. A userpic takes nothing from the bubble's width (`countGeometry`). Reactions outside
+  of a bubble have service colors (`in_bubble`). Demo: `--replies --open=7` (the Replies chat).
+- Bot keyboards (`ui/bot_keyboard.rs`) follow `ReplyKeyboard`'s geometry; messages with inline
+  buttons have no tail and small bottom corners.

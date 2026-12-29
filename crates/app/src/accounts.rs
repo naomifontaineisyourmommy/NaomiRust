@@ -294,8 +294,9 @@ impl Accounts {
         let others = self.slots.iter().filter(|s| s.id != self.registry.active);
         let (mut count, mut all_muted) = (0u32, true);
         for s in others {
-            if s.state.unread > 0 {
-                count += s.state.unread;
+            let unread = s.state.menu_count();
+            if unread > 0 {
+                count += unread;
                 all_muted &= s.state.unread_muted;
             }
         }

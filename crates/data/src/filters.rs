@@ -40,6 +40,11 @@ pub struct ChatTraits {
     pub contact: bool,
     pub muted: bool,
     pub unread: bool,
+    /// Its unread messages are all muted, as the badge counts them (a forum's by
+    /// its topics).
+    pub unread_muted: bool,
+    /// Someone mentioned us there (`BadgesState::mention`).
+    pub mention: bool,
     pub archived: bool,
 }
 
@@ -50,6 +55,8 @@ impl Default for ChatTraits {
             kind: Default::default(),
             contact: false,
             muted: false,
+            unread_muted: false,
+            mention: false,
             unread: false,
             archived: false,
         }
@@ -182,8 +189,8 @@ impl ChatFilter {
             K::Channel => self.channels,
         };
         by_type
-            && !(self.no_muted && chat.muted)
-            && !(self.no_read && !chat.unread)
+            && !(self.no_muted && chat.muted && !(chat.mention && !chat.archived))
+            && !(self.no_read && !chat.unread && !chat.mention)
             && !(self.no_archived && chat.archived)
     }
 
@@ -266,7 +273,7 @@ pub fn unread_badge<'a>(
             continue;
         }
         count += 1;
-        if chat.muted {
+        if chat.unread_muted {
             muted += 1;
         }
     }
@@ -349,6 +356,7 @@ mod tests {
             ChatTraits {
                 unread: true,
                 muted: true,
+                unread_muted: true,
                 ..chat(1, PeerKind::Group)
             },
             ChatTraits {
@@ -363,5 +371,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(unread_badge(chats.iter(), Some(&groups)), Some((1, true)));
+        // A mention brings a muted chat into a folder without muted ones.
+        let unmuted = ChatFilter {
+            groups: true,
+            no_muted: true,
+            ..Default::default()
+        };
+        assert!(!unmuted.contains(&chats[0]));
+        assert!(unmuted.contains(&ChatTraits {
+            mention: true,
+            ..chats[0]
+        }));
     }
 }

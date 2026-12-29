@@ -37,7 +37,7 @@ const QR_INSET: f32 = 5.;
 const NAOMI_ICON_COLOR: tdr_theme::Color = tdr_theme::Color(0xd4645cff);
 
 /// `toggleSkip`.
-const ROW_HEIGHT: f32 = 40.;
+const ROW_LINE: f32 = 20.;
 const ROW_TEXT_LEFT: f32 = 60.;
 const ROW_TEXT_TOP: f32 = 10.;
 const ROW_RIGHT: f32 = 22.;
@@ -158,9 +158,11 @@ impl MainView {
             .as_ref()
             .is_some_and(|h| h.as_ref() == id);
         let font = scale::font(ROW_FONT);
+        // The paddings and the line are rounded each on its own.
+        let padded = lg(ROW_TEXT_TOP) + lg(ROW_LINE);
         let (text_left, row_height) = match lead {
-            Lead::None => (ROW_NO_ICON_LEFT, ROW_NO_ICON_HEIGHT),
-            _ => (ROW_TEXT_LEFT, ROW_HEIGHT),
+            Lead::None => (ROW_NO_ICON_LEFT, padded + lg(ROW_NO_ICON_BOTTOM)),
+            _ => (ROW_TEXT_LEFT, padded + lg(ROW_TEXT_TOP)),
         };
         let lead_el = match lead {
             Lead::None => div(),
@@ -223,8 +225,8 @@ impl MainView {
                 - lg(ROW_RIGHT)
                 - text_width(window, text, ROW_FONT, FontWeight::NORMAL)
                 - space;
-            let label_w = text_width(window, &l, ROW_FONT, FontWeight::NORMAL)
-                .ceil()
+            // A pixel over: `one_line` cuts what doesn't fit exactly.
+            let label_w = (text_width(window, &l, ROW_FONT, FontWeight::NORMAL).ceil() + 1.)
                 .min(room.max(0.));
             div()
                 .absolute()
@@ -244,11 +246,11 @@ impl MainView {
             .id(id)
             .relative()
             .flex_none()
-            .h(px(row_height))
+            .h(gpui::px(row_height))
             .overflow_hidden()
             .bg(c(if over { p.window_bg_over } else { p.window_bg }))
             .cursor_pointer()
-            .children(self.ripple_layer(id, w, lg(row_height), p.window_bg_ripple, false))
+            .children(self.ripple_layer(id, w, row_height, p.window_bg_ripple, false))
             .child(lead_el)
             .child(
                 div()
@@ -286,10 +288,7 @@ impl MainView {
                 MouseButton::Left,
                 cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
                     let left = this.layers.settings_left.get();
-                    this.press_button(
-                        id.into(),
-                        (f32::from(e.position.x) - left, lg(row_height) / 2.),
-                    );
+                    this.press_button(id.into(), (f32::from(e.position.x) - left, row_height / 2.));
                     cx.notify();
                 }),
             )
@@ -353,6 +352,19 @@ impl MainView {
             "naomi-hide-news" => {
                 crate::app_settings::set_hide_news(!crate::app_settings::hide_news());
             }
+            "naomi-menu-muted" => {
+                crate::app_settings::set_menu_skips_muted(!crate::app_settings::menu_skips_muted());
+            }
+            "naomi-open-links" => {
+                crate::app_settings::set_open_links_silently(
+                    !crate::app_settings::open_links_silently(),
+                );
+            }
+            "naomi-download-sizes" => {
+                crate::app_settings::set_show_download_sizes(
+                    !crate::app_settings::show_download_sizes(),
+                );
+            }
             "naomi-transcript-glow" => {
                 crate::app_settings::set_transcript_glow(!crate::app_settings::transcript_glow());
             }
@@ -411,6 +423,29 @@ impl MainView {
                 crate::app_settings::hide_news(),
                 "Accounts with Telegram Premium have \"News\" in the main menu. With \
                  this on, the menu doesn't show it.",
+            ),
+            (
+                "naomi-menu-muted",
+                "Skip muted chats in menu counters",
+                crate::app_settings::menu_skips_muted(),
+                "The unread counters beside your accounts in the main menu count every \
+                 chat, the archive too. With this on, chats with notifications turned \
+                 off are not counted.",
+            ),
+            (
+                "naomi-open-links",
+                "Open links without warning",
+                crate::app_settings::open_links_silently(),
+                "The original app asks \"Open this link?\" when a link's text hides its \
+                 address or a bot's button opens a site. With this on, such links open in \
+                 the browser at once.",
+            ),
+            (
+                "naomi-download-sizes",
+                "Show file size and download progress",
+                crate::app_settings::show_download_sizes(),
+                "Photos, videos and GIFs show how much of them is downloaded and their \
+                 full size, also where the original app shows only the spinning ring.",
             ),
         ];
         let mut content = div().flex().flex_col().child(div().flex_none().h(px(SKIP)));
@@ -799,8 +834,7 @@ impl MainView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        use crate::rich_text::{Kind, TextColors, TextEntity};
-        let p = self.palette();
+        use crate::rich_text::{Kind, TextEntity};
         let mut entities = Vec::new();
         if semibold && !text.is_empty() {
             entities.push(TextEntity {
@@ -815,20 +849,85 @@ impl MainView {
                 kind: Kind::Spoiler,
             });
         }
-        let measured = self.rich_measured_sized(key, text, &entities, size, window);
+        self.selectable_rich(
+            key,
+            text,
+            &entities,
+            (size, fg, fg),
+            width,
+            label,
+            window,
+            cx,
+        )
+    }
+
+    /// The address in "Open this link?", its domain bold; suspicious letters in
+    /// `attentionButtonFg`.
+    pub(super) fn link_label(
+        &self,
+        peer: tdr_data::tdr_storage::PeerKey,
+        shown: &crate::links::Shown,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::rich_text::{Kind, TextEntity};
+        let p = self.palette();
+        let mut entities = Vec::new();
+        for range in &shown.bold {
+            entities.push(TextEntity {
+                range: range.clone(),
+                kind: Kind::Bold,
+            });
+            if shown.suspicious {
+                // A link's color; a click on it does nothing.
+                entities.push(TextEntity {
+                    range: range.clone(),
+                    kind: Kind::Hashtag,
+                });
+            }
+        }
+        self.selectable_rich(
+            (peer, LABEL_LINK),
+            &shown.text,
+            &entities,
+            (14., p.box_text_fg, p.attention_button_fg),
+            width,
+            CoverLabel::Link,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn selectable_rich(
+        &self,
+        key: super::message_text::TextKey,
+        text: &str,
+        entities: &[crate::rich_text::TextEntity],
+        (size, fg, link): (f32, tdr_theme::Color, tdr_theme::Color),
+        width: f32,
+        label: CoverLabel,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::rich_text::TextColors;
+        let p = self.palette();
+        let measured = self.rich_measured_sized(key, text, entities, size, window);
         let layout = self.rich_layout(key, &measured, width, (0., 0.));
         let (state, dragging) = self.text_state(key);
         // `defaultTextPalette`: the selection over the text in its own color.
         let colors = TextColors {
             fg,
-            link: fg,
+            link,
             mono: fg,
             select_bg: p.msg_in_bg_selected,
             select_fg: fg,
             select_link: fg,
             select_mono: fg,
-            spoiler: fg,
-            select_spoiler: fg,
+            // `defaultTextPalette.spoilerFg`.
+            spoiler: p.msg_in_date_fg,
+            select_spoiler: p.msg_in_date_fg_selected,
             quote: fg,
             dark: self.dark,
             syntax: [fg; 8],
@@ -1222,8 +1321,27 @@ impl MainView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .relative()
             .child(top_bar)
-            .child(div().flex_none().h(gpui::px(lg(1.))).bg(c(p.shadow_fg)))
-            .child(self.settings_scroll_area(content, true, cx))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(gpui::px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(self.settings_scroll_area(content, true, cx))
+                    // `_topShadow`: only over scrolled content.
+                    .when(self.layers.settings_scroll.offset().y < gpui::px(0.), |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(gpui::px(lg(1.)))
+                                .bg(c(p.shadow_fg)),
+                        )
+                    }),
+            )
             .children(self.premium_subscribe(width, window, cx))
             .children(self.premium_cover(width, true, window, cx))
             .into_any_element()
@@ -1794,12 +1912,17 @@ impl MainView {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CoverLabel {
     Name,
-    Phone { hidden: bool },
+    Phone {
+        hidden: bool,
+    },
+    /// The address in "Open this link?".
+    Link,
 }
 
 /// Keys of the cover's selectable labels (message ids are positive).
 const LABEL_NAME: i32 = -1;
 const LABEL_PHONE: i32 = -2;
+const LABEL_LINK: i32 = -3;
 
 /// `infoTopBar` of a section: its height, the back arrow (`infoTopBarBack`: 60 px,
 /// the icon at 11), the 14 px semibold title.
@@ -1816,7 +1939,7 @@ const CHECK_TEXT_LEFT: f32 = 15.;
 const CHECK_TEXT_TOP: f32 = 1.;
 /// `settingsButtonNoIcon`: padding (22, 10, 22, 8).
 const ROW_NO_ICON_LEFT: f32 = 22.;
-const ROW_NO_ICON_HEIGHT: f32 = 38.;
+const ROW_NO_ICON_BOTTOM: f32 = 8.;
 /// `settingsBigScalePadding`, `settingsThumbSkip`.
 const BIG_SCALE_PADDING: [f32; 4] = [21., 7., 21., 4.];
 const THUMB_SKIP: f32 = 16.;

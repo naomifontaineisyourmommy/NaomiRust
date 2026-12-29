@@ -652,15 +652,10 @@ impl MainView {
     /// The keys go to the messages while some are selected, back to the field
     /// after (`HistoryWidget::setInnerFocus`).
     fn selection_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use gpui::Focusable;
         self.select.chat = self
             .selected
             .map(|p| (p, self.thread.as_ref().and_then(|t| t.root)));
-        if self.select.any() {
-            window.focus(&self.focus);
-        } else {
-            window.focus(&self.input.focus_handle(cx));
-        }
+        self.focus_chat(window, cx);
         cx.notify();
     }
 

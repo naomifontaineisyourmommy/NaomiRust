@@ -33,11 +33,13 @@ pub(crate) use chrome::paint_radial;
 
 mod ai_compose;
 mod archive;
+pub(crate) mod article;
 mod bot_keyboard;
 mod calls_settings;
 mod chrome;
 mod corner_reaction;
 mod country_box;
+mod dates;
 mod devices;
 mod dictation;
 mod downloads;
@@ -45,6 +47,7 @@ mod emoji_panel;
 mod emoji_preview;
 mod emoji_set_box;
 mod emoji_suggest_box;
+mod focus;
 mod forward_options;
 mod important_tooltip;
 mod kira;
@@ -62,9 +65,11 @@ mod premium;
 mod reactions;
 mod reactions_panel;
 mod record_bar;
+mod reply_box;
 mod search;
 mod search_in;
 mod selection;
+mod send_action;
 mod send_as_box;
 mod send_flight;
 mod settings;
@@ -72,6 +77,7 @@ mod skeleton;
 mod stories;
 mod threads;
 mod transcripts;
+mod userpics;
 
 pub(crate) use media_list::{ListId, RowAct};
 pub(crate) use search::SearchAct;
@@ -143,6 +149,8 @@ const SEND_STATE_X: f32 = -17.;
 const SEND_STATE_Y: f32 = -19.;
 const MSG_SHADOW: f32 = 2.;
 const MSG_MARGIN_BOTTOM: f32 = 2.;
+/// `historyPaddingBottom`.
+const LIST_PADDING: f32 = 8.;
 /// Messages of one author closer than this are drawn as a group
 /// (tdesktop: `kAttachMessageToPreviousSecondsDelta`).
 const ATTACH_SECONDS: i32 = 900;
@@ -423,8 +431,17 @@ fn paint_tail(bounds: gpui::Bounds<Pixels>, right_side: bool, fill: Rgba, window
     let rgba = (to(fill.r) << 24) | (to(fill.g) << 16) | (to(fill.b) << 8) | to(fill.a);
     let image = crate::icons::bubble_tail_image(right_side, rgba, w, h);
     let pad = crate::icons::TAIL_PAD as f32 / scale;
+    // GPUI floors an image's place: a hair under a whole pixel it would leave a
+    // gap between the tail and the bubble. The side at the bubble decides.
+    let snap = |v: f32| ((v * scale).round() + 0.01) / scale;
+    let left = if right_side {
+        snap(f32::from(bounds.left()))
+    } else {
+        snap(f32::from(bounds.right())) - w as f32 / scale
+    };
+    let top = snap(f32::from(bounds.bottom())) - h as f32 / scale;
     let at = gpui::Bounds::new(
-        point(bounds.left() - gpui::px(pad), bounds.top() - gpui::px(pad)),
+        point(gpui::px(left - pad), gpui::px(top - pad)),
         gpui::size(
             gpui::px((w + 2 * crate::icons::TAIL_PAD) as f32 / scale),
             gpui::px((h + 2 * crate::icons::TAIL_PAD) as f32 / scale),
@@ -579,27 +596,14 @@ impl FieldLine {
     }
 }
 
-/// `historyReplyPadding`, `historyReplyTop` / `historyReplyBottom`: a reply's box in
-/// a message.
-const REPLY_PADDING: [f32; 4] = [11., 2., 6., 2.];
-/// `Reply::PeerEmoji`: the replied chat's kind (`IconEmoji` padding:
-/// (0, 4..5, 4, 0)).
-fn reply_peer_icon(kind: crate::bridge::ReplyPeerIcon, fg: Color, window: &Window) -> gpui::Div {
-    let glyph = match kind {
-        crate::bridge::ReplyPeerIcon::User => Icon::ReplyUser,
-        crate::bridge::ReplyPeerIcon::Group => Icon::ReplyGroup,
-        crate::bridge::ReplyPeerIcon::Channel => Icon::ReplyChannel,
-    };
-    div().flex_none().pt(px(4.)).child(icon(glyph, fg, window))
-}
-
-/// `kNonExpandedLinesLimit`: a quote's lines in a reply.
-const REPLY_MAX_LINES: usize = 5;
-/// `historyReplyPreviewMargin` (left, top, right, bottom), `historyReplyPreview`,
-/// `historyQuoteStyle.outline`.
-const REPLY_PREVIEW_MARGIN: (f32, f32, f32, f32) = (7., 4., 4., 4.);
+/// `msgMinWidth`.
+const MSG_MIN_WIDTH: f32 = 160.;
+/// `kMaxForwardedBarLines`.
+const MAX_FORWARDED_LINES: usize = 4;
+/// `emojiSize`.
+const EMOJI_SIZE: f32 = 18.;
+/// `historyReplyPreview`.
 const REPLY_PREVIEW: f32 = media::REPLY_PREVIEW;
-const REPLY_QUOTE_OUTLINE: f32 = 3.;
 /// `msgReplyPadding.left`: the gap between unwrapped media and its info.
 const MSG_REPLY_PADDING_LEFT: f32 = 6.;
 /// `maxSignatureSize`: a post author's name and the time at most this wide.
@@ -609,8 +613,6 @@ const TAG_BADGE_PADDING_X: f32 = 5.;
 /// `msgReplyPadding.right`, `.top`.
 const MSG_REPLY_PADDING_RIGHT: f32 = 11.;
 const MSG_REPLY_PADDING_TOP: f32 = 6.;
-const REPLY_TOP: f32 = 2.;
-const REPLY_BOTTOM: f32 = 2.;
 /// `historyReplyHeight`, `historyReplySkip`, `historyReplyIconPosition`,
 /// `msgReplyPadding.top`: the bar over the field.
 const REPLY_BAR_HEIGHT: f32 = 49.;
@@ -1066,8 +1068,16 @@ pub struct MainView {
     /// The archive's row (`None`: empty), whether it is open, its slide, and where
     /// the chat list was when it opened.
     archive: Option<crate::bridge::ArchiveInfo>,
+    focus_ui: focus::FocusUi,
+    /// The rows with userpics, as painted this frame.
+    userpic_slots: std::rc::Rc<std::cell::RefCell<Vec<userpics::UserpicSlot>>>,
+    /// Who is typing, by chat and thread (0 outside of threads).
+    send_actions: HashMap<(PeerKey, i32), send_action::SendActions>,
     archive_open: bool,
     archive_slide: Option<archive::ArchiveSlide>,
+    archive_row_slide: Option<archive::RowSlide>,
+    /// Where the open chat's messages stand this frame (`ui/dates.rs`).
+    date_slots: std::rc::Rc<RefCell<Vec<dates::DateSlot>>>,
     main_list_offset: f32,
     /// The main menu's "Night Mode" row is under the mouse.
     /// Header data of opened chats that are not in the loaded chat list.
@@ -1235,9 +1245,8 @@ pub struct MainView {
     pub open_on_start: Option<usize>,
 }
 
-/// The message field's margin and how much lower its lines stand.
+/// The message field's margin.
 const FIELD_MARGIN: f32 = crate::text_input::MARGIN;
-const FIELD_LOWER: f32 = 2.;
 
 impl MainView {
     /// The view of one account: `commands` go to its data thread; its updates come
@@ -1493,8 +1502,13 @@ impl MainView {
             scroll_anim: None,
             more_dialogs_requested: 0,
             archive: None,
+            focus_ui: Default::default(),
+            userpic_slots: Default::default(),
+            send_actions: HashMap::new(),
             archive_open: false,
             archive_slide: None,
+            archive_row_slide: None,
+            date_slots: Default::default(),
             main_list_offset: 0.,
             extra_chats: HashMap::new(),
             downloads_ui: Default::default(),
@@ -1783,7 +1797,7 @@ impl MainView {
         self.history_bar.drag = None;
         let _ = self.commands.send(Command::OpenChatAt { peer, msg_id });
         self.reveal_in_list(peer);
-        window.focus(&self.input.focus_handle(cx));
+        self.focus_chat(window, cx);
         cx.notify();
     }
 
@@ -1791,7 +1805,7 @@ impl MainView {
     /// left, where it was, and this one leaves to the right.
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.step_back(true, cx) {
-            window.focus(&self.input.focus_handle(cx));
+            self.focus_chat(window, cx);
         }
     }
 
@@ -2883,6 +2897,13 @@ impl MainView {
             }
             Update::Pinned { peer, list } => self.set_pinned(peer, list),
             Update::OpenUrl(url) => cx.open_url(&url),
+            Update::SendAction {
+                peer,
+                root,
+                user,
+                name,
+                action,
+            } => self.send_action_came(peer, root, user, name, action, cx),
             Update::Transcript {
                 peer,
                 msg_id,
@@ -3620,6 +3641,7 @@ impl MainView {
         }
         self.slide = None;
         if self.selected == Some(peer) {
+            self.focus_chat(window, cx);
             return;
         }
         // Keep the unsent text of the chat we leave; restore the one of the chat we open.
@@ -3635,7 +3657,7 @@ impl MainView {
             }
             None => self.start_opening(peer),
         }
-        window.focus(&self.input.focus_handle(cx));
+        self.focus_chat(window, cx);
         cx.notify();
     }
 
@@ -3908,6 +3930,40 @@ impl MainView {
             0.,
             3.,
         ))
+    }
+
+    /// The star or the emoji status after an author's name in a bubble, in the
+    /// name's color (`Message::paintFromName`).
+    fn render_name_status(
+        &self,
+        badge: crate::bridge::PeerBadge,
+        color: Color,
+        window: &Window,
+    ) -> gpui::Div {
+        let color = Color(color.rgba() & !0xff | 115);
+        let w = icon_width(Icon::PremiumStar, window);
+        let place = div().flex_none().w(gpui::px(w)).h_full();
+        match badge {
+            crate::bridge::PeerBadge::Status { id, .. } => {
+                let side = crate::custom_emoji::size_normal();
+                // `AdjustCustomEmojiSize`: larger than `emojiSize`.
+                let skip = (lg(EMOJI_SIZE) - side as f32 / scale::get()) / 2.;
+                place.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let at = point(
+                                bounds.origin.x - gpui::px(2. * skip),
+                                bounds.origin.y + gpui::px(skip),
+                            );
+                            crate::custom_emoji::paint(id, at, side, c(color).into(), window);
+                        },
+                    )
+                    .size_full(),
+                )
+            }
+            _ => place.child(icon(Icon::PremiumStar, color, window)),
+        }
     }
 
     /// [`Self::name_with_badge`] with the verification before it.
@@ -4398,7 +4454,9 @@ impl MainView {
             } else {
                 0.
             };
+        let action = self.render_row_action(item, service_fg, window);
         let last_line = match draft {
+            _ if action.is_some() => div().children(action),
             Some(d) => div()
                 .flex()
                 .child(div().flex_none().text_color(c(draft_fg)).child("Draft: "))
@@ -4639,7 +4697,8 @@ impl MainView {
                 .justify_center()
                 .pt(px(SERVICE_MARGIN_TOP))
                 .pb(px(SERVICE_MARGIN_BOTTOM))
-                .child(service_pill(p, text, w))
+                // The open chat's float over the list (`render_dates`).
+                .child(service_pill(p, text, w).when(pane.live, |d| d.invisible()))
         });
         // The bar spans the chat; its text is centered in the service column.
         let unread_bar = (pane.unread_bar == Some(item.id)).then(|| {
@@ -4690,9 +4749,14 @@ impl MainView {
             }
         };
         div()
+            .relative()
             .w_full()
             .flex()
             .flex_col()
+            .children(
+                day.filter(|_| pane.live)
+                    .map(|day| self.track_date(day, new_day)),
+            )
             .children(divider)
             .children(unread_bar)
             .child(body)
@@ -4767,13 +4831,17 @@ impl MainView {
         // (`countGeometry`: `contentWidth -= size + (msgPhotoSkip - size)`).
         // `displayGoToOriginal`: not inside a thread (`Context::Replies`).
         // In Replies "View in chat" under the bubble does it instead.
+        // (media without a bubble keeps the round button).
+        let unwrapped_plan = plan.as_ref().is_some_and(|p| p.unwrapped());
         let original = item
             .original
-            .filter(|_| pane.thread_root.is_none() && !is_replies);
-        let view_in_chat = item.original.filter(|_| is_replies && post.is_none());
+            .filter(|_| pane.thread_root.is_none() && (!is_replies || unwrapped_plan));
+        let view_in_chat =
+            (item.original).filter(|_| is_replies && post.is_none() && !unwrapped_plan);
+        // The userpic only shifts the bubble (`contentLeft`): it takes nothing
+        // from the width.
         let reserved = MSG_SIDE
             + MSG_MARGIN_FAR
-            + if with_userpic { MSG_PHOTO_SKIP } else { 0. }
             + if original.is_some() && with_userpic {
                 MSG_PHOTO_SKIP
             } else {
@@ -4874,7 +4942,6 @@ impl MainView {
         // `displayRightActionComments`: media without a bubble (stickers,
         // round videos) get the round comments button beside them instead of
         // the bar under them.
-        let unwrapped_plan = plan.as_ref().is_some_and(|p| p.unwrapped());
         let right_comments = post
             .filter(|p| unwrapped_plan && p.comments.is_some())
             .map(|p| p.comments_small.clone());
@@ -4988,11 +5055,17 @@ impl MainView {
                     _ => (lg(TAG_BADGE_PADDING_X) * 2. + text_w).max(text_font.height - lg(1.)),
                 }
         });
+        // `_fromNameStatus`: not a channel's own on its posts.
+        let name_status = sender
+            .map(|_| item.author.badge)
+            .filter(|b| *b != crate::bridge::PeerBadge::None)
+            .filter(|_| item.author.key != pane.peer);
         let name_w = sender.map_or(0., |(name, _)| {
             text_width_emoji(window, name, FONT_SIZE, FontWeight::SEMIBOLD)
         }) + sender
             .and_then(|(_, color)| self.author_verification(item, *color))
             .map_or(0., |(_, w)| w)
+            + name_status.map_or(0., |_| icon_width(Icon::PremiumStar, window))
             + via_w
             + badge_w;
         // "Forwarded from [userpic] Name" (`HistoryMessageForwarded::text`).
@@ -5015,31 +5088,9 @@ impl MainView {
             .filter(|r| pane.thread_root != Some(r.msg_id));
         let side_reply = reply.filter(|_| unwrapped_side);
         let reply = reply.filter(|_| !unwrapped_side);
-        let reply_w = side_reply.or(reply).map_or(0., |r| {
-            lg(REPLY_PADDING[0])
-                + text_width(window, &r.name, FONT_SIZE, FontWeight::SEMIBOLD).max(text_width(
-                    window,
-                    &r.text,
-                    FONT_SIZE,
-                    FontWeight::NORMAL,
-                ))
-                + lg(REPLY_PADDING[2])
-        });
-        let reply_h = reply.map_or(0., |r| {
-            let lines = if r.multiline {
-                let room = (max_text - lg(REPLY_PADDING[0]) - lg(REPLY_PADDING[2])).max(lg(20.));
-                ((text_width(window, &r.text, FONT_SIZE, FontWeight::NORMAL) / room).ceil()
-                    as usize)
-                    .clamp(1, REPLY_MAX_LINES)
-            } else {
-                1
-            };
-            lg(REPLY_TOP)
-                + lg(REPLY_PADDING[1])
-                + (1 + lines) as f32 * text_font.height
-                + lg(REPLY_PADDING[3])
-                + lg(REPLY_BOTTOM)
-        });
+        let reply_w = side_reply
+            .or(reply)
+            .map_or(0., |r| reply_box::max_width(r, window));
         // The media's width counts as the text's (it spans the whole bubble).
         let media_inner = plan.as_ref().filter(|_| !bubbleless).map_or(0., |p| {
             self.media_max_width(p, text_item, window) - 2. * pad_x
@@ -5096,8 +5147,85 @@ impl MainView {
                 (w, h)
             }
         });
+        // `UnwrappedMedia::countCurrentSize`: the forward and the reply beside
+        // the media, or over it when there is little place.
+        let has_action = original.is_some() || post.is_some();
+        let info_full = lg(MSG_REPLY_PADDING_LEFT) + info_w + 2. * lg(media::DATE_IMG_PADDING.0);
+        let surrounding = bubbleless_size
+            .filter(|_| side_forwarded.is_some() || side_reply.is_some())
+            .map(|(media_w, media_h)| {
+                let round = matches!(plan, Some(media::Plan::Round(_)));
+                let pad = lg(MSG_REPLY_PADDING_LEFT);
+                let fwd_pad = pad + lg(MSG_REPLY_PADDING_RIGHT);
+                let fwd_text = side_forwarded.map(|f| format!("{FORWARDED_FROM}{}", f.name));
+                let semibold =
+                    |t: &str| text_width_emoji(window, t, FONT_SIZE, FontWeight::SEMIBOLD);
+                let additional = info_full
+                    .max(
+                        fwd_text
+                            .as_ref()
+                            .map_or(0., |t| pad + fwd_pad + semibold(t)),
+                    )
+                    .max(side_reply.map_or(0., |_| pad + reply_w));
+                let avail = chat_width - lg(reserved);
+                let full = avail.min(lg(MSG_MAX_WIDTH)).min(media_w + additional);
+                let least = additional.min(pad + lg(MSG_MIN_WIDTH) / 2.);
+                let on_top = !round && media_w + least > full;
+                let width = if on_top {
+                    (full - pad).min(additional)
+                } else {
+                    let room = if round { avail } else { full };
+                    (room - media_w - pad).min(additional).max(lg(60.))
+                };
+                let forwarded = fwd_text.map_or(Vec::new(), |t| {
+                    let room = width - fwd_pad + 0.5;
+                    reply_box::wrap(&t, (room, room), MAX_FORWARDED_LINES, semibold)
+                        .into_iter()
+                        .map(|r| t[r].to_string())
+                        .collect()
+                });
+                let reply = side_reply.map(|r| reply_box::layout(r, width, window));
+                let mut height = 0.;
+                if !forwarded.is_empty() {
+                    height += forwarded.len() as f32 * text_font.height + lg(MSG_REPLY_PADDING_TOP);
+                    height += if reply.is_some() {
+                        lg(reply_box::TOP) + lg(MSG_REPLY_PADDING_TOP)
+                    } else {
+                        lg(MSG_REPLY_PADDING_TOP)
+                    };
+                }
+                height += reply.as_ref().map_or(0., |l| l.height);
+                // Its height and the time under it; the media is at the bottom.
+                let info_h = 2. * lg(media::DATE_IMG_PADDING.1) + date_font.height;
+                let least_h = height + lg(media::DATE_IMG_DELTA) + info_h;
+                let added = if on_top {
+                    height + lg(MSG_MARGIN_BOTTOM)
+                } else if round {
+                    0.
+                } else {
+                    (least_h - media_h).max(0.)
+                };
+                Surrounding {
+                    on_top,
+                    added,
+                    width,
+                    height,
+                    forwarded,
+                    reply,
+                }
+            });
+        // On the right the media stays at the top, the time under the panel.
+        let bubbleless_size = match &surrounding {
+            Some(s) if right_side && !s.on_top => bubbleless_size.map(|(w, h)| (w, h + s.added)),
+            _ => bubbleless_size,
+        };
+        let top_added = surrounding
+            .as_ref()
+            .filter(|s| s.on_top || !right_side)
+            .map_or(0., |s| s.added);
         let inner = bubbleless_size.map_or(inner, |(w, _)| w);
-        let text_layout = self.rich_layout(text_key, &measured, inner, text_skip);
+        let flush_top = !name_line && forwarded.is_none() && reply.is_none();
+        let text_layout = self.rich_layout_flush(text_key, &measured, inner, text_skip, flush_top);
         // `Message::resizeContentGetHeight`: a wrapped text without media
         // shrinks its bubble to its widest line, not under what else is in
         // the bubble (`_nonTextMaxWidth`).
@@ -5123,11 +5251,30 @@ impl MainView {
         } else {
             text_layout.height
         };
+        let reply = reply.map(|r| (r, reply_box::layout(r, inner, window)));
+        let reply_h = reply.as_ref().map_or(0., |(_, l)| {
+            lg(reply_box::TOP) + l.height + lg(reply_box::BOTTOM)
+        });
         let reactions_layout = reactions.map(|r| {
             let layout = if reactions_outside {
-                Self::layout_reactions(r, inner + 2. * pad_x, (0., 0.), window)
+                Self::layout_reactions(r, inner + 2. * pad_x, (0., 0.), false, window)
             } else {
-                Self::layout_reactions(r, inner, (skip_w, skip_h), window)
+                // Under unwrapped media they take the width of all there is
+                // beside it too (`UnwrappedMedia::countCurrentSize`).
+                let room = if unwrapped_side && !right_side {
+                    let all = inner + info_full.max(surrounding.as_ref().map_or(0., |s| s.width));
+                    all.max(reactions_w)
+                        .min(chat_width - lg(reserved))
+                        .min(lg(MSG_MAX_WIDTH))
+                } else {
+                    inner
+                };
+                let skip = if bubbleless {
+                    (0., 0.)
+                } else {
+                    (skip_w, skip_h)
+                };
+                Self::layout_reactions(r, room, skip, !bubbleless, window)
             };
             (r, layout)
         });
@@ -5147,9 +5294,16 @@ impl MainView {
         // a narrow chat, the right side. The last message of a group has a tail there,
         // where its bottom corner is square (`countMessageRounding`, `Corner::Tail`).
         // `skipTail`: the comments root has none.
+        // Nor have messages with buttons under them: their bottom corners are
+        // small (`countBubbleRounding`).
+        let inline_keyboard = matches!(
+            item.markup.as_deref(),
+            Some(tdr_data::describe::Markup::Inline(rows)) if !rows.is_empty()
+        );
+        let no_tail = comments_root || inline_keyboard;
         let tail_corner = if next_attached {
             small
-        } else if comments_root {
+        } else if no_tail {
             large
         } else {
             px(0.)
@@ -5168,6 +5322,11 @@ impl MainView {
                 tail_corner,
                 large,
             )
+        };
+        let (bl, br) = if inline_keyboard {
+            (small, small)
+        } else {
+            (bl, br)
         };
         let shadow = if item.out {
             p.msg_out_shadow
@@ -5196,6 +5355,9 @@ impl MainView {
                 )
             }));
         self.media_ui.item.set(Some(media_key));
+        let last_self =
+            item.out && !is_saved && !self.newer_available && i + 1 == pane.messages.len();
+        self.media_ui.last_self.set(last_self && bubbleless);
         self.media_ui
             .locked
             .set(self.transcribe_locked(media_key.0));
@@ -5347,13 +5509,27 @@ impl MainView {
                 }
             }
         }
+        // `calculateFullRight`: the right edge of the time beside unwrapped
+        // media; it goes over the media when there is no place.
+        let info_right = (media_sticker_w + info_full).min(
+            chat_width
+                - if has_action {
+                    2. * lg(FAST_SHARE_LEFT) + lg(FAST_SHARE_SIZE)
+                } else {
+                    0.
+                }
+                - pad_x
+                - if with_userpic {
+                    lg(MSG_MARGIN_FAR)
+                } else {
+                    pad_x
+                },
+        );
         // `needInfoDisplay` (`Photo`, `Gif`, `UnwrappedMedia`): the time over
         // media at the bubble's bottom and beside stickers shows under the
         // mouse or on the last own message; beside unwrapped media also with
         // a button beside it or, on the right, for some contents; a round
         // video always shows it.
-        let last_self =
-            item.out && !is_saved && !self.newer_available && i + 1 == pane.messages.len();
         let show_pill = self.media_ui.hovered == Some(media_key)
             || last_self
             || match &plan {
@@ -5383,7 +5559,10 @@ impl MainView {
         };
         let round_info_right = (is_round && !right_side)
             .then(|| (media_sticker_w + info_w - text_font.height).min(round_max_right));
-        let hover_row = pane.live && info_over.is_some();
+        // A GIF's "GIF" too (`needCornerStatusDisplay`).
+        let is_gif =
+            matches!(&plan, Some(media::Plan::Video(d)) if d.kind == tdr_data::media::DocKind::Gif);
+        let hover_row = pane.live && (info_over.is_some() || is_gif);
         let info_pill = info_over.filter(|_| show_pill).map(|kind| {
             let pill = media::render_info_pill(&info_line, kind, p, window)
                 .absolute()
@@ -5418,8 +5597,10 @@ impl MainView {
                     if right_side {
                         pill.right(gpui::px(0.))
                     } else {
-                        // `msgReplyPadding.left` after the content.
-                        pill.left(gpui::px(media_sticker_w + lg(MSG_REPLY_PADDING_LEFT)))
+                        // `msgReplyPadding.left` after the content, or over it.
+                        pill.left(gpui::px(
+                            info_right - info_w - 2. * lg(media::DATE_IMG_PADDING.0),
+                        ))
                     }
                 }
             }
@@ -5509,6 +5690,16 @@ impl MainView {
         let text_colors = self.text_colors(item, item.text.is_empty() && media.is_some());
         let (mut text_state, text_dragging) = self.text_state(text_key);
         text_state.found = self.found_part(item.id);
+        // An article's pictures and buttons over their places in the text.
+        let article = self.render_article_objects(
+            &text_layout,
+            media_key,
+            item.out,
+            pane.live,
+            flush_top.then_some((tl, tr)),
+            window,
+            view,
+        );
         let text_view = {
             let view = view.clone();
             let layout = text_layout.clone();
@@ -5535,6 +5726,7 @@ impl MainView {
             let part = selection::Part::Text(text_key);
             d.child(self.select.track(row_id, part))
         });
+        let text_view = text_view.children(article);
         let unwrapped = plan.as_ref().is_some_and(|p| p.unwrapped());
         let bubble_w = bubbleless_size.map_or(inner + 2. * pad_x, |(w, _)| w);
         // The local recognizer at work: the dictation glow around the bubble.
@@ -5568,7 +5760,7 @@ impl MainView {
                     bottom_left: bl,
                     bottom_right: br,
                 };
-                let tail = (!next_attached && !bubbleless && !comments_root).then_some(right_side);
+                let tail = (!next_attached && !bubbleless && !no_tail).then_some(right_side);
                 transcripts::glow_rim(rim, corners, tail)
             }))
             .w(gpui::px(bubble_w))
@@ -5644,6 +5836,9 @@ impl MainView {
                                 .text_color(c(name_color(p, *color)))
                                 .child(one_line(name.clone()))
                         }))
+                        .children(sender.zip(name_status).map(|((_, color), status)| {
+                            self.render_name_status(status, name_color(p, *color), window)
+                        }))
                         .children(via_in_name.map(|v| {
                             div()
                                 .flex_none()
@@ -5703,9 +5898,17 @@ impl MainView {
                         })
                     })
             }))
-            .children(
-                reply.map(|r| self.render_reply_box(r, item.out, inner, pane.live, window, view)),
-            )
+            .children(reply.as_ref().map(|(r, layout)| {
+                let look = if item.out {
+                    reply_box::ReplyLook::Out
+                } else {
+                    reply_box::ReplyLook::In
+                };
+                div()
+                    .pt(px(reply_box::TOP))
+                    .pb(px(reply_box::BOTTOM))
+                    .child(self.render_reply_box(r, layout, look, pane.live, window, view))
+            }))
             .children(media_line.map(|m| {
                 div()
                     .w(gpui::px(inner))
@@ -5733,6 +5936,7 @@ impl MainView {
                         reactions_fx,
                         layout,
                         item.out,
+                        !bubbleless,
                         pane.live,
                         view,
                     ))
@@ -5767,7 +5971,7 @@ impl MainView {
             }));
         // The tail (`bubble_tail`) hangs outside the square corner; the shadow line
         // continues under it (`PaintBubbleGeneric`).
-        let tail = (!next_attached && !bubbleless && !comments_root).then(|| {
+        let tail = (!next_attached && !bubbleless && !no_tail).then(|| {
             let (tail_w, tail_h) = (lg(TAIL_SIZE.0), lg(TAIL_SIZE.1));
             let fill = c(bg);
             div()
@@ -5802,47 +6006,48 @@ impl MainView {
         // "Go to original" (`drawRightAction`): a round button beside the bubble, at
         // its bottom (`historyFastShareBottom` up, centered on short bubbles).
         // `displayFastShare`: channel posts get the round "share" button there.
-        let side_panel = (side_forwarded.is_some() || side_reply.is_some()).then(|| {
-            let pad = lg(MSG_REPLY_PADDING_LEFT);
-            let pad_r = lg(MSG_REPLY_PADDING_RIGHT);
-            let fwd_text = side_forwarded.map(|f| format!("{FORWARDED_FROM}{}", f.name));
-            let fwd_w = fwd_text.as_ref().map_or(0., |t| {
-                2. * pad + text_width(window, t, FONT_SIZE, FontWeight::SEMIBOLD) + pad_r
-            });
-            let room = (chat_width - lg(reserved) - media_sticker_w - pad).max(lg(60.));
-            let panel_w = fwd_w
-                .max(side_reply.map_or(0., |_| pad + reply_w))
-                .min(room);
-            let panel = div()
+        let side_panel = surrounding.as_ref().map(|s| {
+            let left = if s.on_top {
+                0.
+            } else {
+                media_sticker_w + lg(MSG_REPLY_PADDING_LEFT)
+            };
+            div()
                 .absolute()
                 .top_0()
-                .w(gpui::px(panel_w))
-                .when(right_side, |d| d.right(gpui::px(media_sticker_w + pad)))
-                .when(!right_side, |d| d.left(gpui::px(media_sticker_w + pad)))
+                .w(gpui::px(s.width))
+                .h(gpui::px(s.height))
+                .when(right_side, |d| d.right(gpui::px(left)))
+                .when(!right_side, |d| d.left(gpui::px(left)))
                 .rounded(px(MSG_RADIUS_SMALL))
                 .bg(c(p.msg_service_bg))
                 .text_color(c(p.msg_service_fg))
-                .flex()
-                .flex_col()
-                .py(gpui::px(lg(MSG_REPLY_PADDING_TOP)))
-                .children(fwd_text.map(|t| {
+                .children((!s.forwarded.is_empty()).then(|| {
                     div()
-                        .pl(gpui::px(pad))
-                        .pr(gpui::px(pad_r))
+                        .pt(px(MSG_REPLY_PADDING_TOP))
+                        .pl(px(MSG_REPLY_PADDING_LEFT))
+                        .pr(px(MSG_REPLY_PADDING_RIGHT))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(t)
+                        .children(s.forwarded.iter().map(|line| {
+                            div()
+                                .h(text_font.line_height())
+                                .child(one_line(line.clone()))
+                        }))
                 }))
-                .children(side_reply.map(|r| {
-                    div().pl(gpui::px(pad / 2.)).child(self.render_reply_box(
-                        r,
-                        item.out,
-                        panel_w - pad,
-                        pane.live,
-                        window,
-                        view,
-                    ))
-                }));
-            (panel, panel_w)
+                .children(side_reply.zip(s.reply.as_ref()).map(|(r, layout)| {
+                    div()
+                        .when(!s.forwarded.is_empty(), |d| {
+                            d.pt(gpui::px(lg(MSG_REPLY_PADDING_TOP) + lg(reply_box::TOP)))
+                        })
+                        .child(self.render_reply_box(
+                            r,
+                            layout,
+                            reply_box::ReplyLook::Service,
+                            pane.live,
+                            window,
+                            view,
+                        ))
+                }))
         });
         // `Gif::draw` for a round video: the action beside the info's right edge;
         // when it does not fit there it goes over the round, above the info.
@@ -5866,15 +6071,20 @@ impl MainView {
             if let Some(left) = round_action_left {
                 return left;
             }
-            let info_full =
-                lg(MSG_REPLY_PADDING_LEFT) + info_w + 2. * lg(media::DATE_IMG_PADDING.0);
-            let full_right = media_sticker_w + info_full;
-            let panel_right = side_panel.as_ref().map_or(0., |(_, w)| {
-                media_sticker_w + lg(MSG_REPLY_PADDING_LEFT) + w
+            // `calculateFastActionPosition`: after the reply where it is as
+            // high as the button.
+            let panel_right = surrounding.as_ref().and_then(|s| {
+                let left = if s.on_top {
+                    0.
+                } else {
+                    media_sticker_w + lg(MSG_REPLY_PADDING_LEFT)
+                };
+                let reply_h = lg(reply_box::TOP) + s.reply.as_ref()?.height + lg(reply_box::BOTTOM);
+                let top = media_h + top_added - lg(FAST_SHARE_BOTTOM) - lg(FAST_SHARE_SIZE);
+                (top < reply_h).then_some(left + s.width)
             });
-            full_right.max(panel_right) + lg(FAST_SHARE_LEFT)
+            panel_right.unwrap_or(info_right) + lg(FAST_SHARE_LEFT)
         });
-        let side_panel = side_panel.map(|(panel, _)| panel);
         // `Gif::paintTranscribe` for a round video: on the right side just
         // left of the circle at its bottom; else after the time, above the
         // share (or comments) button when there is one.
@@ -6096,6 +6306,7 @@ impl MainView {
             )))
             .relative()
             .flex_none()
+            .pt(gpui::px(top_added))
             .child(bubble)
             .children(tail)
             .children(side_panel)
@@ -6187,6 +6398,7 @@ impl MainView {
                             reactions_fx,
                             &layout,
                             item.out,
+                            false,
                             pane.live,
                             view,
                         )),
@@ -6202,10 +6414,39 @@ impl MainView {
                 .when(right_side, |d| d.items_end())
                 .child(bubble)
                 .child(self.render_inline_keyboard(
-                    pane.peer, item.id, rows, bubble_w, pane.live, window, view,
+                    (pane.peer, item.id),
+                    rows,
+                    bubble_w,
+                    // The group's side is small when attached to the next.
+                    (next_attached && !right_side, next_attached && right_side),
+                    pane.live,
+                    window,
+                    view,
                 )),
             _ => bubble,
         };
+        let live_userpics = pane.live || self.flight_text_at.borrow().is_some();
+        let userpic_place = (with_userpic && pane.live).then(|| {
+            let slots = self.userpic_slots.clone();
+            let author = item.author.clone();
+            let top = lg(top_margin);
+            canvas(
+                move |bounds, _, _| {
+                    slots.borrow_mut().push(userpics::UserpicSlot {
+                        author,
+                        left: f32::from(bounds.left()) + lg(MSG_SIDE),
+                        top: f32::from(bounds.top()) + top,
+                        bottom: f32::from(bounds.bottom()) - lg(MSG_MARGIN_BOTTOM),
+                        attached: (prev_attached, next_attached),
+                    });
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        });
         let avatar_slot = with_userpic.then(|| {
             let author = &item.author;
             div()
@@ -6213,7 +6454,8 @@ impl MainView {
                 .w(px(MSG_PHOTO_SKIP))
                 .flex()
                 .items_end()
-                .when(!next_attached, |d| {
+                // The open chat's float over the list (`render_userpics`).
+                .when(!next_attached && !live_userpics, |d| {
                     d.child(self.userpic(
                         MSG_PHOTO_SIZE,
                         author.key,
@@ -6240,6 +6482,7 @@ impl MainView {
                 d.justify_center()
                     .max_w(gpui::px(service_column(chat_width)))
             })
+            .children(userpic_place)
             .children(avatar_slot)
             .child(
                 div()
@@ -6423,159 +6666,6 @@ impl MainView {
                         .formatted(formats),
                 ),
             )
-    }
-
-    /// The replied message over the text (`Reply::paint`): a tinted box in the
-    /// sender's color with its outline, the sender's name and the first line; a
-    /// click shows the message.
-    fn render_reply_box(
-        &self,
-        r: &crate::bridge::ReplyLine,
-        out: bool,
-        width: f32,
-        live: bool,
-        _window: &Window,
-        view: &WeakEntity<Self>,
-    ) -> AnyElement {
-        let p = self.palette();
-        let font = scale::font(FONT_SIZE);
-        // `FromNameFg` for a colored sender in incoming messages, the message's
-        // reply colors otherwise.
-        let (bar, name_fg, text_fg) = match (out, r.color) {
-            (true, _) => (
-                p.msg_out_reply_bar_color,
-                p.msg_out_service_fg,
-                p.history_text_out_fg,
-            ),
-            (false, Some(color)) => {
-                let c = name_color(p, color);
-                (c, c, p.history_text_in_fg)
-            }
-            (false, None) => (
-                p.msg_in_reply_bar_color,
-                p.msg_in_service_fg,
-                p.history_text_in_fg,
-            ),
-        };
-        let quote = r.quote;
-        let (peer, msg_id) = (r.peer, r.msg_id);
-        let view = view.clone();
-        // `historyReplyPreview` 32 px at `historyReplyPreviewMargin`'s left
-        // and top, the text after it (`previewSkip`).
-        let preview = r.image.as_ref().map(|image| {
-            div()
-                .absolute()
-                .left(px(REPLY_PREVIEW_MARGIN.0))
-                .top(px(REPLY_PREVIEW_MARGIN.1))
-                .size(px(REPLY_PREVIEW))
-                .child(self.reply_preview(image, _window))
-        });
-        let preview_skip = if preview.is_some() {
-            lg(REPLY_QUOTE_OUTLINE)
-                + lg(REPLY_PREVIEW_MARGIN.0)
-                + lg(REPLY_PREVIEW)
-                + lg(REPLY_PREVIEW_MARGIN.2)
-                - lg(REPLY_PADDING[0])
-        } else {
-            0.
-        };
-        let type_icon = r.type_icon.map(|kind| {
-            let kind = match kind {
-                crate::bridge::TypeIcon::Audio => Icon::MiniAudio,
-                crate::bridge::TypeIcon::File => Icon::MiniFile,
-                crate::bridge::TypeIcon::Invoice => Icon::MiniInvoice,
-                crate::bridge::TypeIcon::Poll => Icon::MiniPoll,
-            };
-            div()
-                .flex_none()
-                .pt(px(1.))
-                .mr(px(3.))
-                .child(icon(kind, text_fg, _window))
-        });
-        div()
-            .id(SharedString::from(format!("reply-{}-{}", peer.id, msg_id)))
-            .relative()
-            .w(gpui::px(width))
-            .mt(px(REPLY_TOP))
-            .mb(px(REPLY_BOTTOM))
-            .pl(px(REPLY_PADDING[0]))
-            .pr(px(REPLY_PADDING[2]))
-            .pt(px(REPLY_PADDING[1]))
-            .pb(px(REPLY_PADDING[3]))
-            .cursor_pointer()
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        crate::rich_text::paint_quote_box(bounds, bar, quote, window);
-                    },
-                )
-                .absolute()
-                .left_0()
-                .top_0()
-                .size_full(),
-            )
-            .children(preview)
-            .child(
-                div()
-                    .h(font.line_height())
-                    .ml(gpui::px(preview_skip))
-                    .flex()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(name_fg))
-                    .children(
-                        r.peer_icon
-                            .filter(|_| r.group.is_none())
-                            .map(|kind| reply_peer_icon(kind, name_fg, _window).mr(px(4.))),
-                    )
-                    .child(match &r.group {
-                        None => div().flex_1().min_w(px(0.)).child(one_line(r.name.clone())),
-                        Some(group) => {
-                            let name_w =
-                                text_width(_window, &r.name, FONT_SIZE, FontWeight::SEMIBOLD)
-                                    .ceil();
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .child(div().flex_none().child(r.name.clone()))
-                                .children(r.peer_icon.map(|kind| {
-                                    reply_peer_icon(kind, name_fg, _window)
-                                        .ml(px(4.))
-                                        .mr(px(2.))
-                                }))
-                                .child(div().flex_1().min_w(px(0.)).child(one_line(group.clone())))
-                                .min_w(gpui::px(name_w))
-                        }
-                    }),
-            )
-            .child(if r.multiline {
-                div()
-                    .ml(gpui::px(preview_skip))
-                    .w(gpui::px(
-                        (width - lg(REPLY_PADDING[0]) - lg(REPLY_PADDING[2]) - preview_skip)
-                            .max(lg(20.)),
-                    ))
-                    .text_color(c(text_fg))
-                    .line_clamp(REPLY_MAX_LINES)
-                    .child(r.text.clone())
-            } else {
-                div()
-                    .h(font.line_height())
-                    .ml(gpui::px(preview_skip))
-                    .flex()
-                    .text_color(c(text_fg))
-                    .children(type_icon)
-                    .child(div().flex_1().min_w(px(0.)).child(one_line(r.text.clone())))
-            })
-            .on_click(move |_, window, cx| {
-                if live {
-                    let _ = view.update(cx, |this, cx| {
-                        this.go_to_original(peer, Some(msg_id), window, cx);
-                    });
-                }
-            })
-            .into_any_element()
     }
 
     /// "Reply" in a message's menu: the field replies to it, the bar over the field
@@ -6944,7 +7034,7 @@ impl MainView {
             view.read(cx).render_slide_message(i, window, &weak)
         })
         .size_full()
-        .pb(px(8.));
+        .pb(px(LIST_PADDING));
         let day = self
             .chat_background(TOP_BAR_HEIGHT, window, cx)
             .or_else(|| self.day_background(TOP_BAR_HEIGHT, window, cx));
@@ -7237,21 +7327,6 @@ impl MainView {
         }
     }
 
-    /// While scrolling, the date of the topmost visible message floats at the top
-    /// (tdesktop's `_scrollDateShown`).
-    fn floating_date(&self) -> Option<String> {
-        if self.scroll_date.value() <= 0. {
-            return None;
-        }
-        let top = self.messages_state.logical_scroll_top();
-        let item = self
-            .messages
-            .get(top.item_ix)
-            .or_else(|| self.messages.last())?;
-        let today = chrono::Local::now().date_naive();
-        present::day_of(item.date).map(|day| present::day_divider(day, today))
-    }
-
     fn render_header(
         &self,
         chat: &DialogItem,
@@ -7270,6 +7345,11 @@ impl MainView {
                 .get(&chat.peer)
                 .cloned()
                 .unwrap_or_else(|| chat.status.clone()),
+        };
+        let action = {
+            let root = self.thread.as_ref().map_or(0, |t| t.root.unwrap_or(-1));
+            let person = chat.peer.kind == tdr_data::tdr_storage::PeerKind::User;
+            self.render_send_action(chat.peer, root, !person, p.window_active_text_fg, window)
         };
         let status_fg = if status == "online" {
             p.window_active_text_fg
@@ -7339,8 +7419,10 @@ impl MainView {
                                 ),
                             }),
                     )
-                    .when(!status.is_empty(), |d| {
-                        d.child(div().text_color(c(status_fg)).child(one_line(status)))
+                    .map(|d| match action {
+                        Some(action) => d.child(action),
+                        None if status.is_empty() => d,
+                        None => d.child(div().text_color(c(status_fg)).child(one_line(status))),
                     }),
             )
             .child(self.render_top_bar_buttons(chat, window, cx));
@@ -7355,6 +7437,19 @@ impl MainView {
             .when(shown < 1., |d| d.child(contents))
             .children(selection)
     }
+}
+
+/// What is beside or over media without a bubble
+/// (`UnwrappedMedia::surroundingInfo`).
+struct Surrounding {
+    on_top: bool,
+    /// How much higher than its media the message is.
+    added: f32,
+    width: f32,
+    height: f32,
+    /// The lines of "Forwarded from ...".
+    forwarded: Vec<String>,
+    reply: Option<reply_box::ReplyLayout>,
 }
 
 impl Focusable for MainView {
@@ -7380,6 +7475,7 @@ impl Render for MainView {
         }
         self.custom_locked.set(self.custom_emoji_locked(cx));
         self.step_download_bar(window);
+        self.step_focus(window, cx);
         self.step_search(window, cx);
         self.step_stories(window);
         self.ask_reactions();
@@ -7412,6 +7508,7 @@ impl MainView {
         // animation frame (or a look at a loading emoji) is a timer, not every
         // vsync.
         crate::repaint::begin();
+        self.step_send_actions();
         crate::repaint::set_paused(!window.is_window_active());
         crate::custom_emoji::begin_frame(window);
         crate::emoji::begin_frame(window);
@@ -7648,6 +7745,7 @@ impl MainView {
                 }))
         });
 
+        let dialogs = self.archive_row_slide_view(dialogs.into_any_element(), window, cx);
         let dialogs_area = div()
             .id("dialogs-area")
             .relative()
@@ -7688,7 +7786,7 @@ impl MainView {
                             .overflow_hidden()
                             .child(rows)
                             .into_any_element(),
-                        None => dialogs.into_any_element(),
+                        None => dialogs,
                     },
                     dialogs_width,
                     window,
@@ -7816,7 +7914,6 @@ impl MainView {
             .flex_col()
             .overflow_hidden()
             .bg(c(p.dialogs_bg))
-            .when(!one_column, |d| d.border_r_1().border_color(border))
             .child(div().flex_1().min_h(gpui::px(0.)).child(list_content))
             .children(self.render_download_bar(window, cx));
 
@@ -7870,7 +7967,9 @@ impl MainView {
                     view.read(cx).render_message(i, window, &weak)
                 })
                 .size_full()
-                .pb(px(8.));
+                .pb(px(LIST_PADDING));
+                let userpics = self.render_userpics(&cx.weak_entity());
+                let dates = self.render_dates(self.chat_width(window), &cx.weak_entity());
                 let (_, max, offset) = self.scroll_metrics(Area::History);
                 // `cornerButtonsDownShown`: hidden while the record bar's lock
                 // (or its Play Once button) is up.
@@ -7901,20 +8000,6 @@ impl MainView {
                             cx.notify();
                         }))
                 });
-                let column = service_column(self.chat_width(window));
-                let date_opacity = self.scroll_date.value();
-                let floating_date = self.floating_date().map(|text| {
-                    let w = text_width(window, &text, FONT_SIZE, FontWeight::SEMIBOLD).ceil() + 1.;
-                    div()
-                        .opacity(date_opacity)
-                        .absolute()
-                        .top(px(SERVICE_MARGIN_TOP))
-                        .left_0()
-                        .w(px(column))
-                        .flex()
-                        .justify_center()
-                        .child(service_pill(p, text, w))
-                });
                 let scrollbar = self.render_scrollbar(Area::History, cx);
                 // Over the whole window: it starts over the field.
                 flight_el = {
@@ -7938,8 +8023,9 @@ impl MainView {
                         )
                         .child(messages),
                     )
+                    .child(userpics)
                     .children(self.render_selection_layer(cx))
-                    .children(floating_date)
+                    .child(dates)
                     .children(scrollbar)
                     .children(to_down)
                     .children(self.render_unread_reactions_button(down_shown, window, cx));
@@ -7959,6 +8045,8 @@ impl MainView {
                 let reply_keyboard =
                     self.render_reply_keyboard(self.chat_width(window), window, cx);
                 let replying = reply_bar.is_some();
+                // `_botKeyboardHide` stands in the emoji button's place.
+                let kb_shown = reply_keyboard.is_some();
                 let composer = div()
                     .relative()
                     .flex_none()
@@ -7987,10 +8075,11 @@ impl MainView {
                             .id("composer-field")
                             .flex_1()
                             .min_w(px(0.))
-                            // `historySendPadding` and the field's margin; Qt's
-                            // lines stand a little lower in the height they have.
-                            .pt(gpui::px(lg(9.) + lg(FIELD_MARGIN) + lg(FIELD_LOWER)))
-                            .pb(gpui::px(lg(9.) + lg(FIELD_MARGIN) - lg(FIELD_LOWER)))
+                            // `historySendPadding` and the field's margin. The
+                            // lines stand at the top: one line is a little higher
+                            // against the buttons than the last of several.
+                            .min_h(px(46.))
+                            .py(gpui::px(lg(9.) + lg(FIELD_MARGIN)))
                             .px(px(FIELD_MARGIN))
                             .cursor(gpui::CursorStyle::IBeam)
                             // The whole field area takes presses, not just its text
@@ -8030,16 +8119,18 @@ impl MainView {
                         window,
                         cx,
                     ))
-                    .child(
-                        // `TabbedPanel::eventFilter`: the panel follows the mouse over
-                        // the button.
-                        div()
-                            .id("compose-emoji-hover")
-                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                this.emoji_button_hovered(*hovered, cx);
-                            }))
-                            .child(self.render_emoji(window, cx)),
-                    )
+                    .when(!kb_shown, |d| {
+                        d.child(
+                            // `TabbedPanel::eventFilter`: the panel follows the mouse over
+                            // the button.
+                            div()
+                                .id("compose-emoji-hover")
+                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                    this.emoji_button_hovered(*hovered, cx);
+                                }))
+                                .child(self.render_emoji(window, cx)),
+                        )
+                    })
                     .when(!listening, |d| d.child(send_button.take().expect("send")))
                     .children(field_extras)
                     .children(record_els)
@@ -8136,20 +8227,34 @@ impl MainView {
                     .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
                         if this.record_key(e, cx) {
                             cx.stop_propagation();
-                        } else if e.keystroke.key == "delete"
+                        } else if matches!(e.keystroke.key.as_str(), "delete" | "backspace")
+                            && this.focus.is_focused(window)
                             && this.select.any()
                             && !this.layers.any()
                         {
                             // `HistoryInner::keyPressEvent`.
                             this.ask_delete_selected(window, cx);
                             cx.stop_propagation();
+                        } else if this.stray_key(e, window, cx) {
+                            cx.stop_propagation();
                         }
                     }))
+                    .child(self.keep_focus_layer(dialogs_width + self.filters_width(), cx))
                     .children(self.render_folders(window, cx))
                     .children(main_columns)
-                    // The column edge (`_firstColumnResizeArea`): at the chat's left side.
+                    // The column edge (`_firstColumnResizeArea`): at the chat's left
+                    // side, under the line over the chat (`_sideShadow`).
                     .when(!one_column, |d| {
                         d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(gpui::px(dialogs_width + self.filters_width()))
+                                .w(px(1.))
+                                .h_full()
+                                .bg(border),
+                        )
+                        .child(
                             div()
                                 .id("column-resize")
                                 .absolute()

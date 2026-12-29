@@ -192,6 +192,28 @@ pub enum Markup {
     },
 }
 
+/// What an inline button (under a message or in an article) does.
+pub(crate) fn inline_action(kind: &enums::InlineButtonType) -> BotAction {
+    use enums::InlineButtonType as T;
+    match kind {
+        T::Url(u) => BotAction::Url(u.url.clone()),
+        T::UrlAuth(u) => BotAction::UrlAuth(u.url.clone()),
+        T::InputInlineButtonTypeUrlAuth(u) => BotAction::UrlAuth(u.url.clone()),
+        T::WebView(w) => BotAction::WebView(w.url.clone()),
+        T::Callback(c) => BotAction::Callback(c.data.to_vec()),
+        T::Game => BotAction::Game,
+        T::Buy => BotAction::Buy,
+        T::SwitchInline(s) => BotAction::SwitchInline {
+            query: s.query.clone(),
+            same_peer: s.same_peer,
+        },
+        T::UserProfile(u) => BotAction::UserProfile(u.user_id),
+        T::InputInlineButtonTypeUserProfile(_) => BotAction::Disabled,
+        T::Copy(c) => BotAction::Copy(c.copy_text.clone()),
+        T::Disabled => BotAction::Disabled,
+    }
+}
+
 fn markup(m: &enums::ReplyMarkup) -> Markup {
     use enums::ReplyMarkup as R;
     match m {
@@ -243,31 +265,12 @@ fn markup(m: &enums::ReplyMarkup) -> Markup {
                         .iter()
                         .map(|b| {
                             let enums::KeyboardInlineButton::KeyboardInlineButton(b) = b;
-                            use enums::InlineButtonType as T;
                             let (color, icon) = button_visual(b.style.as_ref());
                             BotButton {
                                 text: b.text.clone(),
                                 color,
                                 icon,
-                                action: match &b.r#type {
-                                    T::Url(u) => BotAction::Url(u.url.clone()),
-                                    T::UrlAuth(u) => BotAction::UrlAuth(u.url.clone()),
-                                    T::InputInlineButtonTypeUrlAuth(u) => {
-                                        BotAction::UrlAuth(u.url.clone())
-                                    }
-                                    T::WebView(w) => BotAction::WebView(w.url.clone()),
-                                    T::Callback(c) => BotAction::Callback(c.data.to_vec()),
-                                    T::Game => BotAction::Game,
-                                    T::Buy => BotAction::Buy,
-                                    T::SwitchInline(s) => BotAction::SwitchInline {
-                                        query: s.query.clone(),
-                                        same_peer: s.same_peer,
-                                    },
-                                    T::UserProfile(u) => BotAction::UserProfile(u.user_id),
-                                    T::InputInlineButtonTypeUserProfile(_) => BotAction::Disabled,
-                                    T::Copy(c) => BotAction::Copy(c.copy_text.clone()),
-                                    T::Disabled => BotAction::Disabled,
-                                },
+                                action: inline_action(&b.r#type),
                             }
                         })
                         .collect()
@@ -293,7 +296,7 @@ pub struct ReplyTo {
     pub from_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MessageInfo {
     pub media: Option<Media>,
     pub service: Option<Service>,
@@ -485,14 +488,14 @@ fn reactions_of(r: &enums::MessageReactions) -> Option<Reactions> {
 
 /// A formatting or link entity of a message text (`MessageEntity`). Offsets are in
 /// UTF-16 code units, as the API sends them; [`Entity::byte_range`] converts them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Entity {
     pub offset: i32,
     pub length: i32,
     pub kind: EntityKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum EntityKind {
     Bold,
     Italic,
@@ -524,6 +527,8 @@ pub enum EntityKind {
     BankCard,
     /// A custom emoji in place of the text (its fallback emoji).
     CustomEmoji(i64),
+    /// A block of an article (`rich::article`).
+    Block(crate::rich::Block),
     /// A date (`messageEntityFormattedDate`): with no flags the text stays and is a
     /// link; with flags the client shows the date in that format instead.
     FormattedDate {

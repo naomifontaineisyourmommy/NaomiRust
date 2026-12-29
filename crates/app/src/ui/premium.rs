@@ -316,7 +316,7 @@ impl MainView {
 
     /// The shrunk cover's height: the top bar it becomes.
     fn premium_bar_height(&self) -> f32 {
-        lg(if self.one_column() {
+        lg(if self.window_w < lg(super::layers::INFO_MINIMAL_WIDTH) {
             SECTION_BAR
         } else {
             LAYER_BAR

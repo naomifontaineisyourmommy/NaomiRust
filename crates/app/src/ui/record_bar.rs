@@ -1020,8 +1020,7 @@ impl MainView {
         }
         if rec.closing.is_some() && !rec.show.animating() {
             self.record_finish(cx);
-            use gpui::Focusable;
-            window.focus(&self.input.focus_handle(cx));
+            self.focus_chat(window, cx);
             return;
         }
         let now = Instant::now();

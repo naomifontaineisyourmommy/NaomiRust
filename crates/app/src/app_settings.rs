@@ -22,6 +22,14 @@ static ALL_MEDIA_IN_DOWNLOADS: AtomicBool = AtomicBool::new(true);
 static HIDE_THIRD_PARTY_VERIFICATION: AtomicBool = AtomicBool::new(false);
 /// "Hide News in main menu". Off by default.
 static HIDE_NEWS: AtomicBool = AtomicBool::new(false);
+/// "Skip muted chats in menu counters": the accounts' unread counters in the
+/// main menu. Off by default.
+static MENU_SKIPS_MUTED: AtomicBool = AtomicBool::new(false);
+/// "Open links without warning": no "Open this link?" box. Off by default.
+static OPEN_LINKS_SILENTLY: AtomicBool = AtomicBool::new(false);
+/// "Show file size and download progress": also where tdesktop doesn't show them.
+/// On by default.
+static SHOW_DOWNLOAD_SIZES: AtomicBool = AtomicBool::new(true);
 
 fn path() -> std::path::PathBuf {
     crate::data_dir().join(if DEMO.load(Ordering::Relaxed) {
@@ -51,6 +59,9 @@ pub fn load(demo: bool) {
                 HIDE_THIRD_PARTY_VERIFICATION.store(on, Ordering::Relaxed);
             }
             "hide_news" => HIDE_NEWS.store(on, Ordering::Relaxed),
+            "menu_skips_muted" => MENU_SKIPS_MUTED.store(on, Ordering::Relaxed),
+            "open_links_silently" => OPEN_LINKS_SILENTLY.store(on, Ordering::Relaxed),
+            "show_download_sizes" => SHOW_DOWNLOAD_SIZES.store(on, Ordering::Relaxed),
             _ => {}
         }
     }
@@ -59,13 +70,17 @@ pub fn load(demo: bool) {
 fn save() {
     let text = format!(
         "highlight_mono={}\nkeep_local_drafts={}\ntranscript_glow={}\n\
-         all_media_in_downloads={}\nhide_third_party_verification={}\nhide_news={}\n",
+         all_media_in_downloads={}\nhide_third_party_verification={}\nhide_news={}\n\
+         menu_skips_muted={}\nopen_links_silently={}\nshow_download_sizes={}\n",
         u8::from(highlight_mono()),
         u8::from(keep_local_drafts()),
         u8::from(transcript_glow()),
         u8::from(all_media_in_downloads()),
         u8::from(hide_third_party_verification()),
         u8::from(hide_news()),
+        u8::from(menu_skips_muted()),
+        u8::from(open_links_silently()),
+        u8::from(show_download_sizes()),
     );
     if let Err(e) = tdr_api::write_atomic(&path(), text.as_bytes()) {
         tracing::error!("settings: {e}");
@@ -125,5 +140,32 @@ pub fn hide_news() -> bool {
 
 pub fn set_hide_news(on: bool) {
     HIDE_NEWS.store(on, Ordering::Relaxed);
+    save();
+}
+
+pub fn menu_skips_muted() -> bool {
+    MENU_SKIPS_MUTED.load(Ordering::Relaxed)
+}
+
+pub fn set_menu_skips_muted(on: bool) {
+    MENU_SKIPS_MUTED.store(on, Ordering::Relaxed);
+    save();
+}
+
+pub fn open_links_silently() -> bool {
+    OPEN_LINKS_SILENTLY.load(Ordering::Relaxed)
+}
+
+pub fn set_open_links_silently(on: bool) {
+    OPEN_LINKS_SILENTLY.store(on, Ordering::Relaxed);
+    save();
+}
+
+pub fn show_download_sizes() -> bool {
+    SHOW_DOWNLOAD_SIZES.load(Ordering::Relaxed)
+}
+
+pub fn set_show_download_sizes(on: bool) {
+    SHOW_DOWNLOAD_SIZES.store(on, Ordering::Relaxed);
     save();
 }

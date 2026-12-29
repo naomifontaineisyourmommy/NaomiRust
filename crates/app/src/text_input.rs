@@ -112,6 +112,13 @@ pub struct TagSpan {
     pub tag: Tag,
 }
 
+static CARETS_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// No caret is drawn: a menu is open or the window is inactive.
+pub fn hide_carets(hide: bool) {
+    CARETS_HIDDEN.store(hide, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Half of the caret's blink period: Windows' `GetCaretBlinkTime` (Qt's
 /// `cursorFlashTime` is twice it); `None` when blinking is off.
 fn caret_blink_time() -> Option<std::time::Duration> {
@@ -2346,7 +2353,10 @@ impl Element for TextElement {
             // `placeholderMargins`, for the message field alone.
             let shown = if placeholder && message_field {
                 Bounds::new(
-                    point(origin.x + crate::scale::px(PLACEHOLDER_SKIP), origin.y),
+                    point(
+                        origin.x + crate::scale::px(PLACEHOLDER_SKIP),
+                        origin.y - crate::scale::dpx(1.),
+                    ),
                     text_bounds.size,
                 )
             } else {
@@ -2375,7 +2385,8 @@ impl Element for TextElement {
                 }
             }
             // Qt's default caret: one device pixel wide.
-            if focus_handle.is_focused(window) && selected.is_empty() && caret_on {
+            let hidden = CARETS_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
+            if focus_handle.is_focused(window) && selected.is_empty() && caret_on && !hidden {
                 window.paint_quad(fill(
                     Bounds::new(
                         point(origin.x + px(cursor.x), origin.y + px(cursor.y)),

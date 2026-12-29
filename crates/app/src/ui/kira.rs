@@ -380,14 +380,19 @@ impl Apple {
 
 impl MainView {
     /// The picture and the apple, children of the About box.
-    pub(super) fn render_kira(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn render_kira(
+        &self,
+        box_w: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let Some(images) = images() else {
             return Vec::new();
         };
         let s = scale::get();
         let (pw, ph) = images.picture_size;
         let (disp_w, disp_h) = (pw as f32 / s, ph as f32 / s);
-        let left = lg(BOX_WIDTH) - lg(RIGHT) - disp_w;
+        let left = box_w - lg(RIGHT) - disp_w;
         let top = lg(TOP);
         let picture = images.picture.clone();
         let (l, t, r, b) = images.apple_rect;

@@ -99,6 +99,15 @@ impl MainView {
             } else {
                 Entry::action("Copy Name", Icon::MenuCopy, MenuAction::Copy(text, None))
             }],
+            CoverLabel::Link => vec![if selected {
+                Entry::action(
+                    "Copy Selected Text",
+                    Icon::MenuCopy,
+                    MenuAction::CopySelected,
+                )
+            } else {
+                Entry::action("Copy Link", Icon::MenuCopy, MenuAction::Copy(text, None))
+            }],
             CoverLabel::Phone { hidden } => {
                 // `CopyPhoneToClipboard`: the digits without spaces and dashes.
                 let digits: String = text.chars().filter(|c| *c != ' ' && *c != '-').collect();
@@ -536,7 +545,7 @@ impl MainView {
             .and_then(|l| rich.and_then(|r| r.link(l)).cloned());
         // `copyToClipboardContextItemText`.
         let link_copy = match &link {
-            Some(Link::Url(url)) => Some(("Copy Link", url.clone())),
+            Some(Link::Url(url) | Link::HiddenUrl(url)) => Some(("Copy Link", url.clone())),
             Some(Link::Email(email)) => Some(("Copy Email Address", email.clone())),
             Some(Link::Mention(name)) => Some(("Copy Username", format!("@{name}"))),
             Some(Link::Hashtag(tag)) | Some(Link::Cashtag(tag)) => {
@@ -888,6 +897,7 @@ impl MainView {
             return;
         };
         let (peer, msg_id, tags) = (strip.peer, strip.msg_id, strip.tags);
+        let shown = strip.shown_frame(&key);
         open.menu.hide();
         if self.react_premium_error(msg_id, &key, tags) {
             return;
@@ -900,7 +910,7 @@ impl MainView {
             .and_then(|m| m.reactions.as_ref())
             .is_some_and(|r| r.buttons.iter().any(|b| b.key == key && b.chosen));
         if !chosen {
-            self.start_fly(peer, msg_id, key.clone(), from);
+            self.start_fly(peer, msg_id, key.clone(), from, shown);
         }
         let _ = self
             .commands

@@ -243,6 +243,9 @@ pub(super) fn name_matches(name: &str, query: &str) -> bool {
         .all(|q| name.split_whitespace().any(|w| w.starts_with(q)) || name.starts_with(q))
 }
 
+/// `ScrollArea`'s single step.
+pub(super) const KEY_STEP: f32 = 20.;
+
 impl MainView {
     /// Who a message is from, for copies and the forward bar.
     pub(super) fn message_author_name(
@@ -904,8 +907,6 @@ impl MainView {
     /// Up in the empty field: the last message of ours that can still be
     /// edited (`History::lastEditableMessage`), else the chat scrolls.
     pub(super) fn empty_field_arrow(&mut self, by: i32, cx: &mut Context<Self>) {
-        // `ScrollArea`'s single step.
-        const STEP: f32 = 20.;
         let idle = self.editing.is_none() && !self.newer_available;
         let peer = (self.selected).filter(|p| by < 0 && idle && !self.reply_to.contains_key(p));
         let last = peer.and_then(|peer| {
@@ -919,7 +920,7 @@ impl MainView {
         });
         match last {
             Some(id) => self.start_editing(id, cx),
-            None => self.messages_state.scroll_by(px(by as f32 * STEP)),
+            None => self.scroll_messages(by as f32 * KEY_STEP, cx),
         }
         cx.notify();
     }

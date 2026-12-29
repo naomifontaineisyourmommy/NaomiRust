@@ -276,6 +276,9 @@ pub(super) struct MediaUi {
     /// The message whose row the mouse is over (`Element::isUnderCursor`):
     /// stickers and large emoji show their time then.
     pub(super) hovered: Option<(PeerKey, i32)>,
+    /// The message drawn now is the last and ours, without a bubble
+    /// (`isLastAndSelfMessage`).
+    pub(super) last_self: Cell<bool>,
     pictures: HashMap<String, Picture>,
     asked: RefCell<HashSet<String>>,
     wanted: RefCell<Vec<(FileLoc, Origin)>>,
@@ -423,7 +426,8 @@ pub(super) enum Plan {
     /// An album of files or music (`GroupedMedia` in `Mode::Column`).
     Files(Vec<DocRef>, Vec<i32>),
     Poll(PollView),
-    WebPage(Box<tdr_data::media::WebPageView>),
+    /// `true`: the text doesn't show the link (`previewOfHiddenUrl`).
+    WebPage(Box<tdr_data::media::WebPageView>, bool),
     Geo(tdr_data::media::GeoView),
     Contact(tdr_data::media::ContactView),
     /// A call (`HistoryView::Call`).
@@ -469,7 +473,7 @@ impl Plan {
 
     /// Above the caption (`aboveTextByDefault`); link previews go under it.
     pub(super) fn above_text(&self) -> bool {
-        !matches!(self, Plan::WebPage(_))
+        !matches!(self, Plan::WebPage(..))
     }
 
     /// At the bubble's bottom the time goes over it (`InfoDisplayType::Image`).
@@ -1195,7 +1199,30 @@ impl MainView {
     /// What a message shows as media (`Element::refreshMedia`): its media, an
     /// album (`group`: the album's items, this one last), or its text of only
     /// emoji drawn large.
+    /// How an article's block shows its media.
+    pub(super) fn article_plan(&self, views: &[MediaView], msg_id: i32) -> Option<Plan> {
+        let [view] = views else {
+            let parts = views.iter().cloned().map(Arc::new).collect();
+            return Some(Plan::Album(parts, vec![msg_id; views.len()]));
+        };
+        Some(match view {
+            MediaView::Photo { photo, spoiler } => Plan::Photo(if *spoiler {
+                hidden_photo(photo)
+            } else {
+                photo.clone()
+            }),
+            MediaView::Document { doc, .. } => match doc.kind {
+                DocKind::Video | DocKind::Gif => Plan::Video(doc.clone()),
+                _ => Plan::File(doc.clone()),
+            },
+            _ => return None,
+        })
+    }
+
     pub(super) fn media_plan(&self, item: &MessageItem, group: &[&MessageItem]) -> Option<Plan> {
+        if item.is_article() {
+            return None;
+        }
         if group.len() > 1 {
             let (parts, ids): (Vec<Arc<MediaView>>, Vec<i32>) = group
                 .iter()
@@ -1279,7 +1306,22 @@ impl MainView {
                 _ => Plan::File(doc.clone()),
             },
             MediaView::Poll(poll) => Plan::Poll(poll.clone()),
-            MediaView::WebPage(page) => Plan::WebPage(Box::new(page.clone())),
+            MediaView::WebPage(page) => {
+                let shown = item.entities.iter().filter_map(|e| match &e.kind {
+                    crate::rich_text::Kind::Url(url)
+                        if item.text.get(e.range.clone()) == Some(url.as_str()) =>
+                    {
+                        Some(url.as_str())
+                    }
+                    _ => None,
+                });
+                let hidden = page.kind != "telegram_botapp"
+                    && crate::links::preview_hidden(&page.url, shown);
+                Plan::WebPage(
+                    Box::new(page.clone()),
+                    hidden || crate::links::shown_asks(&page.url),
+                )
+            }
             MediaView::Geo(geo) => Plan::Geo(geo.clone()),
             MediaView::Contact(contact) => Plan::Contact(contact.clone()),
             MediaView::Dice { emoji, .. } => match tdr_emoji::find(emoji) {
@@ -1423,7 +1465,7 @@ impl MainView {
                 }
                 w.min(lg(super::MSG_MAX_WIDTH))
             }
-            Plan::WebPage(page) => {
+            Plan::WebPage(page, _) => {
                 let texts = [
                     (&page.site_name, FontWeight::SEMIBOLD),
                     (&page.title, FontWeight::SEMIBOLD),
@@ -1606,7 +1648,7 @@ impl MainView {
                 top_pad + parts + bottom_pad
             }
             Plan::Poll(poll) => poll_height(poll, w - pads, window),
-            Plan::WebPage(page) => self.webpage_layout(page, w, (top, bottom), window).height,
+            Plan::WebPage(page, _) => self.webpage_layout(page, w, (top, bottom), window).height,
             Plan::Geo(geo) => {
                 let (mw, mh) = (lg(LOCATION_SIZE.0), lg(LOCATION_SIZE.1));
                 let map_h = (mh * w.min(lg(MAX_MEDIA_SIZE)) / mw).max(lg(MIN_PHOTO_SIZE));
@@ -1756,8 +1798,8 @@ impl MainView {
                 self.render_files(docs, (key.0, ids), (w, h), (out, top), window)
             }
             Plan::Poll(poll) => self.render_poll(poll, (w, h), out, window),
-            Plan::WebPage(page) => {
-                self.render_webpage(page, (w, h), (out, top, bottom), corners, window)
+            Plan::WebPage(page, hidden) => {
+                self.render_webpage((page, *hidden), (w, h), (out, top, bottom), corners, window)
             }
             Plan::Geo(geo) => self.render_geo(geo, (w, h), corners, (top, bottom), window),
             Plan::Contact(contact) => {
@@ -1819,6 +1861,11 @@ impl MainView {
                             let size = blur.size(0);
                             let (bw, bh) = (size.width.0 as f32, size.height.0 as f32);
                             paint_cover(window, bounds, corners, blur.clone(), (bw, bh));
+                            // `FillBlurredBackground` darkens it.
+                            if sharp.is_some() {
+                                let shade = gpui::hsla(0., 0., 0., 48. / 255.);
+                                window.paint_quad(gpui::fill(bounds, shade).corner_radii(corners));
+                            }
                         }
                         None => {
                             window.paint_quad(gpui::fill(bounds, c(fill)).corner_radii(corners));
@@ -1976,8 +2023,18 @@ impl MainView {
         };
         // The status in the top left corner (`Gif::draw`): the duration and
         // the size, "GIF" for animations.
-        let status = if gif {
+        // Without "Show file size and download progress" as tdesktop: a
+        // video only has its time, a GIF its size and progress in the corner.
+        let sizes = crate::app_settings::show_download_sizes();
+        let status = if gif && sizes {
             "GIF".to_string()
+        } else if gif {
+            match self.document_state(doc) {
+                _ if playing.as_ref().is_some_and(|p| p.frame.is_some()) => "GIF".into(),
+                DocState::Loading(bytes) => format_download(bytes, size),
+                DocState::Loaded => "GIF".into(),
+                _ => format!("GIF, {}", format_size(doc.size)),
+            }
         } else {
             let time = match &playing {
                 Some(Playing {
@@ -1991,8 +2048,9 @@ impl MainView {
                 Some(Playing {
                     loading: Some(loaded),
                     ..
-                }) => format!("{time}, {}", format_download(*loaded, size)),
+                }) if sizes => format!("{time}, {}", format_download(*loaded, size)),
                 Some(_) => time,
+                None if !sizes => time,
                 None => format!("{time}, {}", format_size(doc.size)),
             }
         };
@@ -2055,7 +2113,10 @@ impl MainView {
         let corner = (!small).then(|| {
             if download {
                 let (loading, size) = match state {
-                    DocState::Loading(bytes) => (Some(bytes), format_download(bytes, size)),
+                    DocState::Loading(bytes) if sizes => {
+                        (Some(bytes), format_download(bytes, size))
+                    }
+                    DocState::Loading(bytes) => (Some(bytes), format_size(doc.size)),
                     _ => (None, format_size(doc.size)),
                 };
                 let click = self.media_click(doc.file(), file_name(doc), MediaAct::Download);
@@ -2077,6 +2138,12 @@ impl MainView {
                 corner_status(status.clone(), mute, p, window)
             }
         });
+        // `Gif::needCornerStatusDisplay`: "GIF" shows under the mouse only.
+        let shown = !gif
+            || self.media_ui.last_self.get()
+            || (self.media_ui.hovered.is_some()
+                && self.media_ui.hovered == self.media_ui.item.get());
+        let corner = corner.filter(|_| shown);
         let gif = gif || playing.is_some();
         // `historyGroupRadialSize` in a small part.
         let thumb = if small { lg(GROUP_RADIAL_SIZE) } else { thumb };
@@ -2925,6 +2992,14 @@ impl MainView {
         }
         let status = match state {
             DocState::Loading(bytes) => format_download(bytes, doc.size.max(0) as usize),
+            // tdesktop: only the duration once it is here, and voice messages
+            // come by themselves.
+            _ if !crate::app_settings::show_download_sizes()
+                && (matches!(doc.kind, DocKind::Voice | DocKind::Round)
+                    || (doc.kind == DocKind::Audio && state == DocState::Loaded)) =>
+            {
+                format_duration(doc.duration.floor() as i64)
+            }
             _ => file_status(doc),
         };
         // `isUnreadMedia`: a voice message not listened to has a dot after its
@@ -3279,7 +3354,7 @@ impl MainView {
 
     fn render_webpage(
         &self,
-        page: &tdr_data::media::WebPageView,
+        (page, hidden): (&tdr_data::media::WebPageView, bool),
         (w, h): (f32, f32),
         (out, top, bottom): (bool, bool, bool),
         _corners: Corners<Pixels>,
@@ -3477,7 +3552,13 @@ impl MainView {
                     .id(gpui::SharedString::from(format!("page-{}", page.url)))
                     .cursor_pointer()
                     .on_click(move |_, window, cx| {
-                        let _ = me.update(cx, |this, cx| this.open_url(&url, window, cx));
+                        let _ = me.update(cx, |this, cx| {
+                            if hidden {
+                                this.open_hidden_url(&url, window, cx);
+                            } else {
+                                this.open_url(&url, window, cx);
+                            }
+                        });
                     }),
             )
             .into_any_element()
@@ -4409,6 +4490,48 @@ fn photo_height(dims: (i32, i32), w: f32, avail: f32, caption_w: f32) -> f32 {
     if w >= max_width { h.min(min_height) } else { h }
 }
 
+/// The media of an article's block at `width` or less, as `Plan`s have it
+/// (`LayoutFramedMediaBlockGeometry`: a picture is at most twice its own size).
+pub(super) fn article_media_size(views: &[MediaView], width: f32) -> (f32, f32) {
+    let framed = |(dw, dh): (f32, f32)| {
+        let w = if dw > 0. {
+            width.min(2. * lg(dw))
+        } else {
+            width
+        };
+        let (_, h) = photo_media_size((lg(dw), lg(dh)), w, w);
+        let h = adjust_for_less_crop((dw, dh), (w, h.max(lg(MIN_PHOTO_SIZE))));
+        (w, h)
+    };
+    match views {
+        [MediaView::Photo { photo, .. }] => {
+            let (w, h) = photo.dimensions();
+            framed((w as f32, h as f32))
+        }
+        [MediaView::Document { doc, .. }] if matches!(doc.kind, DocKind::Video | DocKind::Gif) => {
+            framed(video_dims(doc))
+        }
+        [MediaView::Document { doc, .. }] => {
+            let l = file_layout(doc);
+            (width, lg(l.padding[1]) + lg(l.thumb) + lg(l.padding[3]))
+        }
+        _ => {
+            let parts: Vec<Arc<MediaView>> = views.iter().cloned().map(Arc::new).collect();
+            (width, album_layout(&parts, width).1)
+        }
+    }
+}
+
+/// The bubble's width an article's media asks for, at most `most`.
+pub(super) fn article_media_width(views: &[MediaView], most: f32) -> f32 {
+    match views {
+        [MediaView::Document { doc, .. }] if !matches!(doc.kind, DocKind::Video | DocKind::Gif) => {
+            most.min(lg(MAX_MEDIA_SIZE))
+        }
+        _ => article_media_size(views, most).0,
+    }
+}
+
 /// `adjustHeightForLessCrop`: as tall as the picture at that width when
 /// it could be cropped to the current size (`FrameResizeMayExpand`).
 fn adjust_for_less_crop((dw, dh): (f32, f32), (w, h): (f32, f32)) -> f32 {
@@ -5060,7 +5183,7 @@ fn loading_overlay(
         window,
     );
     let font = scale::font(11.);
-    let text = (total > 0).then(|| {
+    let text = (total > 0 && crate::app_settings::show_download_sizes()).then(|| {
         div()
             .mt(gpui::px(lg(6.)))
             .px(gpui::px(lg(6.)))

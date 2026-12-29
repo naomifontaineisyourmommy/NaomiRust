@@ -24,6 +24,7 @@ mod icons;
 #[cfg(windows)]
 mod instance;
 mod intro;
+mod links;
 mod live;
 mod lottie;
 mod mapped_store;

@@ -26,7 +26,8 @@ use crate::scale::lg;
 /// `reactionCornerActiveAreaPadding`, `reactionCornerAddedHeightMax`,
 /// `reactionCornerSkip`, `reactionExpandedSkip`, `reactionGradientSize`,
 /// `reactionGradientFadeSize`, `reactionMainAppearShift`,
-/// `reactionCollapseFadeThreshold`, `reactionCornerShadow`.
+/// `reactionCollapseFadeThreshold`, `reactionCornerShadow`,
+/// `reactionAppearStartSkip`.
 const SIZE: (f32, f32) = (36., 32.);
 const CENTER: (f32, f32) = (7., -9.);
 const IMAGE: f32 = 22.;
@@ -39,6 +40,7 @@ const GRADIENT_FADE: f32 = 24.;
 const MAIN_APPEAR_SHIFT: f32 = 20.;
 const COLLAPSE_FADE_THRESHOLD: f32 = 40.;
 const SHADOW: f32 = 4.;
+const APPEAR_START_SKIP: f32 = 2.;
 /// `kToggleDuration`, `kActivateDuration`, `kExpandDuration`,
 /// `kCollapseDuration`, `kButtonShowDelay`, `kButtonExpandDelay`,
 /// `kButtonHideDelay`, `kMaxReactionsScrollAtOnce`.
@@ -50,6 +52,8 @@ const SHOW_DELAY: Duration = Duration::from_millis(300);
 const EXPAND_DELAY: Duration = Duration::from_millis(25);
 const HIDE_DELAY: Duration = Duration::from_millis(300);
 const MAX_SCROLL_AT_ONCE: f32 = 2.;
+/// The reactions an unrolled column shows without scrolling.
+const COLUMN_FIRST: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -142,6 +146,24 @@ impl Corner {
 
     fn added(&self) -> f32 {
         anim::value(&self.height, self.final_height).round()
+    }
+
+    /// The reactions in view while the column is unrolled.
+    fn cells_in_view(&self) -> Option<std::ops::Range<usize>> {
+        let added = self.added();
+        if self.state != State::Inside || added <= 0. {
+            return None;
+        }
+        // Along the column, `reactionAppearStartSkip` left out at its ends.
+        let one = lg(SIZE.1) + lg(SKIP);
+        let icon = (lg(SIZE.1) - lg(IMAGE)) / 2.;
+        let from = self.scroll + lg(APPEAR_START_SKIP);
+        let till = self.scroll + lg(SIZE.1) + added - lg(APPEAR_START_SKIP);
+        let start = |k: usize| k as f32 * one + icon;
+        let n = self.strip.keys.len();
+        let first = (0..n).find(|&k| start(k) + lg(IMAGE) > from)?;
+        let last = (0..n).rev().find(|&k| start(k) < till)?;
+        Some(first..last + 1)
     }
 
     fn scroll_max(&self) -> f32 {
@@ -390,6 +412,12 @@ impl MainView {
                 if corner.added() == 0. && corner.state != State::Inside {
                     corner.scroll = 0.;
                 }
+                let range = corner.cells_in_view();
+                if range.is_some() || (corner.added() == 0. && corner.state != State::Inside) {
+                    corner.strip.appear_column(range);
+                    // Those it will show first are rendered meanwhile.
+                    corner.strip.prepare_appear(COLUMN_FIRST);
+                }
                 corner.strip.rearm();
             }
         }
@@ -422,7 +450,16 @@ impl MainView {
             return;
         };
         let (peer, msg_id, tags) = (corner.peer, corner.msg_id, corner.strip.tags);
-        let from = corner.strip.image_bounds(k);
+        // `reactionCornerImage`, not the strip's own image.
+        let from = corner.strip.image_bounds(k).map(|b| {
+            let side = b.size.width * (IMAGE / super::reactions::STRIP_IMAGE);
+            let shift = (b.size.width - side) / 2.;
+            Bounds::new(
+                point(b.origin.x + shift, b.origin.y + shift),
+                gpui::size(side, side),
+            )
+        });
+        let shown = corner.strip.shown_frame(&key);
         self.corner_hide();
         if self.react_premium_error(msg_id, &key, tags) {
             return;
@@ -434,7 +471,7 @@ impl MainView {
             .and_then(|m| m.reactions.as_ref())
             .is_some_and(|r| r.buttons.iter().any(|b| b.key == key && b.chosen));
         if !chosen {
-            self.start_fly(peer, msg_id, key.clone(), from);
+            self.start_fly(peer, msg_id, key.clone(), from, shown);
         }
         let _ = self
             .commands
@@ -508,6 +545,7 @@ impl MainView {
         let inner_h = h + added;
         let scale = corner.current_scale();
         let opacity = corner.current_opacity();
+        let end_radius = h / 2. + (w / 2. - h / 2.) * ratio;
         let bg = c(p.window_bg);
         let shadow = gpui::BoxShadow {
             color: c(p.shadow_fg).into(),
@@ -517,14 +555,13 @@ impl MainView {
         };
         // The round: scaled while collapsed, its corners rounder as it unrolls.
         let round = if added > 0. {
-            let radius = h / 2. + (w / 2. - h / 2.) * ratio;
             div()
                 .absolute()
                 .left_0()
                 .top_0()
                 .w(gpui::px(w))
                 .h(gpui::px(inner_h))
-                .rounded(gpui::px(radius))
+                .rounded(gpui::px(end_radius))
                 .bg(bg)
                 .shadow(vec![shadow])
         } else {
@@ -655,6 +692,15 @@ impl MainView {
                         }))
                         .w(gpui::px(w))
                         .h(gpui::px(lg(GRADIENT_SIZE)))
+                        // Not over the column's round ends.
+                        .map(|d| {
+                            let radius = gpui::px(end_radius);
+                            if at_top {
+                                d.rounded_t(radius)
+                            } else {
+                                d.rounded_b(radius)
+                            }
+                        })
                         .opacity(opacity)
                         .bg(linear_gradient(
                             180.,

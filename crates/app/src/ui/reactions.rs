@@ -63,7 +63,6 @@ pub(super) const MEDIA_IN_BUBBLE_SKIP: f32 = 5.;
 /// A pill appearing, going away, a count changing (ours: tdesktop changes
 /// them at once unless we chose the reaction).
 const APPEAR_MS: f32 = 200.;
-const GONE_MS: f32 = 200.;
 const COUNT_MS: f32 = 200.;
 /// `kFlyDuration`, `reactionFlyUp`.
 const FLY_MS: f32 = 300.;
@@ -123,8 +122,6 @@ fn push_new(keys: &mut Vec<ReactionKey>, key: &ReactionKey) {
 }
 
 type PillKey = (PeerKey, i32, ReactionKey);
-/// A pill taken away: its old index, itself, since when.
-type GonePill = (usize, ReactionButton, Instant);
 
 /// The reactions' animations under messages.
 #[derive(Default)]
@@ -132,8 +129,6 @@ pub(super) struct ReactionFx {
     appear: HashMap<PillKey, Instant>,
     /// The count it had and since when it changes.
     counts: HashMap<PillKey, (i32, Instant)>,
-    /// Pills taken away, at their old place, until they are gone.
-    gone: HashMap<(PeerKey, i32), Vec<GonePill>>,
     flies: HashMap<PillKey, Fly>,
 }
 
@@ -143,15 +138,34 @@ pub(super) struct ReactionFx {
 #[derive(Clone, Debug)]
 pub(super) struct Fly {
     from: Option<Bounds<Pixels>>,
+    /// When it was chosen, then (`launched`) when its pill came: it flies from
+    /// that moment, however long the message took to change.
     start: Instant,
-    /// What flies: the strip's frame, or the emoji itself.
-    icon: Option<Clip>,
+    launched: bool,
+    /// What flies: the strip's frame at the click, or the emoji itself.
+    icon: Option<(Clip, usize)>,
     emoji: Option<u16>,
     center: Option<Clip>,
     effect: Option<Clip>,
 }
 
 impl Fly {
+    fn launch(&mut self, now: Instant) {
+        if self.launched {
+            return;
+        }
+        self.launched = true;
+        self.start = now;
+        let effects_at = if self.from.is_some() {
+            now + std::time::Duration::from_millis(FLY_MS as u64)
+        } else {
+            now
+        };
+        for clip in [&mut self.center, &mut self.effect].into_iter().flatten() {
+            clip.start = Some(effects_at);
+        }
+    }
+
     fn flying(&self) -> Option<f32> {
         self.from?;
         let t = self.start.elapsed().as_secs_f32() * 1000. / FLY_MS;
@@ -159,6 +173,10 @@ impl Fly {
     }
 
     fn done(&self) -> bool {
+        if !self.launched {
+            // It never came (refused by the server).
+            return self.start.elapsed().as_secs() >= 10;
+        }
         // Frames not rendered yet are waited for a while.
         let waiting = self.start.elapsed().as_secs() < 3;
         let busy = |clip: Option<Clip>| {
@@ -263,21 +281,16 @@ impl MainView {
             if ob == nb {
                 continue;
             }
-            for (i, b) in ob.iter().enumerate() {
-                if !nb.iter().any(|x| x.key == b.key) {
-                    let gone = fx.gone.entry((peer, n.id)).or_default();
-                    if !gone.iter().any(|(_, g, _)| g.key == b.key) {
-                        gone.push((i, b.clone(), now));
-                    }
-                }
-            }
+            // A pill taken away is gone at once.
             for b in nb {
                 let key = (peer, n.id, b.key.clone());
+                if b.chosen
+                    && let Some(fly) = fx.flies.get_mut(&key)
+                {
+                    fly.launch(now);
+                }
                 match ob.iter().find(|x| x.key == b.key) {
                     None => {
-                        if let Some(gone) = fx.gone.get_mut(&(peer, n.id)) {
-                            gone.retain(|(_, g, _)| g.key != b.key);
-                        }
                         fx.appear.insert(key, now);
                     }
                     Some(x) if x.count != b.count && x.userpics.is_none() => {
@@ -297,14 +310,9 @@ impl MainView {
         msg_id: i32,
         key: ReactionKey,
         from: Option<Bounds<Pixels>>,
+        shown: Option<(Clip, usize)>,
     ) {
         let s = scale::get();
-        let start = Instant::now();
-        let effects_at = if from.is_some() {
-            start + std::time::Duration::from_millis(FLY_MS as u64)
-        } else {
-            start
-        };
         let available = match &key {
             ReactionKey::Emoji(e) => self
                 .reactions_ui
@@ -318,7 +326,7 @@ impl MainView {
             doc.map(|d| Clip {
                 id: d.id,
                 side,
-                start: Some(effects_at),
+                start: None,
             })
         };
         let center = available.and_then(|r| {
@@ -328,11 +336,17 @@ impl MainView {
         let fly_side = (lg(STRIP_IMAGE) * HOVER_SCALE * s).round() as u32;
         let icon = match &key {
             // A custom emoji flies as itself (`ChosenReaction::icon`).
-            ReactionKey::Custom(id) => Some(Clip::new(*id, fly_side)),
-            _ => available
-                .and_then(|r| r.select.as_ref())
-                .map(|d| Clip::new(d.id, fly_side)),
+            ReactionKey::Custom(id) => Some((Clip::new(*id, fly_side), 0)),
+            _ => shown.or_else(|| {
+                available
+                    .and_then(|r| r.select.as_ref())
+                    .map(|d| (Clip::new(d.id, fly_side), 0))
+            }),
         };
+        // Rendered before it lands.
+        for clip in [center, effect].into_iter().flatten() {
+            crate::custom_emoji::timeline(clip.id, clip.side);
+        }
         let emoji = match &key {
             ReactionKey::Emoji(e) => tdr_emoji::find(e).map(|(e, _)| e),
             _ => None,
@@ -341,7 +355,8 @@ impl MainView {
             (peer, msg_id, key),
             Fly {
                 from,
-                start,
+                start: Instant::now(),
+                launched: false,
                 icon,
                 emoji,
                 center,
@@ -350,32 +365,15 @@ impl MainView {
         );
     }
 
-    /// Ends the animations that are over (a message whose pill went away is
-    /// measured again); true while some still go.
+    /// Ends the animations that are over; true while some still go.
     pub(super) fn tick_reaction_fx(&mut self) -> bool {
         let fx = &mut self.reaction_fx;
         fx.appear.retain(|_, at| progress(*at, APPEAR_MS) < 1.);
         fx.counts.retain(|_, (_, at)| progress(*at, COUNT_MS) < 1.);
         fx.flies.retain(|_, f| !f.done());
-        let mut remeasure = Vec::new();
-        fx.gone.retain(|(peer, id), list| {
-            list.retain(|(_, _, at)| progress(*at, GONE_MS) < 1.);
-            if list.is_empty() {
-                remeasure.push((*peer, *id));
-            }
-            !list.is_empty()
-        });
         // The center and effect animations ask for their own frames.
-        let busy = !(fx.appear.is_empty() && fx.counts.is_empty() && fx.gone.is_empty())
-            || fx.flies.values().any(|f| f.flying().is_some());
-        for (peer, id) in remeasure {
-            if self.selected == Some(peer)
-                && let Some(ix) = self.messages.iter().position(|m| m.id == id)
-            {
-                self.messages_state.splice(ix..ix + 1, 1);
-            }
-        }
-        busy
+        !(fx.appear.is_empty() && fx.counts.is_empty())
+            || fx.flies.values().any(|f| f.flying().is_some())
     }
 
     /// The pills a message shows now (those going away included, at their old
@@ -391,11 +389,11 @@ impl MainView {
         };
         let fx = &self.reaction_fx;
         let mut buttons: Vec<ReactionButton> = r.map(|r| r.buttons.clone()).unwrap_or_default();
-        let mut pills: Vec<PillFx> = buttons
+        let pills: Vec<PillFx> = buttons
             .iter()
             .map(|b| {
                 let key = (peer, msg_id, b.key.clone());
-                let fly = fx.flies.get(&key).cloned();
+                let fly = fx.flies.get(&key).filter(|f| f.launched).cloned();
                 let appearing = fx.appear.get(&key);
                 let bubble = match (&fly, appearing) {
                     // `bubbleProgress` follows the flight.
@@ -413,19 +411,6 @@ impl MainView {
                 }
             })
             .collect();
-        if let Some(gone) = fx.gone.get(&(peer, msg_id)) {
-            for (i, b, at) in gone {
-                let at_index = (*i).min(buttons.len());
-                buttons.insert(at_index, b.clone());
-                pills.insert(
-                    at_index,
-                    PillFx {
-                        bubble: 1. - progress(*at, GONE_MS),
-                        ..Default::default()
-                    },
-                );
-            }
-        }
         if buttons.is_empty() {
             return None;
         }
@@ -614,9 +599,10 @@ impl MainView {
         r: &MessageReactions,
         width: f32,
         (skip_w, skip_h): (f32, f32),
+        in_bubble: bool,
         window: &Window,
     ) -> ReactionsLayout {
-        let left = lg(IN_BUBBLE_LEFT);
+        let left = if in_bubble { lg(IN_BUBBLE_LEFT) } else { 0. };
         let h = lg(PADDING[1]) + lg(SIZE) + lg(PADDING[3]);
         let (mut x, mut y) = (left, 0.);
         let mut pills = Vec::with_capacity(r.buttons.len());
@@ -649,6 +635,7 @@ impl MainView {
         fx: &[PillFx],
         layout: &ReactionsLayout,
         out: bool,
+        in_bubble: bool,
         live: bool,
         view: &WeakEntity<Self>,
     ) -> AnyElement {
@@ -672,12 +659,19 @@ impl MainView {
             let bubble = pfx.bubble;
             let ready = bubble >= 1.;
             // `paint`: a pill not chosen is faint; growing ones fade in.
-            let opacity = if !chosen {
+            let opacity = if !chosen && in_bubble {
                 bubble * if out { OUT_NON_CHOSEN } else { IN_NON_CHOSEN }
             } else if !ready {
                 bubble
             } else {
                 1.
+            };
+            // Outside of a bubble the pills are on the service background, a
+            // chosen one is white.
+            let file_bg = match (in_bubble, chosen) {
+                (true, _) => file_bg,
+                (false, true) => c(p.msg_service_fg),
+                (false, false) => c(p.msg_service_bg),
             };
             let mut bg = file_bg;
             bg.a *= opacity;
@@ -685,7 +679,16 @@ impl MainView {
             let fill_w = h + (w - h) * bubble;
             // What the pill shows over the bubble (the userpics' rings).
             let shown = blend(bubble_bg, file_bg, opacity / bubble.max(0.01));
-            let text_fg = if chosen {
+            let text_fg = if !in_bubble {
+                if chosen {
+                    // `AdaptChosenServiceFg`.
+                    let mut fg = c(p.msg_service_bg);
+                    fg.a = fg.a.max(192. / 255.);
+                    fg
+                } else {
+                    c(p.msg_service_fg)
+                }
+            } else if chosen {
                 c(if out {
                     p.history_file_out_icon_fg
                 } else {
@@ -881,7 +884,7 @@ impl MainView {
                                     }
                                     // Adding ours plays its effect in place.
                                     if !was_chosen {
-                                        this.start_fly(peer, msg_id, key.clone(), None);
+                                        this.start_fly(peer, msg_id, key.clone(), None, None);
                                     }
                                     let _ = this.commands.send(Command::ToggleReaction {
                                         peer,
@@ -1043,9 +1046,9 @@ impl MainView {
                             );
                             window.with_element_opacity(Some(1. - t), |window| {
                                 match (fly.icon, fly.emoji) {
-                                    (Some(icon), _) => {
+                                    (Some((icon, frame)), _) => {
                                         crate::custom_emoji::paint_frame(
-                                            icon.id, icon.side, 0, rect, window,
+                                            icon.id, icon.side, frame, rect, window,
                                         );
                                     }
                                     (None, Some(emoji)) => {
@@ -1350,6 +1353,13 @@ pub(super) struct StripState {
 }
 
 impl StripCell {
+    /// What is drawn: the appear animation while it plays, else the select one.
+    fn clip(&self) -> Option<Clip> {
+        (self.appear.filter(|a| a.playing()))
+            .or(self.select)
+            .or(self.appear)
+    }
+
     /// A cell shown at once (no appear animation to play).
     pub(super) fn new(appear: Option<Clip>, select: Option<Clip>) -> Self {
         Self {
@@ -1431,6 +1441,52 @@ impl StripState {
             if cell.select_played && !cell.select.is_some_and(|s| s.playing()) && hovered != Some(k)
             {
                 cell.select_played = false;
+            }
+        }
+    }
+
+    /// What the cell of `key` shows now (`Strip::fillChosenIconGetIndex`): it
+    /// flies on from that frame.
+    pub(super) fn shown_frame(&self, key: &ReactionKey) -> Option<(Clip, usize)> {
+        let k = self.keys.iter().position(|x| x == key)?;
+        let clip = self.cells.get(k)?.clip()?;
+        Some((clip, clip.frame()?.0))
+    }
+
+    /// Asks for the first cells' appear animations.
+    pub(super) fn prepare_appear(&self, count: usize) {
+        for cell in self.cells.iter().take(count) {
+            if let Some(a) = cell.appear {
+                crate::custom_emoji::timeline(a.id, a.side);
+            }
+        }
+    }
+
+    /// The column's reactions in view appear all at once as it unrolls, the
+    /// others wait for their turn (`Strip::paint`'s `appearAnimated`); `range`:
+    /// the cells in view, `None`: collapsed.
+    pub(super) fn appear_column(&mut self, range: Option<std::ops::Range<usize>>) {
+        let now = Instant::now();
+        for (k, cell) in self.cells.iter_mut().enumerate().skip(1) {
+            if range.as_ref().is_some_and(|r| r.contains(&k)) {
+                if cell.appeared {
+                    continue;
+                }
+                let ready = (cell.appear)
+                    .is_none_or(|a| crate::custom_emoji::timeline(a.id, a.side).is_some());
+                if ready {
+                    cell.appeared = true;
+                    if let Some(appear) = &mut cell.appear {
+                        appear.start = Some(now);
+                    }
+                }
+            } else {
+                // `clearStateForHidden`.
+                cell.appeared = false;
+                cell.select_played = false;
+                for clip in [&mut cell.appear, &mut cell.select].into_iter().flatten() {
+                    clip.start = None;
+                }
             }
         }
     }
@@ -1852,7 +1908,11 @@ pub(super) fn paint_reaction_icon(
         ),
         gpui::size(gpui::px(image), gpui::px(image)),
     );
-    let clip = cell.and_then(|c| c.appear.filter(|a| a.playing()).or(c.select).or(c.appear));
+    // Not appeared yet: its appear animation starts from nothing.
+    if cell.is_some_and(|c| !c.appeared && c.appear.is_some()) {
+        return;
+    }
+    let clip = cell.and_then(StripCell::clip);
     match (key, clip) {
         (ReactionKey::Custom(id), _) => {
             let side = (image * scale::get()).round() as u32;

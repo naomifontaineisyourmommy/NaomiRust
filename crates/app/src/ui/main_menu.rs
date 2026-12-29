@@ -124,7 +124,7 @@ impl MainView {
         &self,
         id: SharedString,
         leading: AnyElement,
-        text: String,
+        text: AnyElement,
         trailing: Option<AnyElement>,
         action: RowAction,
         cx: &mut Context<Self>,
@@ -165,7 +165,7 @@ impl MainView {
                     } else {
                         p.window_bold_fg
                     }))
-                    .child(one_line(text)),
+                    .child(text),
             )
             .children(trailing.map(|t| {
                 div()
@@ -382,14 +382,14 @@ impl MainView {
         let shown = accounts.registry.menu_accounts;
         let (others, others_muted) = accounts.others_unread();
         let me = accounts.active().and_then(|s| s.me.clone());
-        let ordered: Vec<(u32, String, u32, bool, AccountPic)> = accounts
+        let ordered: Vec<(u32, String, u32, bool, AccountPic, crate::bridge::PeerBadge)> = accounts
             .ordered()
             .iter()
             .map(|s| {
                 (
                     s.id,
                     s.me.as_ref().map(|m| m.name.clone()).unwrap_or_default(),
-                    s.state.unread,
+                    s.state.menu_count(),
                     s.state.unread_muted,
                     AccountPic {
                         image: s.userpic.as_ref().map(|(_, i)| i.clone()),
@@ -400,6 +400,7 @@ impl MainView {
                             .unwrap_or_default(),
                         color: s.me.as_ref().map_or(0, |m| m.color),
                     },
+                    s.me.as_ref().map(|m| m.badge).unwrap_or_default(),
                 )
             })
             .collect();
@@ -554,7 +555,7 @@ impl MainView {
             let rows = usize::from(ordered.len() > 1) * ordered.len() + usize::from(can_add);
             let full_height = 2. * SKIP + rows as f32 * ROW_HEIGHT;
             if ordered.len() > 1 {
-                for (id, name, unread, muted, pic) in &ordered {
+                for (id, name, unread, muted, pic, status) in &ordered {
                     let (id, unread, muted) = (*id, *unread, *muted);
                     let active = id == active_id;
                     let full = ACCOUNT_SIZE + 2. * (2. * ACCOUNT_LINE + 1.);
@@ -591,7 +592,8 @@ impl MainView {
                     accounts_list = accounts_list.child(self.menu_row(
                         format!("menu-account-{id}").into(),
                         userpic,
-                        name.clone(),
+                        // `ComposedBadge`: the emoji status after the name.
+                        (self.name_with_badge(name, *status, false, window)).into_any_element(),
                         badge,
                         RowAction::Account(id),
                         cx,
@@ -614,7 +616,7 @@ impl MainView {
                 accounts_list = accounts_list.child(self.menu_row(
                     "menu-add-account".into(),
                     plus,
-                    "Add Account".into(),
+                    one_line("Add Account").into_any_element(),
                     None,
                     RowAction::AddAccount,
                     cx,
@@ -651,7 +653,7 @@ impl MainView {
                     self.menu_row(
                         "menu-archive".into(),
                         self.row_icon(Icon::MenuArchiveOpen, hovered("menu-archive"), window),
-                        "Archived chats".into(),
+                        one_line("Archived chats").into_any_element(),
                         badge,
                         RowAction::Archive,
                         cx,
@@ -675,7 +677,7 @@ impl MainView {
             .child(self.menu_row(
                 "menu-profile".into(),
                 self.row_icon(Icon::MenuProfile, hovered("menu-profile"), window),
-                "My Profile".into(),
+                one_line("My Profile").into_any_element(),
                 None,
                 RowAction::None,
                 cx,
@@ -710,7 +712,7 @@ impl MainView {
                 self.menu_row(
                     id.into(),
                     self.row_icon(glyph, hovered(id), window),
-                    text.into(),
+                    one_line(text).into_any_element(),
                     None,
                     action,
                     cx,
@@ -721,7 +723,7 @@ impl MainView {
         list = list.child(self.menu_row(
             "menu-night-mode".into(),
             self.row_icon(Icon::NightMode, hovered("menu-night-mode"), window),
-            "Night Mode".into(),
+            one_line("Night Mode").into_any_element(),
             Some(self.night_toggle(hovered("menu-night-mode"))),
             RowAction::NightMode,
             cx,
@@ -744,7 +746,7 @@ impl MainView {
                         "menu-app-name",
                         vec![Part::Link(
                             crate::APP_NAME.into(),
-                            LinkTarget::Url(repo_url("")),
+                            LinkTarget::Plain(repo_url("")),
                         )],
                         None,
                         13.,
@@ -764,7 +766,7 @@ impl MainView {
                         vec![
                             Part::Link(
                                 format!("Version {} x64", env!("CARGO_PKG_VERSION")),
-                                LinkTarget::Url(repo_url("releases")),
+                                LinkTarget::Plain(repo_url("releases")),
                             ),
                             Part::Text(" \u{2013} "),
                             Part::Link("About".into(), LinkTarget::About),

@@ -448,6 +448,7 @@ impl MainView {
                 color: m.color,
                 photo: m.photo,
                 verification: None,
+                badge: crate::bridge::PeerBadge::None,
             });
         let me = me.unwrap_or(Author {
             key: None,
@@ -455,6 +456,7 @@ impl MainView {
             color: 0,
             photo: None,
             verification: None,
+            badge: crate::bridge::PeerBadge::None,
         });
         if let Some(b) = &mut self.forward_options {
             b.preview = b.draft.preview(&me, chrono::Utc::now().timestamp() as i32);
@@ -775,6 +777,7 @@ mod tests {
                 color: 0,
                 photo: None,
                 verification: None,
+                badge: crate::bridge::PeerBadge::None,
             },
             forwarded: None,
             original: None,

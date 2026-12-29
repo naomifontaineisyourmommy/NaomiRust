@@ -203,6 +203,8 @@ pub struct Applied {
     pub transcriptions: Vec<(i64, bool, String)>,
     /// Cloud drafts seen while applying; turned into `draft_changes` by `Sync`.
     cloud_drafts: Vec<(PeerKey, drafts::CloudDraft, bool)>,
+    /// What users do in chats now (`updateUserTyping` and the like).
+    pub send_actions: Vec<UserAction>,
     /// `updateStory`, `updateReadStories`: applied to `Sync::stories`.
     stories: Vec<enums::Update>,
 }
@@ -224,6 +226,7 @@ impl Applied {
         self.draft_changes.extend(other.draft_changes);
         self.cloud_drafts.extend(other.cloud_drafts);
         self.stories.extend(other.stories);
+        self.send_actions.extend(other.send_actions);
         for peer in other.pinned_messages {
             if !self.pinned_messages.contains(&peer) {
                 self.pinned_messages.push(peer);
@@ -250,6 +253,8 @@ pub struct Topic {
     pub closed: bool,
     pub hidden: bool,
     pub muted: bool,
+    /// Muted or not by its own setting; else as its forum is.
+    pub own_mute: bool,
 }
 
 /// What a sent message replies to (`FullReplyTo`): the message and, in a thread
@@ -421,6 +426,74 @@ pub async fn upload_file(
         }
         .into()
     }))
+}
+
+/// What someone is doing in a chat (`Api::SendProgressType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendAction {
+    Typing,
+    RecordVideo,
+    UploadVideo,
+    RecordVoice,
+    UploadVoice,
+    RecordRound,
+    UploadRound,
+    UploadPhoto,
+    UploadFile,
+    ChooseLocation,
+    ChooseContact,
+    ChooseSticker,
+    PlayGame,
+}
+
+/// `updateUserTyping`, `updateChatUserTyping`, `updateChannelUserTyping`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserAction {
+    pub peer: PeerKey,
+    /// The thread's first message, 0 outside of threads.
+    pub root: i32,
+    pub user: PeerKey,
+    /// `None`: stopped.
+    pub action: Option<SendAction>,
+}
+
+/// `Updates::handleSendActionUpdate`: `None` for what shows nothing here (a
+/// group call's speakers, emoji interactions, bots' streamed drafts).
+fn user_action(
+    peer: PeerKey,
+    root: Option<i32>,
+    user: PeerKey,
+    action: &enums::SendMessageAction,
+    self_id: i64,
+) -> Option<UserAction> {
+    use enums::SendMessageAction as A;
+    let action = match action {
+        A::SendMessageCancelAction => None,
+        A::SendMessageTypingAction => Some(SendAction::Typing),
+        A::SendMessageRecordVideoAction => Some(SendAction::RecordVideo),
+        A::SendMessageUploadVideoAction(_) => Some(SendAction::UploadVideo),
+        A::SendMessageRecordAudioAction => Some(SendAction::RecordVoice),
+        A::SendMessageUploadAudioAction(_) => Some(SendAction::UploadVoice),
+        A::SendMessageRecordRoundAction => Some(SendAction::RecordRound),
+        A::SendMessageUploadRoundAction(_) => Some(SendAction::UploadRound),
+        A::SendMessageUploadPhotoAction(_) => Some(SendAction::UploadPhoto),
+        A::SendMessageUploadDocumentAction(_) => Some(SendAction::UploadFile),
+        A::SendMessageGeoLocationAction => Some(SendAction::ChooseLocation),
+        A::SendMessageChooseContactAction => Some(SendAction::ChooseContact),
+        A::SendMessageChooseStickerAction => Some(SendAction::ChooseSticker),
+        A::SendMessageGamePlayAction => Some(SendAction::PlayGame),
+        _ => return None,
+    };
+    let itself = PeerKey::user(self_id);
+    if user.kind != PeerKind::User || user == itself || peer == itself {
+        return None;
+    }
+    Some(UserAction {
+        peer,
+        root: root.unwrap_or(0),
+        user,
+        action,
+    })
 }
 
 /// What the user is doing in a chat (`messages.setTyping`).
@@ -1713,12 +1786,13 @@ impl Sync {
     /// (in place of ours without Premium, beside them with it, up to three) or
     /// taken back. The message shows it at once (`reactionsWithLocal`), then
     /// `messages.sendReaction` sends all ours.
+    /// Returns what [`Sync::send_reaction`] sends then (`None`: nothing).
     pub async fn toggle_reaction(
         &mut self,
         peer: PeerKey,
         msg_id: i32,
         key: &describe::ReactionKey,
-    ) -> Result<Applied> {
+    ) -> Result<Option<(Vec<describe::ReactionKey>, bool)>> {
         let premium = self
             .store
             .peer(PeerKey::user(self.self_id))?
@@ -1737,18 +1811,18 @@ impl Sync {
             row = self.store.message(peer, msg_id)?;
         }
         let Some(row) = row else {
-            return Ok(Applied::default());
+            return Ok(None);
         };
         let Some((layer, bytes)) = &row.raw else {
-            return Ok(Applied::default());
+            return Ok(None);
         };
         let Some(mut message) = tdr_tl::from_stored::<enums::Message>(*layer, bytes) else {
-            return Ok(Applied::default());
+            return Ok(None);
         };
         let slot = match &mut message {
             enums::Message::Message(m) => &mut m.reactions,
             enums::Message::Service(m) => &mut m.reactions,
-            enums::Message::Empty(_) => return Ok(Applied::default()),
+            enums::Message::Empty(_) => return Ok(None),
         };
         let mut r = match slot.take() {
             Some(enums::MessageReactions::MessageReactions(r)) => *r,
@@ -1843,23 +1917,30 @@ impl Sync {
             }
         }
         *slot = (!r.results.is_empty()).then(|| r.into());
-        let mut applied = Applied::default();
         if let Some(local) = convert::message_row(&message) {
             self.store.write(|w| w.put_message(&local))?;
-            applied.edited += 1;
         }
-        let access_hash = self.store.access_hash(peer)?;
-        let Some(input) = convert::input_peer(peer, access_hash) else {
-            return Ok(applied);
-        };
         let keys: Vec<describe::ReactionKey> = chosen
             .iter()
             .filter_map(describe::ReactionKey::of)
             .collect();
-        let updates = reactions::send(&self.client, input, msg_id, &keys, adding).await?;
-        let mut more = self.feed(updates).await?;
-        more.edited += applied.edited;
-        Ok(more)
+        Ok(Some((keys, adding)))
+    }
+
+    /// Our reactions to a message, already in the cache, go to the server.
+    pub async fn send_reaction(
+        &mut self,
+        peer: PeerKey,
+        msg_id: i32,
+        keys: &[describe::ReactionKey],
+        adding: bool,
+    ) -> Result<Applied> {
+        let access_hash = self.store.access_hash(peer)?;
+        let Some(input) = convert::input_peer(peer, access_hash) else {
+            return Ok(Applied::default());
+        };
+        let updates = reactions::send(&self.client, input, msg_id, keys, adding).await?;
+        self.feed(updates).await
     }
 
     pub async fn send_text(
@@ -2817,7 +2898,26 @@ fn apply_update(
             applied.filters_changed = true;
         }
         U::Story(_) | U::ReadStories(_) => applied.stories.push(u.clone()),
-        // Statuses, typing, reactions, ... are not cached yet.
+        U::UserTyping(x) => {
+            let user = PeerKey::user(x.user_id);
+            let action = user_action(user, x.top_msg_id, user, &x.action, self_id);
+            applied.send_actions.extend(action);
+        }
+        U::ChatUserTyping(x) => applied.send_actions.extend(user_action(
+            PeerKey::chat(x.chat_id),
+            None,
+            convert::peer_key(&x.from_id),
+            &x.action,
+            self_id,
+        )),
+        U::ChannelUserTyping(x) => applied.send_actions.extend(user_action(
+            PeerKey::channel(x.channel_id),
+            x.top_msg_id,
+            convert::peer_key(&x.from_id),
+            &x.action,
+            self_id,
+        )),
+        // The rest is not cached yet.
         _ => {}
     }
     Ok(())
@@ -2900,6 +3000,7 @@ fn topic_of(topic: &enums::ForumTopic, now: i32) -> Option<Topic> {
         closed: f.closed,
         hidden: f.hidden,
         muted: convert::mute_until(&f.notify_settings).is_some_and(|u| u > now),
+        own_mute: convert::mute_until(&f.notify_settings).is_some(),
     })
 }
 

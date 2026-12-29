@@ -864,6 +864,32 @@ impl WindowsWindowInner {
             return None;
         }
 
+        // tdr patch: the top edge resizes over the title bar's controls too (the
+        // drag area took it whole). As high as the frame of a native window.
+        if self.hide_title_bar && !self.state.borrow().is_maximized() {
+            let dpi = unsafe { GetDpiForWindow(handle) };
+            let metric = |m| unsafe { GetSystemMetricsForDpi(m, dpi) };
+            let frame = metric(SM_CYFRAME) + metric(SM_CXPADDEDBORDER);
+            let mut point = POINT {
+                x: lparam.signed_loword().into(),
+                y: lparam.signed_hiword().into(),
+            };
+            let mut client = RECT::default();
+            unsafe {
+                ScreenToClient(handle, &mut point).ok().log_err();
+                GetClientRect(handle, &mut client).log_err();
+            }
+            if point.y < frame && point.x >= 0 && point.x < client.right {
+                return Some(if point.x < frame {
+                    HTTOPLEFT
+                } else if point.x >= client.right - frame {
+                    HTTOPRIGHT
+                } else {
+                    HTTOP
+                } as _);
+            }
+        }
+
         let mut lock = self.state.borrow_mut();
         if let Some(mut callback) = lock.callbacks.hit_test_window_control.take() {
             drop(lock);

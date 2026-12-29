@@ -16,6 +16,7 @@ use gpui::{
     SharedString, StrikethroughStyle, Style, TextRun, UnderlineStyle, Window, font, point, px,
     size,
 };
+use tdr_data::rich::{Block, BlockStyle, Marker, Object};
 use tdr_theme::Color;
 
 use crate::scale;
@@ -40,6 +41,29 @@ const PRE_ICON_POSITION: (f32, f32) = (4., 2.);
 const PRE_COPY_HINT: &str = "click to copy";
 /// Between the hint and the icon.
 const PRE_COPY_HINT_SKIP: f32 = 4.;
+
+// Articles (iv.style: messageMarkdown). Heading sizes and line heights.
+const HEADINGS: [(f32, f32); 6] = [
+    (19., 27.),
+    (18., 26.),
+    (17., 24.),
+    (16., 23.),
+    (15., 22.),
+    (14., 21.),
+];
+const FOOTER: (f32, f32) = (12., 19.);
+/// messageMarkdownList: markerWidth, markerSkip, bulletRadius.
+const MARKER_WIDTH: f32 = 22.;
+const MARKER_SKIP: f32 = 8.;
+const BULLET_RADIUS: f32 = 2.;
+/// messageMarkdownPullquote.
+const PULL_PADDING: f32 = 8.;
+const PULL_MAX_WIDTH: f32 = 280.;
+/// A picture touching the bubble's name or the time under it
+/// (`mediaInBubbleSkip`).
+const MEDIA_IN_BUBBLE_SKIP: f32 = 5.;
+/// A list task's box (our own, smaller than `defaultCheck`: a line's height).
+const TASK_SIZE: f32 = 14.;
 
 // Span flags (`TextBlockFlag`).
 const BOLD: u8 = 1;
@@ -83,12 +107,16 @@ pub enum Kind {
     Syntax(u8),
     /// A custom emoji drawn in place of its text (its fallback emoji).
     CustomEmoji(i64),
+    /// A block of an article (`tdr_data::rich`).
+    Block(Block),
 }
 
 /// What a click on a span does (tdesktop's click handlers).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Link {
     Url(String),
+    /// Its text may not be its address (`HiddenUrlClickHandler`).
+    HiddenUrl(String),
     Email(String),
     /// `@username` without the `@`.
     Mention(String),
@@ -126,6 +154,39 @@ struct Paragraph {
     /// Without the line feed.
     range: Range<usize>,
     quote: Option<usize>,
+    /// The block of an article it is in, and whether it starts it.
+    block: Option<(Rc<Block>, bool)>,
+}
+
+impl Paragraph {
+    /// Its font size and line height in style pixels (0: the font's own).
+    fn font(&self, size: f32) -> (f32, f32) {
+        match self.style() {
+            Some(BlockStyle::Heading(level)) => HEADINGS[usize::from(level.clamp(&1, &6) - 1)],
+            Some(BlockStyle::Footer) => FOOTER,
+            _ => (size, 0.),
+        }
+    }
+
+    fn style(&self) -> Option<&BlockStyle> {
+        self.block.as_ref().map(|(b, _)| &b.style)
+    }
+
+    fn object(&self) -> Option<&Arc<Object>> {
+        match self.style() {
+            Some(BlockStyle::Object(object)) => Some(object),
+            _ => None,
+        }
+    }
+
+    fn marker(&self) -> Option<&Marker> {
+        let (block, first) = self.block.as_ref()?;
+        block.marker.as_ref().filter(|_| *first)
+    }
+
+    fn is_pull(&self) -> bool {
+        matches!(self.style(), Some(BlockStyle::Pull))
+    }
 }
 
 /// A text prepared for layout (`Ui::Text::String` after `BlockParser`).
@@ -147,6 +208,9 @@ fn is_quote(kind: &Kind) -> bool {
 
 fn link_of(kind: &Kind, text: &str) -> Option<Link> {
     Some(match kind {
+        Kind::Url(url) if url != text || crate::links::shown_asks(url) => {
+            Link::HiddenUrl(url.clone())
+        }
         Kind::Url(url) => Link::Url(url.clone()),
         Kind::Email => Link::Email(text.into()),
         Kind::Mention => Link::Mention(text.trim_start_matches('@').into()),
@@ -184,6 +248,7 @@ pub fn prepare(text: &str, entities: &[TextEntity]) -> Rich {
     let mut links_in: Vec<(&TextEntity, Link)> = Vec::new();
     let mut styles: Vec<(&TextEntity, u8)> = Vec::new();
     let mut colors: Vec<(&TextEntity, u8)> = Vec::new();
+    let mut blocks_in: Vec<(Range<usize>, Rc<Block>)> = Vec::new();
     let custom_in: Vec<(Range<usize>, i64)> = valid
         .iter()
         .filter_map(|e| match e.kind {
@@ -196,6 +261,10 @@ pub fn prepare(text: &str, entities: &[TextEntity]) -> Rich {
     for e in valid {
         if let Kind::Syntax(c) = e.kind {
             colors.push((e, c));
+            continue;
+        }
+        if let Kind::Block(block) = &e.kind {
+            blocks_in.push((e.range.clone(), Rc::new(block.clone())));
             continue;
         }
         if is_quote(&e.kind) {
@@ -338,7 +407,7 @@ pub fn prepare(text: &str, entities: &[TextEntity]) -> Rich {
                 break;
             }
         }
-        if !custom_in.is_empty() {
+        if !custom_in.is_empty() || !blocks_in.is_empty() {
             moved.push((i, out.len()));
         }
         if ch == '\n' {
@@ -359,6 +428,7 @@ pub fn prepare(text: &str, entities: &[TextEntity]) -> Rich {
         paragraphs.push(Paragraph {
             range: start..start + line.len(),
             quote: para_quotes.get(k).copied().flatten(),
+            block: None,
         });
         start += line.len() + 1;
     }
@@ -369,6 +439,16 @@ pub fn prepare(text: &str, entities: &[TextEntity]) -> Rich {
             Err(_) => out.len(),
         }
     };
+    let mut at = 0;
+    for (range, block) in &blocks_in {
+        let (from, till) = (to_out(range.start), to_out(range.end));
+        while let Some(p) = paragraphs.get_mut(at).filter(|p| p.range.start <= till) {
+            if p.range.start >= from {
+                p.block = Some((block.clone(), p.range.start == from));
+            }
+            at += 1;
+        }
+    }
     let custom: Vec<(Range<usize>, i64)> = custom_in
         .iter()
         .map(|(r, id)| (to_out(r.start)..to_out(r.end), *id))
@@ -389,6 +469,57 @@ pub fn prepare(text: &str, entities: &[TextEntity]) -> Rich {
 }
 
 impl Rich {
+    /// An article (`tdr_data::rich::article`): blocks across the whole width.
+    fn is_article(&self) -> bool {
+        self.paragraphs.iter().any(|p| p.block.is_some())
+    }
+
+    /// Copied text has the lists' markers, not the objects' characters.
+    fn copied(&self, start: usize, end: usize, tags: &mut [(Range<usize>, String)]) -> String {
+        // (where in the part, how many bytes go away, what comes instead)
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        for p in &self.paragraphs {
+            if p.range.start < start || p.range.start >= end {
+                continue;
+            }
+            if p.object().is_some() {
+                let len = (p.range.end + 1).min(end) - p.range.start;
+                edits.push((p.range.start - start, len, String::new()));
+            } else if let Some(marker) = p.marker() {
+                let marker = match marker {
+                    Marker::Bullet => "• ".to_string(),
+                    Marker::Number(n) => format!("{n} "),
+                    Marker::Task(true) => "☑ ".to_string(),
+                    Marker::Task(false) => "☐ ".to_string(),
+                };
+                edits.push((p.range.start - start, 0, marker));
+            }
+        }
+        let part = &self.text[start..end];
+        let mut out = String::with_capacity(part.len());
+        let mut at = 0;
+        for (from, len, insert) in &edits {
+            out.push_str(&part[at..*from]);
+            out.push_str(insert);
+            at = from + len;
+        }
+        out.push_str(&part[at..]);
+        for (range, _) in tags {
+            // A tag starts after its paragraph's marker.
+            let shift = |i: usize, after: bool| {
+                let mut to = i;
+                for (from, len, insert) in &edits {
+                    if *from < i || (after && *from == i) {
+                        to = to + insert.len() - (*len).min(i - from);
+                    }
+                }
+                to
+            };
+            *range = shift(range.start, true)..shift(range.end, false);
+        }
+        out
+    }
+
     pub fn link(&self, id: u16) -> Option<&Link> {
         self.links.get(id as usize)
     }
@@ -463,7 +594,8 @@ impl Rich {
                 }
             }
             // Text links (`CustomUrl`); plain addresses are found again.
-            if let Some(Link::Url(url)) = span.link.and_then(|id| self.link(id))
+            if let Some(Link::Url(url) | Link::HiddenUrl(url)) =
+                span.link.and_then(|id| self.link(id))
                 && self.text.get(span.range.clone()) != Some(url.as_str())
             {
                 add(span.range.clone(), url.clone());
@@ -507,8 +639,15 @@ impl Rich {
                 add(r.clone(), crate::clipboard::custom_emoji_link(*id));
             }
         }
+        let text = if self.is_article() && start < end {
+            let text = self.copied(start, end, &mut singles);
+            singles.retain(|(r, _)| r.start < r.end);
+            text
+        } else {
+            self.text[start..end].to_string()
+        };
         crate::clipboard::Tagged {
-            text: self.text[start..end].to_string(),
+            text,
             tags: crate::clipboard::combine(&singles),
         }
     }
@@ -655,6 +794,9 @@ pub struct Measured {
     /// `quote->maxWidth`: the widest paragraph of each quote plus its minimum width.
     quote_max: Vec<f32>,
     quote_min: Vec<f32>,
+    article: bool,
+    /// Where each paragraph's text starts (its lists' markers).
+    indents: Vec<f32>,
 }
 
 /// GPUI 0.2.2's `layout_line` keeps the font of the previous run while color,
@@ -741,8 +883,25 @@ impl Measured {
         let text_system = window.text_system();
         let mut paragraphs = Vec::with_capacity(rich.paragraphs.len());
         let mut natural = Vec::with_capacity(rich.paragraphs.len());
+        let mut indents = Vec::with_capacity(rich.paragraphs.len());
+        let line_size = size;
         for p in &rich.paragraphs {
             let text = &rich.text[p.range.clone()];
+            let size = scale::font(p.font(font_size).0).size;
+            indents.push(match &p.block {
+                Some((block, _)) if block.depth > 0 => {
+                    let marker = match p.marker() {
+                        Some(Marker::Number(n)) => {
+                            f32::from(shape_marker(n, line_size, gpui::black(), window).width)
+                        }
+                        _ => 0.,
+                    };
+                    f32::from(block.depth - 1) * scale::lg(MARKER_WIDTH + MARKER_SKIP)
+                        + marker.ceil().max(scale::lg(MARKER_WIDTH))
+                        + scale::lg(MARKER_SKIP)
+                }
+                _ => 0.,
+            });
             let runs = runs_for(&rich, p.range.clone(), &mono);
             let (display, runs) =
                 crate::emoji::shape_text(text, p.range.start, &rich.emoji, runs, size);
@@ -751,7 +910,15 @@ impl Measured {
                 layout,
                 breaks: break_points(text),
             };
-            natural.push(shaped.x(trim_end(text, 0, text.len())));
+            let own = match p.object() {
+                Some(object) => crate::ui::article::natural_width(object, window),
+                None => shaped.x(trim_end(text, 0, text.len())),
+            };
+            natural.push(if p.is_pull() {
+                own.min(scale::lg(PULL_MAX_WIDTH))
+            } else {
+                own
+            });
             paragraphs.push(shaped);
         }
         let mono_font = font(mono.clone());
@@ -805,6 +972,8 @@ impl Measured {
             }
         }
         Self {
+            article: rich.is_article(),
+            indents,
             rich,
             size: font_size,
             paragraphs,
@@ -827,7 +996,7 @@ impl Measured {
         let mut max: f32 = 0.;
         let last = self.rich.paragraphs.len().saturating_sub(1);
         for (k, (p, w)) in self.rich.paragraphs.iter().zip(&self.natural).enumerate() {
-            let mut width = w + p.quote.map_or(0., |q| self.quote_min[q]);
+            let mut width = w + self.indents[k] + p.quote.map_or(0., |q| self.quote_min[q]);
             if k == last && p.quote.is_none() {
                 width += skip_width;
             }
@@ -842,14 +1011,26 @@ impl Measured {
     /// Lines at `width` (`Renderer::enumerate`), with the skip block placed after
     /// the last line or on a line of its own.
     pub fn layout(self: &Rc<Self>, width: f32, skip: (f32, f32)) -> Layout {
-        let line_height = scale::font(self.size).height + self.extra;
+        self.layout_flush(width, skip, false)
+    }
+
+    /// [`Self::layout`]; with `flush_top` a picture that comes first goes over
+    /// the bubble's top padding (`MarkdownArticleBubbleEdges::top`).
+    pub fn layout_flush(self: &Rc<Self>, width: f32, skip: (f32, f32), flush_top: bool) -> Layout {
         let mut lines = Vec::new();
         let mut boxes = Vec::new();
         let mut y = 0.;
         let mut current: Option<usize> = None;
         let mut quote_top = 0.;
         let mut box_width = 0.;
-        let skip_v = scale::lg(QUOTE_VERTICAL_SKIP);
+        // In an article the skip is inside of the quote's box: its blocks have
+        // their own gaps.
+        let skip_v = if self.article {
+            0.
+        } else {
+            scale::lg(QUOTE_VERTICAL_SKIP)
+        };
+        let mut pull = false;
         let close =
             |q: usize, y: &mut f32, quote_top: f32, box_width: f32, boxes: &mut Vec<QuoteBox>| {
                 *y += quote_padding(&self.rich.quotes[q])[3];
@@ -862,15 +1043,28 @@ impl Measured {
                 });
             };
         for (k, p) in self.rich.paragraphs.iter().enumerate() {
+            if p.quote != current
+                && let Some(q) = current
+            {
+                close(q, &mut y, quote_top, box_width, &mut boxes);
+            }
+            if pull != p.is_pull() {
+                pull = !pull;
+                y += scale::lg(PULL_PADDING);
+            }
+            if let Some((block, true)) = &p.block {
+                y += scale::lg(f32::from(block.skip));
+            }
             if p.quote != current {
-                if let Some(q) = current {
-                    close(q, &mut y, quote_top, box_width, &mut boxes);
-                }
                 current = p.quote;
                 if let Some(q) = p.quote {
                     quote_top = y;
                     y += quote_padding(&self.rich.quotes[q])[1];
-                    box_width = width.min(self.quote_max[q]);
+                    box_width = if self.article {
+                        width
+                    } else {
+                        width.min(self.quote_max[q])
+                    };
                 }
             }
             let (x0, avail) = match p.quote {
@@ -880,6 +1074,55 @@ impl Measured {
                 }
                 None => (0., width),
             };
+            let indent = self.indents[k];
+            let (x0, avail) = (x0 + indent, (avail - indent).max(1.));
+            if let Some(object) = p.object() {
+                use crate::ui::article;
+                // Pictures take the bubble's whole width.
+                let wide = p.quote.is_none() && indent == 0. && article::is_media(object);
+                let pad = if wide {
+                    article::bubble_padding().0
+                } else {
+                    0.
+                };
+                let (x, w) = (x0 - pad, avail + 2. * pad);
+                if wide && k == 0 {
+                    y = if flush_top {
+                        -article::bubble_padding().1
+                    } else {
+                        scale::lg(MEDIA_IN_BUBBLE_SKIP)
+                    };
+                }
+                let height = article::height(object, w);
+                lines.push(Line {
+                    paragraph: k,
+                    range: p.range.clone(),
+                    x,
+                    y,
+                    width: w,
+                    avail: w,
+                    quote: p.quote,
+                    height,
+                });
+                y += height;
+                if wide && k + 1 == self.rich.paragraphs.len() {
+                    y += scale::lg(MEDIA_IN_BUBBLE_SKIP);
+                }
+                continue;
+            }
+            let (font_size, style_line) = p.font(self.size);
+            let height = scale::font(font_size).height;
+            let extra = if style_line > 0. {
+                (scale::lg(style_line) - height).max(0.)
+            } else {
+                self.extra
+            };
+            let (x0, avail) = if p.is_pull() {
+                let w = avail.min(scale::lg(PULL_MAX_WIDTH));
+                (x0 + (avail - w) / 2., w)
+            } else {
+                (x0, avail)
+            };
             let shaped = &self.paragraphs[k];
             let text = &self.rich.text[p.range.clone()];
             for range in wrap(text, shaped, avail) {
@@ -887,23 +1130,34 @@ impl Measured {
                 lines.push(Line {
                     paragraph: k,
                     range: p.range.start + range.start..p.range.start + range.end,
-                    x: x0,
-                    y: y + self.extra / 2.,
+                    x: if p.is_pull() {
+                        x0 + (avail - line_width) / 2.
+                    } else {
+                        x0
+                    },
+                    y: y + extra / 2.,
                     width: line_width,
                     avail,
                     quote: p.quote,
+                    height,
                 });
-                y += line_height;
+                y += height + extra;
             }
         }
         if let Some(q) = current {
             close(q, &mut y, quote_top, box_width, &mut boxes);
         }
+        if pull {
+            y += scale::lg(PULL_PADDING);
+        }
         let (skip_w, skip_h) = skip;
+        let last_object = (self.rich.paragraphs.last()).is_some_and(|p| p.object().is_some());
         let skip_inline = !self.ends_with_quote()
+            && !last_object
+            && !pull
             && lines
                 .last()
-                .is_some_and(|l| l.quote.is_none() && l.width + skip_w <= width);
+                .is_some_and(|l| l.quote.is_none() && l.x + l.width + skip_w <= width);
         if !skip_inline {
             y += skip_h;
         }
@@ -933,7 +1187,72 @@ impl Measured {
             height: y,
             lines,
             boxes,
-            line_height,
+        }
+    }
+}
+
+fn shape_marker(text: &str, size: Pixels, color: Hsla, window: &Window) -> gpui::ShapedLine {
+    let run = TextRun {
+        len: text.len(),
+        font: font(FONT_FAMILY),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text.to_string().into(), size, &[run], None)
+}
+
+/// A list item's marker before its first line at `at` (`PaintBulletMarker`,
+/// the numbers at the marker's right edge).
+fn paint_marker(
+    marker: &Marker,
+    at: Point<Pixels>,
+    height: Pixels,
+    (size, baseline): (Pixels, Pixels),
+    color: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let right = at.x - px(scale::lg(MARKER_SKIP));
+    match marker {
+        Marker::Bullet => {
+            // `bulletLeft`: under the middle of "8.".
+            let digit = f32::from(shape_marker("8.", size, color, window).width);
+            let center = point(right - px((digit.ceil() + 1.) / 2.), at.y + height / 2.);
+            let r = px(scale::lg(BULLET_RADIUS));
+            let dot = Bounds::from_corners(
+                point(center.x - r, center.y - r),
+                point(center.x + r, center.y + r),
+            );
+            window.paint_quad(gpui::fill(dot, color).corner_radii(Corners::all(r)));
+        }
+        Marker::Number(n) => {
+            // On the baseline of the text's line (`paint_lines`).
+            let line = shape_marker(n, size, color, window);
+            let y = baseline - (height + line.ascent - line.descent) / 2.;
+            let _ = line.paint(point(right - line.width, y), height, window, cx);
+        }
+        Marker::Task(done) => {
+            let side = px(scale::lg(TASK_SIZE));
+            let area = Bounds::new(
+                point(right - side, at.y + (height - side) / 2.),
+                gpui::size(side, side),
+            );
+            let radius = Corners::all(px(scale::lg(3.)));
+            let mut quad = gpui::outline(area, color, gpui::BorderStyle::Solid);
+            quad.corner_radii = radius;
+            window.paint_quad(quad);
+            if *done {
+                let inset = px(scale::lg(3.));
+                let inner = Bounds::from_corners(
+                    area.origin + point(inset, inset),
+                    area.bottom_right() - point(inset, inset),
+                );
+                window.paint_quad(gpui::fill(inner, color).corner_radii(px(scale::lg(1.))));
+            }
         }
     }
 }
@@ -991,6 +1310,7 @@ pub struct Line {
     /// The width the line may take (a selection to its end fills it).
     pub avail: f32,
     quote: Option<usize>,
+    pub height: f32,
 }
 
 pub struct QuoteBox {
@@ -1007,7 +1327,6 @@ pub struct Layout {
     pub height: f32,
     pub lines: Vec<Line>,
     boxes: Vec<QuoteBox>,
-    line_height: f32,
 }
 
 impl Layout {
@@ -1015,7 +1334,7 @@ impl Layout {
     /// bubble shrunk to `real_width`); `None` with quotes, whose boxes span
     /// the width.
     pub fn narrowed(&self, width: f32) -> Option<Layout> {
-        if !self.boxes.is_empty() || width < self.real_width {
+        if !self.boxes.is_empty() || self.measured.article || width < self.real_width {
             return None;
         }
         Some(Layout {
@@ -1032,7 +1351,16 @@ impl Layout {
                 })
                 .collect(),
             boxes: Vec::new(),
-            line_height: self.line_height,
+        })
+    }
+
+    /// The pictures and buttons of an article and where they are, relative to
+    /// the text's top left.
+    pub fn objects(&self) -> impl Iterator<Item = (&Arc<Object>, Bounds<Pixels>, usize)> {
+        self.lines.iter().filter_map(|l| {
+            let object = self.rich().paragraphs[l.paragraph].object()?;
+            let bounds = Bounds::new(point(px(l.x), px(l.y)), size(px(l.width), px(l.height)));
+            Some((object, bounds, l.paragraph))
         })
     }
 
@@ -1074,10 +1402,7 @@ impl Layout {
                 let selected = selection.is_some_and(|s| s.start <= a && b <= s.end);
                 let rect = Bounds::from_corners(
                     point(px(line.x + self.line_x(line, a)), px(line.y)),
-                    point(
-                        px(line.x + self.line_x(line, b)),
-                        px(line.y + self.line_height),
-                    ),
+                    point(px(line.x + self.line_x(line, b)), px(line.y + line.height)),
                 );
                 match out.last_mut() {
                     Some((last, sel))
@@ -1135,7 +1460,7 @@ impl Layout {
                     point(px(line.x + self.line_x(line, a) - pad), px(line.y)),
                     point(
                         px(line.x + self.line_x(line, till) + pad),
-                        px(line.y + self.line_height),
+                        px(line.y + line.height),
                     ),
                 ));
             }
@@ -1154,7 +1479,7 @@ impl Layout {
                         point(px(line.x + self.line_x(line, from)), px(line.y)),
                         point(
                             px(line.x + self.line_x(line, till)),
-                            px(line.y + self.line_height),
+                            px(line.y + line.height),
                         ),
                     )
                 })
@@ -1234,12 +1559,21 @@ impl Layout {
         // The line at that height, or the last one above it (between quote lines).
         let k = self.lines.partition_point(|l| l.y <= p.y).saturating_sub(1);
         let line = &self.lines[k];
-        if p.y >= line.y + self.line_height && k + 1 == self.lines.len() {
+        if p.y >= line.y + line.height && k + 1 == self.lines.len() {
             hit.index = rich.text.len();
             return hit;
         }
         let local = p.x - line.x;
-        let inside_y = p.y < line.y + self.line_height;
+        if rich.paragraphs[line.paragraph].object().is_some() {
+            let first = p.y < line.y + line.height / 2.;
+            hit.index = if first {
+                line.range.start
+            } else {
+                line.range.end
+            };
+            return hit;
+        }
+        let inside_y = p.y < line.y + line.height;
         let shaped = &self.measured.paragraphs[line.paragraph];
         let pstart = rich.paragraphs[line.paragraph].range.start;
         let base = shaped.x(line.range.start - pstart);
@@ -1262,10 +1596,7 @@ impl Layout {
                     let b = span.range.end.min(line.range.end);
                     hit.code = Some(Bounds::from_corners(
                         point(px(line.x + self.line_x(line, a)), px(line.y)),
-                        point(
-                            px(line.x + self.line_x(line, b)),
-                            px(line.y + self.line_height),
-                        ),
+                        point(px(line.x + self.line_x(line, b)), px(line.y + line.height)),
                     ));
                 }
             }
@@ -1308,6 +1639,18 @@ fn hsla(color: Color) -> Hsla {
 /// A reply's box (`Ui::Text::FillQuotePaint` with `messageQuoteStyle`): the tinted
 /// rounded box, its outline on the left, the quote icon in the corner of a quote.
 pub fn paint_quote_box(r: Bounds<Pixels>, color: Color, quote_icon: bool, window: &mut Window) {
+    paint_quote(r, color, quote_icon, true, window);
+}
+
+/// [`paint_quote_box`], without its background unless `filled` (a reply beside
+/// media without a bubble).
+pub fn paint_quote(
+    r: Bounds<Pixels>,
+    color: Color,
+    quote_icon: bool,
+    filled: bool,
+    window: &mut Window,
+) {
     let radius = px(scale::lg(QUOTE_RADIUS));
     let outline = px(scale::lg(QUOTE_OUTLINE));
     let rounded = |c: Hsla| gpui::fill(r, c).corner_radii(Corners::all(radius));
@@ -1315,7 +1658,11 @@ pub fn paint_quote_box(r: Bounds<Pixels>, color: Color, quote_icon: bool, window
         Some(ContentMask {
             bounds: Bounds::from_corners(point(r.origin.x + outline, r.origin.y), r.bottom_right()),
         }),
-        |window| window.paint_quad(rounded(with_alpha(color, 0.12))),
+        |window| {
+            if filled {
+                window.paint_quad(rounded(with_alpha(color, 0.12)));
+            }
+        },
     );
     window.with_content_mask(
         Some(ContentMask {
@@ -1901,8 +2248,7 @@ impl RichText {
         let rich = self.layout.rich();
         let colors = self.colors;
         let mono = mono_family(window);
-        let f = scale::font(self.layout.measured.size);
-        let lh = px(f.height);
+        let article = self.layout.measured.article;
         let reveal = if rich.has_spoilers {
             self.reveal_progress()
         } else {
@@ -1912,12 +2258,44 @@ impl RichText {
         let text_len = rich.text.len();
         let content = window.content_mask().bounds;
         for line in &self.layout.lines {
+            let paragraph = &rich.paragraphs[line.paragraph];
+            let f = scale::font(paragraph.font(self.layout.measured.size).0);
+            let lh = px(line.height);
             let top = bounds.origin.y + px(line.y);
             if top > content.bottom() || top + lh < content.origin.y {
                 continue;
             }
             let left = bounds.origin.x + px(line.x);
             let range = line.range.clone();
+            // Captions and footers: `supplementaryTextColor`, the date's.
+            let (fg, select_fg) = match paragraph.style() {
+                Some(BlockStyle::Caption | BlockStyle::Footer) => {
+                    (colors.spoiler, colors.select_spoiler)
+                }
+                _ => (colors.fg, colors.select_fg),
+            };
+            if line.range.start == paragraph.range.start
+                && let Some(marker) = paragraph.marker()
+            {
+                let size = scale::font(self.layout.measured.size).size;
+                let at = point(left, top);
+                let font = (size, top + px(f.ascent));
+                paint_marker(marker, at, lh, font, hsla(fg), window, cx);
+            }
+            if let Some(object) = paragraph.object() {
+                if selection
+                    .as_ref()
+                    .is_some_and(|s| s.start <= range.start && range.end <= s.end)
+                {
+                    let area = Bounds::new(point(left, top), size(px(line.width), lh));
+                    window.paint_quad(gpui::fill(area, hsla(colors.select_bg)));
+                }
+                if **object == Object::Rule {
+                    let area = Bounds::new(point(left, top), size(px(line.width), lh));
+                    window.paint_quad(gpui::fill(area, hsla(colors.spoiler)));
+                }
+                continue;
+            }
             // Runs split at spans and the selection.
             let mut cuts = vec![range.start, range.end];
             if let Some(s) = &selection {
@@ -1952,7 +2330,7 @@ impl RichText {
                     .is_some_and(|s| s.start <= a && b <= s.end);
                 let is_mono = flags & MONO != 0;
                 let in_quote_link =
-                    link.is_some() && line.quote.is_some_and(|q| !rich.quotes[q].pre);
+                    link.is_some() && !article && line.quote.is_some_and(|q| !rich.quotes[q].pre);
                 let syntax = span.map_or(0, |s| s.color);
                 let color = match (selected, is_mono, link.is_some()) {
                     (_, true, _) if syntax > 0 => hsla(colors.syntax[usize::from(syntax - 1)]),
@@ -1961,8 +2339,8 @@ impl RichText {
                     (_, false, true) if in_quote_link => hsla(colors.quote),
                     (false, false, true) => hsla(colors.link),
                     (true, false, true) => hsla(colors.select_link),
-                    (false, false, false) => hsla(colors.fg),
-                    (true, false, false) => hsla(colors.select_fg),
+                    (false, false, false) => hsla(fg),
+                    (true, false, false) => hsla(select_fg),
                 };
                 let spoiler = flags & SPOILER != 0
                     && reveal < 1.
@@ -2205,7 +2583,7 @@ mod tests {
         assert_eq!(r.span_at(0).unwrap().flags, BOLD | ITALIC);
         assert_eq!(r.span_at(2).unwrap().flags, BOLD);
         let link = r.span_at(6).unwrap().link.unwrap();
-        assert_eq!(r.link(link), Some(&Link::Url("https://a.b".into())));
+        assert_eq!(r.link(link), Some(&Link::HiddenUrl("https://a.b".into())));
         let code = r.span_at(11).unwrap();
         assert_eq!(code.flags, MONO);
         assert_eq!(r.link(code.link.unwrap()), Some(&Link::Code("code".into())));

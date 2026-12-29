@@ -38,5 +38,10 @@ a `tdr patch` comment.
    animated scroll up to a message (the pinned bar's click) starts from where
    that message really is.
 
+8. `src/platform/windows/events.rs`, `handle_hit_test_msg`: the window's top
+   edge (a native frame's height) resizes the window before the title bar's
+   drag area and buttons are asked: over a drag area the window could only be
+   moved.
+
 To update GPUI: copy the new release here, drop its examples the same way and
 apply the patches again.

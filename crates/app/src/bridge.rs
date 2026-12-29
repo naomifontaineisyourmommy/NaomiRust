@@ -357,6 +357,10 @@ pub enum Command {
     /// [`ARCHIVE_LIST`] (loaded further as it scrolls), until `CloseArchive`.
     OpenArchive,
     CloseArchive,
+    /// The next part of the archive the cache lacks (its unread messages count).
+    PreloadArchive,
+    /// Wakes the data loop.
+    Nothing,
     /// "Move to main menu" (`true`) / "Move to chat list" of the archive.
     ArchiveInMenu(bool),
     /// "Hide with Spoiler" of the own number in Settings.
@@ -424,6 +428,16 @@ pub struct ArchiveInfo {
 
 #[derive(Debug, Clone)]
 pub enum Update {
+    /// Someone is typing (recording, ...) in a chat or its thread `root`;
+    /// `None`: not any more.
+    SendAction {
+        peer: PeerKey,
+        root: i32,
+        user: PeerKey,
+        /// The first name.
+        name: String,
+        action: Option<tdr_data::SendAction>,
+    },
     /// The search over the chat list.
     Search(search::Answer),
     /// Who has stories now.
@@ -862,58 +876,68 @@ pub struct MeInfo {
     pub phone_hidden: bool,
 }
 
-/// Unread counters of an account (`Data::Session::unreadBadge`, the archive's
-/// `chatListBadgesState`).
+/// Unread messages of an account (`Data::Session::unreadWithMentionsBadge`): the
+/// main list's with the archive's, which is an entry of it, plus the chats marked
+/// unread. A forum has its topics' messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AccountState {
-    /// Unread messages of the main list, muted chats counted.
+    /// Muted chats counted.
     pub unread: u32,
+    /// Muted chats left out.
+    pub unmuted: u32,
     /// All of them are in muted chats (a grey badge, no dot).
     pub unread_muted: bool,
-    /// Chats in the archive, and those with unread messages.
-    pub archive_chats: u32,
-    pub archive_unread: u32,
+    /// The archive's part of `unread`; all of it is muted.
+    pub archive: u32,
+}
+
+impl AccountState {
+    /// The number in the main menu ("Skip muted chats in menu counters" is ours).
+    pub fn menu_count(&self) -> u32 {
+        if crate::app_settings::menu_skips_muted() {
+            self.unmuted
+        } else {
+            self.unread
+        }
+    }
 }
 
 /// The counters from the cache.
-/// `Data::Session::unreadWithMentionsBadge` and `...Muted` over the main list:
-/// unread messages plus chats marked unread, muted ones counted; muted only when
-/// there are no unread mentions and everything is muted.
 fn account_state(store: &Storage, ctx: &Context) -> AccountState {
     let mut state = AccountState::default();
-    let (mut messages, mut messages_muted) = (0u32, 0u32);
-    let (mut marks, mut marks_muted, mut mentions) = (0u32, 0u32, 0u32);
+    let mut mentions = 0u32;
     for row in store.unread_counts().unwrap_or_default() {
-        let unread = row.unread.max(0) as u32;
-        if row.folder_id == 1 {
-            state.archive_chats += 1;
-            if unread > 0 || row.mark {
-                state.archive_unread += 1;
-            }
-            continue;
-        }
+        let archived = row.folder_id == 1;
+        let mut unread = row.unread.max(0) as u32;
         let default_mute = match row.peer.kind {
             PeerKind::User => ctx.mute_users,
             PeerKind::Channel if row.broadcast => ctx.mute_broadcasts,
             _ => ctx.mute_chats,
         };
         let muted = row.mute_until.map_or(default_mute, i64::from) > ctx.now;
-        messages += unread;
-        mentions += row.mentions.max(0) as u32;
-        if muted {
-            messages_muted += unread;
+        let mut muted_part = if muted { unread } else { 0 };
+        let megagroup = row.peer.kind == PeerKind::Channel && !row.broadcast;
+        if unread > 0
+            && megagroup
+            && (store.peer(row.peer).ok().flatten()).is_some_and(|p| describe::peer_info(&p).forum)
+        {
+            let topics = forum_unread(store, ctx, row.peer, row.unread, muted);
+            (unread, muted_part) = (topics.messages, topics.messages_muted);
         }
         // A mark counts for a chat without unread messages (`UnreadState::marks`).
         if row.mark && unread == 0 {
-            marks += 1;
-            if muted {
-                marks_muted += 1;
-            }
+            unread = 1;
+            muted_part = u32::from(muted);
         }
+        if archived {
+            state.archive += unread;
+            muted_part = unread;
+        }
+        mentions += u32::from(row.mentions > 0);
+        state.unread += unread;
+        state.unmuted += unread - muted_part.min(unread);
     }
-    state.unread = marks + messages;
-    state.unread_muted =
-        state.unread > 0 && mentions == 0 && marks_muted >= marks && messages_muted >= messages;
+    state.unread_muted = state.unread > 0 && mentions == 0 && state.unmuted == 0;
     state
 }
 
@@ -1045,18 +1069,27 @@ impl Folders {
 }
 
 /// What a folder needs to know about a cached chat.
-fn chat_traits(d: &DialogView, ctx: &Context) -> ChatTraits {
+fn chat_traits(store: &Storage, d: &DialogView, ctx: &Context) -> ChatTraits {
     let info = d.peer.as_ref().map(describe::peer_info).unwrap_or_default();
     let kind = match d.dialog.peer.kind {
         PeerKind::Chat => ChatKind::Group,
         _ => info.kind,
     };
+    let muted = muted(d, kind, ctx);
+    let (unread, unread_muted) = if info.forum {
+        let topics = forum_unread(store, ctx, d.dialog.peer, d.dialog.unread_count, muted);
+        (topics.topics > 0, topics.unmuted == 0)
+    } else {
+        (d.dialog.unread_count > 0, muted)
+    };
     ChatTraits {
         peer: d.dialog.peer,
         kind,
         contact: info.contact,
-        muted: muted(d, kind, ctx),
-        unread: d.dialog.unread_count > 0 || d.dialog.unread_mark,
+        muted,
+        unread: unread || d.dialog.unread_mark,
+        unread_muted,
+        mention: d.dialog.unread_mentions > 0,
         archived: d.dialog.folder_id == 1,
     }
 }
@@ -1155,6 +1188,48 @@ pub struct PreviewImage {
 /// `kMaxPreviewImages`.
 const MAX_PREVIEW_IMAGES: usize = 3;
 
+/// `Media::replyPreview`: the picture beside a reply.
+fn reply_image(view: &tdr_data::media::MediaView, origin: (PeerKey, i32)) -> Option<PreviewImage> {
+    use tdr_data::media::MediaView as V;
+    // Any picture there is, a sticker's too (`Media::hasReplyPreview`).
+    let of_doc = |doc: &tdr_data::media::DocRef, spoiler| doc_preview(doc, spoiler, origin);
+    match view {
+        V::Document { doc, spoiler } => of_doc(doc, *spoiler),
+        V::WebPage(page) => match (&page.document, &page.photo) {
+            (Some(doc), _) if doc.thumb().is_some() => of_doc(doc, false),
+            (_, Some(photo)) => {
+                let view = V::Photo {
+                    photo: photo.clone(),
+                    spoiler: false,
+                };
+                preview_images(&view, origin).into_iter().next()
+            }
+            _ => None,
+        },
+        _ => preview_images(view, origin).into_iter().next(),
+    }
+}
+
+fn doc_preview(
+    doc: &tdr_data::media::DocRef,
+    spoiler: bool,
+    origin: (PeerKey, i32),
+) -> Option<PreviewImage> {
+    use tdr_data::media::DocKind;
+    let thumb = doc.thumb()?;
+    Some(PreviewImage {
+        loc: Some(doc.thumb_file(thumb)),
+        stripped: doc
+            .stripped
+            .clone()
+            .map(|b| (format!("stripped:doc:{}", doc.id), b)),
+        origin,
+        play: matches!(doc.kind, DocKind::Video | DocKind::Round),
+        round: doc.kind == DocKind::Round,
+        spoiler,
+    })
+}
+
 /// `toPreview`'s images: a photo, a video's or a file's thumbnail (not of
 /// stickers and audio), a link preview's photo or video.
 pub fn preview_images(
@@ -1173,20 +1248,7 @@ pub fn preview_images(
         round: false,
         spoiler,
     };
-    let doc = |doc: &tdr_data::media::DocRef, spoiler: bool| {
-        let thumb = doc.thumb()?;
-        Some(PreviewImage {
-            loc: Some(doc.thumb_file(thumb)),
-            stripped: doc
-                .stripped
-                .clone()
-                .map(|b| (format!("stripped:doc:{}", doc.id), b)),
-            origin,
-            play: matches!(doc.kind, DocKind::Video | DocKind::Round),
-            round: doc.kind == DocKind::Round,
-            spoiler,
-        })
-    };
+    let doc = |doc: &tdr_data::media::DocRef, spoiler: bool| doc_preview(doc, spoiler, origin);
     match view {
         V::Photo { photo: p, spoiler } => vec![photo(p, *spoiler)],
         V::Document { doc: d, spoiler }
@@ -1259,9 +1321,15 @@ type PreviewText = (
 /// `DialogsPreviewText`: a message's whole text on one line (line breaks as
 /// spaces, trimmed), with its spoilers and custom emoji moved along.
 fn preview_text(m: &MessageRow, info: &describe::MessageInfo) -> PreviewText {
+    let (text, spoilers, custom, formats) = preview_lines(m, info);
+    (text.replace(['\n', '\r'], " "), spoilers, custom, formats)
+}
+
+/// The same with its line breaks (a reply's text: `ItemTextDefaultOptions`).
+fn preview_lines(m: &MessageRow, info: &describe::MessageInfo) -> PreviewText {
     let full = row_text(m, info);
     let lead = full.len() - full.trim_start().len();
-    let text = full.trim().replace(['\n', '\r'], " ");
+    let text = full.trim().to_string();
     let shift = |r: std::ops::Range<usize>| {
         let (a, b) = (r.start.max(lead) - lead, r.end.max(lead) - lead);
         (a < b && b <= text.len()).then_some(a..b)
@@ -1535,6 +1603,13 @@ pub struct MessageItem {
     pub media_view: Option<Arc<tdr_data::media::MediaView>>,
     /// Messages of one album share it (`groupedId`).
     pub grouped_id: Option<i64>,
+}
+
+impl MessageItem {
+    /// A rich message (`tdr_data::rich::article`).
+    pub fn is_article(&self) -> bool {
+        (self.entities.iter()).any(|e| matches!(e.kind, TextKind::Block(_)))
+    }
 }
 
 /// A message's reactions as drawn (`InlineListData`).
@@ -1852,6 +1927,13 @@ pub struct ReplyLine {
     pub color: Option<u8>,
     /// Its first line, a media caption, "Loading..." or "Deleted message".
     pub text: String,
+    /// How much of the text is not the message's own ("Photo", a file's name):
+    /// in the link color.
+    pub accent: usize,
+    /// Byte ranges of the text drawn as custom emoji.
+    pub custom: Vec<(std::ops::Range<usize>, i64)>,
+    /// "Loading..." or "Deleted message" in place of it all (`_stateText`).
+    pub missing: bool,
     /// The text is a quote of it (the quote icon).
     pub quote: bool,
     /// Its media's picture (`historyReplyPreview`), or the icon before a
@@ -2299,6 +2381,9 @@ pub struct Author {
     pub photo: Option<(i64, i32)>,
     /// A verification icon by an organization (`FromNameVerification`).
     pub verification: Option<i64>,
+    /// After the name in a bubble (`_fromNameStatus`): a Premium user's star or
+    /// emoji status, a channel's emoji status.
+    pub badge: PeerBadge,
 }
 
 /// tdesktop's peer color for an id (`Data::DecideColorIndex`: `id % 7`).
@@ -2399,6 +2484,7 @@ fn message_content(
 /// it ("Photo, caption"), and how many bytes are the name, drawn in the
 /// service color (`WithCaptionNotificationText`).
 pub fn in_reply_text(media: Option<&str>, text: &str) -> (String, usize) {
+    let text = without_objects(text);
     let text = text.replace(['\n', '\r'], " ").trim().to_string();
     match media.filter(|m| !m.is_empty()) {
         None => (text, 0),
@@ -2698,6 +2784,7 @@ fn message_text(text: &str, entities: &[describe::Entity]) -> (String, Vec<TextE
                 E::Phone => TextKind::Phone,
                 E::BankCard => TextKind::BankCard,
                 E::CustomEmoji(id) => TextKind::CustomEmoji(*id),
+                E::Block(block) => TextKind::Block(block.clone()),
                 E::FormattedDate { date, .. } => TextKind::Date(*date),
             };
             TextEntity {
@@ -2782,6 +2869,13 @@ fn syntax_colors(code: &str, language: &str) -> Vec<(std::ops::Range<usize>, u8)
     runs
 }
 
+/// An article's text without the characters its pictures and buttons stand in
+/// (one-line previews).
+pub fn without_objects(text: &str) -> String {
+    let object = tdr_data::rich::OBJECT;
+    text.replace(&format!("{object}\n"), "").replace(object, "")
+}
+
 /// `kMinLoginCode`: codes of "Telegram" are hidden from five characters on.
 const LOGIN_CODE_MIN: usize = 5;
 
@@ -2814,9 +2908,9 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
     };
     let is_channel = kind == ChatKind::Channel;
     // A forum counts its unread topics, nothing until they came.
-    let forum_unread = info
-        .forum
-        .then(|| forum_badge(peer, d.dialog.unread_count).unwrap_or((0, false)));
+    let forum_unread = info.forum.then(|| {
+        forum_unread(store, ctx, peer, d.dialog.unread_count, muted(d, kind, ctx)).badge()
+    });
     let last = d.top.as_ref().map(|m| {
         let info = describe::message_info(m);
         let mut line = last_line_of(store, m, is_channel);
@@ -2975,6 +3069,14 @@ fn author_of(store: &Storage, key: PeerKey) -> Author {
         color: info.color.unwrap_or_else(|| color_index(key.id)),
         photo: info.photo,
         verification: info.bot_verification,
+        badge: match info.emoji_status {
+            Some(id) => PeerBadge::Status {
+                id,
+                verified: false,
+            },
+            None if info.premium => PeerBadge::Premium,
+            None => PeerBadge::None,
+        },
     }
 }
 
@@ -3125,8 +3227,14 @@ pub(crate) fn message_items(
                 .as_ref()
                 .and_then(|s| call_line(s, out, m.date));
             let call = call_item.is_some();
+            let article = (info.rich_text.as_ref())
+                .and_then(|_| tdr_data::rich::article_of(&m.raw))
+                .filter(|flat| !flat.text.is_empty());
+            let is_article = article.is_some();
             let (text, entities) = if call {
                 (String::new(), Vec::new())
+            } else if let Some(flat) = article {
+                message_text(&flat.text, &flat.entities)
             } else {
                 message_text(&row_text(m, &info), &info.entities)
             };
@@ -3181,31 +3289,34 @@ pub(crate) fn message_items(
                             .clone()
                     },
                 ),
-                media,
-                media_view: tdr_data::media::of_message(&m.raw).map(|v| {
-                    // Stickers (and a set link's) are downloaded like custom
-                    // emoji.
-                    let know = |raw: &tdr_data::tdr_tl::enums::Document| {
-                        know_document(raw);
-                        if let tdr_data::tdr_tl::enums::Document::Document(d) = raw {
-                            KNOWN_ORIGINS.lock().unwrap().insert(d.id, (peer, m.id));
-                        }
-                    };
-                    match &v {
-                        tdr_data::media::MediaView::Document { doc, .. } => {
-                            if let Some(raw) = &doc.raw {
-                                know(raw);
+                media: media.filter(|_| !is_article),
+                // An article has its pictures in its text.
+                media_view: tdr_data::media::of_message(&m.raw)
+                    .filter(|_| !is_article)
+                    .map(|v| {
+                        // Stickers (and a set link's) are downloaded like custom
+                        // emoji.
+                        let know = |raw: &tdr_data::tdr_tl::enums::Document| {
+                            know_document(raw);
+                            if let tdr_data::tdr_tl::enums::Document::Document(d) = raw {
+                                KNOWN_ORIGINS.lock().unwrap().insert(d.id, (peer, m.id));
                             }
-                        }
-                        tdr_data::media::MediaView::WebPage(w) => {
-                            for raw in &w.set_stickers {
-                                know(raw);
+                        };
+                        match &v {
+                            tdr_data::media::MediaView::Document { doc, .. } => {
+                                if let Some(raw) = &doc.raw {
+                                    know(raw);
+                                }
                             }
+                            tdr_data::media::MediaView::WebPage(w) => {
+                                for raw in &w.set_stickers {
+                                    know(raw);
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
-                    }
-                    Arc::new(v)
-                }),
+                        Arc::new(v)
+                    }),
                 grouped_id: info.grouped_id,
                 service: service.filter(|_| !call),
                 edited: info.edited,
@@ -3340,6 +3451,9 @@ fn reply_line(
                 quote: quote.is_some(),
                 image: None,
                 type_icon: None,
+                accent: 0,
+                custom: Vec::new(),
+                missing: false,
                 multiline: true,
                 peer_icon: reply.from.map(|k| reply_peer_icon(store, k)),
                 group: None,
@@ -3363,6 +3477,9 @@ fn reply_line(
             quote: false,
             image: None,
             type_icon: None,
+            accent: 0,
+            custom: Vec::new(),
+            missing: true,
             multiline: false,
             peer_icon: None,
             group: None,
@@ -3383,9 +3500,7 @@ fn reply_line(
     // `Reply::paint`: the media's picture (`replyPreview`), or the icon of a
     // song or a file before its name.
     let view = tdr_data::media::of_message(&row.raw);
-    let image = view
-        .as_ref()
-        .and_then(|v| preview_images(v, (peer, msg_id)).into_iter().next());
+    let image = view.as_ref().and_then(|v| reply_image(v, (peer, msg_id)));
     let type_icon = match &view {
         Some(tdr_data::media::MediaView::Document { doc, .. }) if image.is_none() => match doc.kind
         {
@@ -3393,17 +3508,44 @@ fn reply_line(
             tdr_data::media::DocKind::File => Some(TypeIcon::File),
             _ => None,
         },
+        _ if matches!(info.media, Some(describe::Media::Poll(_))) => Some(TypeIcon::Poll),
         _ => None,
-    };
-    let text = match quote.clone() {
-        Some(q) => q,
-        None => {
-            let full = row_text(&row, &info);
-            let first = full.lines().next().unwrap_or("").to_string();
-            if first.is_empty() {
-                media.or(service).unwrap_or_default()
-            } else {
-                first
+    }
+    .filter(|_| quote.is_none());
+    // `HistoryItem::inReplyText`: the chat list's line without its sender and
+    // its pictures.
+    let (text, accent, custom) = match (quote.clone(), service) {
+        (Some(q), _) => (q, 0, Vec::new()),
+        (None, Some(service)) => {
+            let accent = service.len();
+            (service, accent, Vec::new())
+        }
+        (None, None) => {
+            let (text, _, custom, _) = match info.media {
+                Some(describe::Media::Poll(_) | describe::Media::Game(_)) => Default::default(),
+                _ => preview_lines(&row, &info),
+            };
+            let label = match &view {
+                Some(tdr_data::media::MediaView::WebPage(page)) => {
+                    text.is_empty().then(|| page.url.clone())
+                }
+                _ => media,
+            };
+            match label {
+                Some(label) if text.is_empty() => {
+                    let accent = label.len();
+                    (label, accent, Vec::new())
+                }
+                // `WithCaptionNotificationText`: with a picture the caption alone.
+                Some(_) if image.is_some() => (text, 0, custom),
+                Some(label) => {
+                    let lead = label.len() + 2;
+                    let custom = (custom.into_iter())
+                        .map(|(r, id)| (r.start + lead..r.end + lead, id))
+                        .collect();
+                    (format!("{label}, {text}"), label.len(), custom)
+                }
+                None => (text, 0, custom),
             }
         }
     };
@@ -3420,13 +3562,17 @@ fn reply_line(
         peer,
         msg_id,
         name: if group_added {
-            short_name(store, sender, ctx.self_id)
+            // Ours is not "You" here.
+            short_name(store, sender, 0)
         } else {
             peer_name(store, sender)
         },
         group: group_added.then(|| peer_name(store, peer)),
         color: Some(author_of(store, sender).color),
         text,
+        accent,
+        custom,
+        missing: false,
         quote: quote.is_some(),
         image,
         type_icon,
@@ -3486,6 +3632,7 @@ fn hidden_author(name: &str) -> Author {
         color: (hash % 7) as u8,
         photo: None,
         verification: None,
+        badge: PeerBadge::None,
     }
 }
 
@@ -4551,7 +4698,9 @@ fn send_dialogs(
     } else {
         Vec::new()
     };
-    let traits: Vec<ChatTraits> = everything.iter().map(|d| chat_traits(d, &ctx)).collect();
+    let traits: Vec<ChatTraits> = (everything.iter())
+        .map(|d| chat_traits(store, d, &ctx))
+        .collect();
     let items: Vec<DialogItem> = match folders.filter(folders.active) {
         None => store
             .dialogs(0, shown)?
@@ -4824,81 +4973,145 @@ fn forget_in_thread(shown: &mut Shown, deleted: &[(PeerKey, i32)]) -> bool {
 
 /// A forum's topics as its list shows them (`Dialogs::Ui::PaintRow` of a topic):
 /// the last message's sender and text, its time, the unread count.
-/// A forum's badge in the chat list (`History::chatListBadgesState`): its
-/// unread topics (`CountInBadge::Chats`), the unmuted ones if any
-/// (`IncludeInBadge::UnmutedOrAll`), with whether they are all muted. Known
-/// after its first topics came (`Data::Forum::preloadTopics`); the dialog's
-/// unread count at that time and when, to ask again when it changes.
-type ForumUnread = HashMap<PeerKey, ((i32, bool), i32, std::time::Instant)>;
-static FORUM_UNREAD: std::sync::LazyLock<std::sync::Mutex<ForumUnread>> =
-    std::sync::LazyLock::new(Default::default);
-/// Forums whose topics the list wants (asked at the top of the data loop).
-static FORUMS_WANTED: std::sync::Mutex<Vec<PeerKey>> = std::sync::Mutex::new(Vec::new());
-/// Asked again at most this often while its unread count keeps changing.
-const FORUM_UNREAD_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+/// A forum's unread state: its topics' (`History::chatListUnreadState`), never the
+/// dialog's own count.
+#[derive(Clone, Copy, Default)]
+struct ForumUnread {
+    /// Unread topics, and those of them not muted.
+    topics: i32,
+    unmuted: i32,
+    messages: u32,
+    messages_muted: u32,
+}
 
-fn forum_unread_of(topics: &[tdr_data::Topic]) -> (i32, bool) {
-    let unread: Vec<&tdr_data::Topic> = topics.iter().filter(|t| t.unread > 0).collect();
-    let unmuted = unread.iter().filter(|t| !t.muted).count() as i32;
-    if unmuted > 0 {
-        (unmuted, false)
-    } else {
-        (unread.len() as i32, !unread.is_empty())
+impl ForumUnread {
+    fn of(topics: &[tdr_data::Topic], forum_muted: bool) -> Self {
+        let mut state = Self::default();
+        for t in topics.iter().filter(|t| t.unread > 0) {
+            let muted = if t.own_mute { t.muted } else { forum_muted };
+            state.topics += 1;
+            state.messages += t.unread as u32;
+            if muted {
+                state.messages_muted += t.unread as u32;
+            } else {
+                state.unmuted += 1;
+            }
+        }
+        state
+    }
+
+    /// The badge in the chat list (`History::chatListBadgesState`): the unmuted
+    /// unread topics if any (`IncludeInBadge::UnmutedOrAll`), else all of them,
+    /// with whether they are muted.
+    fn badge(self) -> (i32, bool) {
+        if self.unmuted > 0 {
+            (self.unmuted, false)
+        } else {
+            (self.topics, self.topics > 0)
+        }
     }
 }
 
-/// The forum's badge if known; else (or when its unread count changed long
-/// enough ago) its topics are asked for.
-fn forum_badge(peer: PeerKey, dialog_unread: i32) -> Option<(i32, bool)> {
-    let known = FORUM_UNREAD.lock().unwrap().get(&peer).copied();
-    let stale = known.is_none_or(|(_, at_unread, when)| {
-        at_unread != dialog_unread && when.elapsed() > FORUM_UNREAD_REFRESH
+/// A forum's topics as last seen, the dialog's unread count then, and when they
+/// were asked for (`None`: the cached ones of an earlier run).
+struct SeenForum {
+    topics: Vec<tdr_data::Topic>,
+    dialog_unread: i32,
+    asked: Option<std::time::Instant>,
+}
+
+/// By account and forum: accounts may be in the same one.
+static FORUMS_SEEN: std::sync::LazyLock<std::sync::Mutex<HashMap<(i64, PeerKey), SeenForum>>> =
+    std::sync::LazyLock::new(Default::default);
+/// Forums whose topics are wanted (asked at the top of the data loop).
+static FORUMS_WANTED: std::sync::Mutex<Vec<(i64, PeerKey)>> = std::sync::Mutex::new(Vec::new());
+/// Asked again at most this often while its unread count keeps changing.
+const FORUM_UNREAD_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+/// Forums asked for in one turn of the data loop.
+const FORUMS_AT_ONCE: usize = 2;
+
+/// The forum's unread state from its known topics (`Data::Forum::preloadTopics`);
+/// when there are none yet, or its unread count changed long enough ago, they are
+/// asked for.
+fn forum_unread(
+    store: &Storage,
+    ctx: &Context,
+    peer: PeerKey,
+    dialog_unread: i32,
+    muted: bool,
+) -> ForumUnread {
+    let key = (ctx.self_id, peer);
+    let mut seen = FORUMS_SEEN.lock().unwrap();
+    let known = seen.entry(key).or_insert_with(|| SeenForum {
+        topics: tdr_data::cached_topics(store, peer).unwrap_or_default(),
+        dialog_unread: 0,
+        asked: None,
+    });
+    let stale = known.asked.is_none_or(|when| {
+        known.dialog_unread != dialog_unread && when.elapsed() > FORUM_UNREAD_REFRESH
     });
     if stale {
         let mut wanted = FORUMS_WANTED.lock().unwrap();
-        if !wanted.contains(&peer) {
-            wanted.push(peer);
+        if !wanted.contains(&key) {
+            wanted.push(key);
         }
     }
-    known.map(|(badge, ..)| badge)
+    ForumUnread::of(&known.topics, muted)
 }
 
-fn remember_forum(peer: PeerKey, topics: &[tdr_data::Topic], dialog_unread: i32) {
-    FORUM_UNREAD.lock().unwrap().insert(
-        peer,
-        (
-            forum_unread_of(topics),
-            dialog_unread,
-            std::time::Instant::now(),
-        ),
-    );
+/// `None`: they could not be loaded, not asked again until something changes.
+fn remember_forum(store: &Storage, peer: PeerKey, topics: Option<&[tdr_data::Topic]>) {
+    let dialog_unread = store.read_marks(peer).ok().flatten().map_or(0, |m| m.0);
+    let mut seen = FORUMS_SEEN.lock().unwrap();
+    let known = seen
+        .entry((Context::load(store).self_id, peer))
+        .or_insert_with(|| SeenForum {
+            topics: Vec::new(),
+            dialog_unread: 0,
+            asked: None,
+        });
+    if let Some(topics) = topics {
+        known.topics = topics.to_vec();
+    }
+    known.dialog_unread = dialog_unread;
+    known.asked = Some(std::time::Instant::now());
 }
 
 /// Asks for the first topics of the forums the list showed, then sends the
 /// list again with their badges.
 async fn preload_forums(
     sync: &mut Sync,
+    self_tx: &mpsc::UnboundedSender<Command>,
     shown_dialogs: usize,
     folders: &mut Folders,
     tx: &mpsc::UnboundedSender<Update>,
 ) -> anyhow::Result<()> {
-    let wanted: Vec<PeerKey> = std::mem::take(&mut *FORUMS_WANTED.lock().unwrap());
+    let self_id = Context::load(sync.store()).self_id;
+    let (wanted, more) = {
+        let mut all = FORUMS_WANTED.lock().unwrap();
+        let mut mine: Vec<PeerKey> = Vec::new();
+        all.retain(|(account, peer)| {
+            let take = *account == self_id && mine.len() < FORUMS_AT_ONCE;
+            if take {
+                mine.push(*peer);
+            }
+            !take
+        });
+        (mine, all.iter().any(|(account, _)| *account == self_id))
+    };
     if wanted.is_empty() {
         return Ok(());
     }
+    if more {
+        // Another turn soon.
+        let _ = self_tx.send(Command::Nothing);
+    }
     for peer in wanted {
-        let dialog_unread = sync
-            .store()
-            .read_marks(peer)
-            .ok()
-            .flatten()
-            .map_or(0, |m| m.0);
         match sync.forum_topics(peer, TOPICS_PAGE).await {
-            Ok(topics) => remember_forum(peer, &topics, dialog_unread),
+            Ok(topics) => remember_forum(sync.store(), peer, Some(&topics)),
             Err(e) => {
                 error!("forum topics: {e}");
-                // Not again until it changes.
-                remember_forum(peer, &[], dialog_unread);
+                remember_forum(sync.store(), peer, None);
             }
         }
     }
@@ -5096,6 +5309,36 @@ async fn load_unread_reactions(sync: &mut Sync, peer: PeerKey, tx: &mpsc::Unboun
     let _ = tx.send(Update::UnreadReactions { peer, ids });
 }
 
+/// Who is typing; a message ends what its sender was doing
+/// (`History::newItemAdded`).
+fn send_user_actions(sync: &Sync, applied: &Applied, tx: &mpsc::UnboundedSender<Update>) {
+    for a in &applied.send_actions {
+        // Only users we know (`peerLoaded`).
+        if !matches!(sync.store().peer(a.user), Ok(Some(_))) {
+            continue;
+        }
+        let _ = tx.send(Update::SendAction {
+            peer: a.peer,
+            root: a.root,
+            user: a.user,
+            name: short_name(sync.store(), a.user, 0),
+            action: a.action,
+        });
+    }
+    for m in applied.new_messages.iter().filter(|m| !m.out) {
+        let user = m.from.unwrap_or(m.peer);
+        if user.kind == PeerKind::User {
+            let _ = tx.send(Update::SendAction {
+                peer: m.peer,
+                root: 0,
+                user,
+                name: String::new(),
+                action: None,
+            });
+        }
+    }
+}
+
 /// What changed reaches the screen: the chat list, the open chat, its pinned
 /// bar.
 async fn after_applied(
@@ -5283,6 +5526,15 @@ async fn run(
     if confirm_dialogs(&mut sync, shown_dialogs).await {
         send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
     }
+    // `ApiWrap::requestMoreDialogsIfNeeded`: the whole archive, when some of it
+    // never came.
+    {
+        let store = sync.store();
+        let archived = store.meta_i64(tdr_data::ARCHIVE_COUNT_KEY)?.unwrap_or(0);
+        if (store.dialogs(tdr_data::ARCHIVE_FOLDER, ARCHIVE_SCAN)?.len() as i64) < archived {
+            let _ = self_tx.send(Command::PreloadArchive);
+        }
+    }
     // When to save drafts to the cloud. Drafts left unsaved last time (the app quit
     // first) go up right away.
     let mut cloud_save_at = sync
@@ -5338,7 +5590,7 @@ async fn run(
         } else if poll_at.is_none() {
             poll_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
         }
-        preload_forums(&mut sync, shown_dialogs, &mut folders, &tx).await?;
+        preload_forums(&mut sync, &self_tx, shown_dialogs, &mut folders, &tx).await?;
         stories::step(&mut sync, &self_tx, &tx);
         tokio::select! {
             cmd = commands.recv() => {
@@ -5390,6 +5642,9 @@ async fn run(
                         folders.active = 0;
                         folders.sent = None;
                         folders.state_sent = None;
+                        // The new window knows nothing of the archive.
+                        folders.archive_sent = None;
+                        folders.archive_open = false;
                         send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
                         send_me(sync.store(), &tx);
                         stories::send(&sync, &tx);
@@ -5418,6 +5673,16 @@ async fn run(
                         }
                     }
                     Command::CloseArchive => folders.archive_open = false,
+                    Command::Nothing => {}
+                    Command::PreloadArchive => match sync.load_more_archive().await {
+                        Ok(n) => {
+                            if n > 0 && !sync.archive_complete() {
+                                let _ = self_tx.send(Command::PreloadArchive);
+                            }
+                            send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
+                        }
+                        Err(e) => error!("archive: {e}"),
+                    },
                     Command::OpenComments { channel, post } => {
                         match sync.discussion(channel, post).await {
                             Ok(Some((group, roots))) => {
@@ -5538,13 +5803,7 @@ async fn run(
                     }
                     Command::OpenForum(peer) => match sync.forum_topics(peer, TOPICS_PAGE).await {
                         Ok(topics) => {
-                            let dialog_unread = sync
-                                .store()
-                                .read_marks(peer)
-                                .ok()
-                                .flatten()
-                                .map_or(0, |m| m.0);
-                            remember_forum(peer, &topics, dialog_unread);
+                            remember_forum(sync.store(), peer, Some(&topics));
                             // Its header's members (`_subsectionTopBar`).
                             load_full(&mut sync, peer, shown_dialogs, &mut folders, &tx).await?;
                             let ctx = Context::load(sync.store());
@@ -5628,13 +5887,7 @@ async fn run(
                             }
                             match sync.forum_topics(peer, TOPICS_PAGE).await {
                                 Ok(topics) => {
-                                    let dialog_unread = sync
-                                        .store()
-                                        .read_marks(peer)
-                                        .ok()
-                                        .flatten()
-                                        .map_or(0, |m| m.0);
-                                    remember_forum(peer, &topics, dialog_unread);
+                                    remember_forum(sync.store(), peer, Some(&topics));
                                     let ctx = Context::load(sync.store());
                                     let topics = topic_items(sync.store(), peer, &topics, &ctx);
                                     let _ = tx.send(Update::Topics { peer, topics });
@@ -6306,25 +6559,21 @@ async fn run(
                         if let Some(id) = doc {
                             loading.remove(&id);
                         }
-                        let fresh = match sync.fetch_messages(peer, &[msg_id]).await {
-                            Ok(_) => sync
-                                .store()
-                                .message(peer, msg_id)
-                                .ok()
-                                .flatten()
-                                .and_then(|row| tdr_data::media::of_message(&row.raw)),
+                        let row = match sync.fetch_messages(peer, &[msg_id]).await {
+                            Ok(_) => sync.store().message(peer, msg_id).ok().flatten(),
                             Err(e) => {
                                 tracing::debug!("refresh file reference: {e}");
                                 None
                             }
                         };
+                        let fresh = (row.as_ref())
+                            .and_then(|row| tdr_data::media::of_message(&row.raw));
+                        let locations = (row.as_ref())
+                            .map(|row| tdr_data::media::message_locations(&row.raw))
+                            .unwrap_or_default();
                         if let Some(loc) = loc {
                             let key = loc.key();
-                            let again = fresh.as_ref().and_then(|view| {
-                                tdr_data::media::locations(view)
-                                    .into_iter()
-                                    .find(|l| l.key() == key)
-                            });
+                            let again = locations.iter().find(|l| l.key() == key).cloned();
                             match again {
                                 Some(again) if media_loading.insert(key.clone()) => {
                                     // Once: no origin, so no second refresh.
@@ -6343,11 +6592,7 @@ async fn run(
                         }
                         if let Some(mut job) = download {
                             let key = job.loc.key();
-                            let again = fresh.as_ref().and_then(|view| {
-                                tdr_data::media::locations(view)
-                                    .into_iter()
-                                    .find(|l| l.key() == key)
-                            });
+                            let again = locations.iter().find(|l| l.key() == key).cloned();
                             let wanted = disk.lock().unwrap().running.contains_key(&key);
                             match again {
                                 Some(again) if wanted => {
@@ -6701,18 +6946,24 @@ async fn run(
                         });
                     }
                     Command::ToggleReaction { peer, msg_id, key } => {
-                        match sync.toggle_reaction(peer, msg_id, &key).await {
-                            Ok(_) => {
-                                if open == Some(peer) {
-                                    send_history(sync.store(), peer, &shown, None, &tx)?;
-                                }
-                            }
-                            Err(e) => {
-                                error!("reaction: {e}");
-                                if open == Some(peer) {
-                                    send_history(sync.store(), peer, &shown, None, &tx)?;
-                                }
-                            }
+                        // Shown at once, then sent.
+                        let local = sync.toggle_reaction(peer, msg_id, &key).await;
+                        if open == Some(peer) {
+                            send_history(sync.store(), peer, &shown, None, &tx)?;
+                        }
+                        let sent = match local {
+                            Ok(Some((keys, adding))) => sync
+                                .send_reaction(peer, msg_id, &keys, adding)
+                                .await
+                                .map(|_| ()),
+                            Ok(None) => Ok(()),
+                            Err(e) => Err(e),
+                        };
+                        if let Err(e) = sent {
+                            error!("reaction: {e}");
+                        }
+                        if open == Some(peer) {
+                            send_history(sync.store(), peer, &shown, None, &tx)?;
                         }
                     }
                     Command::Send {
@@ -7019,6 +7270,7 @@ async fn run(
                 if applied.other_offline {
                     online.update(&mut sync, true).await;
                 }
+                send_user_actions(&sync, &applied, &tx);
                 if changed(&applied) || applied.filters_changed {
                     after_applied(&mut sync, &applied, open, &mut shown, shown_dialogs, &mut folders, &tx).await?;
                     save(&client);
@@ -8142,6 +8394,178 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
         .collect()
 }
 
+/// An article with every kind of block (`tdr_data::rich`).
+fn demo_article() -> (String, Vec<TextEntity>) {
+    use describe::{BotAction, BotButton, ButtonColor, EntityKind as E};
+    use tdr_data::media::{MediaView, PhotoRef, SizeRef};
+    use tdr_data::rich::{Block, BlockStyle as S, ButtonsAlign, Marker, OBJECT, Object};
+    let picture = |id: i64, w: i32, h: i32| {
+        S::Object(Arc::new(Object::Media(vec![MediaView::Photo {
+            photo: PhotoRef {
+                id,
+                access_hash: 0,
+                file_reference: Vec::new(),
+                dc_id: 0,
+                sizes: vec![SizeRef {
+                    kind: "x".into(),
+                    w,
+                    h,
+                    size: w * h / 8,
+                }],
+                stripped: None,
+            },
+            spoiler: false,
+        }])))
+    };
+    let button = |text: &str, color| BotButton {
+        text: text.into(),
+        action: BotAction::Url("https://example.com/article".into()),
+        color,
+        icon: None,
+    };
+    let buttons = |align, list: Vec<BotButton>| {
+        S::Object(Arc::new(Object::Buttons {
+            align,
+            buttons: list,
+        }))
+    };
+    let object = OBJECT.to_string();
+    let object = object.as_str();
+    let number = |n: i32| Some(Marker::Number(format!("{n}.")));
+    // (text, style, gap, list depth, marker, quote)
+    type Row<'a> = (&'a str, S, u8, u8, Option<Marker>, bool);
+    let rows: Vec<Row> = vec![
+        (
+            "A trip to the northern lakes",
+            S::Heading(1),
+            0,
+            0,
+            None,
+            false,
+        ),
+        (
+            "Three days, two boats and one very wet map.",
+            S::Body,
+            4,
+            0,
+            None,
+            false,
+        ),
+        (object, picture(640, 1280, 512), 8, 0, None, false),
+        ("The first lake at dawn", S::Caption, 8, 0, None, false),
+        ("What we took", S::Heading(3), 10, 0, None, false),
+        (
+            "Everything had to fit into the two boats, so the list is short:",
+            S::Body,
+            4,
+            0,
+            None,
+            false,
+        ),
+        (
+            "A tent and sleeping bags",
+            S::Body,
+            4,
+            1,
+            Some(Marker::Bullet),
+            false,
+        ),
+        (
+            "Food for four days, mostly rice, dried fruit and more rice than anybody wanted",
+            S::Body,
+            4,
+            1,
+            Some(Marker::Bullet),
+            false,
+        ),
+        ("Salt", S::Body, 4, 2, Some(Marker::Bullet), false),
+        ("Maps", S::Body, 4, 1, Some(Marker::Task(true)), false),
+        ("The route:", S::Body, 8, 0, None, true),
+        ("North shore", S::Body, 4, 1, number(1), true),
+        ("The #islands", S::Body, 4, 1, number(2), true),
+        ("Take a dry map.", S::Pull, 8, 0, None, false),
+        (object, S::Object(Arc::new(Object::Rule)), 8, 0, None, false),
+        (
+            "We came back on Sunday evening.",
+            S::Body,
+            4,
+            0,
+            None,
+            false,
+        ),
+        (
+            object,
+            buttons(
+                ButtonsAlign::Stretch,
+                vec![button("Read the diary", ButtonColor::Primary)],
+            ),
+            8,
+            0,
+            None,
+            false,
+        ),
+        (
+            object,
+            buttons(
+                ButtonsAlign::Stretch,
+                vec![
+                    button("Map", ButtonColor::Normal),
+                    button("All the photos", ButtonColor::Success),
+                ],
+            ),
+            8,
+            0,
+            None,
+            false,
+        ),
+        ("Written in the train", S::Footer, 4, 0, None, false),
+        (object, picture(642, 900, 700), 8, 0, None, false),
+    ];
+    let mut text = String::new();
+    let mut entities = Vec::new();
+    let mut units = 0;
+    let mut quote: Option<i32> = None;
+    for (line, style, skip, depth, marker, quoted) in rows {
+        if let Some(from) = quote.filter(|_| !quoted) {
+            entities.push(describe::Entity {
+                offset: from,
+                length: units - 1 - from,
+                kind: E::Blockquote { collapsed: false },
+            });
+            quote = None;
+        }
+        if quoted && quote.is_none() {
+            quote = Some(units);
+        }
+        let length = line.encode_utf16().count() as i32;
+        let mut add = |offset, length, kind| {
+            entities.push(describe::Entity {
+                offset,
+                length,
+                kind,
+            });
+        };
+        if matches!(style, S::Heading(_)) {
+            add(units, length, E::Bold);
+        }
+        if let Some(at) = line.find('#') {
+            add(units + at as i32, length - at as i32, E::Hashtag);
+        }
+        let block = Block {
+            style,
+            skip,
+            depth,
+            marker,
+        };
+        add(units, length, E::Block(block));
+        text.push_str(line);
+        text.push('\n');
+        units += length + 1;
+    }
+    text.pop();
+    message_text(&text, &entities)
+}
+
 /// A bot's message with inline buttons, then one with a reply keyboard.
 fn demo_bot_messages(date: i32, id: i32) -> Vec<MessageItem> {
     use describe::{BotAction as A, BotButton as B, ButtonColor as Color, Markup};
@@ -8246,6 +8670,70 @@ fn demo_toggle_tag(
     (!r.buttons.is_empty()).then_some(r)
 }
 
+/// The demo's messages as they come to the Replies chat: from groups, each with
+/// what it replies to and where it is.
+fn demo_as_replies(messages: &mut [MessageItem]) {
+    let incoming = (messages.iter_mut()).filter(|m| !m.out && m.service.is_none());
+    for (k, m) in incoming.enumerate() {
+        m.author = demo_author(false);
+        m.author.badge = match k % 3 {
+            0 => PeerBadge::Premium,
+            1 => PeerBadge::Status {
+                id: DEMO_CUSTOM_EMOJI[1].0,
+                verified: false,
+            },
+            _ => PeerBadge::None,
+        };
+        m.sender = Some(("Bob Smith".into(), m.author.color));
+        m.original = Some((PeerKey::user(1), m.id));
+        m.forwarded = None;
+        let (group, text, accent, type_icon) = match k % 4 {
+            0 => ("Weekend Hiking", "\u{1f600}", 0, None),
+            1 => (
+                "A group with a long name that takes two lines of the reply",
+                "What do you think about the river trail this time?",
+                0,
+                None,
+            ),
+            2 => (
+                "Rust Developers",
+                "a song.mp3",
+                "a song.mp3".len(),
+                Some(TypeIcon::Audio),
+            ),
+            _ => (
+                "Design Team",
+                "A longer message that was replied to: it goes on for several lines, \
+                 because a reply from another chat shows up to five lines of it here, \
+                 and the rest of the text is cut at the end of the last one.",
+                0,
+                None,
+            ),
+        };
+        let missing = k % 7 == 5;
+        m.reply = Some(ReplyLine {
+            peer: PeerKey::user(2),
+            msg_id: 1001,
+            name: if missing {
+                "Deleted message".into()
+            } else {
+                "Alex".into()
+            },
+            color: (!missing).then(|| color_index(103)),
+            text: text.into(),
+            quote: false,
+            image: None,
+            type_icon,
+            accent,
+            custom: Vec::new(),
+            missing,
+            multiline: !missing,
+            peer_icon: Some(ReplyPeerIcon::Group),
+            group: Some(group.into()),
+        });
+    }
+}
+
 fn demo_author(out: bool) -> Author {
     if out {
         Author {
@@ -8254,6 +8742,7 @@ fn demo_author(out: bool) -> Author {
             color: color_index(103),
             photo: None,
             verification: None,
+            badge: PeerBadge::None,
         }
     } else {
         Author {
@@ -8262,6 +8751,7 @@ fn demo_author(out: bool) -> Author {
             color: color_index(2),
             photo: None,
             verification: Some(DEMO_VERIFICATION),
+            badge: PeerBadge::None,
         }
     }
 }
@@ -8428,6 +8918,8 @@ pub fn start_demo(
             today(1, 0) - 20 * day,
         ),
     ];
+    // `--replies`: the media chat looks as the Replies chat.
+    let demo_replies = std::env::args().any(|a| a == "--replies");
     let dialogs: Vec<DialogItem> = rows
         .iter()
         .enumerate()
@@ -8441,7 +8933,7 @@ pub fn start_demo(
                 photo: None,
                 kind: *kind,
                 is_saved: *name == "Saved Messages",
-                is_replies: false,
+                is_replies: i == 6 && demo_replies,
                 // The demo shows every badge (an emoji status of a demo
                 // custom emoji).
                 badge: match *name {
@@ -8465,7 +8957,11 @@ pub fn start_demo(
                 // The last few messages of each chat are unread.
                 read_inbox_max_id: 1005,
                 // Alice is online, for the userpic dot.
-                lastseen: (i == 0).then_some(describe::Lastseen::Online { until: i32::MAX }),
+                lastseen: match i {
+                    0 => Some(describe::Lastseen::Online { until: i32::MAX }),
+                    4 | 6 => Some(describe::Lastseen::Offline { was: *date }),
+                    _ => None,
+                },
                 // The channel can't be posted to: "Mute" / "Unmute" with both buttons.
                 compose: if *kind == ChatKind::Channel {
                     Compose::MuteUnmute {
@@ -8677,13 +9173,12 @@ pub fn start_demo(
     let state = match account {
         0 => AccountState {
             unread: dialogs.iter().map(|d| d.unread.max(0) as u32).sum(),
-            unread_muted: false,
-            archive_chats: 130,
-            archive_unread: 39,
+            unmuted: 3,
+            ..Default::default()
         },
         1 => AccountState {
             unread: 303_412,
-            unread_muted: false,
+            unmuted: 1_376,
             ..Default::default()
         },
         _ => AccountState {
@@ -8694,6 +9189,36 @@ pub fn start_demo(
     };
     let _ = up_tx.send(Update::Me(me.clone()));
     let _ = up_tx.send(Update::AccountState(state));
+    // `--typing`: people type and record in the first chats.
+    if std::env::args().any(|a| a == "--typing") {
+        use tdr_data::SendAction as A;
+        let tx = up_tx.clone();
+        let doing = [
+            (1, 1, "Alice", A::Typing),
+            (2, 21, "Bob", A::Typing),
+            (2, 22, "Carol", A::Typing),
+            (5, 5, "Mom", A::RecordVoice),
+            (6, 6, "Work", A::UploadPhoto),
+            (7, 7, "Daniel", A::ChooseSticker),
+        ];
+        std::thread::spawn(move || {
+            loop {
+                for (chat, user, name, action) in doing {
+                    let sent = tx.send(Update::SendAction {
+                        peer: PeerKey::user(chat),
+                        root: 0,
+                        user: PeerKey::user(user),
+                        name: name.into(),
+                        action: Some(action),
+                    });
+                    if sent.is_err() {
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(4));
+            }
+        });
+    }
     // `--connecting`: the "Connecting..." box, as if the connection were lost.
     let _ = up_tx.send(Update::Connected(
         !std::env::args().any(|a| a == "--connecting"),
@@ -8920,7 +9445,7 @@ pub fn start_demo(
                     });
                     continue;
                 }
-                Command::CloseArchive => continue,
+                Command::CloseArchive | Command::PreloadArchive | Command::Nothing => continue,
                 Command::Join(_) => continue,
                 Command::SaveSendAs { .. } | Command::Pin { .. } => continue,
                 Command::BotCallback { peer, msg_id, .. } => {
@@ -9048,6 +9573,9 @@ pub fn start_demo(
                                 quote: false,
                                 image: None,
                                 type_icon: None,
+                                accent: 0,
+                                custom: Vec::new(),
+                                missing: false,
                                 multiline: false,
                                 peer_icon: None,
                                 group: None,
@@ -9767,6 +10295,9 @@ pub fn start_demo(
                             quote,
                             image: None,
                             type_icon: None,
+                            accent: 0,
+                            custom: Vec::new(),
+                            missing: false,
                             multiline: quote,
                             peer_icon: None,
                             group: None,
@@ -9959,6 +10490,9 @@ pub fn start_demo(
                         quote: false,
                         image: None,
                         type_icon: None,
+                        accent: 0,
+                        custom: Vec::new(),
+                        missing: false,
                         multiline: false,
                         peer_icon: None,
                         group: None,
@@ -9981,6 +10515,9 @@ pub fn start_demo(
                         m.sender = Some(("Bob Smith".into(), m.author.color));
                     }
                 }
+                if dialogs.get(i as usize).is_some_and(|d| d.is_replies) {
+                    demo_as_replies(&mut messages);
+                }
                 // Saved Messages: incoming ones are forwards from Alice's chat, one
                 // of them saved from Bob (a forward of a forward).
                 if i + 1 == 3 {
@@ -10002,6 +10539,7 @@ pub fn start_demo(
                                     color: color_index(1),
                                     photo: None,
                                     verification: None,
+                                    badge: PeerBadge::None,
                                 }),
                             });
                         }
@@ -10029,6 +10567,7 @@ pub fn start_demo(
                             color,
                             photo: None,
                             verification: None,
+                            badge: PeerBadge::None,
                         };
                         m.post = Some(Post {
                             views: Some(present::count_short([12, 987, 12_345, 1_234_567][k % 4])),
@@ -10046,6 +10585,11 @@ pub fn start_demo(
                             discussion: Some(PeerKey::user(2)),
                             comments_small: (k % 3 == 0).then(|| "3".to_string()),
                         });
+                    }
+                    // The last post is an article.
+                    if let Some(m) = messages.iter_mut().rev().find(|m| m.service.is_none()) {
+                        (m.text, m.entities) = demo_article();
+                        (m.media, m.media_view) = (None, None);
                     }
                 }
                 let peer = PeerKey::user(i + 1);

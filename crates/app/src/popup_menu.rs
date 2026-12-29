@@ -489,6 +489,20 @@ impl PopupMenu {
 
     /// Opens above the anchor and unrolls from the bottom left corner
     /// (`PanelAnimation::Origin::BottomLeft`).
+    /// `AddSeparatorAndShiftUp`: the menu opens with the separator after its first
+    /// row at the mouse.
+    pub fn first_separator_origin(mut self) -> Self {
+        let st = self.style();
+        let up = lg(st.scroll_padding)
+            + lg(st.item_padding[1])
+            + scale::font(FONT_SIZE).height
+            + lg(st.item_padding[3])
+            + lg(4.)
+            + lg(6.) / 2.;
+        self.anchor.y -= gpui::px(up);
+        self
+    }
+
     pub fn bottom_left_origin(mut self) -> Self {
         self.bottom_left = true;
         self

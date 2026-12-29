@@ -25,13 +25,16 @@ const CACHE_LIMIT: usize = 3000;
 const CACHE_SOFT_LIMIT: usize = 300;
 const CACHE_KEEP: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// A layout's width, skip block (as bits) and `flush_top`.
+type LayoutKey = (u32, u32, u32, bool);
+
 pub(super) struct RichEntry {
     text: String,
     entities: Vec<TextEntity>,
     scale: u32,
     measured: Rc<Measured>,
     /// The last layout: width, skip block and the lines.
-    layout: Option<((u32, u32, u32), Rc<Layout>)>,
+    layout: Option<(LayoutKey, Rc<Layout>)>,
     used: Instant,
 }
 
@@ -306,7 +309,25 @@ impl MainView {
         width: f32,
         skip: (f32, f32),
     ) -> Rc<Layout> {
-        let size = (width.to_bits(), skip.0.to_bits(), skip.1.to_bits());
+        self.rich_layout_flush(key, measured, width, skip, false)
+    }
+
+    /// [`Self::rich_layout`] of a message: `flush_top` when nothing in the
+    /// bubble is over the text (`Measured::layout_flush`).
+    pub(super) fn rich_layout_flush(
+        &self,
+        key: TextKey,
+        measured: &Rc<Measured>,
+        width: f32,
+        skip: (f32, f32),
+        flush_top: bool,
+    ) -> Rc<Layout> {
+        let size = (
+            width.to_bits(),
+            skip.0.to_bits(),
+            skip.1.to_bits(),
+            flush_top,
+        );
         let mut cache = self.text_ui.cache.borrow_mut();
         if let Some(e) = cache.get_mut(&key)
             && Rc::ptr_eq(&e.measured, measured)
@@ -316,11 +337,11 @@ impl MainView {
             {
                 return layout.clone();
             }
-            let layout = Rc::new(measured.layout(width, skip));
+            let layout = Rc::new(measured.layout_flush(width, skip, flush_top));
             e.layout = Some((size, layout.clone()));
             return layout;
         }
-        Rc::new(measured.layout(width, skip))
+        Rc::new(measured.layout_flush(width, skip, flush_top))
     }
 
     /// Drops the measured texts not used lately once there are many.
@@ -764,6 +785,7 @@ impl MainView {
                 self.dismiss_code_hint(key);
             }
             Link::Url(url) => self.open_url(&url, window, cx),
+            Link::HiddenUrl(url) => self.open_hidden_url(&url, window, cx),
             // tdesktop opens the mail app; we show the menu the right button shows
             // (an intended difference).
             Link::Email(_) => self.open_message_menu(key, Some(hit), Some(layout.rich()), at),
@@ -795,6 +817,28 @@ impl MainView {
         cx.notify();
     }
 
+    /// `HiddenUrlClickHandler::Open`: a link that doesn't show its address asks
+    /// before it leaves for the browser (not with Ctrl held, and not at all
+    /// with "Open links without warning").
+    pub(super) fn open_hidden_url(
+        &mut self,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if local_link(url).is_none()
+            && !window.modifiers().control
+            && !crate::app_settings::open_links_silently()
+            && crate::links::hidden_asks(url)
+        {
+            self.layers.open_link = Some(url.to_string());
+            self.layers.show_layer(super::layers::LayerBox::OpenLink);
+            cx.notify();
+        } else {
+            self.open_url(url, window, cx);
+        }
+    }
+
     /// A link: t.me links open here (`TryConvertUrlToLocal`), the rest in the browser.
     pub(super) fn open_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         match local_link(url) {
@@ -811,20 +855,12 @@ impl MainView {
                 self.open_emoji_set_box(tdr_data::emoji_sets::SetRef::ShortName(name));
             }
             Some(LocalLink::AiStyle(slug)) => self.open_ai_tone_preview(slug),
+            None if !crate::links::allowed(url) => {
+                self.show_toast("Telegram can't open this link.", None);
+                cx.notify();
+            }
             None => {
-                let has_scheme = url.split_once(':').is_some_and(|(scheme, _)| {
-                    !scheme.is_empty()
-                        && scheme
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
-                });
-                // `QUrl::fromUserInput`: an address without a scheme is http.
-                let target = if has_scheme {
-                    url.to_string()
-                } else {
-                    format!("http://{url}")
-                };
-                cx.open_url(&target);
+                cx.open_url(&crate::links::with_scheme(url));
             }
         }
     }

@@ -793,6 +793,14 @@ pub fn locations(view: &MediaView) -> Vec<FileLoc> {
     }
 }
 
+/// All the files of a cached message, every picture of an article included.
+pub fn message_locations(raw: &Option<(i32, Vec<u8>)>) -> Vec<FileLoc> {
+    if let Some(flat) = crate::rich::article_of(raw) {
+        return crate::rich::media(&flat).flat_map(locations).collect();
+    }
+    of_message(raw).as_ref().map(locations).unwrap_or_default()
+}
+
 /// `FILE_REFERENCE_EXPIRED` and the like: the file is there, its reference
 /// in the cached message is too old (`refreshFileReference` asks again).
 pub fn is_file_reference_error(error: &Error) -> bool {

@@ -900,6 +900,7 @@ impl MainView {
                 DocState::Loading(bytes) => {
                     super::media::format_download(bytes, doc.size.max(0) as usize)
                 }
+                DocState::Loaded if !crate::app_settings::show_download_sizes() => duration.clone(),
                 _ => format!("{duration}, {}", format_size(doc.size)),
             }
         } else {

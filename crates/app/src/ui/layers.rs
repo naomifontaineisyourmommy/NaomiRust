@@ -53,6 +53,11 @@ const ABOUT_WIDTH: f32 = 390.;
 const ABOUT_TOP_SKIP: f32 = 19.;
 const ABOUT_SKIP: f32 = 14.;
 const ABOUT_LINE: f32 = 22.;
+/// The About box's picture comes and goes this long, in seconds (ours).
+const PICTURE_FADE: f32 = 0.2;
+/// `Info::LayerWidget::MinimalSupportedWidth`: `infoMinimalWidth` and
+/// `infoMinimalLayerMargin` at both sides.
+pub(super) const INFO_MINIMAL_WIDTH: f32 = 324. + 2. * 48.;
 const ROW_PADDING: f32 = 24.;
 
 /// The special layer.
@@ -68,6 +73,8 @@ pub(super) enum Special {
 /// A box over everything.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum LayerBox {
+    /// "Open this link?" (`Layers::open_link`).
+    OpenLink,
     About,
     /// "Are you sure you want to log out?" for this account.
     LogOut(u32),
@@ -191,6 +198,11 @@ pub(super) struct Layers {
     pub settings_width: std::cell::Cell<f32>,
     /// The apple of the About box's picture (`kira`).
     pub apple: std::cell::RefCell<super::kira::Apple>,
+    /// Whether the About box has room for the picture, and since when it is so
+    /// (`None`: as it opened).
+    pub about_fits: std::cell::Cell<Option<(bool, Option<std::time::Instant>)>>,
+    /// The address "Open this link?" asks about.
+    pub open_link: Option<String>,
 }
 
 impl Layers {
@@ -302,6 +314,7 @@ impl Layers {
     pub fn show_layer(&mut self, layer: LayerBox) {
         if layer == LayerBox::About {
             *self.apple.borrow_mut() = Default::default();
+            self.about_fits.set(None);
         }
         self.start(Action::ShowLayer(layer));
     }
@@ -424,6 +437,8 @@ pub(super) enum Part {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum LinkTarget {
+    /// Opened without a question (`UrlClickHandler`).
+    Plain(String),
     Url(String),
     About,
     /// Copies the link with "Link copied to clipboard." (`lng_username_copied`).
@@ -553,11 +568,12 @@ impl MainView {
     fn open_link_target(
         &mut self,
         target: LinkTarget,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match target {
-            LinkTarget::Url(url) => cx.open_url(&url),
+            LinkTarget::Plain(url) => cx.open_url(&url),
+            LinkTarget::Url(url) => self.open_hidden_url(&url, window, cx),
             LinkTarget::About => self.layers.show_layer(LayerBox::About),
             LinkTarget::CopyLink(link) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
@@ -706,6 +722,8 @@ impl MainView {
         div()
             .id("layer-box")
             .occlude()
+            // Wider than the window it goes past both edges.
+            .flex_none()
             .w(px(width))
             .flex()
             .flex_col()
@@ -722,7 +740,9 @@ impl MainView {
     fn render_about(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette();
         // Wider than `aboutWidth` for the picture, the text as wide as there.
-        let width = super::kira::BOX_WIDTH;
+        let room = f32::from(window.viewport_size().width) >= lg(super::kira::BOX_WIDTH);
+        let shown = self.about_picture_shown(room, window);
+        let width = ABOUT_WIDTH + (super::kira::BOX_WIDTH - ABOUT_WIDTH) * shown;
         let text_w = lg(ABOUT_WIDTH) - 2. * lg(ROW_PADDING);
         let title_font = scale::font(TITLE_FONT);
         let label = |this: &Self, id, parts, cx: &mut Context<Self>| {
@@ -762,7 +782,7 @@ impl MainView {
                     .mt(px(-3.))
                     .child(self.linked_label(
                         "about-version",
-                        vec![Part::Link(version, LinkTarget::Url(repo_url("releases")))],
+                        vec![Part::Link(version, LinkTarget::Plain(repo_url("releases")))],
                         None,
                         13.,
                         None,
@@ -818,10 +838,104 @@ impl MainView {
         let close = self.box_button("about-close", "Close", false, window, cx, |this, _, _| {
             this.layers.hide_layer();
         });
-        self.box_frame_aligned(width, body, vec![close], true)
+        // Under the picture "Close" stands at the left; it changes its side
+        // half way.
+        let close = close.opacity((2. * shown - 1.).abs());
+        self.box_frame_aligned(width, body, vec![close], shown >= 0.5)
             .relative()
-            .child(div().h(px(super::kira::BOX_EXTRA_BOTTOM)))
-            .children(self.render_kira(window, cx))
+            .child(div().h(gpui::px(lg(super::kira::BOX_EXTRA_BOTTOM) * shown)))
+            .when(shown > 0., |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .rounded(px(BOX_RADIUS))
+                        .overflow_hidden()
+                        .opacity(shown)
+                        .children(self.render_kira(lg(width), window, cx)),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// How much the About box's picture shows: it fades (200 ms) when the
+    /// window gets or loses the room for it.
+    fn about_picture_shown(&self, room: bool, window: &Window) -> f32 {
+        let state = &self.layers.about_fits;
+        let since = match state.get() {
+            None => {
+                state.set(Some((room, None)));
+                None
+            }
+            Some((was, since)) if was == room => since,
+            Some((_, since)) => {
+                // Turned back half way: from where it is.
+                let done = since.map_or(1., |s| s.elapsed().as_secs_f32() / PICTURE_FADE);
+                let left = (1. - done).clamp(0., 1.) * PICTURE_FADE;
+                let start =
+                    std::time::Instant::now().checked_sub(std::time::Duration::from_secs_f32(left));
+                state.set(Some((room, start)));
+                start
+            }
+        };
+        let t = since.map_or(1., |s| (s.elapsed().as_secs_f32() / PICTURE_FADE).min(1.));
+        if t < 1. {
+            window.request_animation_frame();
+        }
+        if room { t } else { 1. - t }
+    }
+
+    /// `HiddenUrlClickHandler::Open`'s box: the address with its domain bold
+    /// (or the letters of another alphabet marked).
+    fn render_open_link(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette();
+        let font = scale::font(14.);
+        let [pl, pt, pr, _] = BOX_PADDING;
+        let url = self.layers.open_link.clone().unwrap_or_default();
+        let shown = crate::links::shown(&url);
+        let me = self.accounts.read(cx).active().and_then(|s| s.me.as_ref());
+        let peer = me.map_or(tdr_data::tdr_storage::PeerKey::user(0), |m| m.peer);
+        let label = self.link_label(peer, &shown, lg(BOX_WIDTH) - lg(pl) - lg(pr), window, cx);
+        let body = div()
+            .flex()
+            .flex_col()
+            .pt(px(BOX_MARGIN_TOP + pt))
+            .pl(px(pl))
+            .pr(px(pr))
+            .text_size(font.size)
+            .line_height(px(BOX_LABEL_LINE))
+            .text_color(c(p.box_text_fg))
+            .child("Open this link?")
+            .child(div().h(px(BOX_LABEL_LINE)))
+            .child(label)
+            .when(shown.suspicious, |d| {
+                d.child(div().h(px(BOX_LABEL_LINE))).child(
+                    "Highlighted characters are from a different alphabet than the rest of \
+                     the address.",
+                )
+            });
+        let confirm = self.box_button(
+            "open-link-confirm",
+            "Open",
+            false,
+            window,
+            cx,
+            move |this, window, cx| {
+                this.layers.hide_layer();
+                this.open_url(&url, window, cx);
+            },
+        );
+        let cancel = self.box_button(
+            "open-link-cancel",
+            "Cancel",
+            false,
+            window,
+            cx,
+            |this, _, _| this.layers.hide_layer(),
+        );
+        self.box_frame(BOX_WIDTH, body, vec![confirm, cancel])
             .into_any_element()
     }
 
@@ -1055,10 +1169,10 @@ impl MainView {
         };
         let special_op = self.layers.special_opacity();
         let layer_op = self.layers.layer_opacity();
-        // In one column Settings is a section over the content, not a layer
+        // In a narrow window Settings is a section over the content, not a layer
         // (`Info::LayerWidget::parentResized` moves it into one): no dim under it.
-        let section =
-            matches!(special, Some(Special::Settings | Special::Downloads)) && self.one_column();
+        let section = matches!(special, Some(Special::Settings | Special::Downloads))
+            && w < lg(INFO_MINIMAL_WIDTH);
         let bg = if section && layer.is_none() {
             bg * (1. - special_op)
         } else {
@@ -1201,6 +1315,7 @@ impl MainView {
         if let Some(b) = layer {
             let content = match b {
                 LayerBox::About => self.render_about(window, cx),
+                LayerBox::OpenLink => self.render_open_link(window, cx),
                 LayerBox::LogOut(id) => self.render_logout(id, window, cx),
                 LayerBox::Leave(peer) => self.render_leave(peer, window, cx),
                 LayerBox::ResetRecentEmoji => self.render_reset_recent_emoji(window, cx),

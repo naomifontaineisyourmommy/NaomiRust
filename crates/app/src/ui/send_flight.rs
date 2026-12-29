@@ -299,6 +299,7 @@ impl MainView {
                 color: 0,
                 photo: None,
                 verification: None,
+                badge: crate::bridge::PeerBadge::None,
             });
         let reply = reply.map(|r| crate::bridge::ReplyLine {
             peer,
@@ -313,6 +314,9 @@ impl MainView {
             quote: r.quote.is_some(),
             image: None,
             type_icon: None,
+            accent: 0,
+            custom: Vec::new(),
+            missing: false,
             multiline: false,
             peer_icon: None,
             group: None,
@@ -612,6 +616,7 @@ mod tests {
             color: 0,
             photo: None,
             verification: None,
+            badge: crate::bridge::PeerBadge::None,
         };
         let item = crate::bridge::local_echo(-1, "one", &[], author, None);
         assert!(is_copy_of(&item, Some("one")));

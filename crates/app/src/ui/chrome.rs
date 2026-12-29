@@ -521,6 +521,16 @@ impl MainView {
     }
 
     /// [`Self::ripple_layer`] in any color.
+    /// A button's ripple: its middle, how far it got (0..=1), its opacity.
+    pub(super) fn ripple_state(&self, id: &str) -> Option<((f32, f32), f32, f32)> {
+        let r = self.button_ripples.iter().find(|r| r.id.as_ref() == id)?;
+        let shown = ease_out_quint(r.start.elapsed().as_secs_f32() * 1000. / RIPPLE_SHOW);
+        let fade = r.released.map_or(1., |t| {
+            1. - (t.elapsed().as_secs_f32() * 1000. / RIPPLE_HIDE).min(1.)
+        });
+        (fade > 0.).then_some((r.center, shown, fade))
+    }
+
     pub(super) fn ripple_layer_rgba(
         &self,
         id: &str,
@@ -2073,6 +2083,8 @@ impl MainView {
                         let focus = this.input.focus_handle(cx);
                         window.focus(&focus);
                         window.dispatch_action(Box::new(crate::text_input::Enter), cx);
+                    } else if !this.record.active() {
+                        this.focus_chat(window, cx);
                     }
                     cx.notify();
                 }),

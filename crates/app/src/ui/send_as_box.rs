@@ -45,6 +45,11 @@ impl MainView {
     pub(super) fn field_placeholder(&self) -> &'static str {
         match self.send_as_state() {
             Some((peer, _, chosen)) if chosen == peer => "Send anonymously…",
+            _ if (self.selected.and_then(|key| self.chat_item(key)))
+                .is_some_and(|d| d.kind == tdr_data::describe::PeerKind::Channel) =>
+            {
+                "Broadcast a message…"
+            }
             _ => "Write a message…",
         }
     }

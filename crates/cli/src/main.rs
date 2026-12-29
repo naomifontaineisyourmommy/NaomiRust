@@ -33,10 +33,16 @@ usage:
 
 environment:
   TDR_KEEP_TEMP_KEYS=0   forget temporary (PFS) keys on exit, as tdesktop does (slower start)
-  TDR_LOG=info           show connection logs";
+  TDR_LOG=info           show connection logs
+  TDR_ACCOUNT=2          use another account of the app (data/accounts/2)";
 
+/// `TDR_ACCOUNT=2` works with another account of the app.
 fn data_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data")
+    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    match std::env::var("TDR_ACCOUNT") {
+        Ok(id) if !id.is_empty() && id != "1" => data.join("accounts").join(id),
+        _ => data,
+    }
 }
 
 fn session_path() -> PathBuf {
@@ -120,6 +126,7 @@ async fn main() -> Result<()> {
         ["probe", "entities"] => probe_entities(),
         ["probe", "bank-card", number] => probe_bank_card(number).await,
         ["probe", "folders"] => probe_folders().await,
+        ["probe", "posts-left", query] => probe_posts_left(query).await,
         ["probe", "stories"] => probe_stories().await,
         ["probe", "members"] => probe_members().await,
         ["probe", "post", channel, from, to] => probe_post(
@@ -1671,6 +1678,15 @@ fn probe_post(channel: i64, from: i32, to: i32) -> Result<()> {
     Ok(())
 }
 
+/// `tdr probe posts-left <query>`: the state of the global posts search. It
+/// asks only for the counters, no search is used.
+async fn probe_posts_left(query: &str) -> Result<()> {
+    let client = logged_in()?;
+    let state = tdr_data::search::posts_flood(&client, query).await?;
+    println!("{state:?}");
+    Ok(())
+}
+
 /// `tdr probe members`: how many members "Show messages from" gets in the
 /// largest cached supergroups, and whether each hides them. Counts only.
 async fn probe_members() -> Result<()> {
@@ -1794,6 +1810,7 @@ async fn probe_folders() -> Result<()> {
                 muted: d.dialog.mute_until.is_some_and(|m| i64::from(m) > now),
                 unread: d.dialog.unread_count > 0,
                 archived: d.dialog.folder_id == 1,
+                ..Default::default()
             });
         }
     }
@@ -1809,6 +1826,27 @@ async fn probe_folders() -> Result<()> {
         archive.iter().filter(|d| d.dialog.unread_count > 0).count(),
         archive.iter().map(|d| d.dialog.unread_count).sum::<i32>()
     );
+    // Forums count their topics' messages, the first 20 (`Forum::preloadTopics`).
+    let mut forums = Vec::new();
+    for folder in [0, 1] {
+        for d in store.dialogs(folder, 100_000)? {
+            if (d.peer.as_ref()).is_some_and(|p| tdr_data::describe::peer_info(p).forum) {
+                forums.push((folder, d.dialog.peer, d.dialog.unread_count));
+            }
+        }
+    }
+    for (folder, peer, unread) in forums {
+        match sync.forum_topics(peer, 100).await {
+            Ok(topics) => println!(
+                "forum in {folder}: {unread} unread in the list, {} in 20 topics, {} in {}",
+                topics.iter().take(20).map(|t| t.unread).sum::<i32>(),
+                topics.iter().map(|t| t.unread).sum::<i32>(),
+                topics.len()
+            ),
+            Err(e) => println!("forum in {folder}: {e}"),
+        }
+    }
+    let store = sync.store();
     let main = store.dialogs(0, 100_000)?;
     println!(
         "main list: {} unread chats, {} unread messages",

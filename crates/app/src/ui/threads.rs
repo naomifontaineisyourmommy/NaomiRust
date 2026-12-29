@@ -6,7 +6,7 @@
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, Context, Div, Focusable, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder,
 };
@@ -179,7 +179,7 @@ impl MainView {
             root: topic.id,
             msg_id: None,
         });
-        window.focus(&self.input.focus_handle(cx));
+        self.focus_chat(window, cx);
         cx.notify();
     }
 
