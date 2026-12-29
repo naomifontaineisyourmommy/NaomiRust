@@ -391,8 +391,11 @@
   circle in `render_round`; with text a round is `Plan::File` drawn like a
   voice message (`round_waveform`). The glow's rim is `transcripts::glow_rim`
   (fades out towards the tail's corner).
-- Telegram Premium is a stub section (`ui/premium.rs`: the collapsing top bar
-  `premium_cover`, the feature rows, the subscribe button, nothing bought).
+- Telegram Premium (`ui/premium.rs`): the collapsing top bar `premium_cover`, the options
+  with prices (`tdr_data::premium`, amounts by `currency.rs`), feature rows that are not
+  buttons (the author's decision), the button opens and starts the Premium bot
+  (`Command::OpenPremiumBot`; never press it on the real account in checks).
+  `tdr probe premium` prints the prices.
   Every offer of Premium calls `MainView::show_premium` (never tdesktop's
   `ShowPremiumPreviewBox`); toasts with a "Telegram Premium" link are
   `show_premium_toast` (`toast::Toast::rich`).
@@ -530,3 +533,13 @@
   of a bubble have service colors (`in_bubble`). Demo: `--replies --open=7` (the Replies chat).
 - Bot keyboards (`ui/bot_keyboard.rs`) follow `ReplyKeyboard`'s geometry; messages with inline
   buttons have no tail and small bottom corners.
+- Animated images drawn by the CPU: `ui/premium_fx.rs` (the 3D star, particles of the
+  Premium cover, the settings rows, Cocoon) and `ui/dictation_header.rs`; a frame goes
+  through `vector::paint_animated(key, ..)`, which replaces the key's last image.
+- A click on a date opens the calendar (`ui/dates.rs`), the middle button autoscrolls
+  (`ui/autoscroll.rs`), Ctrl+Tab is `ui/chat_switch.rs` (needs two chats opened in the
+  session; Ctrl going up reaches it through the root's `on_modifiers_changed`), a right
+  click beside a bubble goes to its row (`selection.rs`, `row_at`).
+- "Share to" (`ui/share_box.rs`) opens only from the round button beside a channel post.
+- Downloaded files are shared by the accounts (`file_cache.rs`, `app_settings::share_files`,
+  on by default).

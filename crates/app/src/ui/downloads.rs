@@ -271,6 +271,24 @@ impl MainView {
         }
     }
 
+    /// "Save Image" over an article's photo.
+    pub(super) fn save_article_photo(
+        &mut self,
+        id: i32,
+        photo: &tdr_data::media::PhotoRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(peer), Some(size)) = (self.selected, photo.large()) else {
+            return;
+        };
+        let date = (self.messages.iter())
+            .find(|m| m.id == id)
+            .map_or(0, |m| m.date);
+        let name = crate::downloads::dated_name("photo", ".jpg", date);
+        self.save_file_as(photo.file(size), name, (peer, id), window, cx);
+    }
+
     /// "Save As..." in a message's menu.
     pub(super) fn save_message_as(&mut self, id: i32, window: &mut Window, cx: &mut Context<Self>) {
         use tdr_data::media::MediaView;

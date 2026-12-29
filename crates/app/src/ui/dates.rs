@@ -4,7 +4,10 @@
 //! from its place it shows only while scrolling (`_scrollDateShown`).
 
 use chrono::NaiveDate;
-use gpui::{AnyElement, FontWeight, IntoElement, ParentElement, Styled, WeakEntity, canvas, point};
+use gpui::{
+    AnyElement, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, WeakEntity, canvas, point,
+};
 
 use super::{
     FONT_SIZE, MSG_MARGIN_BOTTOM, MainView, SERVICE_MARGIN_TOP, SERVICE_PADDING_BOTTOM,
@@ -96,7 +99,7 @@ impl MainView {
                 let today = chrono::Local::now().date_naive();
                 let column = service_column(chat_width);
                 let mut elements = Vec::new();
-                for (day, top, in_place) in places {
+                for (k, (day, top, in_place)) in places.into_iter().enumerate() {
                     let opacity = if in_place { 1. } else { floating };
                     if opacity <= 0. {
                         continue;
@@ -108,7 +111,22 @@ impl MainView {
                         .flex()
                         .justify_center()
                         .opacity(opacity)
-                        .child(service_pill(view.read(cx).palette(), text, w))
+                        .child(
+                            service_pill(view.read(cx).palette(), text, w)
+                                .id(("date", k))
+                                .cursor_pointer()
+                                .block_mouse_except_scroll()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                // `Window::DateClickHandler`.
+                                .on_click({
+                                    let view = view.downgrade();
+                                    move |_, _, cx| {
+                                        let _ = view.update(cx, |this, cx| {
+                                            this.show_calendar_at(day, cx);
+                                        });
+                                    }
+                                }),
+                        )
                         .into_any_element();
                     element.prepaint_as_root(
                         point(bounds.left(), gpui::px(top)),

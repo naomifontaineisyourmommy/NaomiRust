@@ -38,13 +38,72 @@ pub struct DownloadRow {
     pub raw: Option<(i32, Vec<u8>)>,
 }
 
+/// An account's Downloads list, and where its saved files are. A second
+/// database tells what all accounts saved (they save to one folder): a file
+/// one of them saved is on the disk for the others too, also after a logout.
+/// Both are always written, so sharing can be switched at any time.
 pub struct DownloadStore {
     conn: Connection,
+    /// The files saved by any account.
+    shared: Option<Connection>,
 }
+
+const FILES_TABLE: &str = "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS files (
+                 key  TEXT PRIMARY KEY,
+                 path TEXT NOT NULL,
+                 size INTEGER NOT NULL
+             );";
 
 impl DownloadStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::init(Connection::open(path)?)
+    }
+
+    /// The account's database at `path`, the files saved by any account at
+    /// `shared` (told there what the account saved before it existed).
+    pub fn open_shared(path: impl AsRef<Path>, shared: impl AsRef<Path>) -> Result<Self> {
+        let mut store = Self::open(path)?;
+        let conn = Connection::open(shared)?;
+        conn.execute_batch(FILES_TABLE)?;
+        store.shared = Some(conn);
+        for (key, file) in Self::files_of(&store.conn)? {
+            store.share(&key, &file)?;
+        }
+        Ok(store)
+    }
+
+    /// Tells the other accounts of a file; of two copies the one known first
+    /// counts while it is on the disk.
+    fn share(&self, key: &str, file: &SavedFile) -> Result<()> {
+        let Some(shared) = &self.shared else {
+            return Ok(());
+        };
+        let known = Self::file_of(shared, key)?;
+        if known.is_none_or(|k| k != *file && !k.exists()) {
+            Self::put_to(shared, key, file)?;
+        }
+        Ok(())
+    }
+
+    /// Every saved file of the account, or of all of them.
+    pub fn files(&self, all: bool) -> Result<Vec<(String, SavedFile)>> {
+        Self::files_of(self.shared.as_ref().filter(|_| all).unwrap_or(&self.conn))
+    }
+
+    fn files_of(conn: &Connection) -> Result<Vec<(String, SavedFile)>> {
+        conn.prepare("SELECT key, path, size FROM files")?
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    SavedFile {
+                        path: PathBuf::from(r.get::<_, String>(1)?),
+                        size: r.get::<_, i64>(2)? as u64,
+                    },
+                ))
+            })?
+            .collect()
     }
 
     pub fn open_in_memory() -> Result<Self> {
@@ -52,15 +111,9 @@ impl DownloadStore {
     }
 
     fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(FILES_TABLE)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS files (
-                 key  TEXT PRIMARY KEY,
-                 path TEXT NOT NULL,
-                 size INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS parts (path TEXT PRIMARY KEY);
+            "CREATE TABLE IF NOT EXISTS parts (path TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS list (
                  started   INTEGER PRIMARY KEY,
                  key       TEXT NOT NULL,
@@ -73,12 +126,24 @@ impl DownloadStore {
                  raw       BLOB
              );",
         )?;
-        Ok(Self { conn })
+        Ok(Self { conn, shared: None })
     }
 
+    /// Where the account saved the file.
     pub fn file(&self, key: &str) -> Result<Option<SavedFile>> {
-        self.conn
-            .prepare_cached("SELECT path, size FROM files WHERE key = ?1")?
+        Self::file_of(&self.conn, key)
+    }
+
+    /// Where any account saved it.
+    pub fn shared_file(&self, key: &str) -> Result<Option<SavedFile>> {
+        match &self.shared {
+            Some(shared) => Self::file_of(shared, key),
+            None => Ok(None),
+        }
+    }
+
+    fn file_of(conn: &Connection, key: &str) -> Result<Option<SavedFile>> {
+        conn.prepare_cached("SELECT path, size FROM files WHERE key = ?1")?
             .query_row([key], |r| {
                 Ok(SavedFile {
                     path: PathBuf::from(r.get::<_, String>(0)?),
@@ -89,8 +154,12 @@ impl DownloadStore {
     }
 
     pub fn put_file(&self, key: &str, file: &SavedFile) -> Result<()> {
-        self.conn
-            .prepare_cached("INSERT OR REPLACE INTO files (key, path, size) VALUES (?1, ?2, ?3)")?
+        Self::put_to(&self.conn, key, file)?;
+        self.share(key, file)
+    }
+
+    fn put_to(conn: &Connection, key: &str, file: &SavedFile) -> Result<()> {
+        conn.prepare_cached("INSERT OR REPLACE INTO files (key, path, size) VALUES (?1, ?2, ?3)")?
             .execute(params![key, file.path.to_string_lossy(), file.size as i64])?;
         Ok(())
     }
@@ -217,6 +286,48 @@ mod tests {
         assert_eq!(s.list().unwrap(), vec![row(3, 10), row(2, 11)]);
         s.remove(3).unwrap();
         assert_eq!(s.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn accounts_share_the_saved_files() {
+        let dir = std::env::temp_dir().join(format!("tdr-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let on_disk = SavedFile {
+            path: dir.join("a.jpg"),
+            size: 3,
+        };
+        std::fs::write(&on_disk.path, b"one").unwrap();
+        let gone = SavedFile {
+            path: dir.join("gone.jpg"),
+            size: 3,
+        };
+        // Two accounts of the version before: each with its own files.
+        let (one, two, saved) = (dir.join("1.db"), dir.join("2.db"), dir.join("s.db"));
+        let old = DownloadStore::open(&one).unwrap();
+        old.put_file("photo:1:y", &gone).unwrap();
+        old.put_file("doc:1", &gone).unwrap();
+        drop(old);
+        let old = DownloadStore::open(&two).unwrap();
+        old.put_file("photo:1:y", &on_disk).unwrap();
+        drop(old);
+        let first = DownloadStore::open_shared(&one, &saved).unwrap();
+        let second = DownloadStore::open_shared(&two, &saved).unwrap();
+        // Of two copies the one on the disk is shared.
+        let shared = |s: &DownloadStore, key: &str| s.shared_file(key).unwrap();
+        assert_eq!(first.file("photo:1:y").unwrap(), Some(gone.clone()));
+        assert_eq!(shared(&first, "photo:1:y"), Some(on_disk.clone()));
+        assert_eq!(second.file("doc:1").unwrap(), None);
+        assert_eq!(shared(&second, "doc:1"), Some(gone.clone()));
+        first.put_file("doc:2", &on_disk).unwrap();
+        assert_eq!(shared(&second, "doc:2"), Some(on_disk.clone()));
+        // A second copy doesn't replace the first.
+        second.put_file("doc:2", &gone).unwrap();
+        assert_eq!(shared(&first, "doc:2"), Some(on_disk));
+        assert_eq!(second.files(true).unwrap().len(), 3);
+        assert_eq!(second.files(false).unwrap().len(), 2);
+        drop((first, second));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

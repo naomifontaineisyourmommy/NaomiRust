@@ -725,9 +725,12 @@ impl MainView {
     /// Bytes of a file being downloaded now.
     fn media_progress(&self, loc: &FileLoc) -> Option<usize> {
         let key = loc.key();
+        // A file on this computer is only read: no ring for that.
+        let started = self.media_ui.progress.get(&key).copied();
         (self.media_ui.asked.borrow().contains(&key)
             || self.media_ui.docs_asked.borrow().contains(&key))
-        .then(|| self.media_ui.progress.get(&key).copied().unwrap_or(0))
+        .then(|| started.or_else(|| (!crate::downloads::known(&key)).then_some(0)))
+        .flatten()
         .filter(|_| !self.media_ui.failed.contains(&key))
     }
 
@@ -839,7 +842,11 @@ impl MainView {
                 autoload,
             ));
         }
-        if autoload && !self.media_ui.docs.contains_key(&key) {
+        if !self.media_ui.docs.contains_key(&key) && crate::downloads::known(&key) {
+            // `filepath(true)`, `loadedInMediaCache`: here already, the
+            // answer is on its way.
+            DocState::Loaded
+        } else if autoload && !self.media_ui.docs.contains_key(&key) {
             DocState::Loading(0)
         } else {
             DocState::Idle
@@ -866,13 +873,16 @@ impl MainView {
             _ => Source::User,
         };
         let autoload = doc.kind == DocKind::File && document(source, DocumentKind::File, doc.size);
+        let loc_key = key.clone();
         if self.media_ui.docs_asked.borrow_mut().insert(key) {
             self.media_ui
                 .docs_wanted
                 .borrow_mut()
                 .push((loc, Some(origin), autoload));
         }
-        if autoload {
+        if crate::downloads::known(&loc_key) {
+            DocState::Loaded
+        } else if autoload {
             DocState::Loading(0)
         } else {
             DocState::Idle
@@ -1413,7 +1423,15 @@ impl MainView {
     }
 
     /// The bubble width the media wants (`maxWidth`), its paddings included.
-    pub(super) fn media_max_width(&self, plan: &Plan, item: &MessageItem, window: &Window) -> f32 {
+    ///
+    /// `info_skip` is the time's skip block (`skipBlockWidth`).
+    pub(super) fn media_max_width(
+        &self,
+        plan: &Plan,
+        item: &MessageItem,
+        info_skip: f32,
+        window: &Window,
+    ) -> f32 {
         let pads = lg(PAD[0]) + lg(PAD[2]);
         match plan {
             Plan::Photo(photo) => {
@@ -1431,13 +1449,21 @@ impl MainView {
             Plan::Round(_) | Plan::Sticker { .. } | Plan::Large(_) | Plan::CustomEmoji { .. } => 0.,
             Plan::Files(docs, _) => docs
                 .iter()
-                .map(|d| self.media_max_width(&Plan::File(d.clone()), item, window))
+                .map(|d| self.media_max_width(&Plan::File(d.clone()), item, info_skip, window))
                 .fold(0., f32::max),
             Plan::File(doc) => {
                 let layout = file_layout(doc);
                 let left = lg(layout.padding[0]) + lg(layout.thumb) + lg(layout.thumb_skip);
-                let status = text_width(window, &file_status(doc), FONT, FontWeight::NORMAL);
-                let mut w = lg(FILE_MIN_WIDTH).max(left + status + lg(layout.padding[2]));
+                let status = max_status_width(doc, window);
+                // Beside the time, when nothing is under the file.
+                let right = if layout.thumb > FILE.thumb {
+                    lg(layout.padding[2])
+                } else if matches!(doc.kind, DocKind::Voice | DocKind::Round) {
+                    lg(MEDIA_UNREAD_SKIP) + lg(MEDIA_UNREAD_SIZE) + info_skip + lg(PAD[2])
+                } else {
+                    info_skip + lg(PAD[2])
+                };
+                let mut w = lg(FILE_MIN_WIDTH).max(left + status + right);
                 if matches!(doc.kind, DocKind::Voice | DocKind::Round) {
                     w = w.max(
                         WAVE_SAMPLES as f32 * (lg(WAVE_BAR) + lg(WAVE_SKIP))
@@ -1595,6 +1621,38 @@ impl MainView {
             Plan::Album(parts, _) => avail.min(album_width(parts)),
             _ => return None,
         })
+    }
+
+    /// Whether files at the bubble's bottom leave a line for the time under them:
+    /// an album whose time stands with the views, a signature or "edited"
+    /// (`GroupedMedia`), a file whose status would run into the time
+    /// (`Document::countCurrentSize`).
+    pub(super) fn file_info_line(
+        &self,
+        plan: &Plan,
+        w: f32,
+        (info_w, long_info): (f32, bool),
+        window: &Window,
+    ) -> bool {
+        match plan {
+            Plan::Files(..) => long_info,
+            Plan::File(doc) => {
+                let layout = file_layout(doc);
+                let needed = if layout.thumb > FILE.thumb {
+                    let actions = ["DOWNLOAD", "OPEN WITH", "CANCEL"];
+                    let link = (actions.iter())
+                        .map(|t| text_width(window, t, FONT, FontWeight::SEMIBOLD))
+                        .fold(0., f32::max);
+                    lg(layout.thumb) + lg(layout.thumb_skip) + link
+                } else {
+                    let status = text_width(window, &file_status(doc), FONT, FontWeight::NORMAL);
+                    lg(FILE.thumb) + lg(MEDIA_UNREAD_SKIP) + status
+                };
+                let around = lg(layout.padding[0]) + lg(layout.thumb_skip) + lg(layout.padding[2]);
+                w < needed + around + info_w
+            }
+            _ => false,
+        }
     }
 
     /// The media's height at bubble width `w` (`countCurrentSize`); `top` and
@@ -5012,6 +5070,20 @@ fn file_status(doc: &DocRef) -> String {
     }
 }
 
+/// `MaxStatusWidth`: the widest of what a file says while it is downloaded and
+/// played.
+fn max_status_width(doc: &DocRef, window: &Window) -> f32 {
+    let size = doc.size.max(0) as usize;
+    let mut texts = vec![format_download(size, size), file_status(doc)];
+    if matches!(doc.kind, DocKind::Voice | DocKind::Audio | DocKind::Round) {
+        let duration = format_duration(doc.duration.floor() as i64);
+        texts.push(format!("{duration} / {duration}"));
+    }
+    (texts.iter())
+        .map(|t| text_width(window, t, FONT, FontWeight::NORMAL))
+        .fold(0., f32::max)
+}
+
 /// The height of an answer row (`countAnswerGeometry` without media).
 fn answer_height(text_h: f32, show_votes: bool, line_h: f32) -> f32 {
     let filling = if show_votes {
@@ -5064,13 +5136,13 @@ fn poll_votes_text(poll: &PollView) -> String {
     }
 }
 
-/// `Ui::FillAmountAndCurrency`, roughly: "12.50 USD".
+/// `Ui::FillAmountAndCurrency`; Stars by their code.
 fn format_amount(amount: i64, currency: &str) -> String {
     if currency == "XTR" {
         // Stars have no fraction (`FillAmountAndCurrency`).
         return format!("{amount} {currency}");
     }
-    format!("{}.{:02} {currency}", amount / 100, (amount % 100).abs())
+    crate::currency::format(amount, currency)
 }
 
 /// `FormatDownloadText`: "1.2 / 4.5 MB".

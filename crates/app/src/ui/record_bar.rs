@@ -65,7 +65,7 @@ const LOCK_ARC_ANGLE: f32 = 15.;
 const MAIN_MIN: f32 = 23.;
 const MAIN_MAX: f32 = 37.;
 const BLOB_MAX: f32 = 50.;
-const BLOB_ALPHA: f32 = 76. / 255.;
+pub(super) const BLOB_ALPHA: f32 = 76. / 255.;
 /// `kMaxLevel`, `kLevelDuration`.
 const MAX_LEVEL: f32 = 1800.;
 const LEVEL_DURATION: f32 = 100. + 500. * 0.33;
@@ -92,7 +92,7 @@ const ROUND_SIDE: f32 = 300.;
 const ROUND_STROKE: f32 = 3.;
 
 /// One of the level circle's blobs (lib_ui's `RadialBlob`).
-struct Blob {
+pub(super) struct Blob {
     segments: Vec<Segment>,
     min_scale: f32,
     min_r: f32,
@@ -188,7 +188,7 @@ impl Blob {
     }
 
     /// The blob's outline around (0, 0), in style pixels.
-    fn path(&self, outer_scale: f32) -> Option<sk::Path> {
+    pub(super) fn path(&self, outer_scale: f32) -> Option<sk::Path> {
         let scaled = (self.min_scale + (1. - self.min_scale) * self.scale) * outer_scale;
         if scaled <= 0. {
             return None;
@@ -218,16 +218,19 @@ impl Blob {
 }
 
 /// The level and both blobs (`Ui::Paint::Blobs` with `VoiceRecordButton`'s data).
-struct Blobs {
-    blobs: [Blob; 2],
+pub(super) struct Blobs {
+    pub(super) blobs: [Blob; 2],
+    max: f32,
     level: f32,
     to: f32,
     delta: f32,
 }
 
 impl Blobs {
-    fn new() -> Blobs {
+    /// `max`: the level of a full circle.
+    pub(super) fn new(max: f32) -> Blobs {
         Blobs {
+            max,
             blobs: [
                 Blob::new(9, 0.605_229, 40., 47.),
                 Blob::new(12, 0.553_943, 43., 50.),
@@ -238,14 +241,14 @@ impl Blobs {
         }
     }
 
-    fn set_level(&mut self, value: f32) {
-        self.to = value.min(MAX_LEVEL) / MAX_LEVEL;
+    pub(super) fn set_level(&mut self, value: f32) {
+        self.to = value.min(self.max) / self.max;
         self.delta = (self.to - self.level) / LEVEL_DURATION;
     }
 
     /// `Blobs::updateLevel`: steps of at most a 60th of a second (a longer
     /// frame is several steps, so the speed never depends on the frame rate).
-    fn update(&mut self, dt_ms: f32) {
+    pub(super) fn update(&mut self, dt_ms: f32) {
         let mut left = dt_ms.min(250.);
         while left > 0. {
             let dt = left.min(1000. / 60.);
@@ -689,7 +692,7 @@ impl MainView {
             listen_shown: Fade::new(0., UNIVERSAL),
             ttl: None,
             send_since: None,
-            blobs: Blobs::new(),
+            blobs: Blobs::new(MAX_LEVEL),
             last_tick: now,
             last_action: None,
             level_image: None,

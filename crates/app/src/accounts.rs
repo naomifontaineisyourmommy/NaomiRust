@@ -100,6 +100,7 @@ pub fn paths(base: &Path, id: u32) -> bridge::Paths {
         cache: dir.join("cache.sqlite"),
         files: dir.join("files"),
         downloads: dir.join("downloads.sqlite"),
+        saved: base.join("saved-files.sqlite"),
     }
 }
 

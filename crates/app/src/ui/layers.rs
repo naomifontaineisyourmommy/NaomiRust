@@ -36,7 +36,7 @@ const LEAVE_USERPIC: f32 = 48.;
 const LEAVE_TITLE_SKIP: f32 = 12.;
 pub(super) const LIST_SKIP: f32 = 6.;
 const BUTTON_PADDING: [f32; 4] = [6., 10., 10., 10.];
-const BUTTON_HEIGHT: f32 = 34.;
+pub(super) const BUTTON_HEIGHT: f32 = 34.;
 /// `defaultBoxButton`: `width: -30px` (text plus 30), `textTop`, 14 px semibold.
 const BUTTON_TEXT_PAD: f32 = 30.;
 const BUTTON_TEXT_TOP: f32 = 7.;
@@ -119,6 +119,8 @@ pub(super) enum LayerBox {
     AiPreviewTone,
     /// "Do you want to delete this message?" (`MainView::deleting`).
     DeleteMessages,
+    /// "Share to" (`MainView::share_box`).
+    Share,
     /// "Forward to…" (`MainView::forward_box`).
     Forward,
     /// "Show messages from" (`SearchUi::from_box`).
@@ -127,6 +129,8 @@ pub(super) enum LayerBox {
     Calendar,
     /// Its month and year (`FillMonthYearPicker`), back to it when closed.
     CalendarMonth,
+    /// "Clear history" for the days chosen in the calendar.
+    CalendarClear,
     /// "Forward Messages" (`MainView::forward_options`).
     ForwardOptions,
     /// "Cancel editing?".
@@ -311,6 +315,11 @@ impl Layers {
         self.special == Some(Special::Settings)
     }
 
+    /// This box is on top.
+    pub(super) fn shows(&self, layer: LayerBox) -> bool {
+        self.layer == Some(layer)
+    }
+
     pub fn show_layer(&mut self, layer: LayerBox) {
         if layer == LayerBox::About {
             *self.apple.borrow_mut() = Default::default();
@@ -348,7 +357,10 @@ impl Layers {
             self.start(Action::ShowLayer(LayerBox::AiCompose));
             return;
         }
-        if self.layer == Some(LayerBox::CalendarMonth) {
+        if matches!(
+            self.layer,
+            Some(LayerBox::CalendarMonth | LayerBox::CalendarClear)
+        ) {
             self.start(Action::ShowLayer(LayerBox::Calendar));
             return;
         }
@@ -356,6 +368,11 @@ impl Layers {
             self.start(Action::ShowLayer(LayerBox::AiNewStyle));
             return;
         }
+        self.start(Action::HideLayer);
+    }
+
+    /// The box goes, and the one it stands on.
+    pub(super) fn hide_with_parent(&mut self) {
         self.start(Action::HideLayer);
     }
 
@@ -1338,9 +1355,11 @@ impl MainView {
                 LayerBox::AiPreviewTone => self.render_ai_preview_tone(window, cx),
                 LayerBox::DeleteMessages => self.render_delete_box(window, cx),
                 LayerBox::Forward => self.render_forward_box(window, cx),
+                LayerBox::Share => self.render_share_box(window, cx),
                 LayerBox::SearchFrom => self.render_from_box(window, cx),
                 LayerBox::Calendar => self.render_calendar(window, cx),
                 LayerBox::CalendarMonth => self.render_calendar_month(window, cx),
+                LayerBox::CalendarClear => self.render_calendar_clear(window, cx),
                 LayerBox::ForwardOptions => self.render_forward_options(window, cx),
                 LayerBox::CancelEdit => self.render_cancel_edit(window, cx),
                 LayerBox::DeleteDownloads => self.render_delete_downloads(window, cx),

@@ -196,14 +196,31 @@ impl MainView {
                         (1., p.premium_button_bg3),
                     ]
                 };
-                div()
+                let colors = (c(stops[0].1), c(stops[stops.len() - 1].1));
+                let key = if credits { "stars-row" } else { "premium-row" };
+                let star = div()
                     .absolute()
                     .left(gpui::px(left))
                     .top_0()
                     .h_full()
                     .flex()
                     .items_center()
-                    .child(icons::premium_star(&stops, STAR_SIZE, window))
+                    .child(icons::premium_star(&stops, STAR_SIZE, window));
+                let around = lg(ROW_ICON_LEFT)
+                    + ((icon_width(Icon::MenuShop, window) - row_height) / 2.).floor();
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .child(
+                        super::premium_fx::row_stars(key, colors, credits)
+                            .absolute()
+                            .left(gpui::px(around))
+                            .top_0()
+                            .size(gpui::px(row_height)),
+                    )
+                    .child(star)
             }
         };
         let right = toggle.map(|on| {
@@ -365,6 +382,9 @@ impl MainView {
                     !crate::app_settings::show_download_sizes(),
                 );
             }
+            "naomi-share-files" => {
+                crate::app_settings::set_share_files(!crate::app_settings::share_files());
+            }
             "naomi-transcript-glow" => {
                 crate::app_settings::set_transcript_glow(!crate::app_settings::transcript_glow());
             }
@@ -446,6 +466,13 @@ impl MainView {
                 crate::app_settings::show_download_sizes(),
                 "Photos, videos and GIFs show how much of them is downloaded and their \
                  full size, also where the original app shows only the spinning ring.",
+            ),
+            (
+                "naomi-share-files",
+                "Share files between accounts",
+                crate::app_settings::share_files(),
+                "What one account downloaded is used by the others and isn't downloaded \
+                 again. A file you delete from the disk is gone for all of them.",
             ),
         ];
         let mut content = div().flex().flex_col().child(div().flex_none().h(px(SKIP)));
@@ -593,6 +620,9 @@ impl MainView {
         if from == page {
             return;
         }
+        if page == Page::Premium {
+            self.premium_opened();
+        }
         self.layers.pages.borrow_mut().push(page);
         self.start_page_slide(from, true);
     }
@@ -615,6 +645,7 @@ impl MainView {
             self.open_settings_page(Page::Premium);
         } else {
             self.layers.show_special(super::layers::Special::Settings);
+            self.premium_opened();
             *self.layers.pages.borrow_mut() = vec![Page::Premium];
         }
     }
@@ -932,6 +963,7 @@ impl MainView {
             dark: self.dark,
             syntax: [fg; 8],
             copy_hint: false,
+            article: Default::default(),
             full_width_selection: false,
         };
         let view = cx.entity().downgrade();

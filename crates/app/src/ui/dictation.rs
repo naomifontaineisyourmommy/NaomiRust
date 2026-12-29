@@ -15,6 +15,7 @@ use gpui::{
     ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
 };
 
+use super::dictation_header::{HEADER_HEIGHT, HeaderColors, paint_header};
 use super::layers::LayerBox;
 use super::settings::{Lead, SKIP};
 use super::{MainView, TITLE_HEIGHT, c, text_width};
@@ -178,7 +179,7 @@ impl MainView {
                     .absolute()
                     .left(px(FEATURE_ICON.0))
                     .top(px(FEATURE_MARGIN.0 + FEATURE_ICON.1))
-                    .child(glyph.render(p.menu_icon_fg, window)),
+                    .child(glyph.render(p.window_bold_fg, window)),
             )
             .child(
                 div()
@@ -192,7 +193,8 @@ impl MainView {
                     .child(div().h(px(FEATURE_SKIP)))
                     .child(
                         div()
-                            .w(gpui::px(text_w))
+                            // GPUI counts the space a line ends with.
+                            .w(gpui::px(text_w) + px(4.))
                             .text_size(about_font.size)
                             .line_height(about_font.line_height())
                             .text_color(c(p.window_sub_text_fg))
@@ -1011,9 +1013,7 @@ impl MainView {
         };
         let header = gpui::canvas(
             |_, _, _| (),
-            move |bounds, _, window, cx| {
-                paint_header(bounds, started.elapsed().as_secs_f32(), colors, window, cx);
-            },
+            move |bounds, _, window, cx| paint_header(bounds, started, colors, window, cx),
         )
         .flex_none()
         .w(gpui::px(width))
@@ -1277,279 +1277,4 @@ fn paint_progress(
         arc,
         window,
     );
-}
-
-// ----- The header of "Private by Design" (`settings_dictation_header.cpp`) -----
-
-/// `settingsDictationHeader*`.
-const HEADER_HEIGHT: f32 = 168.;
-const HEADER_FONT: f32 = 20.;
-const BAR_WIDTH: f32 = 3.;
-const BAR_STEP: f32 = 6.;
-const BAR_MIN: f32 = 5.;
-const BAR_MAX: f32 = 38.;
-const BARS_FADE: f32 = 43.;
-const BREAK_DISTANCE: f32 = 86.;
-const GRAVITY_PULL: f32 = 16.;
-const GRAVITY_REACH: f32 = 32.;
-const TEXT_START: f32 = 30.;
-/// `kSpeed`, `kButtonBreath`, `kMicScale`, `kTextFadeIn/Out`, `kTextOpacity`.
-const SPEED: f32 = 48.;
-const BUTTON_BREATH: f32 = 0.012;
-const MIC_SCALE: f32 = 1.25;
-const TEXT_FADE_IN: f32 = 0.17;
-const TEXT_FADE_OUT: f32 = 0.62;
-const TEXT_OPACITY: f32 = 0.85;
-/// The button: `settingsDictationArt` grown by `settingsAgeVerifyIconPadding`.
-const ART_PADDING: f32 = 16.;
-const SAMPLE: &str = "Hey! Running ten minutes late, see you at the café near the station  ·  ";
-
-#[derive(Clone, Copy)]
-struct HeaderColors {
-    accent: gpui::Rgba,
-    bg: gpui::Rgba,
-    /// `settingsDictationArt`'s `windowFgActive`.
-    art: tdr_theme::Color,
-}
-
-/// `Noise`: a stable pseudo-random value in 0..1 for (a, b, salt).
-fn noise(a: i64, b: i64, salt: i64) -> f32 {
-    let mut x = (a as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        ^ (b as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
-        ^ (salt as u64).wrapping_mul(0x1656_67b1_9e37_79f9)
-        ^ 0x5eec4;
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    x ^= x >> 33;
-    (x % (1 << 24)) as f32 / (1 << 24) as f32
-}
-
-/// `GenerateLevels`: syllables of loud bars between short pauses.
-fn levels() -> &'static [f32] {
-    static LEVELS: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
-    LEVELS.get_or_init(|| {
-        let mut result = Vec::new();
-        let mut n = 0i64;
-        let mut random = |lo: f32, hi: f32| {
-            n += 1;
-            lo + (hi - lo) * noise(n, 7, 3)
-        };
-        while result.len() < 140 {
-            let syllables = 1 + (random(0., 2.999) as usize);
-            let loudness = random(0.55, 1.);
-            for _ in 0..syllables {
-                let length = 3 + (random(0., 3.999) as usize);
-                let peak = loudness * random(0.7, 1.);
-                for j in 0..length {
-                    let shape = (std::f32::consts::PI * (j as f32 + 0.5) / length as f32)
-                        .sin()
-                        .powf(0.7);
-                    let jitter = random(0.82, 1.18);
-                    result.push((peak * shape * jitter).clamp(0.06, 1.));
-                }
-            }
-            let pause = 1 + (random(0., 2.999) as usize);
-            for _ in 0..pause {
-                result.push(random(0.04, 0.12));
-            }
-        }
-        result
-    })
-}
-
-/// `Header::barHeight`.
-fn bar_height(k: i64, x: f32, at: f32) -> f32 {
-    let levels = levels();
-    let count = levels.len() as i64;
-    let loudness = levels[(((k % count) + count) % count) as usize];
-    let frequency = 0.6 + 0.7 * noise(k, 0, 20);
-    let pulse = 0.5 + 0.5 * (std::f32::consts::TAU * (frequency * at + noise(k, 0, 21))).sin();
-    let ripple = 0.5 + 0.5 * (x * 0.04 - at * 3.).sin();
-    let level = (loudness * (0.45 + 0.4 * pulse + 0.25 * ripple)).min(1.);
-    BAR_MIN + (BAR_MAX - BAR_MIN) * level
-}
-
-/// `Gravity`: a bar's point pulled towards the button near it.
-fn gravity((x, y): (f32, f32), time: f32) -> (f32, f32) {
-    let distance = x.hypot(y).max(1.);
-    let pull = (GRAVITY_PULL * 1.6)
-        .min(GRAVITY_PULL * ((BREAK_DISTANCE - distance) / GRAVITY_REACH).exp());
-    let closeness = pull / GRAVITY_PULL;
-    let factor = pull.min(distance - 24.) / distance;
-    let bow = 4.5 * closeness * (1. - y * y / (24. * 24.)).max(0.);
-    let squeeze = 0.12 * closeness.min(1.) * y;
-    let wave = 0.5 * closeness * closeness * (y * 0.18 - time * 9.).sin();
-    (x * (1. - factor) + bow + wave, y * (1. - factor) - squeeze)
-}
-
-fn with_alpha(color: gpui::Rgba, a: f32) -> gpui::Rgba {
-    gpui::Rgba {
-        a: color.a * a,
-        ..color
-    }
-}
-
-/// `Header::paintEvent` without the dust and sparks: the voice's bars come
-/// from the left into the button and the text tape leaves it to the right.
-fn paint_header(
-    bounds: Bounds<Pixels>,
-    time: f32,
-    colors: HeaderColors,
-    window: &mut Window,
-    cx: &mut gpui::App,
-) {
-    let (ox, oy) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
-    let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-    let s = lg(1.);
-    let (cx0, cy0) = (ox + (w / 2.).floor(), oy + (h / 2.).floor());
-    let rect = |x: f32, y: f32, rw: f32, rh: f32| {
-        Bounds::new(
-            gpui::point(gpui::px(x), gpui::px(y)),
-            gpui::size(gpui::px(rw), gpui::px(rh)),
-        )
-    };
-    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-        // `paintBars`, in style units around the center.
-        let shift = time * SPEED;
-        let left = -(w / 2.) / s;
-        let break_x = -BREAK_DISTANCE;
-        let first = (shift / BAR_STEP).floor() as i64 + 1;
-        let last = ((break_x - left + shift + BAR_WIDTH) / BAR_STEP).floor() as i64;
-        for k in first..=last {
-            let x = break_x + shift - k as f32 * BAR_STEP;
-            let bar = bar_height(k, x, time);
-            let half = ((bar - BAR_WIDTH) / 2.).max(0.);
-            let line_x = x + BAR_WIDTH / 2.;
-            let top = gravity((line_x, -half), time);
-            let bottom = gravity((line_x, half), time);
-            let mid_x = (top.0 + bottom.0) / 2.;
-            let length = (bottom.1 - top.1).abs() + BAR_WIDTH;
-            window.paint_quad(gpui::quad(
-                rect(
-                    cx0 + (mid_x - BAR_WIDTH / 2.) * s,
-                    cy0 + (top.1.min(bottom.1) - BAR_WIDTH / 2.) * s,
-                    BAR_WIDTH * s,
-                    length * s,
-                ),
-                gpui::px(BAR_WIDTH * s / 2.),
-                colors.accent,
-                gpui::px(0.),
-                gpui::transparent_black(),
-                gpui::BorderStyle::Solid,
-            ));
-        }
-        // `paintText`: the tape moving right from the button.
-        let font = scale::font(HEADER_FONT);
-        let text_left = cx0 + TEXT_START * s;
-        let text_top = oy + ((h - font.height) / 2.).floor();
-        let run = gpui::TextRun {
-            len: SAMPLE.len(),
-            font: gpui::font(super::FONT_FAMILY),
-            color: with_alpha(colors.accent, TEXT_OPACITY).into(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let line = window
-            .text_system()
-            .shape_line(SAMPLE.into(), font.size, &[run], None);
-        let advance = f32::from(line.width);
-        let text_rect = rect(text_left, text_top, ox + w - text_left, font.height);
-        if advance > 0. {
-            let offset = (time * SPEED * s).rem_euclid(advance);
-            window.with_content_mask(Some(gpui::ContentMask { bounds: text_rect }), |window| {
-                let mut x = text_left + offset - advance;
-                while x < ox + w {
-                    let _ = line.paint(
-                        gpui::point(gpui::px(x), gpui::px(text_top)),
-                        font.line_height(),
-                        window,
-                        cx,
-                    );
-                    x += advance;
-                }
-            });
-        }
-        // The fades over the bars' left end and the tape's ends.
-        let clear = with_alpha(colors.bg, 0.);
-        let band = (BAR_MAX / 2. + BAR_WIDTH) * s;
-        let fade = |window: &mut Window, b: Bounds<Pixels>, from: gpui::Rgba, to: gpui::Rgba| {
-            window.paint_quad(gpui::fill(
-                b,
-                gpui::linear_gradient(
-                    90.,
-                    gpui::linear_color_stop(from, 0.),
-                    gpui::linear_color_stop(to, 1.),
-                ),
-            ));
-        };
-        fade(
-            window,
-            rect(ox, cy0 - band, BARS_FADE * s, 2. * band),
-            colors.bg,
-            clear,
-        );
-        let tw = f32::from(text_rect.size.width);
-        fade(
-            window,
-            rect(text_left, text_top, tw * TEXT_FADE_IN, font.height),
-            colors.bg,
-            clear,
-        );
-        fade(
-            window,
-            rect(
-                text_left + tw * TEXT_FADE_OUT,
-                text_top,
-                tw * (1. - TEXT_FADE_OUT) + 1.,
-                font.height,
-            ),
-            clear,
-            colors.bg,
-        );
-        // `paintButton`: the blobs, the breathing circle and the microphone.
-        let art = crate::icons::style_size(Icon::RecordFilled);
-        let scale = 1. + BUTTON_BREATH * (std::f32::consts::PI * time).sin();
-        let radius = (art.0 + 2. * ART_PADDING) * scale / 2. * s;
-        for (k, (grow, alpha)) in [(1.42, 0.12), (1.22, 0.22)].into_iter().enumerate() {
-            let wobble = 1. + 0.03 * (time * (1.7 + k as f32 * 0.6) + k as f32).sin();
-            let r = radius * grow * wobble;
-            window.paint_quad(gpui::quad(
-                rect(cx0 - r, cy0 - r, 2. * r, 2. * r),
-                gpui::px(r),
-                with_alpha(colors.accent, alpha),
-                gpui::px(0.),
-                gpui::transparent_black(),
-                gpui::BorderStyle::Solid,
-            ));
-        }
-        window.paint_quad(gpui::quad(
-            rect(cx0 - radius, cy0 - radius, 2. * radius, 2. * radius),
-            gpui::px(radius),
-            colors.accent,
-            gpui::px(0.),
-            gpui::transparent_black(),
-            gpui::BorderStyle::Solid,
-        ));
-        let mic = MIC_SCALE * scale;
-        if let Some((image, iw, ih, pad)) =
-            crate::icons::tinted_image(Icon::RecordFilled, colors.art, window.scale_factor())
-        {
-            let (iw, ih, pad) = (iw * mic, ih * mic, pad * mic);
-            let _ = window.paint_image(
-                rect(
-                    cx0 - iw / 2. - pad,
-                    cy0 - ih / 2. - pad,
-                    iw + 2. * pad,
-                    ih + 2. * pad,
-                ),
-                gpui::Corners::default(),
-                image,
-                0,
-                false,
-            );
-        }
-    });
 }

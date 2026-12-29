@@ -968,6 +968,19 @@ impl MainView {
                 this.selection_press(e, window, cx);
             }),
         )
+        // Beside and between the bubbles too: the message whose row it is
+        // (`HistoryInner::mouseActionUpdate`; the rows have no gaps).
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+                if let (Some(peer), Some((id, _))) =
+                    (this.selected, this.select.row_at(e.position.y))
+                {
+                    this.open_message_menu((peer, id), None, None, e.position);
+                    cx.notify();
+                }
+            }),
+        )
         // Like Qt's mouse grab: the drag goes on outside the messages.
         .child(
             canvas(

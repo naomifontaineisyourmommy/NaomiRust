@@ -30,6 +30,15 @@ pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 const AUTO_HIDE_TASKBAR_THICKNESS_PX: i32 = 1;
 
+// tdr patch 9.
+static CURSOR_OVERRIDE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// While not 0, this `HCURSOR` is shown over the app's windows in place of the
+/// elements' cursor styles.
+pub fn override_cursor(cursor: isize) {
+    CURSOR_OVERRIDE.store(cursor, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl WindowsWindowInner {
     pub(crate) fn handle_msg(
         self: &Rc<Self>,
@@ -1122,6 +1131,12 @@ impl WindowsWindowInner {
             )
         {
             return None;
+        }
+        // tdr patch 9: the app's own cursor.
+        let own = CURSOR_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+        if own != 0 {
+            unsafe { SetCursor(Some(HCURSOR(own as _))) };
+            return Some(1);
         }
         unsafe {
             SetCursor(self.state.borrow().current_cursor);

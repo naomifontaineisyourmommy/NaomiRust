@@ -189,7 +189,7 @@ fn tags_of_entities(entities: &[TextEntity]) -> Vec<TagSpan> {
                 Kind::Strike => Tag::Strike,
                 Kind::Code => Tag::Code,
                 Kind::Pre(_) => Tag::Pre,
-                Kind::Blockquote => Tag::Blockquote,
+                Kind::Blockquote { .. } => Tag::Blockquote,
                 Kind::Spoiler => Tag::Spoiler,
                 Kind::CustomEmoji(id) => Tag::CustomEmoji(*id),
                 _ => return None,
@@ -270,7 +270,7 @@ impl MainView {
     }
 
     /// The ids of the album a message is in, or its own.
-    fn with_album(&self, id: i32) -> Vec<i32> {
+    pub(super) fn with_album(&self, id: i32) -> Vec<i32> {
         let group = self
             .messages
             .iter()
@@ -494,6 +494,18 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(pending) = self.forwarding_of(from, messages, cx) {
+            self.show_forward_box(pending, window, cx);
+        }
+    }
+
+    /// These messages of a chat to be forwarded.
+    pub(super) fn forwarding_of(
+        &self,
+        from: PeerKey,
+        messages: Vec<MessageItem>,
+        cx: &Context<Self>,
+    ) -> Option<Forwarding> {
         let saved = self.chat_item(from).is_some_and(|c| c.is_saved);
         let messages: Vec<_> = messages
             .iter()
@@ -507,9 +519,7 @@ impl MainView {
                 (self.own_text(m), name, short)
             })
             .collect();
-        if !messages.is_empty() {
-            self.show_forward_box(Forwarding::new(from, saved, messages), window, cx);
-        }
+        (!messages.is_empty()).then(|| Forwarding::new(from, saved, messages))
     }
 
     /// "Forward to…" with these messages.
@@ -1152,6 +1162,7 @@ impl MainView {
     ) -> Option<AnyElement> {
         let peer = self.selected?;
         if let Some(e) = &self.editing {
+            let id = e.id;
             return Some(
                 self.field_bar(
                     Icon::InputEdit,
@@ -1163,6 +1174,13 @@ impl MainView {
                         this.cancel_editing(cx);
                     },
                 )
+                // `HistoryWidget::mousePressEvent`: to the message.
+                .id("edit-bar")
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.show_message(peer, id, window, cx);
+                    cx.notify();
+                }))
                 .into_any_element(),
             );
         }

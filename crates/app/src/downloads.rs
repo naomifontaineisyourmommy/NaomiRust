@@ -283,6 +283,8 @@ pub struct Writing {
     part: PathBuf,
     file: File,
     written: u64,
+    /// The user chose the place ("Save As...").
+    chosen: bool,
 }
 
 impl Writing {
@@ -328,6 +330,24 @@ fn document_of(raw: &Option<(i32, Vec<u8>)>) -> Option<DocRef> {
         MediaView::WebPage(page) => page.document,
         _ => None,
     }
+}
+
+/// Files on this computer, by key (saved ones and the file cache's): shown
+/// without a download ring while they are read, before the answer comes.
+static HERE: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub fn known(key: &str) -> bool {
+    HERE.lock().unwrap().contains(key)
+}
+
+pub fn remember_files(keys: impl IntoIterator<Item = String>) {
+    HERE.lock().unwrap().extend(keys);
+}
+
+/// It turned out not to be there.
+pub fn forget_file(key: &str) {
+    HERE.lock().unwrap().remove(key);
 }
 
 /// Messages shown but not in the cache (the search's results), so that their
@@ -384,9 +404,10 @@ pub enum Auto {
 pub type Shared = Arc<Mutex<Downloads>>;
 
 impl Downloads {
-    /// Opens the account's list at `db`; `cache` is its message cache.
-    pub fn open(db: &Path, cache: PathBuf, folder: PathBuf) -> Shared {
-        let store = DownloadStore::open(db)
+    /// Opens the account's list at `db` with the files all accounts saved at
+    /// `saved`; `cache` is its message cache.
+    pub fn open(db: &Path, saved: &Path, cache: PathBuf, folder: PathBuf) -> Shared {
+        let store = DownloadStore::open_shared(db, saved)
             .or_else(|e| {
                 error!("downloads: {e}");
                 DownloadStore::open_in_memory()
@@ -402,6 +423,13 @@ impl Downloads {
                 let _ = std::fs::remove_file(part);
             }
         }
+        remember_files(
+            (store
+                .files(crate::app_settings::share_files())
+                .unwrap_or_default()
+                .into_iter())
+            .map(|(key, _)| key),
+        );
         Arc::new(Mutex::new(Downloads {
             store,
             folder,
@@ -413,11 +441,34 @@ impl Downloads {
         }))
     }
 
-    /// `DocumentData::filepath(true)`.
+    /// `DocumentData::filepath(true)`: where the account saved the file, or
+    /// (with "Share files between accounts") any of them.
     pub fn locate(&self, key: &str) -> Located {
-        match self.store.file(key).ok().flatten() {
-            Some(file) if file.exists() => Located::Saved(file.path),
-            Some(_) => Located::Deleted,
+        self.locate_in(key, crate::app_settings::share_files())
+    }
+
+    fn locate_in(&self, key: &str, all: bool) -> Located {
+        let own = self.store.file(key).ok().flatten();
+        let shared = (all.then(|| self.store.shared_file(key).ok().flatten())).flatten();
+        // The Downloads folder may have been moved with what is in it.
+        let moved = |file: &SavedFile| {
+            Some(SavedFile {
+                path: self.folder.join(file.path.file_name()?),
+                size: file.size,
+            })
+        };
+        let known = [own.clone(), shared.clone()];
+        let found = (known.iter().flatten().cloned())
+            .chain(known.iter().flatten().filter_map(moved))
+            .find(SavedFile::exists);
+        match found {
+            Some(file) => {
+                if own.as_ref() != Some(&file) {
+                    let _ = self.store.put_file(key, &file);
+                }
+                Located::Saved(file.path)
+            }
+            None if own.is_some() || shared.is_some() => Located::Deleted,
             None => Located::Unknown,
         }
     }
@@ -533,6 +584,7 @@ impl Downloads {
         name: &str,
         save_as: Option<PathBuf>,
     ) -> io::Result<Writing> {
+        let chosen = save_as.is_some();
         let path = match save_as {
             Some(path) => path,
             None => {
@@ -552,6 +604,7 @@ impl Downloads {
             part,
             file,
             written: 0,
+            chosen,
         })
     }
 
@@ -563,8 +616,19 @@ impl Downloads {
             part,
             file,
             written,
+            chosen,
         } = writing;
         drop(file);
+        // Another account finished the same file meanwhile: one copy is enough.
+        if !chosen && let Located::Saved(there) = self.locate(&key) {
+            let _ = std::fs::remove_file(&part);
+            let _ = self.store.remove_part(&part);
+            self.taken.remove(&path);
+            return Ok(SavedFile {
+                path: there,
+                size: written,
+            });
+        }
         let done = std::fs::rename(&part, &path);
         self.taken.remove(&path);
         let _ = self.store.remove_part(&part);
@@ -580,6 +644,7 @@ impl Downloads {
         if let Err(e) = self.store.put_file(&key, &file) {
             error!("downloads: {e}");
         }
+        remember_files([key]);
         Ok(file)
     }
 
@@ -768,6 +833,64 @@ mod tests {
         assert_eq!(d.locate("doc:1"), Located::Deleted);
         // A deleted file is not put back by itself.
         assert_eq!(d.save_auto("doc:1", None, b"one"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accounts_use_one_file() {
+        let dir = temp("accounts");
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |n: u32| Downloads {
+            store: DownloadStore::open_shared(dir.join(format!("{n}.db")), dir.join("all.db"))
+                .unwrap(),
+            folder: dir.join("out"),
+            cache: dir.join("no-cache.sqlite"),
+            reader: None,
+            taken: HashSet::new(),
+            last_started: 0,
+            running: HashMap::new(),
+        };
+        let (mut one, two) = (open(1), open(2));
+        let file = one.save("doc:1", "a.txt", None, b"one").unwrap();
+        // Not shared: the second account knows nothing of it.
+        assert_eq!(two.locate_in("doc:1", false), Located::Unknown);
+        assert_eq!(
+            two.locate_in("doc:1", true),
+            Located::Saved(file.path.clone())
+        );
+        // Used once, it stays the second one's too, whatever the first does.
+        assert_eq!(
+            two.locate_in("doc:1", false),
+            Located::Saved(file.path.clone())
+        );
+        // Deleted from the disk: gone for both, not downloaded by itself.
+        std::fs::remove_file(&file.path).unwrap();
+        assert_eq!(one.locate_in("doc:1", true), Located::Deleted);
+        assert_eq!(two.locate_in("doc:1", true), Located::Deleted);
+        drop((one, two));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_copy_of_a_file() {
+        let dir = temp("copies");
+        let d = downloads(&dir);
+        let mut d = d.lock().unwrap();
+        // Two downloads of one file (two accounts): the second gives way.
+        let mut one = d.begin("doc:1", "a.txt", None).unwrap();
+        let mut two = d.begin("doc:1", "a.txt", None).unwrap();
+        one.write(b"one").unwrap();
+        two.write(b"one").unwrap();
+        let one = d.finish(one).unwrap();
+        assert_eq!(d.finish(two).unwrap(), one);
+        assert_eq!(std::fs::read_dir(dir.join("out")).unwrap().count(), 1);
+        // The folder moved: its files are found at the new place.
+        std::fs::rename(dir.join("out"), dir.join("moved")).unwrap();
+        d.folder = dir.join("moved");
+        assert_eq!(
+            d.locate("doc:1"),
+            Located::Saved(dir.join("moved").join("a.txt"))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -224,6 +224,8 @@ impl MainView {
             RowAction::Settings => {
                 // The number is hidden again each time (`Cover` is made anew).
                 self.hide_phone_spoiler();
+                // The prices are there when the Premium page opens.
+                let _ = self.commands.send(crate::bridge::Command::LoadPremium);
                 self.layers.show_special(super::layers::Special::Settings)
             }
             RowAction::Archive => self.archive_from_main_menu(cx),

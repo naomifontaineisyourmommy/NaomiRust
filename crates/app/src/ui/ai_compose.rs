@@ -10,6 +10,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui::StyledImage as _;
 use gpui::{
     AnyElement, AppContext, Bounds, Context, Corners, Entity, Focusable, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, RenderImage,
@@ -126,7 +127,6 @@ const COCOON_TITLE_TOP: f32 = 12.;
 const COCOON_SUBTITLE_TOP: f32 = 8.;
 const COCOON_SUBTITLE_BOTTOM: f32 = 16.;
 const ROW_PADDING: f32 = 24.;
-const COCOON_PARTICLES: usize = 50;
 
 /// Text keys of the box's texts.
 const ORIGINAL_KEY: i32 = i32::MIN + 30;
@@ -261,8 +261,6 @@ pub(super) struct AiUi {
     new_style: Option<NewStyle>,
     /// The AI button over the field was shown at (its stars play once).
     button_shown: Option<Instant>,
-    /// "Cocoon" was opened at (its particles).
-    cocoon_since: Option<Instant>,
     cocoon_logo: Option<Arc<RenderImage>>,
     /// The first-time tooltip over the AI button (`AiTooltipManager`) and
     /// the button's place in the window.
@@ -1602,6 +1600,7 @@ impl MainView {
             dark: self.dark,
             syntax: [fg; 8],
             copy_hint: false,
+            article: Default::default(),
             full_width_selection: false,
         };
         let view = cx.entity().downgrade();
@@ -2902,7 +2901,6 @@ impl MainView {
     // ----- Cocoon -----
 
     fn open_cocoon(&mut self) {
-        self.ai.cocoon_since = Some(Instant::now());
         self.layers.show_layer(LayerBox::Cocoon);
     }
 
@@ -2939,8 +2937,6 @@ impl MainView {
                 )]))
             })
             .clone();
-        let since = *self.ai.cocoon_since.get_or_insert_with(Instant::now);
-        crate::repaint::at(Instant::now() + Duration::from_millis(33));
         let title_top = lg(COCOON_LOGO_TOP + COCOON_LOGO + COCOON_TITLE_TOP);
         let title_font = scale::font(COCOON_TITLE_FONT);
         let subtitle_top = title_top + title_font.height + lg(COCOON_SUBTITLE_TOP);
@@ -2981,11 +2977,14 @@ impl MainView {
         // "Co"nfidential: after "Cocoon (".
         let highlights: Vec<_> = bold
             .into_iter()
-            .map(|r| {
+            .enumerate()
+            .map(|(i, r)| {
+                // `boldToColorized` only inside the brackets.
+                let bright = (1..=4).contains(&i);
                 (
                     r,
                     gpui::HighlightStyle {
-                        color: Some(gpui::rgb(0xffffff).into()),
+                        color: bright.then(|| gpui::rgb(0xffffff).into()),
                         font_weight: Some(FontWeight::SEMIBOLD),
                         ..Default::default()
                     },
@@ -3005,15 +3004,14 @@ impl MainView {
             .child(gpui::StyledText::new(subtitle).with_highlights(highlights));
         let subtitle_lines = 2.;
         let cover_h = subtitle_top + subtitle_lines * text_font.height + lg(COCOON_SUBTITLE_BOTTOM);
-        let particles = canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| {
-                paint_particles(bounds, since.elapsed().as_secs_f32(), (left, right), window);
-            },
-        )
-        .absolute()
-        .size_full();
         let logo_left = ((width - lg(COCOON_LOGO)) / 2.).floor();
+        // `particlesRect`: the logo with 1.2 of its top around.
+        let around = (lg(COCOON_LOGO_TOP) * 1.2).round();
+        let particles = super::premium_fx::cocoon_stars(lg(COCOON_LOGO / 12.), (left, right))
+            .absolute()
+            .left(gpui::px(logo_left - around))
+            .top(gpui::px(lg(COCOON_LOGO_TOP) - around))
+            .size(gpui::px(lg(COCOON_LOGO) + 2. * around));
         let logo_el = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
@@ -3025,40 +3023,35 @@ impl MainView {
         .top(px(COCOON_LOGO_TOP))
         .size(px(COCOON_LOGO));
         let radius = px(super::layers::BOX_RADIUS);
-        let half = gpui::px(width / 2.);
-        let cover =
-            div()
-                .relative()
-                .flex_none()
-                .w(gpui::px(width))
-                .h(gpui::px(cover_h))
-                .rounded_t(radius)
-                .overflow_hidden()
-                .bg(edge)
-                // `CreateTopBgGradient`: lighter in the middle.
-                .child(div().absolute().left_0().top_0().w(half).h_full().bg(
-                    gpui::linear_gradient(
-                        90.,
-                        gpui::linear_color_stop(edge, 0.),
-                        gpui::linear_color_stop(center, 1.),
-                    ),
-                ))
-                .child(div().absolute().left(half).top_0().w(half).h_full().bg(
-                    gpui::linear_gradient(
-                        90.,
-                        gpui::linear_color_stop(center, 0.),
-                        gpui::linear_color_stop(edge, 1.),
-                    ),
-                ))
-                .child(div().absolute().size_full().bg(gpui::linear_gradient(
-                    180.,
-                    gpui::linear_color_stop(gpui::Rgba { a: 0., ..edge }, 0.4),
-                    gpui::linear_color_stop(edge, 1.),
-                )))
-                .child(particles)
-                .child(logo_el)
-                .child(title_row)
-                .child(subtitle_el);
+        let scale = window.scale_factor();
+        let background = crate::icons::radial_image(
+            (width * scale).round() as u32,
+            (cover_h * scale).round() as u32,
+            center,
+            edge,
+        );
+        let cover = div()
+            .relative()
+            .flex_none()
+            .w(gpui::px(width))
+            .h(gpui::px(cover_h))
+            .rounded_t(radius)
+            .overflow_hidden()
+            .bg(edge)
+            .child(
+                gpui::img(background)
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Fill)
+                    .rounded_tl(radius)
+                    .rounded_tr(radius),
+            )
+            .child(particles)
+            .child(logo_el)
+            .child(title_row)
+            .child(subtitle_el);
 
         let features: [(Icon, &str, Vec<Part>); 3] = [
             (
@@ -3093,7 +3086,7 @@ impl MainView {
                 ],
             ),
         ];
-        let mut body = div().flex().flex_col().child(cover).child(div().h(px(8.)));
+        let mut body = div().flex().flex_col().child(cover).child(div().h(px(6.)));
         for (i, (glyph, title, about)) in features.into_iter().enumerate() {
             let id = ["cocoon-f0", "cocoon-f1", "cocoon-f2"][i];
             let text_w = inner - lg(46.);
@@ -3108,7 +3101,7 @@ impl MainView {
                             .absolute()
                             .left(px(ROW_PADDING + 3.))
                             .top(px(8. + 7.))
-                            .child(icon(glyph, p.menu_icon_fg, window)),
+                            .child(icon(glyph, p.window_bold_fg, window)),
                     )
                     .child(
                         div()
@@ -3289,7 +3282,6 @@ impl MainView {
             self.ai.editor = None;
             self.ai.language = None;
             self.ai.new_style = None;
-            self.ai.cocoon_since = None;
         }
         self.layers.ai_editor_open = self.ai.editor.is_some();
     }
@@ -3430,57 +3422,6 @@ fn paint_spinner(bounds: Bounds<gpui::Pixels>, time: f32, color: Hsla, window: &
         gpui::Rgba::from(color),
         window,
     );
-}
-
-/// `StarParticles` (`RadialInside`): stars drifting out of the egg.
-fn paint_particles(
-    bounds: Bounds<gpui::Pixels>,
-    time: f32,
-    (left, right): (gpui::Rgba, gpui::Rgba),
-    window: &mut Window,
-) {
-    let w = f32::from(bounds.size.width);
-    let center = (
-        f32::from(bounds.origin.x) + w / 2.,
-        f32::from(bounds.origin.y) + lg(COCOON_LOGO_TOP + COCOON_LOGO / 2.),
-    );
-    let reach = lg(COCOON_LOGO / 2. + COCOON_LOGO_TOP * 1.2);
-    for i in 0..COCOON_PARTICLES {
-        // A fixed pseudo-random angle, speed, phase and size per star.
-        let h = |k: u32| {
-            let x = (i as u32)
-                .wrapping_mul(2_654_435_761)
-                .wrapping_add(k.wrapping_mul(40_503));
-            ((x ^ (x >> 13)).wrapping_mul(1_274_126_177) % 10_000) as f32 / 10_000.
-        };
-        let angle = h(1) * std::f32::consts::TAU;
-        let speed = 0.05 + h(2) * 0.1;
-        let phase = (h(3) + time * speed) % 1.;
-        let dist = lg(COCOON_LOGO * 0.3) + (reach - lg(COCOON_LOGO * 0.3)) * phase;
-        let fade = (phase * 4.).min(1.) * (1. - phase);
-        let t = h(4);
-        let color = gpui::Rgba {
-            r: left.r + (right.r - left.r) * t,
-            g: left.g + (right.g - left.g) * t,
-            b: left.b + (right.b - left.b) * t,
-            a: fade,
-        };
-        let s = lg(1. + h(5) * 1.5);
-        let (x, y) = (
-            center.0 + dist * angle.cos(),
-            center.1 + dist * angle.sin() * 0.8,
-        );
-        window.paint_quad(
-            gpui::fill(
-                Bounds::new(
-                    point(gpui::px(x - s / 2.), gpui::px(y - s / 2.)),
-                    size(gpui::px(s), gpui::px(s)),
-                ),
-                color,
-            )
-            .corner_radii(gpui::px(s / 2.)),
-        );
-    }
 }
 
 #[cfg(test)]

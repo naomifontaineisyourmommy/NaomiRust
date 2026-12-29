@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use gpui::RenderImage;
 use tdr_data::describe::{self, PeerKind as ChatKind};
-use tdr_data::tdr_storage::{FileCache, FileCacheConfig};
+use tdr_data::tdr_storage::FileCache;
+
+use crate::file_cache::Files;
 
 use chrono::Local;
 use tdr_api::{Client, Config, SessionData};
@@ -150,6 +152,28 @@ pub enum Command {
     },
     /// The chats messages can be forwarded to (`Update::ForwardTargets`).
     ForwardTargets,
+    /// "Clear history" for days chosen in the calendar (`till` excluded).
+    DeleteDays {
+        peer: PeerKey,
+        from: i32,
+        till: i32,
+        revoke: bool,
+    },
+    /// "Share to": the messages go to every chat (a topic of it), after a
+    /// comment; the toast is said once they are there.
+    Share {
+        to: Vec<(PeerKey, Option<i32>)>,
+        forward: tdr_data::message_actions::OutForward,
+        comment: Option<(String, Vec<tdr_data::OutEntity>)>,
+        toast: String,
+    },
+    /// A forum's topics for "Share to" (`Update::ShareTopics`).
+    ShareTopics(PeerKey),
+    /// A post's `t.me` link (`Update::PostLink`).
+    PostLink {
+        peer: PeerKey,
+        id: i32,
+    },
     /// A recorded voice message or round video (`VoiceRecordBar::sendVoiceRequests`).
     SendRecorded {
         peer: PeerKey,
@@ -292,6 +316,8 @@ pub enum Command {
         loc: tdr_data::media::FileLoc,
         origin: Option<(PeerKey, i32)>,
         size: usize,
+        /// Parts kept from the last run.
+        parts: Vec<(usize, Vec<u8>)>,
     },
     /// Not in the file cache (the file thread looked): download it.
     FetchMedia(tdr_data::media::FileLoc, Option<(PeerKey, i32)>),
@@ -308,6 +334,11 @@ pub enum Command {
     /// The animated emoji shown for messages of one emoji
     /// (`inputStickerSetAnimatedEmoji`), once.
     LoadAnimatedEmoji,
+    /// What Premium costs now (`help.getPremiumPromo`).
+    LoadPremium,
+    /// The chat of the bot that sells Premium, started (`StartPremiumPayment`):
+    /// by the chosen option's link, or the app config's bot.
+    OpenPremiumBot(String),
     /// Our Saved Messages tags again (they changed).
     LoadSavedTags,
     /// Our reaction to a message is chosen or taken back
@@ -474,8 +505,16 @@ pub enum Update {
         /// Why it was not saved.
         error: Option<String>,
     },
-    /// Chats to forward to, Saved Messages first.
-    ForwardTargets(Vec<DialogItem>),
+    /// Chats to forward to, Saved Messages first, and the folders they are in.
+    ForwardTargets {
+        list: Vec<DialogItem>,
+        folders: HashMap<i32, Vec<PeerKey>>,
+    },
+    ShareTopics {
+        peer: PeerKey,
+        topics: Vec<TopicItem>,
+    },
+    PostLink(String),
     /// A message could not be sent: its local copy goes, a written text goes back
     /// to the field. `text` is `None` for recordings.
     SendFailed {
@@ -565,6 +604,7 @@ pub enum Update {
         my_tags: Vec<tdr_data::reactions::SavedTag>,
     },
     SavedTags(Vec<tdr_data::reactions::SavedTag>),
+    PremiumOptions(Vec<tdr_data::premium::PeriodOption>),
     /// The installed emoji sets (the user's order) and the featured ones.
     EmojiSets {
         installed: Vec<EmojiSet>,
@@ -1723,6 +1763,23 @@ fn spawn_stream_download(
     }
 }
 
+/// Streamed files up to this size keep their parts between runs (a bigger one
+/// would push everything else out of the file cache).
+const STREAM_KEPT_MAX: usize = 128 * 1024 * 1024;
+
+/// A part of a file not downloaded whole yet, in the file cache.
+fn stream_part_key(key: &str, part: usize) -> String {
+    format!("part:{key}:{part}")
+}
+
+fn stream_parts(files: &FileCache, key: &str) -> Vec<usize> {
+    let prefix = format!("part:{key}:");
+    let keys = files.keys(&prefix, 10_000).unwrap_or_default();
+    (keys.iter())
+        .filter_map(|k| k.strip_prefix(&prefix)?.parse().ok())
+        .collect()
+}
+
 /// Parts of a streamed video downloaded at once.
 const STREAM_DOWNLOADERS: usize = 4;
 
@@ -1754,7 +1811,13 @@ fn spawn_stream_downloader(
             }
             let offset = crate::stream::StreamFile::part_offset(part);
             match tdr_data::media::download_part(&client, &loc, offset).await {
-                Ok(bytes) if !bytes.is_empty() => file.put(part, &bytes),
+                Ok(bytes) if !bytes.is_empty() => {
+                    file.put(part, &bytes);
+                    if file.size() <= STREAM_KEPT_MAX {
+                        let key = key.clone();
+                        let _ = done.send(PicJob::StreamPart { key, part, bytes });
+                    }
+                }
                 result => {
                     file.release(part);
                     if file.stopped() {
@@ -2772,7 +2835,9 @@ fn message_text(text: &str, entities: &[describe::Entity]) -> (String, Vec<TextE
                 E::Spoiler => TextKind::Spoiler,
                 E::Code => TextKind::Code,
                 E::Pre { language } => TextKind::Pre(language.clone()),
-                E::Blockquote { .. } => TextKind::Blockquote,
+                E::Blockquote { collapsed } => TextKind::Blockquote {
+                    collapsed: *collapsed,
+                },
                 E::Url => TextKind::Url(text[r.clone()].to_string()),
                 E::TextUrl(url) => TextKind::Url(url.clone()),
                 E::Email => TextKind::Email,
@@ -2785,6 +2850,12 @@ fn message_text(text: &str, entities: &[describe::Entity]) -> (String, Vec<TextE
                 E::BankCard => TextKind::BankCard,
                 E::CustomEmoji(id) => TextKind::CustomEmoji(*id),
                 E::Block(block) => TextKind::Block(block.clone()),
+                E::Frame(frame) => TextKind::Frame(frame.clone()),
+                E::Marked => TextKind::Marked,
+                E::Button { button, link } => TextKind::Button {
+                    button: button.clone(),
+                    link: *link,
+                },
                 E::FormattedDate { date, .. } => TextKind::Date(*date),
             };
             TextEntity {
@@ -3648,8 +3719,10 @@ pub struct Paths {
     pub cache: PathBuf,
     /// The file cache (userpics, media).
     pub files: PathBuf,
-    /// Where the saved files are, and the Downloads list.
+    /// The Downloads list.
     pub downloads: PathBuf,
+    /// Where the saved files are, for all accounts.
+    pub saved: PathBuf,
 }
 
 /// Userpics are drawn at up to 46 px (dialogs) on screens up to 2x: decode once at this
@@ -3814,6 +3887,12 @@ enum PicJob {
         origin: Option<(PeerKey, i32)>,
         bytes: Vec<u8>,
     },
+    /// A part of a streamed video came: kept for the next run.
+    StreamPart {
+        key: String,
+        part: usize,
+        bytes: Vec<u8>,
+    },
     /// The UI wants this userpic.
     Want {
         peer: PeerKey,
@@ -3925,7 +4004,7 @@ fn misses_tx_emoji(misses: &mpsc::UnboundedSender<Command>, ids: Vec<i64>) -> bo
 }
 
 fn spawn_userpics(
-    files_dir: PathBuf,
+    (files_dir, base): (PathBuf, PathBuf),
     jobs: std::sync::mpsc::Receiver<PicJob>,
     misses: mpsc::UnboundedSender<Command>,
     tx: mpsc::UnboundedSender<Update>,
@@ -3935,13 +4014,17 @@ fn spawn_userpics(
     std::thread::Builder::new()
         .name("userpics".into())
         .spawn(move || {
-            let mut files = match FileCache::open(&files_dir, FileCacheConfig::default()) {
+            let mut files = match Files::open(&files_dir, &base) {
                 Ok(f) => f,
                 Err(e) => {
                     error!("file cache: {e}");
                     return;
                 }
             };
+            for kind in ["photo:", "doc:", "thumb:", "map:"] {
+                let keys = files.keys(kind, usize::MAX >> 1).unwrap_or_default();
+                crate::downloads::remember_files(keys);
+            }
             let mut from_cache = 0usize;
             for job in jobs {
                 match job {
@@ -3950,7 +4033,7 @@ fn spawn_userpics(
                         photo_id,
                         dc_id,
                     } => match files.get(&userpic_key(photo_id)) {
-                        Ok(Some(bytes)) if let Some(image) = userpic_image(&bytes) => {
+                        Some(bytes) if let Some(image) = userpic_image(&bytes) => {
                             from_cache += 1;
                             if from_cache == 1 || from_cache.is_multiple_of(10) {
                                 tracing::info!(
@@ -3977,15 +4060,36 @@ fn spawn_userpics(
                     PicJob::WantMedia(loc, origin) => {
                         let key = loc.key();
                         match files.get(&key) {
-                            Ok(Some(bytes)) => {
+                            Some(bytes) => {
                                 if matches!(loc, tdr_data::media::FileLoc::Photo { .. }) {
                                     downloads.lock().unwrap().save_auto(&key, origin, &bytes);
                                 }
                                 send_media_image(&tx, key, &bytes);
                             }
                             _ => {
-                                let _ = misses_cmd.send(Command::FetchMedia(loc, origin));
+                                // Too old for the cache, or saved by another
+                                // account: it is in the Downloads folder.
+                                let saved = match downloads.lock().unwrap().locate(&key) {
+                                    crate::downloads::Located::Saved(path) => {
+                                        std::fs::read(path).ok()
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(bytes) = saved {
+                                    if let Err(e) = files.put(&key, &bytes) {
+                                        error!("file cache: {e}");
+                                    }
+                                    send_media_image(&tx, key, &bytes);
+                                } else {
+                                    crate::downloads::forget_file(&key);
+                                    let _ = misses_cmd.send(Command::FetchMedia(loc, origin));
+                                }
                             }
+                        }
+                    }
+                    PicJob::StreamPart { key, part, bytes } => {
+                        if let Err(e) = files.put(&stream_part_key(&key, part), &bytes) {
+                            error!("file cache: {e}");
                         }
                     }
                     PicJob::MediaDownloaded { loc, origin, bytes } => {
@@ -3997,6 +4101,11 @@ fn spawn_userpics(
                             && let Err(e) = files.put(&key, &bytes)
                         {
                             error!("file cache: {e}");
+                        }
+                        crate::downloads::remember_files([key.clone()]);
+                        // The whole file is here: its parts aren't needed.
+                        for part in stream_parts(&files, &key) {
+                            let _ = files.remove(&stream_part_key(&key, part));
                         }
                         if document {
                             let _ = tx.send(Update::DocumentState {
@@ -4015,7 +4124,7 @@ fn spawn_userpics(
                             _ => None,
                         };
                         let from_disk = saved.is_some();
-                        let bytes = saved.or_else(|| files.get(&key).ok().flatten());
+                        let bytes = saved.or_else(|| files.get(&key));
                         match bytes {
                             Some(bytes) => {
                                 if !from_disk {
@@ -4027,7 +4136,22 @@ fn spawn_userpics(
                                 });
                             }
                             _ => {
-                                let _ = misses_cmd.send(Command::FetchStream { loc, origin, size });
+                                // What came before the last run ended isn't
+                                // downloaded again.
+                                let parts = stream_parts(&files, &key)
+                                    .into_iter()
+                                    .filter_map(|n| {
+                                        let bytes = files.get(&stream_part_key(&key, n))?;
+                                        Some((n, bytes))
+                                    })
+                                    .collect();
+                                crate::downloads::forget_file(&key);
+                                let _ = misses_cmd.send(Command::FetchStream {
+                                    loc,
+                                    origin,
+                                    size,
+                                    parts,
+                                });
                             }
                         }
                     }
@@ -4048,10 +4172,10 @@ fn spawn_userpics(
                         };
                         if let Located::Saved(path) = located {
                             state(true, Some(path));
-                        } else if files.contains(&key).unwrap_or(false) {
+                        } else if files.contains(&key) {
                             // Cached before (or protected): what the rules
                             // save goes to the folder now.
-                            let path = files.get(&key).ok().flatten().and_then(|bytes| {
+                            let path = files.get(&key).and_then(|bytes| {
                                 downloads.lock().unwrap().save_auto(&key, origin, &bytes)
                             });
                             state(true, path);
@@ -4123,12 +4247,10 @@ fn spawn_userpics(
                         for id in ids {
                             let doc = files
                                 .get(&format!("emoji-doc:{id}"))
-                                .ok()
-                                .flatten()
                                 .and_then(|b| tdr_data::emoji_sets::decode_document(&b));
-                            let file = doc.as_ref().and_then(|_| {
-                                files.get(&format!("emoji-file:{id}")).ok().flatten()
-                            });
+                            let file = doc
+                                .as_ref()
+                                .and_then(|_| files.get(&format!("emoji-file:{id}")));
                             match (doc, file) {
                                 (Some(doc), Some(bytes)) => {
                                     let _ = tx.send(Update::CustomEmoji { doc, bytes });
@@ -4178,7 +4300,7 @@ fn spawn_userpics(
 /// A click on a file's download button or "Save As...": it may be on the disk
 /// or in the file cache already.
 fn download_asked(
-    files: &mut FileCache,
+    files: &mut Files,
     downloads: &crate::downloads::Shared,
     (loc, origin, save_as): (tdr_data::media::FileLoc, (PeerKey, i32), Option<PathBuf>),
     data: &mpsc::UnboundedSender<Command>,
@@ -4220,7 +4342,7 @@ fn download_asked(
         });
         return;
     }
-    if let Some(bytes) = files.get(&key).ok().flatten() {
+    if let Some(bytes) = files.get(&key) {
         match d.save(&key, &target.name, save_as, &bytes) {
             Ok(file) => {
                 let photo = matches!(loc, tdr_data::media::FileLoc::Photo { .. });
@@ -4455,11 +4577,13 @@ pub fn start(
     let (pics_tx, pics_rx) = std::sync::mpsc::channel::<PicJob>();
     let downloads = crate::downloads::Downloads::open(
         &paths.downloads,
+        &paths.saved,
         paths.cache.clone(),
         crate::downloads::default_folder(),
     );
+    let base = paths.saved.parent().unwrap_or(&paths.files).to_path_buf();
     spawn_userpics(
-        paths.files.clone(),
+        (paths.files.clone(), base),
         pics_rx,
         data_tx.clone(),
         up_tx.clone(),
@@ -4875,14 +4999,27 @@ fn chat_info(store: &Storage, peer: PeerKey) -> Option<DialogItem> {
 
 /// `ChooseRecipientBoxController`'s list: every chat we can write to, Saved
 /// Messages first.
-fn forward_targets(store: &Storage) -> anyhow::Result<Vec<DialogItem>> {
+fn forward_targets(store: &Storage, folders: &Folders) -> anyhow::Result<ForwardTargets> {
     let ctx = Context::load(store);
     let me = PeerKey::user(ctx.self_id);
     let mut all = store.dialogs(0, ALL_DIALOGS)?;
     all.extend(store.dialogs(1, ALL_DIALOGS)?);
+    all.retain(in_chat_list);
+    let mut in_folders: HashMap<i32, Vec<PeerKey>> = HashMap::new();
+    if folders.any() {
+        for d in &all {
+            let traits = chat_traits(store, d, &ctx);
+            for entry in &folders.entries {
+                if let FilterEntry::Folder(f) = entry
+                    && f.contains(&traits)
+                {
+                    in_folders.entry(f.id).or_default().push(d.dialog.peer);
+                }
+            }
+        }
+    }
     let mut list: Vec<DialogItem> = all
         .iter()
-        .filter(|d| in_chat_list(d))
         .map(|d| dialog_item(store, d, &ctx))
         .filter(|d| d.compose == Compose::Field && !d.is_replies)
         .collect();
@@ -4890,7 +5027,18 @@ fn forward_targets(store: &Storage) -> anyhow::Result<Vec<DialogItem>> {
         Some(at) => list[..=at].rotate_right(1),
         None => list.splice(0..0, chat_info(store, me)).for_each(drop),
     }
-    Ok(list)
+    Ok((list, in_folders))
+}
+
+/// The chats and which of them are in which folder.
+type ForwardTargets = (Vec<DialogItem>, HashMap<i32, Vec<PeerKey>>);
+
+/// A post's link (`exportDirectMessageLink`): private channels by their id.
+fn post_link(peer: PeerKey, id: i32, username: Option<String>) -> String {
+    match username {
+        Some(name) => format!("https://t.me/{name}/{id}"),
+        None => format!("https://t.me/c/{}/{id}", peer.id),
+    }
 }
 
 /// What part of the open chat's history is shown.
@@ -5968,6 +6116,29 @@ async fn run(
                             }
                         }
                     }
+                    Command::DeleteDays {
+                        peer,
+                        from,
+                        till,
+                        revoke,
+                    } => match sync.delete_days(peer, (from, till), revoke).await {
+                        Ok(applied) => {
+                            after_applied(
+                                &mut sync,
+                                &applied,
+                                open,
+                                &mut shown,
+                                shown_dialogs,
+                                &mut folders,
+                                &tx,
+                            )
+                            .await?;
+                        }
+                        Err(e) => {
+                            error!("delete days: {e}");
+                            let _ = tx.send(Update::Toast(format!("Couldn't delete: {e}")));
+                        }
+                    },
                     Command::Edit {
                         peer,
                         id,
@@ -6022,8 +6193,72 @@ async fn run(
                         }
                     },
                     Command::ForwardTargets => {
-                        let list = forward_targets(sync.store())?;
-                        let _ = tx.send(Update::ForwardTargets(list));
+                        let (list, in_folders) = forward_targets(sync.store(), &folders)?;
+                        let _ = tx.send(Update::ForwardTargets {
+                            list,
+                            folders: in_folders,
+                        });
+                    }
+                    Command::Share {
+                        to,
+                        forward,
+                        comment,
+                        toast,
+                    } => {
+                        let mut failed = None;
+                        for (peer, topic) in to {
+                            // In a topic a message replies to its root.
+                            let reply = topic.filter(|t| *t != 1).map(|t| tdr_data::OutReply {
+                                msg_id: t,
+                                top_id: Some(t),
+                                quote: None,
+                            });
+                            let mut all = Vec::new();
+                            if let Some((text, entities)) = &comment {
+                                all.push(sync.send_text(peer, text, entities, reply).await);
+                            }
+                            let topic = topic.filter(|t| *t != 1);
+                            all.push(sync.forward_messages(peer, &forward, topic).await);
+                            for result in all {
+                                match result {
+                                    Ok(applied) => {
+                                        after_applied(
+                                            &mut sync,
+                                            &applied,
+                                            open,
+                                            &mut shown,
+                                            shown_dialogs,
+                                            &mut folders,
+                                            &tx,
+                                        )
+                                        .await?;
+                                    }
+                                    Err(e) => {
+                                        error!("share: {e}");
+                                        failed = Some(format!("Couldn't forward: {e}"));
+                                    }
+                                }
+                            }
+                        }
+                        let _ = tx.send(Update::Toast(failed.unwrap_or(toast)));
+                    }
+                    Command::ShareTopics(peer) => {
+                        let topics = match sync.forum_topics(peer, TOPICS_PAGE).await {
+                            Ok(topics) => {
+                                let ctx = Context::load(sync.store());
+                                topic_items(sync.store(), peer, &topics, &ctx)
+                            }
+                            Err(e) => {
+                                error!("topics: {e}");
+                                Vec::new()
+                            }
+                        };
+                        let _ = tx.send(Update::ShareTopics { peer, topics });
+                    }
+                    Command::PostLink { peer, id } => {
+                        let row = sync.store().peer(peer)?;
+                        let name = row.as_ref().and_then(describe::username);
+                        let _ = tx.send(Update::PostLink(post_link(peer, id, name)));
                     }
                     Command::SaveSendAs { peer, chosen } => {
                         if let Err(e) = sync.save_send_as(peer, chosen).await {
@@ -6500,7 +6735,12 @@ async fn run(
                         }
                         Err(e) => error!("video userpic: {e}"),
                     },
-                    Command::FetchStream { loc, origin, size } => {
+                    Command::FetchStream {
+                        loc,
+                        origin,
+                        size,
+                        parts,
+                    } => {
                         let key = loc.key();
                         streams.retain(|_, file| {
                             file.upgrade().is_some_and(|f| !f.stopped())
@@ -6509,6 +6749,9 @@ async fn run(
                             Some(file) => file,
                             None => {
                                 let file = crate::stream::StreamFile::new(size);
+                                for (part, bytes) in &parts {
+                                    file.put(*part, bytes);
+                                }
                                 streams.insert(key.clone(), Arc::downgrade(&file));
                                 spawn_stream_download(
                                     &client,
@@ -6932,6 +7175,51 @@ async fn run(
                             }
                         };
                         let _ = tx.send(Update::BankCard { number, data });
+                    }
+                    Command::LoadPremium => {
+                        let client = client.clone();
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            match tdr_data::premium::options(&client).await {
+                                Ok(options) => {
+                                    let _ = tx.send(Update::PremiumOptions(options));
+                                }
+                                Err(e) => tracing::debug!("premium options: {e}"),
+                            }
+                        });
+                    }
+                    Command::OpenPremiumBot(url) => {
+                        let bot = match tdr_data::premium::bot_of_url(&url) {
+                            Some(bot) => Some(bot),
+                            None => match tdr_data::premium::bot_username(&client).await {
+                                Ok(name) => name.map(|n| (n, String::new())),
+                                Err(e) => {
+                                    error!("premium bot: {e}");
+                                    None
+                                }
+                            },
+                        };
+                        let opened = match bot {
+                            Some((name, param)) => match sync.resolve_username(&name).await {
+                                Ok(Some(peer)) => {
+                                    if let Err(e) = sync.start_bot(peer, &param).await {
+                                        error!("start bot: {e}");
+                                    }
+                                    let _ = tx.send(Update::Resolved { peer, msg_id: None });
+                                    send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
+                                    true
+                                }
+                                Ok(None) => false,
+                                Err(e) => {
+                                    error!("premium bot: {e}");
+                                    false
+                                }
+                            },
+                            None => false,
+                        };
+                        if !opened {
+                            let _ = tx.send(Update::Toast("Can't open the Premium bot now.".into()));
+                        }
                     }
                     Command::LoadSavedTags => {
                         let client = client.clone();
@@ -7489,7 +7777,7 @@ fn demo_formatted(date: i32) -> Vec<(bool, String, Vec<TextEntity>)> {
         (" text with ", &[]),
         ("an underlined part", &[K::Underline]),
         ("\nplain line\n", &[]),
-        ("A quoted line", &[K::Blockquote]),
+        ("A quoted line", &[K::Blockquote { collapsed: false }]),
         ("\n", &[]),
         ("Bold line", &[K::Bold]),
         ("\ncode ", &[]),
@@ -7546,7 +7834,8 @@ fn demo_formatted(date: i32) -> Vec<(bool, String, Vec<TextEntity>)> {
 /// (counts, a custom emoji) and the channel.
 fn demo_reactions(chat: i64, m: &MessageItem) -> Option<MessageReactions> {
     use describe::ReactionKey as K;
-    if m.service.is_some() {
+    // The channel's tracks have none: the time gets a line of its own there.
+    if m.service.is_some() || (chat == 4 && m.grouped_id.is_some()) {
         return None;
     }
     // Saved Messages: tags.
@@ -8394,176 +8683,33 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
         .collect()
 }
 
-/// An article with every kind of block (`tdr_data::rich`).
-fn demo_article() -> (String, Vec<TextEntity>) {
-    use describe::{BotAction, BotButton, ButtonColor, EntityKind as E};
-    use tdr_data::media::{MediaView, PhotoRef, SizeRef};
-    use tdr_data::rich::{Block, BlockStyle as S, ButtonsAlign, Marker, OBJECT, Object};
-    let picture = |id: i64, w: i32, h: i32| {
-        S::Object(Arc::new(Object::Media(vec![MediaView::Photo {
-            photo: PhotoRef {
-                id,
-                access_hash: 0,
-                file_reference: Vec::new(),
-                dc_id: 0,
-                sizes: vec![SizeRef {
-                    kind: "x".into(),
-                    w,
-                    h,
-                    size: w * h / 8,
-                }],
-                stripped: None,
-            },
-            spoiler: false,
-        }])))
+/// The topics of the demo's forum.
+fn demo_topics() -> Vec<TopicItem> {
+    let now = Local::now().timestamp() as i32;
+    let topic = |id: i32, title: &str, color: i32, text: &str, unread: i32| TopicItem {
+        id,
+        title: title.into(),
+        icon_color: color,
+        icon_emoji: (id == 9).then_some(DEMO_CUSTOM_EMOJI[0].0),
+        general: id == 1,
+        last: LastLine {
+            prefix: Some("Bob".into()),
+            text: text.into(),
+            ..Default::default()
+        },
+        time: present::dialogs_date(now - id * 3600, Local::now()),
+        unread,
+        muted: false,
+        pinned: id == 2,
+        closed: id == 11,
     };
-    let button = |text: &str, color| BotButton {
-        text: text.into(),
-        action: BotAction::Url("https://example.com/article".into()),
-        color,
-        icon: None,
-    };
-    let buttons = |align, list: Vec<BotButton>| {
-        S::Object(Arc::new(Object::Buttons {
-            align,
-            buttons: list,
-        }))
-    };
-    let object = OBJECT.to_string();
-    let object = object.as_str();
-    let number = |n: i32| Some(Marker::Number(format!("{n}.")));
-    // (text, style, gap, list depth, marker, quote)
-    type Row<'a> = (&'a str, S, u8, u8, Option<Marker>, bool);
-    let rows: Vec<Row> = vec![
-        (
-            "A trip to the northern lakes",
-            S::Heading(1),
-            0,
-            0,
-            None,
-            false,
-        ),
-        (
-            "Three days, two boats and one very wet map.",
-            S::Body,
-            4,
-            0,
-            None,
-            false,
-        ),
-        (object, picture(640, 1280, 512), 8, 0, None, false),
-        ("The first lake at dawn", S::Caption, 8, 0, None, false),
-        ("What we took", S::Heading(3), 10, 0, None, false),
-        (
-            "Everything had to fit into the two boats, so the list is short:",
-            S::Body,
-            4,
-            0,
-            None,
-            false,
-        ),
-        (
-            "A tent and sleeping bags",
-            S::Body,
-            4,
-            1,
-            Some(Marker::Bullet),
-            false,
-        ),
-        (
-            "Food for four days, mostly rice, dried fruit and more rice than anybody wanted",
-            S::Body,
-            4,
-            1,
-            Some(Marker::Bullet),
-            false,
-        ),
-        ("Salt", S::Body, 4, 2, Some(Marker::Bullet), false),
-        ("Maps", S::Body, 4, 1, Some(Marker::Task(true)), false),
-        ("The route:", S::Body, 8, 0, None, true),
-        ("North shore", S::Body, 4, 1, number(1), true),
-        ("The #islands", S::Body, 4, 1, number(2), true),
-        ("Take a dry map.", S::Pull, 8, 0, None, false),
-        (object, S::Object(Arc::new(Object::Rule)), 8, 0, None, false),
-        (
-            "We came back on Sunday evening.",
-            S::Body,
-            4,
-            0,
-            None,
-            false,
-        ),
-        (
-            object,
-            buttons(
-                ButtonsAlign::Stretch,
-                vec![button("Read the diary", ButtonColor::Primary)],
-            ),
-            8,
-            0,
-            None,
-            false,
-        ),
-        (
-            object,
-            buttons(
-                ButtonsAlign::Stretch,
-                vec![
-                    button("Map", ButtonColor::Normal),
-                    button("All the photos", ButtonColor::Success),
-                ],
-            ),
-            8,
-            0,
-            None,
-            false,
-        ),
-        ("Written in the train", S::Footer, 4, 0, None, false),
-        (object, picture(642, 900, 700), 8, 0, None, false),
-    ];
-    let mut text = String::new();
-    let mut entities = Vec::new();
-    let mut units = 0;
-    let mut quote: Option<i32> = None;
-    for (line, style, skip, depth, marker, quoted) in rows {
-        if let Some(from) = quote.filter(|_| !quoted) {
-            entities.push(describe::Entity {
-                offset: from,
-                length: units - 1 - from,
-                kind: E::Blockquote { collapsed: false },
-            });
-            quote = None;
-        }
-        if quoted && quote.is_none() {
-            quote = Some(units);
-        }
-        let length = line.encode_utf16().count() as i32;
-        let mut add = |offset, length, kind| {
-            entities.push(describe::Entity {
-                offset,
-                length,
-                kind,
-            });
-        };
-        if matches!(style, S::Heading(_)) {
-            add(units, length, E::Bold);
-        }
-        if let Some(at) = line.find('#') {
-            add(units + at as i32, length - at as i32, E::Hashtag);
-        }
-        let block = Block {
-            style,
-            skip,
-            depth,
-            marker,
-        };
-        add(units, length, E::Block(block));
-        text.push_str(line);
-        text.push('\n');
-        units += length + 1;
-    }
-    text.pop();
-    message_text(&text, &entities)
+    vec![
+        topic(2, "Chat rules", 0xFB6F5F, "Be nice to each other", 0),
+        topic(1, "General", 0, "Hi everyone!", 12),
+        topic(7, "Mockups", 0x6FB9F0, "New screens are up", 3),
+        topic(9, "Releases", 0x8EEE98, "v0.2 is out", 0),
+        topic(11, "Ideas", 0xFFD67E, "What about dark icons?", 0),
+    ]
 }
 
 /// A bot's message with inline buttons, then one with a reply keyboard.
@@ -9459,27 +9605,7 @@ pub fn start_demo(
                     continue;
                 }
                 Command::OpenForum(peer) => {
-                    let topic =
-                        |id: i32, title: &str, color: i32, text: &str, unread: i32| TopicItem {
-                            id,
-                            title: title.into(),
-                            icon_color: color,
-                            icon_emoji: (id == 9).then_some(DEMO_CUSTOM_EMOJI[0].0),
-                            general: id == 1,
-                            last: line(Some("Bob"), None, text),
-                            time: present::dialogs_date(today(9, 0) - id * 3600, Local::now()),
-                            unread,
-                            muted: false,
-                            pinned: id == 2,
-                            closed: id == 11,
-                        };
-                    let topics = vec![
-                        topic(2, "Chat rules", 0xFB6F5F, "Be nice to each other", 0),
-                        topic(1, "General", 0, "Hi everyone!", 12),
-                        topic(7, "Mockups", 0x6FB9F0, "New screens are up", 3),
-                        topic(9, "Releases", 0x8EEE98, "v0.2 is out", 0),
-                        topic(11, "Ideas", 0xFFD67E, "What about dark icons?", 0),
-                    ];
+                    let topics = demo_topics();
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     let _ = up_tx.send(Update::Topics { peer, topics });
                     continue;
@@ -9901,6 +10027,18 @@ pub fn start_demo(
                     continue;
                 }
                 Command::LoadSavedTags => {}
+                Command::LoadPremium => {
+                    let option =
+                        |months, amount| (months, "USD".to_string(), amount, String::new());
+                    let _ = up_tx.send(Update::PremiumOptions(tdr_data::premium::options_of(&[
+                        option(24, 4799),
+                        option(12, 2999),
+                        option(1, 499),
+                    ])));
+                }
+                Command::OpenPremiumBot(_) => {
+                    let _ = up_tx.send(Update::Toast("Can't open the Premium bot now.".into()));
+                }
                 Command::ToggleReaction { peer, msg_id, key } => {
                     let current = demo_reacted
                         .get(&(peer.id, msg_id))
@@ -10107,6 +10245,10 @@ pub fn start_demo(
                             let (image, size) = demo_picture(id, w, h);
                             let _ = up_tx.send(Update::MediaImage { key, image, size });
                         }
+                        tdr_data::media::FileLoc::Map { w, h, .. } => {
+                            let (image, size) = demo_picture(640, w, h);
+                            let _ = up_tx.send(Update::MediaImage { key, image, size });
+                        }
                         _ => {
                             let _ = up_tx.send(Update::MediaFailed(key));
                         }
@@ -10188,6 +10330,7 @@ pub fn start_demo(
                         }),
                     });
                 }
+                Command::DeleteDays { .. } => {}
                 Command::Delete { peer, ids, .. } => {
                     demo_deleted.extend(ids.into_iter().map(|id| (peer, id)));
                 }
@@ -10272,8 +10415,25 @@ pub fn start_demo(
                     if let Some(at) = list.iter().position(|d| d.peer == PeerKey::user(3)) {
                         list[..=at].rotate_right(1);
                     }
-                    let _ = up_tx.send(Update::ForwardTargets(list));
+                    let some = list.iter().step_by(2).map(|d| d.peer).collect();
+                    let _ = up_tx.send(Update::ForwardTargets {
+                        list,
+                        folders: HashMap::from([(1, some)]),
+                    });
                     continue;
+                }
+                Command::Share { toast, .. } => {
+                    let _ = up_tx.send(Update::Toast(toast));
+                }
+                Command::PostLink { id, .. } => {
+                    let link = format!("https://t.me/telegramtips/{id}");
+                    let _ = up_tx.send(Update::PostLink(link));
+                }
+                Command::ShareTopics(peer) => {
+                    let _ = up_tx.send(Update::ShareTopics {
+                        peer,
+                        topics: demo_topics(),
+                    });
                 }
                 Command::Send {
                     peer,
@@ -10586,9 +10746,23 @@ pub fn start_demo(
                             comments_small: (k % 3 == 0).then(|| "3".to_string()),
                         });
                     }
-                    // The last post is an article.
-                    if let Some(m) = messages.iter_mut().rev().find(|m| m.service.is_none()) {
-                        (m.text, m.entities) = demo_article();
+                    // The last post is an article, the one before three tracks.
+                    let mut last = messages.iter_mut().rev().filter(|m| m.service.is_none());
+                    let article = last.next();
+                    let tracks = demo_media_history(today(9, 0));
+                    let tracks = tracks
+                        .into_iter()
+                        .rev()
+                        .filter(|m| m.grouped_id == Some(80));
+                    for (m, track) in last.zip(tracks) {
+                        (m.text, m.entities) = (String::new(), Vec::new());
+                        (m.media, m.media_view) = (track.media, track.media_view);
+                        m.grouped_id = Some(80);
+                        m.reply = None;
+                    }
+                    if let Some(m) = article {
+                        let flat = crate::demo_article::flat();
+                        (m.text, m.entities) = message_text(&flat.text, &flat.entities);
                         (m.media, m.media_view) = (None, None);
                     }
                 }

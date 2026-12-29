@@ -529,6 +529,15 @@ pub enum EntityKind {
     CustomEmoji(i64),
     /// A block of an article (`rich::article`).
     Block(crate::rich::Block),
+    /// A block of an article that holds others.
+    Frame(crate::rich::Frame),
+    /// Highlighted text of an article (`textMarked`).
+    Marked,
+    /// A button inside of an article's text; `link`: looks like a link.
+    Button {
+        button: Box<BotButton>,
+        link: bool,
+    },
     /// A date (`messageEntityFormattedDate`): with no flags the text stays and is a
     /// link; with flags the client shows the date in that format instead.
     FormattedDate {

@@ -113,6 +113,7 @@ pub enum Icon {
     HistoryReceived,
     /// In the top right corner of a block quote (`chat/mini_quote`).
     MiniQuote,
+    MiniQuoteFlipped,
     /// In the top right corner of a code block (`chat/mini_copy`).
     MiniCopy,
     // Popup menu items (`menuIcon*`, `whenEdited`, `whenOriginal`).
@@ -199,8 +200,7 @@ pub enum Icon {
     RightsLock,
     /// The info box's microphone (`settingsDictationArt`).
     RecordFilled,
-    /// Telegram Premium's feature icons (`settingsPremiumIcon*`) and the
-    /// rows' arrow (`settingsPremiumArrow`).
+    /// Telegram Premium's feature icons (`settingsPremiumIcon*`).
     SettingsChat,
     SettingsStickers,
     SettingsEmoji,
@@ -223,7 +223,6 @@ pub enum Icon {
     PremiumRich,
     PremiumChecklist,
     PremiumPeerColors,
-    PremiumArrow,
     // `Window::ConnectionState`: the box's round ends and their shadow (the body
     // between them is drawn).
     ConnectingLeft,
@@ -248,7 +247,11 @@ pub enum Icon {
     // The login screens.
     IntroQrPlane,
     IntroCountryDropdown,
+    /// Turned over (`intro_country_dropdown-flip_vertical`).
+    DropdownFlipped,
     BoxBack,
+    /// `box_button_back-flip_horizontal`.
+    BoxForward,
     // Settings (`menuIcon*`) and its top bar.
     MenuAddAccount,
     MenuLeave,
@@ -537,7 +540,6 @@ impl Icon {
             Icon::PremiumRich => svg_bytes!("settings__premium__rich", 24, 24),
             Icon::PremiumChecklist => svg_bytes!("settings__premium__checklist", 24, 24),
             Icon::PremiumPeerColors => svg_bytes!("settings__premium__peer_colors", 24, 24),
-            Icon::PremiumArrow => Source::Png(icon_bytes!("settings__premium__arrow")),
             Icon::ConnectingLeft => Source::Png(icon_bytes!("connecting_left")),
             Icon::ConnectingRight => Source::Png(icon_bytes!("connecting_right")),
             Icon::ConnectingLeftShadow => Source::Png(icon_bytes!("connecting_left_shadow")),
@@ -559,8 +561,10 @@ impl Icon {
                 Source::Png(icon_bytes!("dialogs__dialogs_menu_unread_dot"))
             }
             Icon::IntroQrPlane => Source::Png(icon_bytes!("intro_qr_plane")),
-            Icon::IntroCountryDropdown => Source::Png(icon_bytes!("intro_country_dropdown")),
-            Icon::BoxBack => Source::Png(icon_bytes!("box_button_back")),
+            Icon::IntroCountryDropdown | Icon::DropdownFlipped => {
+                Source::Png(icon_bytes!("intro_country_dropdown"))
+            }
+            Icon::BoxBack | Icon::BoxForward => Source::Png(icon_bytes!("box_button_back")),
             Icon::MenuAddAccount => Source::Png(icon_bytes!("menu__add_account")),
             Icon::MenuLeave => Source::Png(icon_bytes!("menu__leave")),
             Icon::MenuQrCode => Source::Png(icon_bytes!("menu__qr_code")),
@@ -733,7 +737,7 @@ impl Icon {
             Icon::MenuSpoiler => icon_bytes!("menu__spoiler_on"),
             Icon::Back => icon_bytes!("info__info_back"),
             Icon::SlideShadow => icon_bytes!("slide_shadow"),
-            Icon::MiniQuote => icon_bytes!("chat__mini_quote"),
+            Icon::MiniQuote | Icon::MiniQuoteFlipped => icon_bytes!("chat__mini_quote"),
             Icon::MiniCopy => icon_bytes!("chat__mini_copy"),
             Icon::MenuReply => icon_bytes!("menu__reply"),
             Icon::MenuEdit => icon_bytes!("menu__edit"),
@@ -875,9 +879,12 @@ fn tinted(icon: Icon, color: Color, scale_factor: f32) -> Arc<Tinted> {
     }
     if matches!(
         icon,
-        Icon::UpArrow | Icon::ExpandArrowSmall | Icon::CalendarUp
+        Icon::UpArrow | Icon::ExpandArrowSmall | Icon::CalendarUp | Icon::DropdownFlipped
     ) {
         image::imageops::flip_vertical_in_place(&mut mask);
+    }
+    if matches!(icon, Icon::MiniQuoteFlipped | Icon::BoxForward) {
+        image::imageops::flip_horizontal_in_place(&mut mask);
     }
     let rgba = color.rgba();
     let (r, g, b, a) = (
@@ -1029,9 +1036,10 @@ pub fn premium_star_image(
         let gradient = format!(
             "<linearGradient id='Gradient2' x1='0' x2='1' y1='1' y2='0'>{stops}</linearGradient>"
         );
+        // The fill first: the gradient may have "#ffffff" of its own.
         let svg = svg
-            .replace("gradientPlaceholder", &gradient)
-            .replace("#fff", "url(#Gradient2)");
+            .replace("#fff", "url(#Gradient2)")
+            .replace("gradientPlaceholder", &gradient);
         let n = device as u32;
         let mut out = image::RgbaImage::new(n + 2 * PAD, n + 2 * PAD);
         if let (Ok(tree), Some(mut pixmap)) = (
@@ -1425,6 +1433,37 @@ pub fn tag_shape_images(
     let images = (cut(0, left), cut(left, w));
     TAGS.lock().unwrap().insert(key, images.clone());
     images
+}
+
+/// `Ui::CreateTopBgGradient`: `center` in the middle, `edge` from half the
+/// height on; `w` x `h` device pixels. The last one is kept.
+pub fn radial_image(w: u32, h: u32, center: gpui::Rgba, edge: gpui::Rgba) -> Arc<RenderImage> {
+    type Key = (u32, u32, u32, u32);
+    static LAST: Mutex<Option<(Key, Arc<RenderImage>)>> = Mutex::new(None);
+    let (w, h) = (w.max(1), h.max(1));
+    let key = (w, h, u32::from(center), u32::from(edge));
+    let mut last = LAST.lock().unwrap();
+    if let Some((_, image)) = last.as_ref().filter(|(k, _)| *k == key) {
+        return image.clone();
+    }
+    let (cx, cy) = (w as f32 / 2., h as f32 / 2.);
+    let out = image::RgbaImage::from_fn(w, h, |x, y| {
+        let away = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy) / cy;
+        let t = away.min(1.);
+        let mix = |a: f32, b: f32| ((a + (b - a) * t) * 255.).round() as u8;
+        // GPUI expects BGRA.
+        image::Rgba([
+            mix(center.b, edge.b),
+            mix(center.g, edge.g),
+            mix(center.r, edge.r),
+            255,
+        ])
+    });
+    let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+        out
+    )]));
+    *last = Some((key, image.clone()));
+    image
 }
 
 /// A linear gradient from `start` to `end` (fractions of the size) through

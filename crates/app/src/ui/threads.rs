@@ -525,6 +525,39 @@ impl MainView {
 
     /// A topic's row (`Dialogs::Ui::PaintRow` with `forumTopicRow`): its icon, its
     /// title and time, the last message's sender and text, the unread count.
+    /// A topic's icon: its custom emoji or the colored one with its letter.
+    pub(super) fn topic_picture(
+        &self,
+        topic: &TopicItem,
+        size: f32,
+        color: tdr_theme::Color,
+        window: &Window,
+    ) -> AnyElement {
+        match topic.icon_emoji {
+            // `Data::ForumTopic::iconId`: its custom emoji.
+            Some(id) => {
+                let side = (lg(size) * scale::get()).round() as u32;
+                let color: gpui::Hsla = c(color).into();
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        crate::custom_emoji::paint(id, bounds.origin, side, color, window);
+                    },
+                )
+                .size(px(size))
+                .into_any_element()
+            }
+            None => crate::icons::topic_icon(
+                topic.icon_color,
+                topic.general,
+                &topic.title,
+                size,
+                color,
+                window,
+            ),
+        }
+    }
+
     fn render_topic_row(
         &self,
         peer: PeerKey,
@@ -625,39 +658,7 @@ impl MainView {
                     .absolute()
                     .left(px(TOPIC_ICON_POSITION.0))
                     .top(px(TOPIC_ICON_POSITION.1))
-                    .child(match topic.icon_emoji {
-                        // `Data::ForumTopic::iconId`: its custom emoji.
-                        Some(id) => {
-                            let side = (lg(TOPIC_ICON) * scale::get()).round() as u32;
-                            let color: gpui::Hsla = c(text_fg).into();
-                            gpui::canvas(
-                                |_, _, _| {},
-                                move |bounds, _, window, _| {
-                                    crate::custom_emoji::paint(
-                                        id,
-                                        bounds.origin,
-                                        side,
-                                        color,
-                                        window,
-                                    );
-                                },
-                            )
-                            .size(px(TOPIC_ICON))
-                            .into_any_element()
-                        }
-                        None => crate::icons::topic_icon(
-                            topic.icon_color,
-                            topic.general,
-                            &topic.title,
-                            TOPIC_ICON,
-                            if active {
-                                p.dialogs_text_fg_active
-                            } else {
-                                p.dialogs_text_fg
-                            },
-                            window,
-                        ),
-                    }),
+                    .child(self.topic_picture(topic, TOPIC_ICON, text_fg, window)),
             )
             .child(
                 div()

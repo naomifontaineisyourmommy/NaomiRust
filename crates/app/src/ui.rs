@@ -34,14 +34,17 @@ pub(crate) use chrome::paint_radial;
 mod ai_compose;
 mod archive;
 pub(crate) mod article;
+mod autoscroll;
 mod bot_keyboard;
 mod calls_settings;
+mod chat_switch;
 mod chrome;
 mod corner_reaction;
 mod country_box;
 mod dates;
 mod devices;
 mod dictation;
+mod dictation_header;
 mod downloads;
 mod emoji_panel;
 mod emoji_preview;
@@ -62,6 +65,7 @@ mod message_actions;
 mod message_text;
 mod pinned_bar;
 mod premium;
+mod premium_fx;
 mod reactions;
 mod reactions_panel;
 mod record_bar;
@@ -73,6 +77,7 @@ mod send_action;
 mod send_as_box;
 mod send_flight;
 mod settings;
+mod share_box;
 mod skeleton;
 mod stories;
 mod threads;
@@ -954,6 +959,8 @@ enum Area {
     Emoji,
     /// The search over the chat list.
     Search,
+    /// The chats of "Share to".
+    Share,
 }
 
 /// Where a chat's row stands.
@@ -973,7 +980,7 @@ impl Area {
             Area::History => (12., 3.),
             // The emoji panel's too: tdesktop's `emojiScroll` (7 px, a 3 px bar)
             // is too thin to grab (docs/ARCHITECTURE.md).
-            Area::Dialogs | Area::Settings | Area::Emoji | Area::Search => (10., 2.),
+            Area::Dialogs | Area::Settings | Area::Emoji | Area::Search | Area::Share => (10., 2.),
         }
     }
 }
@@ -1041,6 +1048,7 @@ pub struct MainView {
     /// The held custom emoji's large preview.
     emoji_preview: emoji_preview::EmojiPreview,
     reactions_ui: reactions::ReactionsUi,
+    premium_ui: premium::PremiumUi,
     reaction_fx: reactions::ReactionFx,
     corner_ui: corner_reaction::CornerUi,
     media_ui: media::MediaUi,
@@ -1056,6 +1064,8 @@ pub struct MainView {
     column_drag: Option<ColumnDrag>,
     row_press: Option<RowPress>,
     pin_drag: Option<PinDrag>,
+    /// A wide table of an article moved by its bar.
+    table_drag: Option<article::TableDrag>,
     /// Rows sliding into place after a reorder: offset at the start, start time.
     row_shifts: HashMap<PeerKey, (f32, Instant)>,
     /// The order just set by a drag, kept on incoming lists until they have it.
@@ -1086,6 +1096,19 @@ pub struct MainView {
     search_ui: search::SearchUi,
     stories_ui: stories::StoriesUi,
     search_bar: Scrollbar,
+    share_bar: Scrollbar,
+    /// The middle button's scrolling.
+    autoscroll: Option<autoscroll::Autoscroll>,
+    autoscroll_serial: u64,
+    /// "Also delete for ..." in the calendar's "Clear history".
+    clear_revoke: bool,
+    /// Ctrl+Tab.
+    chat_switch: Option<chat_switch::ChatSwitch>,
+    /// The chat and the thread in it that were open at the last frame.
+    last_opened: Option<(PeerKey, Option<Option<i32>>)>,
+    _chat_switch_keys: gpui::Subscription,
+    /// The window this view was last drawn in.
+    window_handle: Option<gpui::AnyWindowHandle>,
     /// Show this chat's row once the chat list has it (it joins it when opened).
     reveal_pending: Option<PeerKey>,
     /// Chats left this session with their place, as tdesktop keeps every history's
@@ -1206,6 +1229,10 @@ pub struct MainView {
     /// the message being edited (`ui/message_actions.rs`).
     deleting: Option<message_actions::Deleting>,
     forward_box: Option<message_actions::ForwardBox>,
+    /// "Share to".
+    share_box: Option<share_box::ShareBox>,
+    /// The bar of a box's tabs.
+    box_tabs: std::cell::Cell<chrome::BoxTabs>,
     forwarding: HashMap<PeerKey, forward_options::Forwarding>,
     forward_options: Option<forward_options::ForwardOptionsBox>,
     editing: Option<message_actions::Editing>,
@@ -1442,6 +1469,7 @@ impl MainView {
                 _ => None,
             };
             layers.pages.borrow_mut().extend(page);
+            let _ = commands.send(Command::LoadPremium);
         }
         if accounts.read(cx).is_demo() && std::env::args().any(|a| a == "--transcription") {
             layers.show_layer(layers::LayerBox::Transcription);
@@ -1487,6 +1515,7 @@ impl MainView {
             custom_locked,
             emoji_preview: Default::default(),
             reactions_ui: Default::default(),
+            premium_ui: Default::default(),
             reaction_fx: Default::default(),
             corner_ui: Default::default(),
             media_ui: Default::default(),
@@ -1496,6 +1525,7 @@ impl MainView {
             column_drag: None,
             row_press: None,
             pin_drag: None,
+            table_drag: None,
             row_shifts: HashMap::new(),
             pinned_override: None,
             suppress_open: false,
@@ -1515,6 +1545,14 @@ impl MainView {
             search_ui: Default::default(),
             stories_ui: Default::default(),
             search_bar: Default::default(),
+            share_bar: Default::default(),
+            autoscroll: None,
+            autoscroll_serial: 0,
+            clear_revoke: false,
+            chat_switch: None,
+            last_opened: None,
+            _chat_switch_keys: Self::chat_switch_keys(cx),
+            window_handle: None,
             reveal_pending: None,
             remembered: HashMap::new(),
             back_stack: Vec::new(),
@@ -1574,6 +1612,8 @@ impl MainView {
             select: Default::default(),
             deleting: None,
             forward_box: None,
+            share_box: None,
+            box_tabs: Default::default(),
             forward_options: None,
             forwarding: HashMap::new(),
             editing: None,
@@ -2144,6 +2184,8 @@ impl MainView {
             || self.settings_bar.drag.is_some()
             || self.emoji_bar.drag.is_some()
             || self.search_bar.drag.is_some()
+            || self.share_bar.drag.is_some()
+            || self.table_drag.is_some()
             || self.record.held()
     }
 
@@ -2170,11 +2212,14 @@ impl MainView {
         self.drag_scrollbar(Area::Dialogs, e.position.y, cx);
         self.drag_scrollbar(Area::Settings, e.position.y, cx);
         self.drag_scrollbar(Area::Search, e.position.y, cx);
+        self.drag_scrollbar(Area::Share, e.position.y, cx);
         self.drag_scrollbar(Area::Emoji, e.position.y, cx);
+        self.table_drag_moved(f32::from(e.position.x), cx);
         self.record_mouse_moved(e.position, cx);
     }
 
     fn drag_ended(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.table_drag = None;
         self.row_press = None;
         self.apple_released(cx);
         self.finish_pin_drag(cx);
@@ -2190,6 +2235,7 @@ impl MainView {
         self.end_drag(Area::Dialogs, cx);
         self.end_drag(Area::Settings, cx);
         self.end_drag(Area::Search, cx);
+        self.end_drag(Area::Share, cx);
         self.end_drag(Area::Emoji, cx);
         self.record_released(cx);
     }
@@ -2717,6 +2763,10 @@ impl MainView {
                 self.animated_emoji_came(list);
                 cx.notify();
             }
+            Update::PremiumOptions(options) => {
+                self.premium_ui.set_options(options);
+                cx.notify();
+            }
             Update::SavedTags(tags) => {
                 self.reactions_ui.my_tags = tags;
                 cx.notify();
@@ -2912,7 +2962,16 @@ impl MainView {
             Update::TranscribeTrials { left, until } => self.trials_came(left, until),
             Update::SendFailed { peer, text } => self.send_failed(peer, text, cx),
             Update::Edited { peer, id, error } => self.edited(peer, id, error, cx),
-            Update::ForwardTargets(list) => self.forward_targets_came(list),
+            Update::ForwardTargets { list, folders } => {
+                self.share_targets_came(&list, folders);
+                self.forward_targets_came(list);
+            }
+            Update::ShareTopics { peer, topics } => self.share_topics_came(peer, topics),
+            Update::PostLink(url) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+                let icon = Some(crate::toast::ToastIcon::Copy);
+                self.show_toast("Link copied to clipboard.", icon);
+            }
             Update::UnreadReactions { peer, ids } => {
                 let seen = &self.reactions_seen;
                 let ids: Vec<i32> = ids
@@ -2991,6 +3050,10 @@ impl MainView {
             Update::BankCard { number, data } => self.bank_card_resolved(&number, data),
             Update::Resolved { peer, msg_id } => {
                 self.text_ui.pending_open = Some((peer, msg_id));
+                // The Premium bot's chat opens from its page.
+                if self.layers.settings_shown() && self.layers.page() == layers::Page::Premium {
+                    self.layers.hide_all();
+                }
             }
             Update::Fatal(e) => self.fatal = Some(e),
             // `Accounts` takes the account away.
@@ -3365,6 +3428,7 @@ impl MainView {
             Area::Settings => &mut self.settings_bar,
             Area::Emoji => &mut self.emoji_bar,
             Area::Search => &mut self.search_bar,
+            Area::Share => &mut self.share_bar,
         }
     }
 
@@ -3375,6 +3439,7 @@ impl MainView {
             Area::Settings => &self.settings_bar,
             Area::Emoji => &self.emoji_bar,
             Area::Search => &self.search_bar,
+            Area::Share => &self.share_bar,
         }
     }
 
@@ -3542,6 +3607,10 @@ impl MainView {
     /// Esc: closes the main menu, or else the open chat (back to "Select a chat"), as
     /// in tdesktop.
     fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.autoscroll_stop() {
+            cx.notify();
+            return;
+        }
         // The field's emoji suggestions first (`SuggestionsController`'s Escape).
         if self.emoji_suggest.borrow().visible() {
             self.emoji_suggest.borrow_mut().hide();
@@ -3550,7 +3619,9 @@ impl MainView {
         }
         if self.hide_menu() || (!self.layers.any() && self.hide_place_menu()) {
         } else if self.layers.any() {
-            self.layers.hide_current();
+            if !self.calendar_cancel_selection() {
+                self.layers.hide_current();
+            }
         } else if self.search_focused() {
             // `Widget::escape`: the search field has the focus.
             self.cancel_search(window, cx);
@@ -3780,6 +3851,17 @@ impl MainView {
                     -f32::from(s.offset().y),
                 )
             }
+            Area::Share => {
+                let Some(b) = &self.share_box else {
+                    return (0., 0., 0.);
+                };
+                let s = b.scroll.0.borrow().base_handle.clone();
+                (
+                    f32::from(s.bounds().size.height),
+                    f32::from(s.max_offset().height),
+                    -f32::from(s.offset().y),
+                )
+            }
             Area::Search => {
                 let s = self.search_scroll();
                 (
@@ -3812,6 +3894,12 @@ impl MainView {
             }
             Area::Search => {
                 self.search_scroll().set_offset(point(px(0.), px(-target)));
+            }
+            Area::Share => {
+                if let Some(b) = &self.share_box {
+                    let base = b.scroll.0.borrow().base_handle.clone();
+                    base.set_offset(point(px(0.), px(-target)));
+                }
             }
             Area::Emoji => {
                 self.emoji_panel
@@ -5093,7 +5181,7 @@ impl MainView {
             .map_or(0., |r| reply_box::max_width(r, window));
         // The media's width counts as the text's (it spans the whole bubble).
         let media_inner = plan.as_ref().filter(|_| !bubbleless).map_or(0., |p| {
-            self.media_max_width(p, text_item, window) - 2. * pad_x
+            self.media_max_width(p, text_item, skip_w, window) - 2. * pad_x
         });
         // `performCountOptimalSize`: with media in the bubble the name, the
         // forward and the reply don't widen it (they are cut); photos,
@@ -5440,7 +5528,12 @@ impl MainView {
                 let (top, bottom) = (!something_above, !something_below);
                 let round_bottom = bottom && comments.is_none();
                 let w = inner + 2. * pad_x;
-                let h = self.media_height(plan, w, (top, bottom), inner, window);
+                let mut h = self.media_height(plan, w, (top, bottom), inner, window);
+                let long_info =
+                    views.is_some() || item.edited || post.is_some_and(|p| p.signature.is_some());
+                if bottom && self.file_info_line(plan, w, (info_w, long_info), window) {
+                    h += skip_h;
+                }
                 media_h = h;
                 let zero = gpui::px(0.);
                 let corners = gpui::Corners {
@@ -6207,8 +6300,7 @@ impl MainView {
                         let (id, live) = (item.id, pane.live);
                         move |_, window, cx| {
                             if live {
-                                let _ = view
-                                    .update(cx, |this, cx| this.forward_message(id, window, cx));
+                                let _ = view.update(cx, |this, cx| this.fast_share(id, window, cx));
                             }
                         }
                     })
@@ -6339,6 +6431,7 @@ impl MainView {
                         this.open_message_menu(text_key, None, None, e.position);
                         cx.notify();
                     });
+                    cx.stop_propagation();
                 }
             });
         // The jumped-to message's highlight (`paintHighlight`): the row, from
@@ -6890,7 +6983,7 @@ impl MainView {
                 p.history_scroll_bar_bg,
                 p.history_scroll_bar_bg_over,
             ),
-            Area::Dialogs | Area::Settings | Area::Emoji | Area::Search => (
+            Area::Dialogs | Area::Settings | Area::Emoji | Area::Search | Area::Share => (
                 p.scroll_bg,
                 p.scroll_bg_over,
                 p.scroll_bar_bg,
@@ -6917,6 +7010,7 @@ impl MainView {
             Area::Settings => "settings-scrollbar",
             Area::Emoji => "emoji-scrollbar",
             Area::Search => "search-scrollbar",
+            Area::Share => "share-scrollbar",
         };
         Some(
             div()
@@ -6935,7 +7029,7 @@ impl MainView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
-                        if area == Area::Search {
+                        if matches!(area, Area::Search | Area::Share) {
                             // The field keeps the focus, else the search closes.
                             window.prevent_default();
                         }
@@ -6977,6 +7071,7 @@ impl MainView {
                                 Area::Settings => "settings-scroll-bar",
                                 Area::Emoji => "emoji-scroll-bar",
                                 Area::Search => "search-scroll-bar",
+                                Area::Share => "share-scroll-bar",
                             })
                             .absolute()
                             .top(gpui::px(bar_top))
@@ -7266,6 +7361,9 @@ impl MainView {
             Area::Settings => f32::from(self.layers.settings_scroll.bounds().origin.y),
             Area::Emoji => f32::from(self.emoji_panel.scroll.bounds().origin.y),
             Area::Search => f32::from(self.search_scroll().bounds().origin.y),
+            Area::Share => self.share_box.as_ref().map_or(0., |b| {
+                f32::from(b.scroll.0.borrow().base_handle.bounds().origin.y)
+            }),
         }
     }
 
@@ -7476,6 +7574,7 @@ impl Render for MainView {
         self.custom_locked.set(self.custom_emoji_locked(cx));
         self.step_download_bar(window);
         self.step_focus(window, cx);
+        self.step_chat_switch(window, cx);
         self.step_search(window, cx);
         self.step_stories(window);
         self.ask_reactions();
@@ -7600,6 +7699,7 @@ impl MainView {
             Area::Settings,
             Area::Emoji,
             Area::Search,
+            Area::Share,
         ] {
             let (_, max, _) = self.scroll_metrics(area);
             if self
@@ -7614,7 +7714,8 @@ impl MainView {
         let bars_busy = self.history_bar.tick()
             | self.dialogs_bar.tick()
             | self.settings_bar.tick()
-            | self.search_bar.tick();
+            | self.search_bar.tick()
+            | self.share_bar.tick();
         // The floating date: shown while scrolling, hidden a second later, fading.
         let date_on = self
             .history_bar
@@ -8025,7 +8126,9 @@ impl MainView {
                     )
                     .child(userpics)
                     .children(self.render_selection_layer(cx))
-                    .child(dates)
+                    .child(dates);
+                let feed = self
+                    .with_autoscroll(feed, cx)
                     .children(scrollbar)
                     .children(to_down)
                     .children(self.render_unread_reactions_button(down_shown, window, cx));
@@ -8344,6 +8447,11 @@ impl MainView {
                     this.search_in_open_chat(window, cx);
                 }
             }))
+            .on_modifiers_changed(cx.listener(
+                |this, e: &gpui::ModifiersChangedEvent, window, cx| {
+                    this.chat_switch_modifiers(e.modifiers, window, cx);
+                },
+            ))
             // The AI apply hotkey (and its recorder) before the field sees the keys.
             .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
                 if this.ai_hotkey_key(e, window, cx) {
@@ -8367,6 +8475,7 @@ impl MainView {
             }))
             .child(self.render_title_bar(window, cx))
             .child(body)
+            .children(self.render_chat_switch(window, cx))
             .children(flight_el)
             .children(layers)
             // Over everything painted before (images included).

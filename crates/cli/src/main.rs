@@ -141,6 +141,7 @@ async fn main() -> Result<()> {
         ["probe", "media"] => probe_media().await,
         ["probe", "download-speed"] => probe_download_speed().await,
         ["probe", "cache-layers"] => probe_cache_layers(),
+        ["probe", "premium"] => probe_premium().await,
         ["probe", "devices"] => probe_devices(),
         ["probe", "record"] => probe_record(),
         ["probe", "transcribe"] => probe_transcribe(false, false).await,
@@ -1731,6 +1732,26 @@ async fn probe_members() -> Result<()> {
             got.map(|l| l.len())
         );
     }
+    Ok(())
+}
+
+/// What Premium costs and whether the bot that sells it is known (nothing is
+/// bought or sent).
+async fn probe_premium() -> Result<()> {
+    let client = logged_in()?;
+    for o in tdr_data::premium::options(&client).await? {
+        println!(
+            "{} months: {} {} (-{}%), {} a month, bot link read: {}",
+            o.months,
+            o.amount,
+            o.currency,
+            o.discount,
+            o.per_month,
+            tdr_data::premium::bot_of_url(&o.bot_url).is_some()
+        );
+    }
+    let bot = tdr_data::premium::bot_username(&client).await?;
+    println!("the config's bot: {}", bot.as_deref().unwrap_or("none"));
     Ok(())
 }
 

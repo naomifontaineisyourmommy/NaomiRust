@@ -519,6 +519,10 @@ impl MainView {
         rich: Option<&Rich>,
         at: Point<Pixels>,
     ) {
+        // The article's photo under the mouse.
+        let photo = (self.text_ui.menu_photo.take())
+            .filter(|(id, _)| *id == key.1)
+            .map(|(_, photo)| photo);
         let Some(item) = self.messages.iter().find(|m| m.id == key.1) else {
             return;
         };
@@ -602,6 +606,15 @@ impl MainView {
             });
         }
         self.document_entries(item, &mut e);
+        if let Some(photo) = photo
+            && !item.perms.noforwards
+        {
+            e.push(Entry::action(
+                "Save Image",
+                Icon::MenuDownload,
+                MenuAction::SaveArticlePhoto(item.id, Box::new(photo)),
+            ));
+        }
         if !upon_selected && link_copy.is_none() && !item.text.is_empty() {
             e.push(Entry::action(
                 "Copy Text",
@@ -1170,6 +1183,9 @@ impl MainView {
             MenuAction::CancelDownload(key) => self.cancel_file_download(&key),
             MenuAction::ShowInFolder(path) => cx.reveal_path(&path),
             MenuAction::SaveAs(id) => self.save_message_as(id, window, cx),
+            MenuAction::SaveArticlePhoto(id, photo) => {
+                self.save_article_photo(id, &photo, window, cx);
+            }
             MenuAction::DeleteAllDownloads => self.delete_all_downloads_chosen(),
             MenuAction::DeleteSelected => self.ask_delete_selected(window, cx),
             MenuAction::ClearSelection => {

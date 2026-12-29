@@ -123,7 +123,7 @@ impl Tray {
             );
 
             let size = GetSystemMetrics(SM_CXSMICON).max(16) as u32;
-            let icon = create_icon(&render_icon(size)?, size)?;
+            let icon = create_icon(&render_icon(size)?, size, None)?;
             let mut data = NOTIFYICONDATAW {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
@@ -309,8 +309,9 @@ fn render_icon(size: u32) -> Option<Vec<u8>> {
     )
 }
 
-/// A 32-bit icon with alpha from straight RGBA pixels.
-unsafe fn create_icon(rgba: &[u8], size: u32) -> Option<HICON> {
+/// A 32-bit icon with alpha from straight RGBA pixels; with `hot`, the place it
+/// points with in both directions, a mouse cursor.
+pub(crate) unsafe fn create_icon(rgba: &[u8], size: u32, hot: Option<u32>) -> Option<HICON> {
     unsafe {
         let header = BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -335,10 +336,11 @@ unsafe fn create_icon(rgba: &[u8], size: u32) -> Option<HICON> {
         }
         let mask = CreateBitmap(size as i32, size as i32, 1, 1, None);
         let icon = CreateIconIndirect(&ICONINFO {
-            fIcon: true.into(),
+            fIcon: hot.is_none().into(),
+            xHotspot: hot.unwrap_or(0),
+            yHotspot: hot.unwrap_or(0),
             hbmMask: mask,
             hbmColor: color,
-            ..Default::default()
         });
         let _ = DeleteObject(HGDIOBJ(color.0));
         let _ = DeleteObject(HGDIOBJ(mask.0));

@@ -12,7 +12,9 @@ use tdr_data::tdr_storage::PeerKey;
 
 use super::MainView;
 use crate::bridge::{Command, MessageItem};
-use crate::rich_text::{Hit, Layout, Link, Measured, TextColors, TextEntity, TextEvent, TextState};
+use crate::rich_text::{
+    ArticleColors, Hit, Layout, Link, Measured, TextColors, TextEntity, TextEvent, TextState, View,
+};
 use crate::toast::{Toast, ToastIcon};
 
 /// A message of a chat.
@@ -25,8 +27,9 @@ const CACHE_LIMIT: usize = 3000;
 const CACHE_SOFT_LIMIT: usize = 300;
 const CACHE_KEEP: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// A layout's width, skip block (as bits) and `flush_top`.
-type LayoutKey = (u32, u32, u32, bool);
+/// A layout's width, skip block (as bits), `flush_top` and what the reader
+/// opened in it.
+type LayoutKey = (u32, u32, u32, bool, View);
 
 pub(super) struct RichEntry {
     text: String,
@@ -65,6 +68,10 @@ pub(super) struct TextUi {
     pub(super) press: Option<TextPress>,
     /// Messages whose spoilers were clicked open (all of a text at once).
     pub(super) revealed: HashMap<TextKey, Instant>,
+    /// Quotes and details opened or closed, tables moved sideways.
+    pub(super) views: HashMap<TextKey, View>,
+    /// The picture shown of a slideshow, by its paragraph; the one it came from.
+    pub(super) slides: HashMap<(TextKey, usize), super::article::Slide>,
     /// Open this chat at the next frame (a resolved username; needs the window).
     pub(super) pending_open: Option<(PeerKey, Option<i32>)>,
     pub(super) toast: Option<Toast>,
@@ -72,6 +79,8 @@ pub(super) struct TextUi {
     pub(super) code_hint: Option<super::menus::CodeHint>,
     /// The chat the revealed spoilers belong to.
     revealed_peer: Option<PeerKey>,
+    /// The article photo the right button was pressed on, for the menu.
+    pub(super) menu_photo: Option<(i32, tdr_data::media::PhotoRef)>,
     /// The press reaction on a link or code.
     ripple: Option<TextRipple>,
     /// Code just copied: its hint stays away until the mouse leaves that line.
@@ -227,6 +236,56 @@ const RESERVED: &[&str] = &[
     "msg",
 ];
 
+impl ArticleColors {
+    /// `messageMarkdown` and its outgoing variant.
+    fn of(out: bool, p: &tdr_theme::Palette) -> Self {
+        use super::c;
+        let with = |color, alpha: f32| {
+            let mut color = c(color);
+            color.a *= alpha;
+            color.into()
+        };
+        let (accent, primary) = if out {
+            let bar = p.msg_out_reply_bar_color;
+            (bar, (with(bar, 1.), with(p.msg_out_bg, 1.)))
+        } else {
+            let bg = with(p.active_button_bg, 1.);
+            (p.window_active_text_fg, (bg, with(p.active_button_fg, 1.)))
+        };
+        let tints = [
+            with(accent, 1.),
+            with(p.history_peer2_name_fg, 1.),
+            with(p.history_peer1_name_fg, 1.),
+        ];
+        if out {
+            Self {
+                cell: with(p.msg_out_reply_bar_color, 0.12),
+                border: with(p.msg_out_reply_bar_color, 0.36),
+                divider: with(p.msg_out_date_fg, 0.5),
+                accent: with(accent, 1.),
+                mark: with(p.msg_out_reply_bar_color, 0.12),
+                done: (with(p.msg_file_out_bg, 1.), with(p.msg_out_bg, 1.)),
+                tints,
+                primary,
+            }
+        } else {
+            Self {
+                cell: with(p.window_bg_over, 1.),
+                border: with(p.input_border_fg, 1.),
+                divider: with(p.box_divider_bg, 1.),
+                accent: with(accent, 1.),
+                mark: with(p.msg_in_reply_bar_color, 0.12),
+                done: (
+                    with(p.msg_file_in_bg, 1.),
+                    with(p.history_file_in_icon_fg, 1.),
+                ),
+                tints,
+                primary,
+            }
+        }
+    }
+}
+
 impl MainView {
     /// The measured text of a message (cached until its text or the scale changes).
     pub(super) fn rich_measured(
@@ -322,11 +381,13 @@ impl MainView {
         skip: (f32, f32),
         flush_top: bool,
     ) -> Rc<Layout> {
+        let view = self.text_ui.views.get(&key).cloned().unwrap_or_default();
         let size = (
             width.to_bits(),
             skip.0.to_bits(),
             skip.1.to_bits(),
             flush_top,
+            view.clone(),
         );
         let mut cache = self.text_ui.cache.borrow_mut();
         if let Some(e) = cache.get_mut(&key)
@@ -337,11 +398,11 @@ impl MainView {
             {
                 return layout.clone();
             }
-            let layout = Rc::new(measured.layout_flush(width, skip, flush_top));
+            let layout = Rc::new(measured.layout_flush(width, skip, flush_top, &view));
             e.layout = Some((size, layout.clone()));
             return layout;
         }
-        Rc::new(measured.layout_flush(width, skip, flush_top))
+        Rc::new(measured.layout_flush(width, skip, flush_top, &view))
     }
 
     /// Drops the measured texts not used lately once there are many.
@@ -361,6 +422,7 @@ impl MainView {
             .as_ref()
             .and_then(|f| f.author.as_ref().map(|a| a.color))
             .unwrap_or(item.author.color);
+        let article = ArticleColors::of(item.out, p);
         // `SyntaxHighlightColors`.
         let syntax = [
             p.statistics_chart_line_lightblue,
@@ -390,6 +452,7 @@ impl MainView {
                 quote: p.msg_out_reply_bar_color,
                 dark: self.dark,
                 syntax,
+                article,
                 copy_hint: true,
                 full_width_selection: true,
             }
@@ -411,6 +474,7 @@ impl MainView {
                 quote: super::name_color(p, content_color),
                 dark: self.dark,
                 syntax,
+                article,
                 copy_hint: true,
                 full_width_selection: true,
             }
@@ -495,7 +559,11 @@ impl MainView {
                         });
                     }
                 }
-                if hidden_spoiler || hit.link.is_some() || hit.pre_header.is_some() {
+                if hidden_spoiler
+                    || hit.link.is_some()
+                    || hit.pre_header.is_some()
+                    || (hit.toggle.is_some() && !shift && click_count == 1)
+                {
                     self.text_ui.press = Some(TextPress { key, hit });
                     cx.notify();
                     return;
@@ -626,6 +694,8 @@ impl MainView {
                         && let Some(link) = layout.rich().link(link).cloned()
                     {
                         self.activate_link(key, link, &hit, layout, window, cx);
+                    } else if let Some(id) = press.hit.toggle.filter(|t| hit.toggle == Some(*t)) {
+                        self.toggle_text_part(key, id);
                     }
                 }
                 if let Some(s) = &mut self.text_ui.selection
@@ -655,6 +725,19 @@ impl MainView {
                 }
             }
         }
+    }
+
+    /// Opens or closes a long quote or details (`toggleDetails`).
+    fn toggle_text_part(&mut self, key: TextKey, id: u16) {
+        let toggled = &mut self.text_ui.views.entry(key).or_default().toggled;
+        match toggled.iter().position(|t| *t == id) {
+            Some(at) => {
+                toggled.remove(at);
+            }
+            None => toggled.push(id),
+        }
+        self.text_ui.selection = None;
+        self.text_ui.hover = None;
     }
 
     /// A text is being selected with the mouse.
@@ -809,6 +892,9 @@ impl MainView {
                 });
             }
             Link::Date(date) => self.open_date_menu(date, at),
+            Link::Button { button, .. } => {
+                self.press_bot_button(key.0, key.1, &button.action, window, cx);
+            }
             Link::Phone(phone) => self.open_phone_menu(phone, at),
             Link::BankCard(card) => self.open_card_menu(card, at),
             // Search by hashtag comes later.

@@ -64,6 +64,10 @@ struct Cached {
 #[derive(Default)]
 struct State {
     images: HashMap<u64, Cached>,
+    /// The last frame of each animation (`paint_animated`).
+    animated: HashMap<&'static str, Cached>,
+    /// Replaced frames, to be taken from the atlas.
+    replaced: Vec<Arc<RenderImage>>,
     counter: u64,
 }
 
@@ -85,14 +89,50 @@ pub fn begin_frame(window: &mut Window) {
             .filter(|(_, v)| counter - v.painted > KEEP_UNUSED)
             .map(|(k, _)| *k)
             .collect();
-        stale
-            .into_iter()
-            .filter_map(|k| s.images.remove(&k).map(|v| v.image))
-            .collect()
+        let mut dropped = std::mem::take(&mut s.replaced);
+        dropped.extend(
+            stale
+                .into_iter()
+                .filter_map(|k| s.images.remove(&k).map(|v| v.image)),
+        );
+        s.animated.retain(|_, v| {
+            let keep = counter - v.painted <= KEEP_UNUSED;
+            if !keep {
+                dropped.push(v.image.clone());
+            }
+            keep
+        });
+        dropped
     };
     for image in dropped {
         let _ = window.drop_image(image);
     }
+}
+
+/// Paints an animation's new frame at `origin` (device pixels); the frame it
+/// had before leaves the atlas.
+pub fn paint_animated(key: &'static str, origin: (f32, f32), pixmap: &Pixmap, window: &mut Window) {
+    let image = to_image(pixmap);
+    {
+        let mut s = STATE.lock().unwrap();
+        let painted = s.counter;
+        let frame = Cached {
+            image: image.clone(),
+            painted,
+        };
+        if let Some(old) = s.animated.insert(key, frame) {
+            s.replaced.push(old.image);
+        }
+    }
+    let scale = window.scale_factor();
+    let bounds = Bounds::new(
+        point(px(origin.0 / scale), px(origin.1 / scale)),
+        size(
+            px(pixmap.width() as f32 / scale),
+            px(pixmap.height() as f32 / scale),
+        ),
+    );
+    let _ = window.paint_image(bounds, Corners::default(), image, 0, false);
 }
 
 /// Strokes the polylines `lines` (logical window coordinates) with `stroke` in

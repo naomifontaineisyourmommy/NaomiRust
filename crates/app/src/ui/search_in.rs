@@ -68,6 +68,8 @@ const FIELD_BUTTON_HEIGHT: f32 = 35.;
 const FIELD_ICON: (f32, f32) = (1., 6.);
 /// `kSearchPeopleDelay`-like pause before members are asked for by a query.
 const MEMBERS_DELAY: Duration = Duration::from_millis(300);
+/// `boxButtonPadding`'s sides.
+const BUTTONS_SIDE: f32 = 10.;
 /// `boxWideWidth` and `defaultCalendarSizes`.
 const CALENDAR_WIDTH: f32 = 364.;
 const CALENDAR_TITLE: f32 = 48.;
@@ -261,6 +263,45 @@ pub(super) struct CalendarBox {
     /// The hold jumped to the start or the end: the click does nothing.
     jumped: bool,
     month: Option<MonthPicker>,
+    /// "Select days" (`CalendarBox::Context::_selectionMode`).
+    selecting: Option<DaySelection>,
+}
+
+/// The days chosen in the calendar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DaySelection {
+    /// The day pressed first.
+    start: Option<NaiveDate>,
+    range: Option<(NaiveDate, NaiveDate)>,
+    /// The next press ends the range (`_twoPressSelectionStarted`).
+    two_press: bool,
+    /// The mouse is down since a press on a day.
+    held: bool,
+}
+
+impl DaySelection {
+    fn press(&mut self, day: NaiveDate, shift: bool) {
+        self.held = true;
+        let one = self.range.is_some_and(|(a, b)| a == b);
+        if self.range.is_some() && (shift || (self.two_press && one)) {
+            self.extend(day);
+            self.two_press = false;
+        } else {
+            self.start = Some(day);
+            self.range = Some((day, day));
+            self.two_press = true;
+        }
+    }
+
+    fn extend(&mut self, day: NaiveDate) {
+        if let Some(start) = self.start {
+            self.range = Some((start.min(day), start.max(day)));
+        }
+    }
+
+    fn count(&self) -> i64 {
+        self.range.map_or(0, |(a, b)| (b - a).num_days() + 1)
+    }
 }
 
 /// A day's picture and since when it is shown.
@@ -1374,14 +1415,32 @@ impl MainView {
 
     // ----- The calendar -----
 
-    /// `SessionController::showCalendar`.
     fn show_calendar(&mut self, cx: &mut Context<Self>) {
         let Some(inside) = &self.search_ui.in_chat else {
             return;
         };
-        let (Some(peer), topic) = (inside.peer, inside.topic_root()) else {
-            return;
-        };
+        if let (Some(peer), topic) = (inside.peer, inside.topic_root()) {
+            self.show_calendar_of(peer, topic, None, cx);
+        }
+    }
+
+    /// A click on a date over the messages (`Window::DateClickHandler`).
+    pub(super) fn show_calendar_at(&mut self, day: NaiveDate, cx: &mut Context<Self>) {
+        let Some(peer) = self.selected else { return };
+        let topic = (self.thread.as_ref())
+            .filter(|t| matches!(t.kind, super::threads::ThreadKind::Topic { .. }))
+            .and_then(|t| t.root);
+        self.show_calendar_of(peer, topic, Some(day), cx);
+    }
+
+    /// `SessionController::showCalendar`.
+    fn show_calendar_of(
+        &mut self,
+        peer: PeerKey,
+        topic: Option<i32>,
+        asked: Option<NaiveDate>,
+        cx: &mut Context<Self>,
+    ) {
         let today = chrono::Local::now().date_naive();
         // Telegram was launched in August 2013.
         let mut min = NaiveDate::from_ymd_opt(2013, 8, 1).unwrap_or(today);
@@ -1401,7 +1460,10 @@ impl MainView {
             highlighted = day(self.messages_state.logical_scroll_top().item_ix);
         }
         let grid = Grid::new(min, max, present::first_weekday());
-        let highlighted = highlighted.unwrap_or(max).clamp(grid.min, grid.max);
+        let highlighted = asked
+            .or(highlighted)
+            .unwrap_or(max)
+            .clamp(grid.min, grid.max);
         let scroll = ScrollHandle::new();
         let to = grid.row_of(month_of(highlighted)) as f32 * lg(CELL.1);
         scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-to)));
@@ -1418,6 +1480,7 @@ impl MainView {
             hold: 0,
             jumped: false,
             month: None,
+            selecting: None,
         });
         self.layers.show_layer(LayerBox::Calendar);
         cx.notify();
@@ -1815,6 +1878,115 @@ impl MainView {
         cx.stop_propagation();
     }
 
+    /// Esc leaves the choosing of days first.
+    pub(super) fn calendar_cancel_selection(&mut self) -> bool {
+        self.layers.shows(LayerBox::Calendar)
+            && (self.search_ui.calendar.as_mut()).is_some_and(|b| b.selecting.take().is_some())
+    }
+
+    /// The box over the calendar asking about the chosen days
+    /// (`DeleteMessagesBox` with days).
+    pub(super) fn render_calendar_clear(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette();
+        let Some((b, s)) =
+            (self.search_ui.calendar.as_ref()).and_then(|b| Some((b, b.selecting.as_ref()?)))
+        else {
+            return div().into_any_element();
+        };
+        let Some((first, last)) = s.range else {
+            return div().into_any_element();
+        };
+        let font = scale::font(14.);
+        let what = if first == last {
+            present::day_divider(first, chrono::Local::now().date_naive())
+        } else {
+            format!("{} selected days", s.count())
+        };
+        let start = if first == last {
+            "Are you sure you want to delete all messages for "
+        } else {
+            "Are you sure you want to delete all messages for the "
+        };
+        let bold = start.len()..start.len() + what.len();
+        let text = format!("{start}{what}?");
+        let mut color: gpui::Hsla = c(p.box_text_fg).into();
+        // Another color: GPUI keeps the previous run's font otherwise.
+        color.a -= 1. / 512.;
+        let question = gpui::StyledText::new(text).with_highlights([(
+            bold,
+            gpui::HighlightStyle {
+                color: Some(color),
+                font_weight: Some(FontWeight::SEMIBOLD),
+                ..Default::default()
+            },
+        )]);
+        let revoke = self.calendar_revoke_name(b.peer);
+        let checked = self.clear_revoke;
+        let body = div()
+            .px(px(24.))
+            .pt(px(24.))
+            .pb(px(14.))
+            .text_size(font.size)
+            .line_height(px(22.))
+            .text_color(c(p.box_text_fg))
+            .child(question)
+            .child(div().mt(px(22.)).child("This action cannot be undone."))
+            .children(revoke.map(|name| {
+                let label = format!("Also delete for {name}");
+                div().mt(px(10.)).ml(px(-22.)).child(
+                    self.settings_checkbox("clear-revoke", label, checked, window, cx)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.clear_revoke = !this.clear_revoke;
+                            cx.notify();
+                        })),
+                )
+            }));
+        let confirm = self.box_button(
+            "clear-confirm",
+            "Delete",
+            true,
+            window,
+            cx,
+            |this, _, cx| this.calendar_clear_confirmed(cx),
+        );
+        let cancel = self.box_button("clear-cancel", "Cancel", false, window, cx, |this, _, _| {
+            this.layers.hide_layer()
+        });
+        self.box_frame(320., body, vec![confirm, cancel])
+            .into_any_element()
+    }
+
+    /// Whom the messages can be deleted for too (`canRevokeFullHistory`).
+    fn calendar_revoke_name(&self, peer: PeerKey) -> Option<String> {
+        let chat = self.chat_item(peer)?;
+        let person = chat.kind == tdr_data::describe::PeerKind::User && !chat.is_saved;
+        person.then(|| {
+            let first = chat.name.split_whitespace().next();
+            first.unwrap_or(&chat.name).to_string()
+        })
+    }
+
+    fn calendar_clear_confirmed(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = self.search_ui.calendar.as_ref() else {
+            return;
+        };
+        let peer = b.peer;
+        if let Some((first, last)) = b.selecting.and_then(|s| s.range) {
+            let _ = self.commands.send(Command::DeleteDays {
+                peer,
+                from: present::start_of_day(first),
+                till: present::start_of_day(last.succ_opt().unwrap_or(last)),
+                revoke: self.clear_revoke && self.calendar_revoke_name(peer).is_some(),
+            });
+        }
+        self.layers.hide_with_parent();
+        cx.notify();
+    }
+
     fn calendar_day_chosen(&mut self, day: NaiveDate, cx: &mut Context<Self>) {
         let Some(b) = &self.search_ui.calendar else {
             return;
@@ -1870,12 +2042,41 @@ impl MainView {
             .h(gpui::px(grid.rows as f32 * cell.1));
         let from = ((offset / cell.1).floor() as i64 - 1).max(0);
         let till = (from + CALENDAR_ROWS as i64 + 3).min(grid.rows);
+        let selecting = b.selecting;
+        let range = selecting.and_then(|s| s.range);
+        // The chosen days of a row as one bar.
+        if let Some((first, last)) = range {
+            for row in from..till {
+                let chosen: Vec<i64> = (0..7)
+                    .filter(|x| (first..=last).contains(&grid.day(row, *x)))
+                    .collect();
+                let (Some(a), Some(z)) = (chosen.first(), chosen.last()) else {
+                    continue;
+                };
+                let (inner, line) = (lg(CELL_INNER), lg(LINE));
+                let skip = ((cell.0 - inner) / 2., (cell.1 - inner) / 2.);
+                days = days.child(
+                    div()
+                        .absolute()
+                        .left(gpui::px(
+                            lg(CALENDAR_PADDING) + *a as f32 * cell.0 + skip.0 - line,
+                        ))
+                        .top(gpui::px(row as f32 * cell.1 + skip.1 - line))
+                        .w(gpui::px((z - a) as f32 * cell.0 + inner + 2. * line))
+                        .h(gpui::px(inner + 2. * line))
+                        .rounded_full()
+                        .bg(c(p.active_button_bg)),
+                );
+            }
+        }
         for (row, column) in (from..till).flat_map(|r| (0..7).map(move |x| (r, x))) {
             let day = grid.day(row, column);
-            let grey = month_of(day) != month;
+            let chosen = range.is_some_and(|(a, z)| (a..=z).contains(&day));
+            let grey = !chosen && month_of(day) != month;
             let enabled = day >= grid.min && day <= grid.max;
-            let highlighted = day == b.highlighted;
+            let highlighted = selecting.is_none() && day == b.highlighted;
             let color = match (enabled, highlighted, grey) {
+                _ if chosen => p.active_button_fg,
                 (_, true, false) => p.dialogs_name_fg_active,
                 (false, ..) | (_, _, true) => p.window_sub_text_fg,
                 _ => p.window_fg,
@@ -1929,7 +2130,7 @@ impl MainView {
                         }))
                         .children(circle)
                         .children(self.ripple_layer(
-                            &ripple,
+                            if selecting.is_some() { "" } else { &ripple },
                             inner,
                             inner,
                             if pictured {
@@ -1954,19 +2155,41 @@ impl MainView {
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
+                        cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
                             window.prevent_default();
-                            this.press_button(press.clone(), (inner / 2., inner / 2.));
+                            let b = this.search_ui.calendar.as_mut();
+                            match b.and_then(|b| b.selecting.as_mut()) {
+                                Some(s) => s.press(day, e.modifiers.shift),
+                                None => {
+                                    this.press_button(press.clone(), (inner / 2., inner / 2.));
+                                }
+                            }
                             cx.notify();
                         }),
                     )
+                    .on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
+                        let b = this.search_ui.calendar.as_mut();
+                        if let Some(s) = b.and_then(|b| b.selecting.as_mut()) {
+                            s.held &= e.pressed_button == Some(MouseButton::Left);
+                            let was = *s;
+                            if s.held {
+                                s.extend(day);
+                            }
+                            if *s != was {
+                                cx.notify();
+                            }
+                        }
+                    }))
                     .on_mouse_up_out(
                         MouseButton::Left,
                         cx.listener(|this, _, _, _| this.release_buttons()),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.release_buttons();
-                        this.calendar_day_chosen(day, cx);
+                        let b = this.search_ui.calendar.as_ref();
+                        if b.is_some_and(|b| b.selecting.is_none()) {
+                            this.calendar_day_chosen(day, cx);
+                        }
                     }))
             } else {
                 element
@@ -1978,8 +2201,10 @@ impl MainView {
         let color = c(p.window_sub_text_fg);
         let title = div()
             .id("calendar-title")
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.show_month_picker(month, cx)))
+            .when(selecting.is_none(), |d| {
+                d.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_month_picker(month, cx)))
+            })
             .absolute()
             .left(gpui::px(title_left))
             .top_0()
@@ -2002,7 +2227,12 @@ impl MainView {
                     .line_height(title_font.line_height())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(p.box_title_fg))
-                    .child(month.format("%B %Y").to_string()),
+                    .child(match selecting.map(|s| s.count()) {
+                        None => month.format("%B %Y").to_string(),
+                        Some(0) => "Select days".into(),
+                        Some(1) => "1 day".into(),
+                        Some(n) => format!("{n} days"),
+                    }),
             );
         let mut arrows = div().absolute().right(px(5.)).top_0().flex();
         for (id, glyph, enabled, skip) in [
@@ -2064,7 +2294,25 @@ impl MainView {
                     })),
             );
         }
+        // `FloatingDate`: the month while the title counts days.
+        let floating = selecting.map(|_| {
+            let text = month.format("%B %Y").to_string();
+            let w = text_width(window, &text, FONT, FontWeight::SEMIBOLD).ceil() + 1.;
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(gpui::px(lg(CALENDAR_TITLE) + font.height))
+                .flex()
+                .justify_center()
+                .child(
+                    super::service_pill(p, text, w)
+                        .bg(c(p.radial_bg))
+                        .text_color(c(p.radial_fg)),
+                )
+        });
         let body = div()
+            .relative()
             .flex()
             .flex_col()
             .text_size(font.size)
@@ -2085,19 +2333,76 @@ impl MainView {
                     .track_scroll(&b.scroll)
                     .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
                     .child(days),
-            );
+            )
+            .children(floating);
         let focus = b.focus.clone();
-        let close = self.box_button(
-            "calendar-close",
-            "Close",
-            false,
-            window,
-            cx,
-            |this, _, _| {
-                this.layers.hide_layer();
-            },
-        );
-        self.box_frame(CALENDAR_WIDTH, body, vec![close])
+        // The days of a private chat can be cleared (`allowsSelection`).
+        let can_select = peer.kind == tdr_data::tdr_storage::PeerKind::User && b.topic.is_none();
+        let right = match selecting {
+            Some(_) => self.box_button(
+                "calendar-cancel",
+                "Cancel",
+                false,
+                window,
+                cx,
+                |this, _, cx| {
+                    this.calendar_cancel_selection();
+                    cx.notify();
+                },
+            ),
+            None => self.box_button(
+                "calendar-close",
+                "Close",
+                false,
+                window,
+                cx,
+                |this, _, _| this.layers.hide_layer(),
+            ),
+        };
+        let left = can_select.then(|| match selecting.map(|s| s.count()) {
+            None => self.box_button(
+                "calendar-select",
+                "Select days",
+                false,
+                window,
+                cx,
+                |this, _, cx| {
+                    if let Some(b) = &mut this.search_ui.calendar {
+                        b.selecting = Some(DaySelection::default());
+                    }
+                    cx.notify();
+                },
+            ),
+            Some(count) => self
+                .box_button(
+                    "calendar-clear",
+                    "Clear history",
+                    true,
+                    window,
+                    cx,
+                    |this, _, cx| {
+                        let b = this.search_ui.calendar.as_ref();
+                        if b.and_then(|b| b.selecting).is_some_and(|s| s.count() > 0) {
+                            this.clear_revoke = false;
+                            this.layers.show_layer(LayerBox::CalendarClear);
+                        }
+                        cx.notify();
+                    },
+                )
+                .when(count == 0, |d| {
+                    d.opacity(0.5).cursor_default().bg(c(p.box_bg))
+                }),
+        });
+        let (right, left) = (right.absolute().right_0(), left);
+        // `addLeftButton`: at the other end of the buttons' row.
+        let row = div()
+            .id("calendar-buttons")
+            .relative()
+            .w(gpui::px(lg(CALENDAR_WIDTH) - 2. * lg(BUTTONS_SIDE)))
+            .h(px(super::layers::BUTTON_HEIGHT))
+            .children(left.map(|b| b.absolute().left_0()))
+            .child(right);
+        self.box_frame(CALENDAR_WIDTH, body, vec![row])
             .track_focus(&focus)
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| this.calendar_key(e, cx)))
             .into_any_element()
@@ -2185,6 +2490,24 @@ mod tests {
         assert_eq!(d.to, 10.);
         d.skip(100.);
         assert_eq!(d.to, 13.);
+    }
+
+    #[test]
+    fn days_are_chosen_by_two_presses_or_a_drag() {
+        let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        let mut s = DaySelection::default();
+        assert_eq!(s.count(), 0);
+        s.press(day(10), false);
+        assert_eq!(s.count(), 1);
+        s.press(day(7), false);
+        assert_eq!(s.range, Some((day(7), day(10))));
+        // A third press starts over, Shift goes on.
+        s.press(day(20), false);
+        assert_eq!(s.range, Some((day(20), day(20))));
+        s.extend(day(22));
+        assert_eq!(s.count(), 3);
+        s.press(day(25), true);
+        assert_eq!(s.range, Some((day(20), day(25))));
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub mod filters;
 pub mod login;
 pub mod media;
 pub mod message_actions;
+pub mod premium;
 pub mod reactions;
 pub mod rich;
 pub mod search;

@@ -135,6 +135,7 @@ fn caret_blink_time() -> Option<std::time::Duration> {
 }
 
 /// Emitted on Enter with the (trimmed) text and its formatting; the field is cleared.
+#[derive(Clone)]
 pub struct Submit {
     pub text: String,
     pub tags: Vec<TagSpan>,
@@ -1237,6 +1238,11 @@ impl TextInput {
     }
 
     fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+        self.submit(cx);
+    }
+
+    /// Enter, or a button that sends what is written ([`Submit`]).
+    pub fn submit(&mut self, cx: &mut Context<Self>) {
         // A search field: the list under it chooses its row.
         if self.single_line {
             cx.emit(Submit {
@@ -1947,7 +1953,7 @@ impl TextInput {
                     Tag::Strike => Kind::Strike,
                     Tag::Code => Kind::Code,
                     Tag::Pre => Kind::Pre(String::new()),
-                    Tag::Blockquote => Kind::Blockquote,
+                    Tag::Blockquote => Kind::Blockquote { collapsed: false },
                     Tag::Spoiler => Kind::Spoiler,
                     Tag::CustomEmoji(id) => Kind::CustomEmoji(id),
                 },
@@ -1987,6 +1993,7 @@ impl TextInput {
             dark: std::ptr::eq(p, tdr_theme::palette(true)),
             syntax: [fg; 8],
             copy_hint: false,
+            article: Default::default(),
             full_width_selection: false,
         }
     }

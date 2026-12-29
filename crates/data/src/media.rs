@@ -243,20 +243,26 @@ pub struct GeoView {
 impl GeoView {
     /// The map image (`LocationThumbnail`: 320 x 240 at zoom 15, scale 2).
     pub fn map(&self) -> FileLoc {
+        self.map_sized((320, 240), 15)
+    }
+
+    /// The map of another size.
+    pub fn map_sized(&self, (w, h): (i32, i32), zoom: i32) -> FileLoc {
+        let (w, h) = (w.clamp(16, 1024), h.clamp(16, 1024));
         if self.access_hash == 0 {
             return FileLoc::Demo {
                 id: (self.lat * 1000.) as i64,
-                w: 320,
-                h: 240,
+                w,
+                h,
             };
         }
         FileLoc::Map {
             lat: self.lat.to_bits(),
             long: self.long.to_bits(),
             access_hash: self.access_hash,
-            w: 320,
-            h: 240,
-            zoom: 15,
+            w,
+            h,
+            zoom,
             scale: 2,
         }
     }
@@ -796,7 +802,11 @@ pub fn locations(view: &MediaView) -> Vec<FileLoc> {
 /// All the files of a cached message, every picture of an article included.
 pub fn message_locations(raw: &Option<(i32, Vec<u8>)>) -> Vec<FileLoc> {
     if let Some(flat) = crate::rich::article_of(raw) {
-        return crate::rich::media(&flat).flat_map(locations).collect();
+        return crate::rich::media(&flat)
+            .iter()
+            .flat_map(locations)
+            .chain(crate::rich::maps(&flat))
+            .collect();
     }
     of_message(raw).as_ref().map(locations).unwrap_or_default()
 }

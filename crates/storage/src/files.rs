@@ -152,6 +152,7 @@ impl FileCache {
             Some(d) => d,
             None => match fs::read(self.path(rowid)) {
                 Ok(d) => d,
+                Err(_) if self.read_only => return Ok(None),
                 Err(_) => {
                     // The file disappeared (deleted by the user?): forget it.
                     self.remove(key)?;

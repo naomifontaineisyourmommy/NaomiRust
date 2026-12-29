@@ -1,11 +1,13 @@
-//! "Telegram Premium" (`Settings::Premium`): a stub of the section. Its
-//! cover (`Ui::Premium::TopBar` with `defaultPremiumCover`: the star, the
-//! title and the text, shrinking into the top bar as the page scrolls), the
-//! features in the server's order with their gradient icons
-//! (`AddSummaryPremium`), and the pinned subscribe button. Nothing is bought
-//! or loaded: the rows and the button do nothing yet. Every place that offers
-//! Premium opens this section (`MainView::show_premium`), never
-//! `ShowPremiumPreviewBox`.
+//! "Telegram Premium" (`Settings::Premium`): the cover
+//! (`Ui::Premium::TopBar` with `defaultPremiumCover`: the star in its
+//! particles, the title and the text, shrinking into the top bar as the page
+//! scrolls), the subscription options with the server's prices
+//! (`SetupSubscriptionOptions`), the features in the server's order with
+//! their gradient icons (`AddSummaryPremium`), and the pinned subscribe
+//! button, which opens the bot that sells Premium. The features have no
+//! pages of their own here (an intended difference), so their rows are not
+//! buttons. Every place that offers Premium opens this section
+//! (`MainView::show_premium`), never `ShowPremiumPreviewBox`.
 
 use gpui::{
     AnyElement, Context, FontWeight, HighlightStyle, InteractiveElement, IntoElement, MouseButton,
@@ -17,8 +19,11 @@ use tdr_theme::Color;
 use super::dictation::FeatureIcon;
 use super::layers::{BOX_RADIUS, Page};
 use super::{MainView, c, text_width};
+use crate::anim::{Simple, linear};
+use crate::bridge::Command;
 use crate::icons::Icon;
 use crate::scale::{self, lg, px};
+use tdr_data::premium::PeriodOption;
 
 /// `settingsPremiumTopHeight`, `defaultPremiumCover`.
 const TOP_HEIGHT: f32 = 202.;
@@ -50,11 +55,27 @@ const ROW_ABOUT_PADDING: [f32; 4] = [59., 0., 46., 6.];
 const ICON_LEFT: f32 = 20.;
 const ICON_SIZE: f32 = 24.;
 const ICON_RADIUS: f32 = 6.;
-/// `settingsPremiumArrowShift`, `backButton` (40 x 40, the icon centered).
-const ARROW_SHIFT: (f32, f32) = (-5., -1.);
-const ARROW_BUTTON: f32 = 40.;
 /// `TopTransitionSkip() * 2` without subscription options.
 const OPTIONS_SKIP: f32 = 14.;
+/// `settingsPremiumOptionsPadding`, `premiumSubscriptionOption`.
+const OPTIONS_PADDING: (f32, f32) = (9., 2.);
+const OPTION_PADDING: [f32; 4] = [9., 2., 17., 3.];
+const OPTION_HEIGHT: f32 = 39.;
+const OPTION_RADIO_LEFT: f32 = 14.;
+const OPTION_TEXT_LEFT: f32 = 51.;
+const OPTION_TEXT_TOP: f32 = 1.;
+const OPTION_RIGHT: f32 = 5.;
+const BADGE_HEIGHT: f32 = 15.;
+const BADGE_RADIUS: f32 = 4.;
+const BADGE_MARGIN: f32 = 3.;
+const BADGE_SHIFT: f32 = 9.;
+/// `shareBoxListItem.nameStyle`, `windowFiltersButton.badgeStyle`.
+const OPTION_COST_FONT: f32 = 11.;
+const BADGE_FONT: f32 = 12.;
+/// `defaultRadio`: its size, the dot's skip, `universalDuration`.
+const RADIO: f32 = 22.;
+const RADIO_SKIP: f32 = 6.;
+const RADIO_MS: f32 = 120.;
 /// `settingsPremiumButtonPadding`, `premiumPreviewBox.button` (44 px, text at
 /// 12), `roundRadiusLarge`.
 const BUTTON_PADDING: [f32; 4] = [11., 11., 11., 3.];
@@ -270,7 +291,72 @@ fn contrast(a: Color, b: Color) -> f32 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
+/// The options of the subscription and the chosen one.
+#[derive(Default)]
+pub(super) struct PremiumUi {
+    options: Vec<PeriodOption>,
+    chosen: usize,
+    /// The option chosen before and the radio buttons' change.
+    change: Option<(usize, Simple)>,
+}
+
+impl PremiumUi {
+    pub(super) fn set_options(&mut self, options: Vec<PeriodOption>) {
+        if self.chosen >= options.len() {
+            self.chosen = 0;
+        }
+        self.change = None;
+        self.options = options;
+    }
+
+    fn chosen(&self) -> Option<&PeriodOption> {
+        self.options.get(self.chosen)
+    }
+
+    fn select(&mut self, index: usize) {
+        if index != self.chosen {
+            self.change = Some((self.chosen, Simple::new(0., 1., RADIO_MS, linear)));
+            self.chosen = index;
+        }
+    }
+
+    /// How far the option's radio button is on.
+    fn toggled(&self, index: usize) -> f32 {
+        let now = match &self.change {
+            Some((was, change)) if change.animating() => {
+                crate::repaint::after_ms(16);
+                if index == *was {
+                    return 1. - change.value();
+                }
+                change.value()
+            }
+            _ => 1.,
+        };
+        if index == self.chosen { now } else { 0. }
+    }
+}
+
+/// `lng_premium_subscribe_months_*`, other periods as `FormatTTL`.
+fn duration(months: i32) -> String {
+    match months {
+        1 => "Monthly".into(),
+        6 => "Semiannual".into(),
+        12 => "Annual".into(),
+        24 => "2-Year".into(),
+        m if m <= 11 => format!("{m} months"),
+        m => format!("{} years", (f64::from(m * 31) / 365.).round()),
+    }
+}
+
 impl MainView {
+    /// The page opens: the star flies in, the prices are asked for.
+    pub(super) fn premium_opened(&mut self) {
+        super::premium_fx::open_cover();
+        self.premium_ui.chosen = 0;
+        self.premium_ui.change = None;
+        let _ = self.commands.send(Command::LoadPremium);
+    }
+
     /// `ButtonGradientStops`.
     fn button_stops(&self) -> Vec<(f32, Color)> {
         let p = self.palette();
@@ -332,11 +418,16 @@ impl MainView {
     ) -> gpui::Div {
         let p = self.palette();
         let top = self.premium_cover_height(width, window) - self.premium_bar_height();
+        let options = self.premium_options(width, window, cx);
+        let shown = options.is_some();
         let mut content = div()
             .flex()
             .flex_col()
             .child(div().flex_none().h(gpui::px(top.max(0.))))
-            .child(div().flex_none().h(px(OPTIONS_SKIP)));
+            .children(options);
+        // `lastSkip`, less `defaultVerticalListSkip` under the divider.
+        let skip = lg(OPTIONS_SKIP) - if shown { lg(super::settings::SKIP) } else { 0. };
+        content = content.child(div().flex_none().h(gpui::px(skip)));
         // `AddPremiumSummaryIcons`: one gradient down the icons' column, each
         // icon's square taking its own part.
         let stops = [
@@ -359,14 +450,13 @@ impl MainView {
                 width,
                 title_font,
                 window,
-                cx,
             ));
         }
         content.child(div().flex_none().h(px(ROW_ABOUT_PADDING[3])))
     }
 
     /// `AddPremiumSummaryRow`: the bold title, the grey text, the icon on its
-    /// square and the arrow; the whole row is a button.
+    /// square (without the arrow: nothing opens).
     #[allow(clippy::too_many_arguments)]
     fn premium_row(
         &self,
@@ -377,28 +467,20 @@ impl MainView {
         width: f32,
         title_font: scale::Font,
         window: &Window,
-        cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let p = self.palette();
         let id: gpui::SharedString = format!("premium-row-{key}").into();
-        let over = self.button_hovered.as_ref() == Some(&id);
         let [tl, tt, tr, tb] = ROW_TITLE_PADDING;
         let [al, at, ar, ab] = ROW_ABOUT_PADDING;
         let about_font = scale::font(13.);
         // The icon's top: the title's top plus its height less its ascent.
         let icon_top = lg(tt) + title_font.height - title_font.ascent;
-        let row_h = lg(60.);
-        let hover_id = id.clone();
-        let press_id = id.clone();
         div()
-            .id(id.clone())
+            .id(id)
             .relative()
             .flex_none()
             .w(gpui::px(width))
             .overflow_hidden()
-            .bg(c(if over { p.window_bg_over } else { p.window_bg }))
-            .cursor_pointer()
-            .children(self.ripple_layer(&id, width, row_h, p.window_bg_ripple, false))
             .child(
                 div()
                     .absolute()
@@ -435,55 +517,194 @@ impl MainView {
                     .text_color(c(p.window_sub_text_fg))
                     .child(about),
             )
+    }
+
+    /// The options of the subscription (`SetupSubscriptionOptions`,
+    /// `AddGiftOptions`) and the divider under them; not with Premium, nor
+    /// with less than two.
+    fn premium_options(
+        &self,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let options = &self.premium_ui.options;
+        if self.reactions_ui.premium || options.len() < 2 {
+            return None;
+        }
+        let row = OPTION_PADDING[1] + OPTION_HEIGHT + OPTION_PADDING[3];
+        // `PartialGradient`: the gradient runs down all the rows.
+        let whole = row * options.len() as f32 - OPTION_PADDING[1] - OPTION_PADDING[3];
+        let mut list = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .pt(px(OPTIONS_PADDING.0));
+        for (i, option) in options.iter().enumerate() {
+            let bottom = (row * i as f32 + OPTION_HEIGHT) / whole;
+            list = list.child(self.premium_option(i, option, bottom, width, window, cx));
+        }
+        Some(
+            list.child(div().flex_none().h(px(OPTIONS_PADDING.1)))
+                .child(self.settings_divider()),
+        )
+    }
+
+    /// A row of `AddGiftOptions`.
+    fn premium_option(
+        &self,
+        index: usize,
+        option: &PeriodOption,
+        gradient: f32,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let p = self.palette();
+        let money = |amount| crate::currency::format(amount, &option.currency);
+        let accent =
+            super::premium_fx::mix_rgb(c(p.premium_button_bg1), c(p.premium_button_bg2), gradient);
+        let [l, t, r, b] = OPTION_PADDING;
+        let row_w = width - lg(l) - lg(r);
+        let title_font = scale::font(13.);
+        let title = duration(option.months);
+        let title_w = text_width(window, &title, 13., FontWeight::SEMIBOLD);
+        let toggled = self.premium_ui.toggled(index);
+        // `GradientRadioView`.
+        let side = lg(RADIO);
+        let ring = |color: gpui::Rgba, opacity: f32| {
+            div()
+                .absolute()
+                .top(px(1.))
+                .left(px(1.))
+                .size(px(RADIO - 2.))
+                .rounded_full()
+                .border(px(2.))
+                .border_color(color)
+                .opacity(opacity)
+        };
+        let skip = side / 2. * (1. - toggled) + lg(RADIO_SKIP) * toggled;
+        let radio = div()
+            .absolute()
+            .left(px(OPTION_RADIO_LEFT))
+            .top(gpui::px(((lg(OPTION_HEIGHT) - side) / 2.).floor()))
+            .size(gpui::px(side))
+            .when(toggled < 1., |d| d.child(ring(c(p.checkbox_fg), 1.)))
+            .when(toggled > 0., |d| {
+                d.child(ring(accent, toggled)).child(
+                    div()
+                        .absolute()
+                        .top(gpui::px(skip))
+                        .left(gpui::px(skip))
+                        .size(gpui::px(side - 2. * skip))
+                        .rounded_full()
+                        .bg(accent)
+                        .opacity(toggled),
+                )
+            });
+        let title_top = if option.months == 1 {
+            ((lg(OPTION_HEIGHT) - title_font.height) / 2.).floor()
+        } else {
+            lg(OPTION_TEXT_TOP)
+        };
+        let name = div()
+            .absolute()
+            .left(px(OPTION_TEXT_LEFT))
+            .top(gpui::px(title_top))
+            .whitespace_nowrap()
+            .text_size(title_font.size)
+            .line_height(title_font.line_height())
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c(p.box_text_fg))
+            .child(title);
+        let badge = (option.discount > 0).then(|| {
+            let font = scale::font(BADGE_FONT);
+            let top = lg(OPTION_TEXT_TOP) + ((title_font.height - lg(BADGE_HEIGHT)) / 2.).floor();
+            div()
+                .absolute()
+                .left(gpui::px(lg(OPTION_TEXT_LEFT) + title_w + lg(BADGE_SHIFT)))
+                .top(gpui::px(top))
+                .h(px(BADGE_HEIGHT))
+                .px(px(BADGE_MARGIN))
+                .rounded(px(BADGE_RADIUS))
+                .bg(accent)
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .text_size(font.size)
+                .line_height(font.line_height())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c(p.premium_button_fg))
+                .child(format!("\u{2212}{}%", option.discount))
+        });
+        let right_font = scale::font(13.);
+        let right = format!("{} / month", money(option.per_month));
+        let right_w = text_width(window, &right, 13., FontWeight::NORMAL);
+        let sub = c(p.window_sub_text_fg);
+        let cost = (option.months != 1).then(|| {
+            let font = scale::font(OPTION_COST_FONT);
+            let per_year = format!("{} per year", money(option.per_year));
+            let (text, struck) = match option.no_discount {
+                Some(full) => {
+                    let full = money(full);
+                    (format!("{full} {per_year}"), full.len())
+                }
+                None => (per_year, 0),
+            };
+            let line = gpui::StrikethroughStyle {
+                thickness: gpui::px(1.),
+                color: Some(sub.into()),
+            };
+            let struck = (struck > 0).then(|| {
+                (
+                    0..struck,
+                    HighlightStyle {
+                        strikethrough: Some(line),
+                        ..Default::default()
+                    },
+                )
+            });
+            div()
+                .absolute()
+                .left(px(OPTION_TEXT_LEFT))
+                .top(gpui::px((lg(OPTION_HEIGHT) / 2.).floor() + lg(1.)))
+                .w(gpui::px((row_w - lg(OPTION_TEXT_LEFT) - right_w).max(0.)))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(font.size)
+                .line_height(font.line_height())
+                .text_color(sub)
+                .child(StyledText::new(text).with_highlights(struck))
+        });
+        div()
+            .id(("premium-option", index))
+            .flex_none()
+            .relative()
+            .ml(px(l))
+            .mt(px(t))
+            .mb(px(b))
+            .w(gpui::px(row_w))
+            .h(px(OPTION_HEIGHT))
+            .cursor_pointer()
+            .child(radio)
+            .child(name)
+            .children(badge)
+            .children(cost)
             .child(
                 div()
                     .absolute()
-                    .top(px(ARROW_SHIFT.1))
-                    .bottom_0()
-                    .right(px(ARROW_SHIFT.0))
-                    .w(px(ARROW_BUTTON))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(crate::icons::icon(
-                        Icon::PremiumArrow,
-                        if over {
-                            p.menu_icon_fg_over
-                        } else {
-                            p.menu_icon_fg
-                        },
-                        window,
-                    )),
+                    .right(px(OPTION_RIGHT))
+                    .top(gpui::px(
+                        ((lg(OPTION_HEIGHT) - right_font.height) / 2.).floor(),
+                    ))
+                    .whitespace_nowrap()
+                    .text_size(right_font.size)
+                    .line_height(right_font.line_height())
+                    .text_color(sub)
+                    .child(right),
             )
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered {
-                    this.button_hovered = Some(hover_id.clone());
-                } else if this.button_hovered.as_ref() == Some(&hover_id) {
-                    this.button_hovered = None;
-                }
-                cx.notify();
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
-                    let left = this.layers.settings_left.get();
-                    this.press_button(
-                        press_id.clone(),
-                        (f32::from(e.position.x) - left, row_h / 2.),
-                    );
-                    cx.notify();
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.release_buttons();
-                    cx.notify();
-                }),
-            )
-            // The feature's preview comes with the real section.
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.release_buttons();
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.premium_ui.select(index);
                 cx.notify();
             }))
     }
@@ -566,30 +787,32 @@ impl MainView {
                     .rounded_tr(gpui::px(radius)),
             )
         };
-        // The star (`starRect`): white on the gradient, the gradient's on dark.
-        let white = Color(0xffffffff);
-        let star_stops = if dark {
-            self.button_stops()
-        } else {
-            vec![(0., white), (1., white)]
-        };
-        let (star, side, pad) =
-            crate::icons::premium_star_image(&star_stops, STAR_SIZE.0, window.scale_factor());
-        let star_w = side * body;
-        let star_top = lg(STAR_TOP) * top_p;
+        // The star (`starRect`) in its particles: white on the gradient, the
+        // gradient's on dark.
+        let star_w = lg(STAR_SIZE.0) * body;
         let star_h = lg(STAR_SIZE.1) * body;
-        let star_el = div()
+        let star_top = lg(STAR_TOP) * top_p;
+        let star_rect = ((width - star_w) / 2., star_top, star_w, star_h);
+        let (star_colors, particle_color) = if dark {
+            let middle = c(p.premium_button_bg2);
+            ((c(p.premium_button_bg1), middle), middle)
+        } else {
+            let white = gpui::rgb(0xffffff);
+            ((white, gpui::rgb(0xe3ecfa)), white)
+        };
+        let star_el = super::premium_fx::cover_canvas(star_rect, body, star_colors, particle_color);
+        let star_mouse = div()
             .absolute()
-            .left(gpui::px(((width - star_w) / 2.).round()))
-            .top(gpui::px(star_top))
-            .size(gpui::px(star_w))
-            .opacity(body)
-            .child(
-                img(star)
-                    .absolute()
-                    .left(gpui::px(-pad * body))
-                    .top(gpui::px(-pad * body))
-                    .size(gpui::px(star_w + 2. * pad * body)),
+            .left(gpui::px(star_rect.0 - star_w / 2.))
+            .top(gpui::px(star_top - star_h / 2.))
+            .size(gpui::px(star_w * 2.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, e: &gpui::MouseDownEvent, _, cx| {
+                    super::premium_fx::press_star(e.position);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
             );
         // The title moves from under the star to the bar's title place.
         let title = if self.reactions_ui.premium {
@@ -627,8 +850,10 @@ impl MainView {
             .text_color(c(p.premium_button_fg))
             .child(title);
         // The text under the title, fading with the star.
+        // `titlePathRect`: the letters' height, not the line's.
+        let title_glyphs = title_font.height - lg(5.);
         let about_top =
-            star_top + star_h + lg(TITLE_PADDING.0) + title_font.height + lg(TITLE_PADDING.1);
+            star_top + star_h + lg(TITLE_PADDING.0) + title_glyphs + lg(TITLE_PADDING.1);
         let mut text = String::new();
         let mut highlights = Vec::new();
         for (part, bold) in ABOUT {
@@ -704,6 +929,7 @@ impl MainView {
                 .overflow_hidden()
                 .child(background)
                 .child(star_el)
+                .child(star_mouse)
                 .child(title_el)
                 .child(about_el)
                 .children(back.map(|b| div().absolute().top_0().left_0().child(b)))
@@ -745,9 +971,13 @@ impl MainView {
             &self.button_stops(),
         );
         let font = scale::font(13.);
-        // `lng_premium_summary_button` with the cost it shows before the
-        // options load (500 USD cents).
-        let text = "Subscribe for $5 per month";
+        // `lng_premium_subscribe_button`; before the options load the cost is
+        // 500 USD cents.
+        let cost = match self.premium_ui.chosen() {
+            Some(option) => crate::currency::format(option.per_month, &option.currency),
+            None => crate::currency::format(500, "USD"),
+        };
+        let text = format!("Subscribe for {cost} per month");
         let over = self
             .button_hovered
             .as_ref()
@@ -807,6 +1037,13 @@ impl MainView {
                 {
                     this.button_hovered = None;
                 }
+                cx.notify();
+            }))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let url = this.premium_ui.chosen().map(|o| o.bot_url.clone());
+                let _ = this
+                    .commands
+                    .send(Command::OpenPremiumBot(url.unwrap_or_default()));
                 cx.notify();
             }));
         Some(

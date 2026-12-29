@@ -38,7 +38,7 @@ const FILTER_BADGE_Y: f32 = 7.;
 /// `chatsFiltersTabs` (`dialogsSearchTabs`): height, padding, `strictSkip`, the
 /// label's top and font, the bar, the unread count's skip (`lineWidth * 5`) and
 /// the selection's duration (`defaultSettingsSlider.duration`).
-const TABS_HEIGHT: f32 = 33.;
+pub(super) const TABS_HEIGHT: f32 = 33.;
 const TABS_PADDING: f32 = 9.;
 const TABS_STRICT_SKIP: f32 = 18.;
 const TABS_LABEL_TOP: f32 = 7.;
@@ -48,6 +48,15 @@ const TABS_BAR_STROKE: f32 = 6.;
 const TABS_BAR_RADIUS: f32 = 2.;
 const TABS_UNREAD_SKIP: f32 = 5.;
 const TABS_DURATION: f32 = 150.;
+
+/// The bar under a box's chosen tab ([`MainView::render_box_tabs`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct BoxTabs {
+    chosen: Option<i32>,
+    since: Option<Instant>,
+    from: (f32, f32),
+    range: (f32, f32),
+}
 
 /// `historyComposeButton`: the label's top (its height is `COMPOSE_BUTTON_HEIGHT`).
 const COMPOSE_BUTTON_TEXT_TOP: f32 = 14.;
@@ -1013,6 +1022,142 @@ impl MainView {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// The same tabs in a box, without counters: `chosen` has the bar under it,
+    /// which moves there from where it was.
+    pub(super) fn render_box_tabs(
+        &self,
+        id: &'static str,
+        list: &[(i32, String)],
+        chosen: i32,
+        window: &Window,
+        cx: &mut Context<Self>,
+        choose: impl Fn(&mut Self, i32, &mut Window, &mut Context<Self>) + Copy + 'static,
+    ) -> AnyElement {
+        let p = self.palette();
+        let font = scale::font(TABS_FONT);
+        let height = lg(TABS_HEIGHT);
+        let mut x = lg(TABS_PADDING);
+        let mut target = (0., 0.);
+        let mut strip = div().relative().h(gpui::px(height)).flex_none();
+        for (k, (tab, label)) in list.iter().enumerate() {
+            let tab = *tab;
+            let content = super::text_width(window, label, TABS_FONT, gpui::FontWeight::SEMIBOLD);
+            let width = lg(TABS_STRICT_SKIP) + content;
+            if tab == chosen {
+                target = (x + (width - content) / 2., content);
+            }
+            let ripple: SharedString = format!("{id}-{tab}").into();
+            let press = ripple.clone();
+            let (fg, over) = if tab == chosen {
+                (p.light_button_fg, p.light_button_bg_over)
+            } else {
+                (p.window_sub_text_fg, p.window_bg_over)
+            };
+            strip = strip.child(
+                div()
+                    .id((id, k))
+                    .absolute()
+                    .left(gpui::px(x))
+                    .top_0()
+                    .w(gpui::px(width))
+                    .h(gpui::px(height))
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .children(self.ripple_layer(&ripple, width, height, over, false))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(gpui::px((width - content) / 2.))
+                            .top(px(TABS_LABEL_TOP))
+                            .text_size(font.size)
+                            .line_height(font.line_height())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(fg))
+                            .whitespace_nowrap()
+                            .child(label.clone()),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            // The box's field keeps the focus.
+                            window.prevent_default();
+                            this.press_button(press.clone(), (width / 2., height / 2.));
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.release_buttons();
+                            cx.notify();
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.release_buttons();
+                        choose(this, tab, window, cx);
+                    })),
+            );
+            x += width;
+        }
+        let mut bar = self.box_tabs.get();
+        if bar.chosen != Some(chosen) {
+            let from = bar.chosen.map_or(target, |_| bar.range);
+            bar = BoxTabs {
+                chosen: Some(chosen),
+                since: Some(Instant::now()),
+                from,
+                range: from,
+            };
+        }
+        let t = bar
+            .since
+            .map_or(1., |s| s.elapsed().as_secs_f32() * 1000. / TABS_DURATION);
+        if t < 1. {
+            window.request_animation_frame();
+        }
+        let t = t.min(1.);
+        bar.range = (
+            crate::anim::mix(bar.from.0, target.0, t),
+            crate::anim::mix(bar.from.1, target.1, t),
+        );
+        self.box_tabs.set(bar);
+        let add = lg(TABS_BAR_STROKE) / 2.;
+        let strip = strip.w(gpui::px(x + lg(TABS_PADDING))).child(
+            div()
+                .absolute()
+                .left(gpui::px((bar.range.0 - add).max(0.)))
+                .top(px(TABS_BAR_TOP))
+                .w(gpui::px(bar.range.1 + 2. * add))
+                .h(px(TABS_BAR_STROKE))
+                .rounded(px(TABS_BAR_RADIUS))
+                .bg(c(p.slider_bg_active)),
+        );
+        div()
+            .id(id)
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(gpui::px(height))
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("box-tabs-scroll")
+                    .size_full()
+                    .overflow_x_scroll()
+                    .child(strip),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(1.))
+                    .bg(c(p.shadow_fg)),
+            )
+            .into_any_element()
     }
 
     /// A tab clicked: the bar moves there and the folder opens after it

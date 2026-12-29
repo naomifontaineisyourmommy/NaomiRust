@@ -16,10 +16,15 @@ use gpui::{
     SharedString, StrikethroughStyle, Style, TextRun, UnderlineStyle, Window, font, point, px,
     size,
 };
-use tdr_data::rich::{Block, BlockStyle, Marker, Object};
+use tdr_data::describe::BotButton;
+use tdr_data::rich::{Block, BlockStyle, Frame, Marker, Object};
 use tdr_theme::Color;
 
 use crate::scale;
+
+mod article;
+pub use article::{ArticleColors, CARD_SEPARATOR, CARD_THUMB, CardLayout, Scroller};
+use article::{Extra, Node, Tone};
 
 const FONT_FAMILY: &str = "Open Sans";
 const FONT_SIZE: f32 = 13.;
@@ -56,14 +61,21 @@ const FOOTER: (f32, f32) = (12., 19.);
 const MARKER_WIDTH: f32 = 22.;
 const MARKER_SKIP: f32 = 8.;
 const BULLET_RADIUS: f32 = 2.;
-/// messageMarkdownPullquote.
-const PULL_PADDING: f32 = 8.;
-const PULL_MAX_WIDTH: f32 = 280.;
+/// `kQuoteCollapsedLines`.
+const QUOTE_COLLAPSED_LINES: usize = 3;
 /// A picture touching the bubble's name or the time under it
 /// (`mediaInBubbleSkip`).
 const MEDIA_IN_BUBBLE_SKIP: f32 = 5.;
-/// A list task's box (our own, smaller than `defaultCheck`: a line's height).
-const TASK_SIZE: f32 = 14.;
+/// A list task's circle (`defaultCheck`: diameter, thickness), the check in it
+/// (`messageMarkdownTaskCheckIcon`).
+const TASK_SIZE: f32 = 22.;
+const TASK_THICKNESS: f32 = 2.;
+const TASK_CHECK_POSITION: (f32, f32) = (4., 7.);
+/// defaultMarkdownInlineButton.
+const PILL_FONT: f32 = 12.;
+const PILL_VERTICAL_PADDING: f32 = 2.;
+const PILL_BG_OPACITY: f32 = 0.12;
+const PILL_DISABLED_OPACITY: f32 = 0.55;
 
 // Span flags (`TextBlockFlag`).
 const BOLD: u8 = 1;
@@ -72,6 +84,7 @@ const UNDERLINE: u8 = 4;
 const STRIKE: u8 = 8;
 const MONO: u8 = 16;
 const SPOILER: u8 = 32;
+const MARK: u8 = 64;
 
 /// An entity of the text, as a byte range of it.
 #[derive(Debug, Clone, PartialEq)]
@@ -90,7 +103,10 @@ pub enum Kind {
     /// Inline code: a click copies it.
     Code,
     Pre(String),
-    Blockquote,
+    /// `collapsed`: three lines until it is clicked.
+    Blockquote {
+        collapsed: bool,
+    },
     /// A link to this address (the text itself for plain links).
     Url(String),
     Email,
@@ -109,6 +125,15 @@ pub enum Kind {
     CustomEmoji(i64),
     /// A block of an article (`tdr_data::rich`).
     Block(Block),
+    /// What holds blocks of an article.
+    Frame(Frame),
+    /// `textMarked`.
+    Marked,
+    /// A button in an article's text; `link`: drawn as a link.
+    Button {
+        button: Box<BotButton>,
+        link: bool,
+    },
 }
 
 /// What a click on a span does (tdesktop's click handlers).
@@ -129,6 +154,11 @@ pub enum Link {
     /// `MonospaceClickHandler`: copies the code.
     Code(String),
     Date(i32),
+    /// `pill`: drawn as a button.
+    Button {
+        button: Box<BotButton>,
+        pill: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -147,6 +177,7 @@ struct Quote {
     header: String,
     /// What the header copies.
     code: String,
+    collapsed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -183,10 +214,6 @@ impl Paragraph {
         let (block, first) = self.block.as_ref()?;
         block.marker.as_ref().filter(|_| *first)
     }
-
-    fn is_pull(&self) -> bool {
-        matches!(self.style(), Some(BlockStyle::Pull))
-    }
 }
 
 /// A text prepared for layout (`Ui::Text::String` after `BlockParser`).
@@ -196,6 +223,8 @@ pub struct Rich {
     spans: Vec<Span>,
     paragraphs: Vec<Paragraph>,
     quotes: Vec<Quote>,
+    /// What holds the paragraphs of an article, by the frames' numbers.
+    frames: Vec<(Range<usize>, Frame)>,
     links: Vec<Link>,
     pub has_spoilers: bool,
     /// The emoji, drawn as images (`emoji`).
@@ -203,7 +232,7 @@ pub struct Rich {
 }
 
 fn is_quote(kind: &Kind) -> bool {
-    matches!(kind, Kind::Pre(_) | Kind::Blockquote)
+    matches!(kind, Kind::Pre(_) | Kind::Blockquote { .. })
 }
 
 fn link_of(kind: &Kind, text: &str) -> Option<Link> {
@@ -225,6 +254,10 @@ fn link_of(kind: &Kind, text: &str) -> Option<Link> {
             Link::Code(text.trim().into())
         }
         Kind::Date(date) => Link::Date(*date),
+        Kind::Button { button, link } => Link::Button {
+            button: button.clone(),
+            pill: !link,
+        },
         _ => return None,
     })
 }
@@ -249,6 +282,7 @@ pub fn prepare(text: &str, entities: &[TextEntity]) -> Rich {
     let mut styles: Vec<(&TextEntity, u8)> = Vec::new();
     let mut colors: Vec<(&TextEntity, u8)> = Vec::new();
     let mut blocks_in: Vec<(Range<usize>, Rc<Block>)> = Vec::new();
+    let mut frames_in: Vec<(Range<usize>, Frame)> = Vec::new();
     let custom_in: Vec<(Range<usize>, i64)> = valid
         .iter()
         .filter_map(|e| match e.kind {
@@ -267,6 +301,10 @@ pub fn prepare(text: &str, entities: &[TextEntity]) -> Rich {
             blocks_in.push((e.range.clone(), Rc::new(block.clone())));
             continue;
         }
+        if let Kind::Frame(frame) = &e.kind {
+            frames_in.push((e.range.clone(), frame.clone()));
+            continue;
+        }
         if is_quote(&e.kind) {
             if quotes_in
                 .last()
@@ -283,6 +321,8 @@ pub fn prepare(text: &str, entities: &[TextEntity]) -> Rich {
             Kind::Strike => STRIKE,
             Kind::Spoiler => SPOILER,
             Kind::Code => MONO,
+            Kind::Marked => MARK,
+            Kind::Button { link: false, .. } => BOLD,
             _ => 0,
         };
         if flag != 0 {
@@ -367,14 +407,14 @@ pub fn prepare(text: &str, entities: &[TextEntity]) -> Rich {
                 para_quotes.push(None);
             }
             let (pre, header) = match &q.kind {
-                Kind::Pre(language) if !language.is_empty() => (true, language.clone()),
-                Kind::Pre(_) => (true, String::new()),
+                Kind::Pre(language) => (true, language.clone()),
                 _ => (false, String::new()),
             };
             quotes.push(Quote {
                 pre,
                 header,
                 code: String::new(),
+                collapsed: matches!(q.kind, Kind::Blockquote { collapsed: true }),
             });
             *para_quotes.last_mut().unwrap() = Some(quotes.len() - 1);
             open = Some((quotes.len() - 1, q.range.end, out.len()));
@@ -449,6 +489,10 @@ pub fn prepare(text: &str, entities: &[TextEntity]) -> Rich {
             at += 1;
         }
     }
+    let mut frames: Vec<(Range<usize>, Frame)> = (frames_in.into_iter())
+        .map(|(r, frame)| (to_out(r.start)..to_out(r.end), frame))
+        .collect();
+    frames.sort_by_key(|(_, frame)| frame.id);
     let custom: Vec<(Range<usize>, i64)> = custom_in
         .iter()
         .map(|(r, id)| (to_out(r.start)..to_out(r.end), *id))
@@ -462,6 +506,7 @@ pub fn prepare(text: &str, entities: &[TextEntity]) -> Rich {
         spans,
         paragraphs,
         quotes,
+        frames,
         links,
         has_spoilers,
         emoji,
@@ -482,7 +527,13 @@ impl Rich {
             if p.range.start < start || p.range.start >= end {
                 continue;
             }
-            if p.object().is_some() {
+            if p.object().is_some_and(|o| **o == Object::Blank) {
+                edits.push((
+                    p.range.start - start,
+                    p.range.end - p.range.start,
+                    String::new(),
+                ));
+            } else if p.object().is_some() {
                 let len = (p.range.end + 1).min(end) - p.range.start;
                 edits.push((p.range.start - start, len, String::new()));
             } else if let Some(marker) = p.marker() {
@@ -522,6 +573,14 @@ impl Rich {
 
     pub fn link(&self, id: u16) -> Option<&Link> {
         self.links.get(id as usize)
+    }
+
+    /// The button a link is drawn as.
+    fn pill(&self, id: u16) -> Option<&BotButton> {
+        match self.link(id)? {
+            Link::Button { button, pill: true } => Some(button),
+            _ => None,
+        }
     }
 
     /// The code a code block's header copies.
@@ -774,9 +833,28 @@ struct ShapedParagraph {
 }
 
 impl ShapedParagraph {
+    /// The longest part that doesn't break.
+    fn widest_word(&self) -> f32 {
+        let mut start = 0;
+        let mut widest: f32 = 0.;
+        for &b in &self.breaks {
+            widest = widest.max(self.x(b) - self.x(start));
+            start = b;
+        }
+        widest
+    }
+
     fn x(&self, index: usize) -> f32 {
         f32::from(self.layout.x_for_index(index))
     }
+}
+
+/// What the reader changed in a text: collapsed quotes and details opened or
+/// closed (by the quote's or the frame's number), tables moved sideways.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct View {
+    pub toggled: Vec<u16>,
+    pub scroll: Vec<(u16, f32)>,
 }
 
 /// The text measured once (fonts and break points); laid out at any width.
@@ -797,6 +875,11 @@ pub struct Measured {
     article: bool,
     /// Where each paragraph's text starts (its lists' markers).
     indents: Vec<f32>,
+    frame_indents: Vec<f32>,
+    /// An article's blocks.
+    nodes: Vec<Node>,
+    /// The texts of related articles, by their paragraphs.
+    cards: std::collections::HashMap<usize, article::Card>,
 }
 
 /// GPUI 0.2.2's `layout_line` keeps the font of the previous run while color,
@@ -884,24 +967,17 @@ impl Measured {
         let mut paragraphs = Vec::with_capacity(rich.paragraphs.len());
         let mut natural = Vec::with_capacity(rich.paragraphs.len());
         let mut indents = Vec::with_capacity(rich.paragraphs.len());
-        let line_size = size;
+        let marker_width = |marker: Option<&Marker>| match marker {
+            Some(Marker::Number(n)) => {
+                f32::from(shape_marker(n, size, gpui::black(), window).width)
+            }
+            _ => 0.,
+        };
         for p in &rich.paragraphs {
             let text = &rich.text[p.range.clone()];
             let size = scale::font(p.font(font_size).0).size;
-            indents.push(match &p.block {
-                Some((block, _)) if block.depth > 0 => {
-                    let marker = match p.marker() {
-                        Some(Marker::Number(n)) => {
-                            f32::from(shape_marker(n, line_size, gpui::black(), window).width)
-                        }
-                        _ => 0.,
-                    };
-                    f32::from(block.depth - 1) * scale::lg(MARKER_WIDTH + MARKER_SKIP)
-                        + marker.ceil().max(scale::lg(MARKER_WIDTH))
-                        + scale::lg(MARKER_SKIP)
-                }
-                _ => 0.,
-            });
+            let depth = p.block.as_ref().map_or(0, |(b, _)| b.depth);
+            indents.push(article::indent(depth, marker_width(p.marker())));
             let runs = runs_for(&rich, p.range.clone(), &mono);
             let (display, runs) =
                 crate::emoji::shape_text(text, p.range.start, &rich.emoji, runs, size);
@@ -914,11 +990,7 @@ impl Measured {
                 Some(object) => crate::ui::article::natural_width(object, window),
                 None => shaped.x(trim_end(text, 0, text.len())),
             };
-            natural.push(if p.is_pull() {
-                own.min(scale::lg(PULL_MAX_WIDTH))
-            } else {
-                own
-            });
+            natural.push(own);
             paragraphs.push(shaped);
         }
         let mono_font = font(mono.clone());
@@ -971,9 +1043,28 @@ impl Measured {
                 quote_max[q] = quote_max[q].max(quote_min[q] + w);
             }
         }
+        let frame_indents = (rich.frames.iter())
+            .map(|(_, f)| article::indent(f.depth, marker_width(f.marker.as_ref())))
+            .collect();
+        let article = rich.is_article();
+        let nodes = if article {
+            let starts: Vec<usize> = rich.paragraphs.iter().map(|p| p.range.start).collect();
+            article::tree(&starts, &rich.frames)
+        } else {
+            Vec::new()
+        };
+        let cards = (rich.paragraphs.iter().enumerate())
+            .filter_map(|(k, p)| match p.object().map(|o| o.as_ref()) {
+                Some(Object::Related(card)) => Some((k, article::Card::new(card, window))),
+                _ => None,
+            })
+            .collect();
         Self {
-            article: rich.is_article(),
+            article,
+            cards,
             indents,
+            frame_indents,
+            nodes,
             rich,
             size: font_size,
             paragraphs,
@@ -993,6 +1084,9 @@ impl Measured {
 
     /// `String::maxWidth` with the date's skip block at the end.
     pub fn natural_width(&self, skip_width: f32) -> f32 {
+        if self.article {
+            return self.natural_nodes(&self.nodes).max(skip_width);
+        }
         let mut max: f32 = 0.;
         let last = self.rich.paragraphs.len().saturating_sub(1);
         for (k, (p, w)) in self.rich.paragraphs.iter().zip(&self.natural).enumerate() {
@@ -1011,60 +1105,57 @@ impl Measured {
     /// Lines at `width` (`Renderer::enumerate`), with the skip block placed after
     /// the last line or on a line of its own.
     pub fn layout(self: &Rc<Self>, width: f32, skip: (f32, f32)) -> Layout {
-        self.layout_flush(width, skip, false)
+        self.layout_flush(width, skip, false, &View::default())
     }
 
     /// [`Self::layout`]; with `flush_top` a picture that comes first goes over
     /// the bubble's top padding (`MarkdownArticleBubbleEdges::top`).
-    pub fn layout_flush(self: &Rc<Self>, width: f32, skip: (f32, f32), flush_top: bool) -> Layout {
-        let mut lines = Vec::new();
+    pub fn layout_flush(
+        self: &Rc<Self>,
+        width: f32,
+        skip: (f32, f32),
+        flush_top: bool,
+        view: &View,
+    ) -> Layout {
+        if self.article {
+            return self.layout_article(width, skip, flush_top, view);
+        }
+        let mut lines: Vec<Line> = Vec::new();
         let mut boxes = Vec::new();
         let mut y = 0.;
         let mut current: Option<usize> = None;
         let mut quote_top = 0.;
         let mut box_width = 0.;
-        // In an article the skip is inside of the quote's box: its blocks have
-        // their own gaps.
-        let skip_v = if self.article {
-            0.
-        } else {
-            scale::lg(QUOTE_VERTICAL_SKIP)
+        // Lines of a collapsed quote.
+        let mut quote_lines = 0;
+        let open = |q: usize| view.toggled.contains(&(q as u16));
+        let skip_v = scale::lg(QUOTE_VERTICAL_SKIP);
+        let close = |q: usize,
+                     y: &mut f32,
+                     (quote_top, box_width, quote_lines): (f32, f32, usize),
+                     boxes: &mut Vec<QuoteBox>| {
+            *y += quote_padding(&self.rich.quotes[q])[3];
+            boxes.push(QuoteBox {
+                quote: q,
+                bounds: Bounds::new(
+                    point(px(0.), px(quote_top + skip_v)),
+                    size(px(box_width), px(*y - skip_v - (quote_top + skip_v))),
+                ),
+                fold: (self.rich.quotes[q].collapsed && quote_lines > QUOTE_COLLAPSED_LINES)
+                    .then(|| open(q)),
+            });
         };
-        let mut pull = false;
-        let close =
-            |q: usize, y: &mut f32, quote_top: f32, box_width: f32, boxes: &mut Vec<QuoteBox>| {
-                *y += quote_padding(&self.rich.quotes[q])[3];
-                boxes.push(QuoteBox {
-                    quote: q,
-                    bounds: Bounds::new(
-                        point(px(0.), px(quote_top + skip_v)),
-                        size(px(box_width), px(*y - skip_v - (quote_top + skip_v))),
-                    ),
-                });
-            };
         for (k, p) in self.rich.paragraphs.iter().enumerate() {
-            if p.quote != current
-                && let Some(q) = current
-            {
-                close(q, &mut y, quote_top, box_width, &mut boxes);
-            }
-            if pull != p.is_pull() {
-                pull = !pull;
-                y += scale::lg(PULL_PADDING);
-            }
-            if let Some((block, true)) = &p.block {
-                y += scale::lg(f32::from(block.skip));
-            }
             if p.quote != current {
+                if let Some(q) = current {
+                    close(q, &mut y, (quote_top, box_width, quote_lines), &mut boxes);
+                }
                 current = p.quote;
+                quote_lines = 0;
                 if let Some(q) = p.quote {
                     quote_top = y;
                     y += quote_padding(&self.rich.quotes[q])[1];
-                    box_width = if self.article {
-                        width
-                    } else {
-                        width.min(self.quote_max[q])
-                    };
+                    box_width = width.min(self.quote_max[q]);
                 }
             }
             let (x0, avail) = match p.quote {
@@ -1074,87 +1165,38 @@ impl Measured {
                 }
                 None => (0., width),
             };
-            let indent = self.indents[k];
-            let (x0, avail) = (x0 + indent, (avail - indent).max(1.));
-            if let Some(object) = p.object() {
-                use crate::ui::article;
-                // Pictures take the bubble's whole width.
-                let wide = p.quote.is_none() && indent == 0. && article::is_media(object);
-                let pad = if wide {
-                    article::bubble_padding().0
-                } else {
-                    0.
-                };
-                let (x, w) = (x0 - pad, avail + 2. * pad);
-                if wide && k == 0 {
-                    y = if flush_top {
-                        -article::bubble_padding().1
-                    } else {
-                        scale::lg(MEDIA_IN_BUBBLE_SKIP)
-                    };
-                }
-                let height = article::height(object, w);
-                lines.push(Line {
-                    paragraph: k,
-                    range: p.range.clone(),
-                    x,
-                    y,
-                    width: w,
-                    avail: w,
-                    quote: p.quote,
-                    height,
-                });
-                y += height;
-                if wide && k + 1 == self.rich.paragraphs.len() {
-                    y += scale::lg(MEDIA_IN_BUBBLE_SKIP);
-                }
-                continue;
-            }
-            let (font_size, style_line) = p.font(self.size);
-            let height = scale::font(font_size).height;
-            let extra = if style_line > 0. {
-                (scale::lg(style_line) - height).max(0.)
-            } else {
-                self.extra
-            };
-            let (x0, avail) = if p.is_pull() {
-                let w = avail.min(scale::lg(PULL_MAX_WIDTH));
-                (x0 + (avail - w) / 2., w)
-            } else {
-                (x0, avail)
-            };
+            let cut = p
+                .quote
+                .is_some_and(|q| self.rich.quotes[q].collapsed && !open(q));
+            let height = scale::font(self.size).height;
             let shaped = &self.paragraphs[k];
             let text = &self.rich.text[p.range.clone()];
             for range in wrap(text, shaped, avail) {
+                quote_lines += 1;
+                if cut && quote_lines > QUOTE_COLLAPSED_LINES {
+                    continue;
+                }
                 let line_width = shaped.x(range.end) - shaped.x(range.start);
                 lines.push(Line {
                     paragraph: k,
                     range: p.range.start + range.start..p.range.start + range.end,
-                    x: if p.is_pull() {
-                        x0 + (avail - line_width) / 2.
-                    } else {
-                        x0
-                    },
-                    y: y + extra / 2.,
+                    x: x0,
+                    y: y + self.extra / 2.,
                     width: line_width,
                     avail,
                     quote: p.quote,
                     height,
+                    tone: Tone::Text,
+                    clip: None,
                 });
-                y += height + extra;
+                y += height + self.extra;
             }
         }
         if let Some(q) = current {
-            close(q, &mut y, quote_top, box_width, &mut boxes);
-        }
-        if pull {
-            y += scale::lg(PULL_PADDING);
+            close(q, &mut y, (quote_top, box_width, quote_lines), &mut boxes);
         }
         let (skip_w, skip_h) = skip;
-        let last_object = (self.rich.paragraphs.last()).is_some_and(|p| p.object().is_some());
         let skip_inline = !self.ends_with_quote()
-            && !last_object
-            && !pull
             && lines
                 .last()
                 .is_some_and(|l| l.quote.is_none() && l.x + l.width + skip_w <= width);
@@ -1180,6 +1222,10 @@ impl Measured {
                 skip_w
             });
         }
+        let toggles = (boxes.iter())
+            .filter(|b| b.fold.is_some())
+            .map(|b| (b.bounds, b.quote as u16))
+            .collect();
         Layout {
             measured: self.clone(),
             width,
@@ -1187,6 +1233,10 @@ impl Measured {
             height: y,
             lines,
             boxes,
+            extra: Extra {
+                toggles,
+                ..Default::default()
+            },
         }
     }
 }
@@ -1212,7 +1262,7 @@ fn paint_marker(
     at: Point<Pixels>,
     height: Pixels,
     (size, baseline): (Pixels, Pixels),
-    color: Hsla,
+    (color, colors): (Hsla, &TextColors),
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -1236,22 +1286,31 @@ fn paint_marker(
             let _ = line.paint(point(right - line.width, y), height, window, cx);
         }
         Marker::Task(done) => {
+            // `RoundCheckbox` with `defaultCheck`: at the item's left and top.
             let side = px(scale::lg(TASK_SIZE));
-            let area = Bounds::new(
-                point(right - side, at.y + (height - side) / 2.),
-                gpui::size(side, side),
-            );
-            let radius = Corners::all(px(scale::lg(3.)));
-            let mut quad = gpui::outline(area, color, gpui::BorderStyle::Solid);
-            quad.corner_radii = radius;
-            window.paint_quad(quad);
-            if *done {
-                let inset = px(scale::lg(3.));
-                let inner = Bounds::from_corners(
-                    area.origin + point(inset, inset),
-                    area.bottom_right() - point(inset, inset),
+            let left = right - px(scale::lg(MARKER_WIDTH));
+            let area = Bounds::new(point(left, at.y), gpui::size(side, side));
+            let round = Corners::all(side / 2.);
+            if !*done {
+                let mut quad = gpui::outline(area, hsla(colors.spoiler), Default::default());
+                quad.corner_radii = round;
+                quad.border_widths = gpui::Edges::all(px(scale::lg(TASK_THICKNESS)));
+                window.paint_quad(quad);
+                return;
+            }
+            let (bg, fg) = colors.article.done;
+            window.paint_quad(gpui::fill(area, bg).corner_radii(round));
+            let icon = crate::icons::Icon::CheckboxCheck;
+            let check = Color(color_to_u32(fg));
+            if let Some((image, w, h, pad)) =
+                crate::icons::tinted_image(icon, check, window.scale_factor())
+            {
+                let (x, y) = TASK_CHECK_POSITION;
+                let bounds = Bounds::new(
+                    area.origin + point(px(scale::lg(x) - pad), px(scale::lg(y) - pad)),
+                    gpui::size(px(w + 2. * pad), px(h + 2. * pad)),
                 );
-                window.paint_quad(gpui::fill(inner, color).corner_radii(px(scale::lg(1.))));
+                let _ = window.paint_image(bounds, Corners::default(), image, 0, false);
             }
         }
     }
@@ -1311,11 +1370,16 @@ pub struct Line {
     pub avail: f32,
     quote: Option<usize>,
     pub height: f32,
+    tone: Tone,
+    /// Shown only inside of this part (`Extra::clips`).
+    clip: Option<usize>,
 }
 
 pub struct QuoteBox {
     quote: usize,
     bounds: Bounds<Pixels>,
+    /// A collapsed quote longer than it is shown: whether it is open.
+    fold: Option<bool>,
 }
 
 /// The text laid out at one width.
@@ -1327,9 +1391,26 @@ pub struct Layout {
     pub height: f32,
     pub lines: Vec<Line>,
     boxes: Vec<QuoteBox>,
+    extra: Extra,
 }
 
 impl Layout {
+    /// The tables that can be moved sideways.
+    pub fn scrollers(&self) -> &[Scroller] {
+        &self.extra.scrollers
+    }
+
+    /// A related article's card, by its paragraph.
+    pub fn card(&self, paragraph: usize) -> Option<&CardLayout> {
+        let found = (self.extra.cards.iter()).find(|(k, _)| *k == paragraph)?;
+        Some(&found.1)
+    }
+
+    /// The pictures of embedded posts' authors.
+    pub fn avatars(&self) -> &[(Arc<tdr_data::media::MediaView>, Bounds<Pixels>)] {
+        &self.extra.avatars
+    }
+
     /// The same lines at a narrower `width` that still holds them all (the
     /// bubble shrunk to `real_width`); `None` with quotes, whose boxes span
     /// the width.
@@ -1351,6 +1432,7 @@ impl Layout {
                 })
                 .collect(),
             boxes: Vec::new(),
+            extra: Extra::default(),
         })
     }
 
@@ -1433,6 +1515,8 @@ pub struct Hit {
     pub pre_header: Option<usize>,
     /// Over one-line code: its part on this line, relative to the text.
     pub code: Option<Bounds<Pixels>>,
+    /// Over a long quote or the title of details: a click opens or closes it.
+    pub toggle: Option<u16>,
 }
 
 impl Layout {
@@ -1533,6 +1617,22 @@ impl Layout {
         shaped.x(index - start) - shaped.x(line.range.start - start)
     }
 
+    /// An article's line at a point: cells of a table stand side by side.
+    fn nearest_line(&self, at: Point<Pixels>) -> usize {
+        let zone = (self.extra.zones.iter()).find(|(b, _)| b.contains(&at));
+        let lines = zone.map_or(0..self.lines.len(), |(_, lines)| lines.clone());
+        let (x, y) = (f32::from(at.x), f32::from(at.y));
+        let away = |from: f32, till: f32, v: f32| (from - v).max(v - till).max(0.);
+        lines
+            .map(|k| {
+                let l = &self.lines[k];
+                let dy = away(l.y, l.y + l.height, y);
+                (k, (dy, away(l.x, l.x + l.avail, x)))
+            })
+            .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+            .map_or(0, |(k, _)| k)
+    }
+
     /// Hit test at `p`, relative to the text's top left.
     pub fn hit(&self, p: Point<f32>) -> Hit {
         let rich = self.rich();
@@ -1549,15 +1649,25 @@ impl Layout {
                 hit.pre_header = Some(b.quote);
             }
         }
+        let at = point(px(p.x), px(p.y));
+        // The innermost one: a quote may be inside of details.
+        hit.toggle = (self.extra.toggles.iter())
+            .filter(|(b, _)| b.contains(&at))
+            .min_by(|(a, _), (b, _)| a.size.height.partial_cmp(&b.size.height).unwrap())
+            .map(|(_, id)| *id);
         let Some(first) = self.lines.first() else {
             return hit;
         };
-        if p.y < first.y {
+        if p.y < first.y && !self.measured.article {
             hit.index = first.range.start;
             return hit;
         }
         // The line at that height, or the last one above it (between quote lines).
-        let k = self.lines.partition_point(|l| l.y <= p.y).saturating_sub(1);
+        let k = if self.measured.article {
+            self.nearest_line(at)
+        } else {
+            self.lines.partition_point(|l| l.y <= p.y).saturating_sub(1)
+        };
         let line = &self.lines[k];
         if p.y >= line.y + line.height && k + 1 == self.lines.len() {
             hit.index = rich.text.len();
@@ -1622,6 +1732,7 @@ pub struct TextColors {
     pub quote: Color,
     /// Dark themes draw code blocks on black (`preBgOverride`).
     pub dark: bool,
+    pub article: ArticleColors,
     /// `SyntaxHighlightColors`: the eight code colors.
     pub syntax: [Color; 8],
     /// Code blocks say "click to copy" (messages; not the message field).
@@ -1913,7 +2024,11 @@ impl Element for RichText {
         if hitbox.is_hovered(window) {
             let hit = layout.hit(local(window.mouse_position()));
             let hidden_spoiler = hit.spoiler && self.reveal_progress() < 1.;
-            let cursor = if hit.link.is_some() || hidden_spoiler || hit.pre_header.is_some() {
+            let hand = hit.link.is_some()
+                || hidden_spoiler
+                || hit.pre_header.is_some()
+                || hit.toggle.is_some();
+            let cursor = if hand {
                 CursorStyle::PointingHand
             } else {
                 CursorStyle::IBeam
@@ -2108,6 +2223,7 @@ impl RichText {
         let colors = &self.colors;
         let radius = px(scale::lg(QUOTE_RADIUS));
         let outline = px(scale::lg(QUOTE_OUTLINE));
+        article::paint_decor(&self.layout.extra, bounds.origin, colors, window);
         for b in &self.layout.boxes {
             let q = &rich.quotes[b.quote];
             let r = Bounds::new(bounds.origin + b.bounds.origin, b.bounds.size);
@@ -2184,6 +2300,9 @@ impl RichText {
                 );
                 let _ = window.paint_image(image_bounds, Corners::default(), image, 0, false);
             }
+            if let Some(open) = b.fold {
+                article::paint_fold_icon(r, colors.quote, open, window);
+            }
             // The header: the language (`fillParagraphBg`) and our copy hint.
             if q.pre && colors.copy_hint {
                 let mono = mono_family(window);
@@ -2245,6 +2364,29 @@ impl RichText {
     }
 
     fn paint_lines(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        for (k, line) in self.layout.lines.iter().enumerate() {
+            let mask = line.clip.map(|c| ContentMask {
+                bounds: article::moved(self.layout.extra.clips[c], bounds.origin),
+            });
+            window.with_content_mask(mask, |window| {
+                self.paint_line(k, line, bounds, window, cx);
+            });
+        }
+        // The hidden text fades in while a spoiler is revealed.
+        let revealing = self.state.revealed.is_some() && self.reveal_progress() < 1.;
+        if self.layout.rich().has_spoilers && revealing {
+            window.request_animation_frame();
+        }
+    }
+
+    fn paint_line(
+        &self,
+        index: usize,
+        line: &Line,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let rich = self.layout.rich();
         let colors = self.colors;
         let mono = mono_family(window);
@@ -2257,210 +2399,307 @@ impl RichText {
         let selection = self.state.selection.clone().filter(|s| s.start < s.end);
         let text_len = rich.text.len();
         let content = window.content_mask().bounds;
-        for line in &self.layout.lines {
-            let paragraph = &rich.paragraphs[line.paragraph];
-            let f = scale::font(paragraph.font(self.layout.measured.size).0);
-            let lh = px(line.height);
-            let top = bounds.origin.y + px(line.y);
-            if top > content.bottom() || top + lh < content.origin.y {
-                continue;
-            }
-            let left = bounds.origin.x + px(line.x);
-            let range = line.range.clone();
-            // Captions and footers: `supplementaryTextColor`, the date's.
-            let (fg, select_fg) = match paragraph.style() {
-                Some(BlockStyle::Caption | BlockStyle::Footer) => {
-                    (colors.spoiler, colors.select_spoiler)
-                }
-                _ => (colors.fg, colors.select_fg),
+        let paragraph = &rich.paragraphs[line.paragraph];
+        let f = scale::font(paragraph.font(self.layout.measured.size).0);
+        let lh = px(line.height);
+        let top = bounds.origin.y + px(line.y);
+        if top > content.bottom() || top + lh < content.origin.y {
+            return;
+        }
+        let left = bounds.origin.x + px(line.x);
+        let range = line.range.clone();
+        let (fg, select_fg) = match line.tone {
+            Tone::Supplementary => (colors.spoiler, colors.select_spoiler),
+            Tone::Quote => (colors.quote, colors.quote),
+            Tone::Text => (colors.fg, colors.select_fg),
+        };
+        let first = line.range.start == paragraph.range.start;
+        let own = (paragraph.marker().filter(|_| first)).map(|m| (m, line.x));
+        let marks = (self.layout.extra.marks.iter())
+            .filter(|(at, ..)| *at == index)
+            .map(|(_, m, x)| (m, *x));
+        for (marker, x) in own.into_iter().chain(marks) {
+            let usual = scale::font(self.layout.measured.size);
+            let height = lh.min(px(usual.height));
+            let at = point(bounds.origin.x + px(x), top);
+            let ascent = if paragraph.object().is_some() {
+                usual.ascent
+            } else {
+                f.ascent
             };
-            if line.range.start == paragraph.range.start
-                && let Some(marker) = paragraph.marker()
-            {
-                let size = scale::font(self.layout.measured.size).size;
-                let at = point(left, top);
-                let font = (size, top + px(f.ascent));
-                paint_marker(marker, at, lh, font, hsla(fg), window, cx);
-            }
-            if let Some(object) = paragraph.object() {
-                if selection
+            let font = (usual.size, top + px(ascent));
+            paint_marker(
+                marker,
+                at,
+                height,
+                font,
+                (hsla(colors.fg), &colors),
+                window,
+                cx,
+            );
+        }
+        if let Some(object) = paragraph.object() {
+            let area = Bounds::new(point(left, top), size(px(line.width), lh));
+            if **object != Object::Blank
+                && selection
                     .as_ref()
                     .is_some_and(|s| s.start <= range.start && range.end <= s.end)
-                {
-                    let area = Bounds::new(point(left, top), size(px(line.width), lh));
-                    window.paint_quad(gpui::fill(area, hsla(colors.select_bg)));
-                }
-                if **object == Object::Rule {
-                    let area = Bounds::new(point(left, top), size(px(line.width), lh));
-                    window.paint_quad(gpui::fill(area, hsla(colors.spoiler)));
-                }
+            {
+                window.paint_quad(gpui::fill(area, hsla(colors.select_bg)));
+            }
+            if **object == Object::Rule {
+                window.paint_quad(gpui::fill(area, colors.article.divider));
+            }
+            return;
+        }
+        // Runs split at spans and the selection.
+        let mut cuts = vec![range.start, range.end];
+        if let Some(s) = &selection {
+            cuts.extend([s.start, s.end].into_iter().filter(|c| range.contains(c)));
+        }
+        for s in &rich.spans {
+            if s.range.start > range.start && s.range.start < range.end {
+                cuts.push(s.range.start);
+            }
+        }
+        let tints = self.state.tints.as_deref().map_or(&[][..], Vec::as_slice);
+        for (r, _) in tints {
+            cuts.extend(
+                [r.start, r.end]
+                    .into_iter()
+                    .filter(|c| *c > range.start && *c < range.end),
+            );
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut runs = Vec::new();
+        for w in cuts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if a >= b {
                 continue;
             }
-            // Runs split at spans and the selection.
-            let mut cuts = vec![range.start, range.end];
-            if let Some(s) = &selection {
-                cuts.extend([s.start, s.end].into_iter().filter(|c| range.contains(c)));
-            }
-            for s in &rich.spans {
-                if s.range.start > range.start && s.range.start < range.end {
-                    cuts.push(s.range.start);
-                }
-            }
-            let tints = self.state.tints.as_deref().map_or(&[][..], Vec::as_slice);
-            for (r, _) in tints {
-                cuts.extend(
-                    [r.start, r.end]
-                        .into_iter()
-                        .filter(|c| *c > range.start && *c < range.end),
+            let span = rich.span_at(a);
+            let flags = span.map_or(0, |s| s.flags);
+            let link = span.and_then(|s| s.link);
+            let selected = selection
+                .as_ref()
+                .is_some_and(|s| s.start <= a && b <= s.end);
+            let is_mono = flags & MONO != 0;
+            let in_quote_link =
+                link.is_some() && !article && line.quote.is_some_and(|q| !rich.quotes[q].pre);
+            let syntax = span.map_or(0, |s| s.color);
+            let pill = link.is_some_and(|l| rich.pill(l).is_some());
+            let color = match (selected, is_mono, link.is_some()) {
+                // Its label is painted over it.
+                _ if pill => gpui::transparent_black(),
+                (_, true, _) if syntax > 0 => hsla(colors.syntax[usize::from(syntax - 1)]),
+                (false, true, _) => hsla(colors.mono),
+                (true, true, _) => hsla(colors.select_mono),
+                (_, false, true) if in_quote_link => hsla(colors.quote),
+                (false, false, true) => hsla(colors.link),
+                (true, false, true) => hsla(colors.select_link),
+                (false, false, false) => hsla(fg),
+                (true, false, false) => hsla(select_fg),
+            };
+            let spoiler = flags & SPOILER != 0
+                && reveal < 1.
+                && !rich.spoiler_shown(a, self.state.shown_spoilers.as_ref());
+            let color = if spoiler {
+                let mut c = color;
+                c.a *= reveal;
+                c
+            } else {
+                color
+            };
+            let color = tints
+                .iter()
+                .find(|(r, _)| r.start <= a && b <= r.end)
+                .map_or(color, |(_, tint)| *tint);
+            let underline_on = !is_mono
+                && (flags & UNDERLINE != 0 || (link.is_some() && self.state.hovered_link == link));
+            let thickness = px(scale::lg(1.));
+            runs.push(TextRun {
+                len: b - a,
+                font: run_font(flags, &mono),
+                color,
+                background_color: None,
+                underline: underline_on.then_some(UnderlineStyle {
+                    thickness,
+                    color: Some(color),
+                    wavy: false,
+                }),
+                strikethrough: (!is_mono && flags & STRIKE != 0).then_some(StrikethroughStyle {
+                    thickness,
+                    color: Some(color),
+                }),
+            });
+        }
+        separate_fonts(&mut runs);
+        let (display, runs) = crate::emoji::shape_text(
+            &rich.text[range.clone()],
+            range.start,
+            &rich.emoji,
+            runs,
+            f.size,
+        );
+        let text: SharedString = display.into();
+        let shaped = if text.is_empty() {
+            None
+        } else {
+            Some(window.text_system().shape_line(text, f.size, &runs, None))
+        };
+        let x_of = |i: usize| -> Pixels {
+            shaped
+                .as_ref()
+                .map_or(px(0.), |s| s.x_for_index(i - range.start))
+        };
+        // Highlighted text and buttons, under the letters.
+        for s in &rich.spans {
+            let (a, b) = (s.range.start.max(range.start), s.range.end.min(range.end));
+            if a < b && s.flags & MARK != 0 {
+                let area = Bounds::from_corners(
+                    point(left + x_of(a), top),
+                    point(left + x_of(b), top + lh),
                 );
+                window.paint_quad(gpui::fill(area, colors.article.mark));
             }
-            cuts.sort_unstable();
-            cuts.dedup();
-            let mut runs = Vec::new();
-            for w in cuts.windows(2) {
-                let (a, b) = (w[0], w[1]);
-                if a >= b {
+        }
+        // Selection: under the selected characters, to the line's end when it goes
+        // on, from its start when it came from above (`fullWidthSelection`).
+        if let Some(s) = &selection {
+            let from = s.start.max(range.start);
+            let till = s.end.min(range.end);
+            let till_end = s.end > range.end && range.end < text_len && s.start <= range.end;
+            let span = if till_end && colors.full_width_selection {
+                Some((x_of(from.min(range.end)), px(line.avail)))
+            } else if till_end {
+                let end = shaped.as_ref().map_or(px(0.), |s| s.width);
+                // Open Sans' space: 532 / 2048 of the size.
+                let space = f.size * (532. / 2048.);
+                Some((x_of(from.min(range.end)).min(end), end + space))
+            } else if from < till {
+                Some((x_of(from), x_of(till)))
+            } else {
+                None
+            };
+            if let Some((a, b)) = span
+                && b > a
+            {
+                window.paint_quad(gpui::fill(
+                    Bounds::from_corners(point(left + a, top), point(left + b, top + lh)),
+                    hsla(colors.select_bg),
+                ));
+            }
+        }
+        if let Some(shaped) = &shaped {
+            let ascent = shaped.ascent;
+            let descent = shaped.descent;
+            let baseline = top + px(f.ascent);
+            let origin_y = baseline - (lh + ascent - descent) / 2.;
+            if !crate::profile::off("text") {
+                let _ = shaped.paint(point(left, origin_y), lh, window, cx);
+            }
+            // The emoji over their spaces; hidden spoilers keep theirs hidden.
+            for (r, glyph) in &rich.emoji {
+                if r.start < range.start || r.end > range.end {
                     continue;
                 }
-                let span = rich.span_at(a);
-                let flags = span.map_or(0, |s| s.flags);
-                let link = span.and_then(|s| s.link);
-                let selected = selection
-                    .as_ref()
-                    .is_some_and(|s| s.start <= a && b <= s.end);
-                let is_mono = flags & MONO != 0;
-                let in_quote_link =
-                    link.is_some() && !article && line.quote.is_some_and(|q| !rich.quotes[q].pre);
-                let syntax = span.map_or(0, |s| s.color);
-                let color = match (selected, is_mono, link.is_some()) {
-                    (_, true, _) if syntax > 0 => hsla(colors.syntax[usize::from(syntax - 1)]),
-                    (false, true, _) => hsla(colors.mono),
-                    (true, true, _) => hsla(colors.select_mono),
-                    (_, false, true) if in_quote_link => hsla(colors.quote),
-                    (false, false, true) => hsla(colors.link),
-                    (true, false, true) => hsla(colors.select_link),
-                    (false, false, false) => hsla(fg),
-                    (true, false, false) => hsla(select_fg),
-                };
-                let spoiler = flags & SPOILER != 0
-                    && reveal < 1.
-                    && !rich.spoiler_shown(a, self.state.shown_spoilers.as_ref());
-                let color = if spoiler {
-                    let mut c = color;
-                    c.a *= reveal;
-                    c
-                } else {
-                    color
-                };
-                let color = tints
-                    .iter()
-                    .find(|(r, _)| r.start <= a && b <= r.end)
-                    .map_or(color, |(_, tint)| *tint);
-                let underline_on = !is_mono
-                    && (flags & UNDERLINE != 0
-                        || (link.is_some() && self.state.hovered_link == link));
-                let thickness = px(scale::lg(1.));
-                runs.push(TextRun {
-                    len: b - a,
-                    font: run_font(flags, &mono),
-                    color,
-                    background_color: None,
-                    underline: underline_on.then_some(UnderlineStyle {
-                        thickness,
-                        color: Some(color),
-                        wavy: false,
-                    }),
-                    strikethrough: (!is_mono && flags & STRIKE != 0).then_some(
-                        StrikethroughStyle {
-                            thickness,
-                            color: Some(color),
-                        },
-                    ),
-                });
-            }
-            separate_fonts(&mut runs);
-            let (display, runs) = crate::emoji::shape_text(
-                &rich.text[range.clone()],
-                range.start,
-                &rich.emoji,
-                runs,
-                f.size,
-            );
-            let text: SharedString = display.into();
-            let shaped = if text.is_empty() {
-                None
-            } else {
-                Some(window.text_system().shape_line(text, f.size, &runs, None))
-            };
-            let x_of = |i: usize| -> Pixels {
-                shaped
-                    .as_ref()
-                    .map_or(px(0.), |s| s.x_for_index(i - range.start))
-            };
-            // Selection: under the selected characters, to the line's end when it goes
-            // on, from its start when it came from above (`fullWidthSelection`).
-            if let Some(s) = &selection {
-                let from = s.start.max(range.start);
-                let till = s.end.min(range.end);
-                let till_end = s.end > range.end && range.end < text_len && s.start <= range.end;
-                let span = if till_end && colors.full_width_selection {
-                    Some((x_of(from.min(range.end)), px(line.avail)))
-                } else if till_end {
-                    let end = shaped.as_ref().map_or(px(0.), |s| s.width);
-                    // Open Sans' space: 532 / 2048 of the size.
-                    let space = f.size * (532. / 2048.);
-                    Some((x_of(from.min(range.end)).min(end), end + space))
-                } else if from < till {
-                    Some((x_of(from), x_of(till)))
-                } else {
-                    None
-                };
-                if let Some((a, b)) = span
-                    && b > a
-                {
-                    window.paint_quad(gpui::fill(
-                        Bounds::from_corners(point(left + a, top), point(left + b, top + lh)),
-                        hsla(colors.select_bg),
-                    ));
+                let link = rich.span_at(r.start).and_then(|s| s.link);
+                if link.is_some_and(|l| rich.pill(l).is_some()) {
+                    continue;
                 }
-            }
-            if let Some(shaped) = &shaped {
-                let ascent = shaped.ascent;
-                let descent = shaped.descent;
-                let baseline = top + px(f.ascent);
-                let origin_y = baseline - (lh + ascent - descent) / 2.;
-                if !crate::profile::off("text") {
-                    let _ = shaped.paint(point(left, origin_y), lh, window, cx);
+                let hidden = rich
+                    .span_at(r.start)
+                    .is_some_and(|s| s.flags & SPOILER != 0)
+                    && reveal < 0.5
+                    && !rich.spoiler_shown(r.start, self.state.shown_spoilers.as_ref());
+                if hidden {
+                    continue;
                 }
-                // The emoji over their spaces; hidden spoilers keep theirs hidden.
-                for (r, glyph) in &rich.emoji {
-                    if r.start < range.start || r.end > range.end {
-                        continue;
-                    }
-                    let hidden = rich
-                        .span_at(r.start)
-                        .is_some_and(|s| s.flags & SPOILER != 0)
-                        && reveal < 0.5
-                        && !rich.spoiler_shown(r.start, self.state.shown_spoilers.as_ref());
-                    if hidden {
-                        continue;
-                    }
-                    crate::emoji::paint_glyph(
-                        *glyph,
-                        left + x_of(r.start),
-                        top,
-                        lh,
-                        hsla(colors.fg),
-                        window,
-                    );
-                }
+                crate::emoji::paint_glyph(
+                    *glyph,
+                    left + x_of(r.start),
+                    top,
+                    lh,
+                    hsla(colors.fg),
+                    window,
+                );
             }
         }
-        // The hidden text fades in while a spoiler is revealed.
-        if rich.has_spoilers && self.state.revealed.is_some() && reveal < 1. {
-            window.request_animation_frame();
+        let mut painted: Option<u16> = None;
+        for s in &rich.spans {
+            let (a, b) = (s.range.start.max(range.start), s.range.end.min(range.end));
+            let Some(link) = s.link.filter(|l| a < b && painted != Some(*l)) else {
+                continue;
+            };
+            if let Some(button) = rich.pill(link) {
+                painted = Some(link);
+                let end = (rich.spans.iter())
+                    .filter(|s| s.link == Some(link))
+                    .map(|s| s.range.end.min(range.end))
+                    .max();
+                let area = Bounds::from_corners(
+                    point(left + x_of(a), top),
+                    point(left + x_of(end.unwrap_or(b)), top + lh),
+                );
+                paint_pill(button, area, &colors.article, window, cx);
+            }
         }
     }
+}
+
+/// `InlineButtonObject::paint`: a tinted pill with its label.
+fn paint_pill(
+    button: &BotButton,
+    area: Bounds<Pixels>,
+    colors: &ArticleColors,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use tdr_data::describe::{BotAction, ButtonColor};
+    let label_font = scale::font(PILL_FONT);
+    let height = (label_font.height + 2. * scale::lg(PILL_VERTICAL_PADDING))
+        .min(f32::from(area.size.height));
+    let (bg, mut fg) = match button.color {
+        ButtonColor::Primary => colors.primary,
+        other => {
+            let color = match other {
+                ButtonColor::Success => colors.tints[1],
+                ButtonColor::Danger => colors.tints[2],
+                _ => colors.tints[0],
+            };
+            (color.opacity(PILL_BG_OPACITY), color)
+        }
+    };
+    if button.action == BotAction::Disabled {
+        fg.a *= PILL_DISABLED_OPACITY;
+    }
+    let top = area.origin.y + (area.size.height - px(height)) / 2.;
+    let pill = Bounds::new(point(area.origin.x, top), size(area.size.width, px(height)));
+    window.paint_quad(gpui::fill(pill, bg).corner_radii(Corners::all(px(height / 2.))));
+    let emoji = crate::emoji::find_all(&button.text);
+    let emoji = crate::emoji::with_custom(emoji, &[]);
+    let run = TextRun {
+        len: button.text.len(),
+        font: run_font(BOLD, &FONT_FAMILY.into()),
+        color: fg,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let (text, runs) =
+        crate::emoji::shape_text(&button.text, 0, &emoji, vec![run], label_font.size);
+    let line = (window.text_system()).shape_line(text.into(), label_font.size, &runs, None);
+    let lh = px(label_font.height);
+    let x = pill.origin.x + (pill.size.width - line.width).max(px(0.)) / 2.;
+    let y = pill.origin.y + (pill.size.height - lh) / 2.;
+    let mask = ContentMask { bounds: pill };
+    window.with_content_mask(Some(mask), |window| {
+        let _ = line.paint(point(x, y), lh, window, cx);
+        for (r, glyph) in &emoji {
+            crate::emoji::paint_glyph(*glyph, x + line.x_for_index(r.start), y, lh, fg, window);
+        }
+    });
 }
 
 /// The text with its spoilers: the particles are a layer above it that fades out
@@ -2536,22 +2775,28 @@ mod tests {
     #[test]
     fn quotes_get_their_own_paragraphs() {
         // "ab" + quote "cd" in the middle of a line + "ef".
-        let r = prepare("abcdef", &[e(2..4, Kind::Blockquote)]);
+        let r = prepare("abcdef", &[e(2..4, Kind::Blockquote { collapsed: false })]);
         assert_eq!(r.text, "ab\ncd\nef");
         let quotes: Vec<_> = r.paragraphs.iter().map(|p| p.quote).collect();
         assert_eq!(quotes, [None, Some(0), None]);
         // Line feeds already there are kept, none added.
-        let r = prepare("ab\ncd\nef", &[e(3..5, Kind::Blockquote)]);
+        let r = prepare(
+            "ab\ncd\nef",
+            &[e(3..5, Kind::Blockquote { collapsed: false })],
+        );
         assert_eq!(r.text, "ab\ncd\nef");
         let quotes: Vec<_> = r.paragraphs.iter().map(|p| p.quote).collect();
         assert_eq!(quotes, [None, Some(0), None]);
         // A quote that takes the line feed after it ends there.
-        let r = prepare("ab\ncd\nef", &[e(3..6, Kind::Blockquote)]);
+        let r = prepare(
+            "ab\ncd\nef",
+            &[e(3..6, Kind::Blockquote { collapsed: false })],
+        );
         assert_eq!(r.text, "ab\ncd\nef");
         let quotes: Vec<_> = r.paragraphs.iter().map(|p| p.quote).collect();
         assert_eq!(quotes, [None, Some(0), None]);
         // Several lines in one quote.
-        let r = prepare("x\ny\nz", &[e(0..3, Kind::Blockquote)]);
+        let r = prepare("x\ny\nz", &[e(0..3, Kind::Blockquote { collapsed: false })]);
         let quotes: Vec<_> = r.paragraphs.iter().map(|p| p.quote).collect();
         assert_eq!(quotes, [Some(0), Some(0), None]);
     }

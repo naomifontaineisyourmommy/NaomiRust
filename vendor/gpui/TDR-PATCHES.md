@@ -43,5 +43,8 @@ a `tdr patch` comment.
    drag area and buttons are asked: over a drag area the window could only be
    moved.
 
+9. `src/platform/windows/events.rs`, `override_cursor` (exported): the app's own
+   `HCURSOR` instead of the elements' cursor styles (the autoscroll's arrows).
+
 To update GPUI: copy the new release here, drop its examples the same way and
 apply the patches again.

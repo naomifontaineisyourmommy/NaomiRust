@@ -941,6 +941,15 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// The cached messages of a chat sent from `from` till `till` (excluded).
+    pub fn messages_between(&self, peer: PeerKey, from: i32, till: i32) -> Result<Vec<i32>> {
+        let mut stmt = self.tx.prepare_cached(
+            "SELECT id FROM messages WHERE kind = ?1 AND peer_id = ?2 AND date >= ?3 AND date < ?4",
+        )?;
+        let rows = stmt.query_map(params![peer.kind as i64, peer.id, from, till], |r| r.get(0))?;
+        rows.collect()
+    }
+
     pub fn delete_messages(&self, peer: PeerKey, ids: &[i32]) -> Result<()> {
         let mut stmt = self
             .tx

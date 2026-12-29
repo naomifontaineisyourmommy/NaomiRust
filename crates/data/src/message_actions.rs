@@ -103,6 +103,62 @@ impl Sync {
         Ok(applied)
     }
 
+    /// Deletes a private chat's messages sent from `from` till `till` (excluded):
+    /// `Histories::deleteMessagesByDates`.
+    pub async fn delete_days(
+        &mut self,
+        peer: PeerKey,
+        (from, till): (i32, i32),
+        revoke: bool,
+    ) -> Result<Applied> {
+        let mut applied = Applied::default();
+        let input = convert::input_peer(peer, self.store.access_hash(peer)?);
+        let Some(input) = input.filter(|_| peer.kind == PeerKind::User) else {
+            return Ok(applied);
+        };
+        loop {
+            let enums::messages::AffectedHistory::AffectedHistory(a) = self
+                .client
+                .invoke(&functions::messages::DeleteHistory {
+                    just_clear: true,
+                    revoke,
+                    peer: input.clone(),
+                    max_id: 0,
+                    min_date: Some(from - 1),
+                    max_date: Some(till),
+                })
+                .await?;
+            let ids = self.store.write(|w| {
+                let ids = w.messages_between(peer, from, till)?;
+                w.delete_messages(peer, &ids)?;
+                if !w.fix_deleted_top(peer)? {
+                    applied.lost_tops.push(peer);
+                }
+                Ok(ids)
+            })?;
+            applied.deleted += ids.len();
+            let update = types::UpdateDeleteMessages {
+                messages: ids,
+                pts: a.pts,
+                pts_count: a.pts_count,
+            };
+            let more = self
+                .feed(
+                    types::UpdateShort {
+                        update: update.into(),
+                        date: self.client.server_time(),
+                    }
+                    .into(),
+                )
+                .await?;
+            applied.merge(more);
+            // The server deletes in parts.
+            if a.offset <= 0 {
+                return Ok(applied);
+            }
+        }
+    }
+
     /// Changes a message's text or a media's caption (`messages.editMessage`).
     /// Formatting the message field does not know (links, mentions by name,
     /// a code block's language) stays on the parts that were not changed.

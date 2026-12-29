@@ -30,6 +30,9 @@ static OPEN_LINKS_SILENTLY: AtomicBool = AtomicBool::new(false);
 /// "Show file size and download progress": also where tdesktop doesn't show them.
 /// On by default.
 static SHOW_DOWNLOAD_SIZES: AtomicBool = AtomicBool::new(true);
+/// "Share files between accounts": what one account downloaded is used by the
+/// others. On by default.
+static SHARE_FILES: AtomicBool = AtomicBool::new(true);
 
 fn path() -> std::path::PathBuf {
     crate::data_dir().join(if DEMO.load(Ordering::Relaxed) {
@@ -62,6 +65,7 @@ pub fn load(demo: bool) {
             "menu_skips_muted" => MENU_SKIPS_MUTED.store(on, Ordering::Relaxed),
             "open_links_silently" => OPEN_LINKS_SILENTLY.store(on, Ordering::Relaxed),
             "show_download_sizes" => SHOW_DOWNLOAD_SIZES.store(on, Ordering::Relaxed),
+            "share_files" => SHARE_FILES.store(on, Ordering::Relaxed),
             _ => {}
         }
     }
@@ -71,7 +75,7 @@ fn save() {
     let text = format!(
         "highlight_mono={}\nkeep_local_drafts={}\ntranscript_glow={}\n\
          all_media_in_downloads={}\nhide_third_party_verification={}\nhide_news={}\n\
-         menu_skips_muted={}\nopen_links_silently={}\nshow_download_sizes={}\n",
+         menu_skips_muted={}\nopen_links_silently={}\nshow_download_sizes={}\nshare_files={}\n",
         u8::from(highlight_mono()),
         u8::from(keep_local_drafts()),
         u8::from(transcript_glow()),
@@ -81,6 +85,7 @@ fn save() {
         u8::from(menu_skips_muted()),
         u8::from(open_links_silently()),
         u8::from(show_download_sizes()),
+        u8::from(share_files()),
     );
     if let Err(e) = tdr_api::write_atomic(&path(), text.as_bytes()) {
         tracing::error!("settings: {e}");
@@ -167,5 +172,14 @@ pub fn show_download_sizes() -> bool {
 
 pub fn set_show_download_sizes(on: bool) {
     SHOW_DOWNLOAD_SIZES.store(on, Ordering::Relaxed);
+    save();
+}
+
+pub fn share_files() -> bool {
+    SHARE_FILES.load(Ordering::Relaxed)
+}
+
+pub fn set_share_files(on: bool) {
+    SHARE_FILES.store(on, Ordering::Relaxed);
     save();
 }

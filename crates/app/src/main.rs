@@ -14,12 +14,15 @@ mod anim;
 mod app_settings;
 mod bridge;
 mod clipboard;
+mod currency;
 mod custom_emoji;
+mod demo_article;
 mod device_settings;
 mod downloads;
 mod emoji;
 mod emoji_font;
 mod emoji_suggest;
+mod file_cache;
 mod icons;
 #[cfg(windows)]
 mod instance;

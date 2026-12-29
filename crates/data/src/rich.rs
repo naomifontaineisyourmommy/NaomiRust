@@ -3,15 +3,15 @@
 //! we turn them into one text whose paragraphs carry their block's style
 //! ([`Block`]: heading sizes, gaps, list markers, pictures and buttons in
 //! place of an object character), so selection, links and copying are the
-//! usual text's. Tables become lines, embeds and maps are left out
-//! (`docs/BACKLOG.md`).
+//! usual text's. What holds other blocks (quotes, details, tables and their
+//! cells, embedded posts) is a [`Frame`] over their text.
 
 use std::sync::Arc;
 
 use tdr_tl::enums;
 
 use crate::describe::{BotButton, ButtonColor, Entity, EntityKind};
-use crate::media::MediaView;
+use crate::media::{GeoView, MediaView};
 
 /// Stands for a block without text (a picture, a row of buttons, a rule).
 pub const OBJECT: char = '\u{fffc}';
@@ -20,6 +20,10 @@ pub const OBJECT: char = '\u{fffc}';
 const SKIP_TEXT: u8 = 4;
 const SKIP_HEADING: u8 = 10;
 const SKIP_BLOCK: u8 = 8;
+const SKIP_CHANNEL: u8 = 6;
+/// `NativeIvTableRenderLimits`.
+const TABLE_ROWS: usize = 512;
+const TABLE_COLUMNS: u16 = 64;
 
 /// How a paragraph of an article looks (`PreparedBlockKind`).
 #[derive(Debug, Clone, PartialEq)]
@@ -28,11 +32,74 @@ pub enum BlockStyle {
     /// `heading1`..`heading6`.
     Heading(u8),
     Footer,
-    /// Under a picture (`supplementary`).
+    /// Under a picture (`supplementary`); in a quote its author.
     Caption,
-    /// `pullquote`: centered.
-    Pull,
     Object(Arc<Object>),
+}
+
+/// A block that holds others, over all of their text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    /// Its number in the article: a frame comes before what it holds.
+    pub id: u16,
+    pub kind: FrameKind,
+    /// As [`Block`]'s.
+    pub skip: u8,
+    pub depth: u8,
+    pub marker: Option<Marker>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameKind {
+    /// `collapsed`: three lines until it is clicked.
+    Quote { collapsed: bool },
+    /// `pullquote`: a centered box as wide as its text.
+    Pull,
+    /// The first block is the title, the rest is shown when open.
+    Details { open: bool },
+    /// Its title (when `title`), then a [`FrameKind::Cell`] for each cell that
+    /// has a text.
+    Table(Arc<Table>),
+    /// A cell of the table around it, by its index.
+    Cell(u16),
+    /// `pageBlockEmbedPost`: a bar on the left, the author's picture; the first
+    /// `header` blocks stand beside it.
+    Post {
+        avatar: Option<Arc<MediaView>>,
+        header: u8,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Table {
+    pub title: bool,
+    pub bordered: bool,
+    pub striped: bool,
+    pub compact: bool,
+    pub columns: u16,
+    pub rows: u16,
+    pub cells: Vec<Cell>,
+}
+
+/// A cell and the slots it takes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cell {
+    pub row: u16,
+    pub column: u16,
+    pub rowspan: u16,
+    pub colspan: u16,
+    pub header: bool,
+    pub align: Align,
+    pub valign: Align,
+}
+
+/// Left, center, right; or top, middle, bottom.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Align {
+    #[default]
+    Start,
+    Center,
+    End,
 }
 
 /// What an [`OBJECT`] stands for.
@@ -40,11 +107,46 @@ pub enum BlockStyle {
 pub enum Object {
     /// A photo, a video or a file; more than one is a collage.
     Media(Vec<MediaView>),
+    /// Pictures shown one at a time.
+    Slideshow(Vec<MediaView>),
+    /// An empty paragraph: a line of the text's height.
+    Blank,
+    Map {
+        geo: GeoView,
+        w: i32,
+        h: i32,
+        zoom: i32,
+    },
+    /// A page that opens on click ("Click to view").
+    Embed {
+        url: String,
+    },
+    Channel(ChannelCard),
+    Related(Box<RelatedArticle>),
     Buttons {
         align: ButtonsAlign,
         buttons: Vec<BotButton>,
     },
     Rule,
+}
+
+/// `pageBlockChannel`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelCard {
+    pub id: i64,
+    pub title: String,
+    pub username: Option<String>,
+}
+
+/// `pageRelatedArticle`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelatedArticle {
+    pub url: String,
+    pub title: String,
+    pub description: String,
+    pub author: String,
+    pub date: Option<i32>,
+    pub photo: Option<MediaView>,
 }
 
 /// `pageBlockButtonRow`: stretched over the row unless aligned.
@@ -101,6 +203,10 @@ struct Builder<'a> {
     fresh: bool,
     depth: u8,
     marker: Option<Marker>,
+    /// How many frames there are.
+    frames: u16,
+    /// The block before is a details block: the next one touches it.
+    after_details: bool,
 }
 
 impl Builder<'_> {
@@ -124,6 +230,37 @@ impl Builder<'_> {
         }
     }
 
+    /// Blocks inside of a frame: `fill` adds them, the first one starts at the
+    /// frame's top.
+    fn frame(&mut self, kind: FrameKind, skip: u8, fill: impl FnOnce(&mut Self)) {
+        self.begin(skip);
+        self.paragraph();
+        let frame = Frame {
+            id: self.frames,
+            kind,
+            skip: self.skip,
+            depth: std::mem::take(&mut self.depth),
+            marker: self.marker.take(),
+        };
+        self.frames += 1;
+        let from = self.units;
+        self.skip = 0;
+        self.after_details = false;
+        fill(self);
+        if self.units == from {
+            self.blank();
+        }
+        self.depth = frame.depth;
+        self.fresh = false;
+        self.after_details = matches!(frame.kind, FrameKind::Details { .. });
+        self.mark(from, EntityKind::Frame(frame));
+    }
+
+    /// An empty paragraph.
+    fn blank(&mut self) {
+        self.put(Object::Blank, SKIP_TEXT);
+    }
+
     /// The paragraphs added since `from` are a block.
     fn end(&mut self, from: i32, style: BlockStyle) {
         if self.article && self.units > from {
@@ -135,12 +272,17 @@ impl Builder<'_> {
             };
             self.mark(from, EntityKind::Block(block));
             self.fresh = false;
+            self.after_details = false;
         }
     }
 
     fn object(&mut self, object: Object) {
+        self.put(object, SKIP_BLOCK);
+    }
+
+    fn put(&mut self, object: Object, skip: u8) {
         if self.article {
-            self.begin(SKIP_BLOCK);
+            self.begin(skip);
             self.paragraph();
             let from = self.units;
             self.push(OBJECT.encode_utf8(&mut [0; 4]));
@@ -249,15 +391,89 @@ impl Builder<'_> {
                 self.push(&t.source);
                 self.mark(from, EntityKind::Code);
             }
-            R::TextSubscript(t) => self.rich(&t.text),
-            R::TextSuperscript(t) => self.rich(&t.text),
-            R::TextMarked(t) => self.rich(&t.text),
+            R::TextSubscript(t) => self.script(&t.text, false),
+            R::TextSuperscript(t) => self.script(&t.text, true),
+            R::TextMarked(t) => {
+                self.rich(&t.text);
+                if self.article {
+                    self.mark(from, EntityKind::Marked);
+                }
+            }
             R::TextAnchor(t) => self.rich(&t.text),
-            R::TextDate(t) => self.rich(&t.text),
+            R::TextDate(t) => {
+                self.rich(&t.text);
+                self.mark(
+                    from,
+                    EntityKind::FormattedDate {
+                        date: t.date,
+                        flags: crate::describe::DateFlags {
+                            relative: t.relative,
+                            short_time: t.short_time,
+                            long_time: t.long_time,
+                            short_date: t.short_date,
+                            long_date: t.long_date,
+                            day_of_week: t.day_of_week,
+                        },
+                    },
+                );
+            }
             R::TextDiff(t) => self.rich(&t.text),
+            R::TextButton(t) if self.article => {
+                let label = self.plain(&t.text);
+                let label = label.split_whitespace().collect::<Vec<_>>().join("\u{a0}");
+                if label.is_empty() {
+                    return;
+                }
+                let action = crate::describe::inline_action(&t.r#type);
+                let link = matches!(
+                    &t.style,
+                    Some(enums::RichButtonStyle::RichButtonStyle(s)) if s.link
+                ) && matches!(
+                    action,
+                    crate::describe::BotAction::Callback(_) | crate::describe::BotAction::Disabled
+                );
+                if link {
+                    self.push(&label);
+                } else {
+                    // Room for the pill's padding.
+                    self.push(&format!("\u{a0}{label}\u{a0}"));
+                }
+                self.mark(
+                    from,
+                    EntityKind::Button {
+                        button: Box::new(BotButton {
+                            text: label,
+                            action,
+                            color: button_color(t.style.as_ref()),
+                            icon: None,
+                        }),
+                        link,
+                    },
+                );
+            }
             R::TextButton(t) => self.rich(&t.text),
             R::TextTonAddress(t) => self.rich(&t.text),
-            R::TextImage(_) => {}
+            // As tdesktop shows them in messages.
+            R::TextImage(_) => self.push("[image]"),
+        }
+    }
+
+    /// Raised or lowered text: with the characters Unicode has for it, else as
+    /// it is.
+    fn script(&mut self, text: &enums::RichText, up: bool) {
+        let from = self.flat.text.len();
+        self.rich(text);
+        let units = self.flat.text[from..].encode_utf16().count();
+        let changed: Option<String> = (self.flat.text[from..].chars())
+            .map(|c| script_char(c, up))
+            .collect();
+        // The entities inside stay where they are: every character is as long
+        // in UTF-16.
+        if let Some(changed) = changed
+            && changed.encode_utf16().count() == units
+        {
+            self.flat.text.truncate(from);
+            self.flat.text.push_str(&changed);
         }
     }
 
@@ -283,6 +499,15 @@ impl Builder<'_> {
         self.line(text, kind, BlockStyle::Body, SKIP_TEXT);
     }
 
+    /// `body`, a line of its own even without a text (`allowEmpty`).
+    fn body_or_blank(&mut self, text: &enums::RichText, kind: Option<EntityKind>) {
+        if self.article && self.plain(text).is_empty() {
+            self.blank();
+        } else {
+            self.body(text, kind);
+        }
+    }
+
     fn heading(&mut self, text: &enums::RichText, level: u8) {
         self.line(
             text,
@@ -294,10 +519,32 @@ impl Builder<'_> {
 
     fn caption(&mut self, caption: &enums::PageCaption) {
         let enums::PageCaption::PageCaption(c) = caption;
-        let kind = (!self.article).then_some(EntityKind::Italic);
+        let empty = |text: &enums::RichText| matches!(text, enums::RichText::TextEmpty);
+        if self.article {
+            if empty(&c.text) && empty(&c.credit) {
+                return;
+            }
+            self.begin(SKIP_BLOCK);
+            self.paragraph();
+            let from = self.units;
+            self.rich(&c.text);
+            if !empty(&c.credit) {
+                if self.units > from {
+                    self.push("\n");
+                }
+                self.rich(&c.credit);
+            }
+            self.end(from, BlockStyle::Caption);
+            return;
+        }
         for text in [&c.text, &c.credit] {
-            if !matches!(text, enums::RichText::TextEmpty) {
-                self.line(text, kind.clone(), BlockStyle::Caption, SKIP_BLOCK);
+            if !empty(text) {
+                self.line(
+                    text,
+                    Some(EntityKind::Italic),
+                    BlockStyle::Caption,
+                    SKIP_BLOCK,
+                );
             }
         }
     }
@@ -345,7 +592,12 @@ impl Builder<'_> {
         }
     }
 
-    fn media(&mut self, blocks: &[enums::PageBlock], caption: &enums::PageCaption) {
+    fn media(
+        &mut self,
+        blocks: &[enums::PageBlock],
+        caption: &enums::PageCaption,
+        slideshow: bool,
+    ) {
         for block in blocks {
             self.remember_photo(block);
         }
@@ -355,6 +607,8 @@ impl Builder<'_> {
             for view in views {
                 self.object(Object::Media(vec![view]));
             }
+        } else if views.len() > 1 && slideshow {
+            self.object(Object::Slideshow(views));
         } else if !views.is_empty() {
             self.object(Object::Media(views));
         }
@@ -374,22 +628,10 @@ impl Builder<'_> {
             .iter()
             .map(|b| {
                 let enums::PageButton::PageButton(b) = b;
-                let color = match b.style.as_ref() {
-                    Some(enums::RichButtonStyle::RichButtonStyle(s)) if s.bg_danger => {
-                        ButtonColor::Danger
-                    }
-                    Some(enums::RichButtonStyle::RichButtonStyle(s)) if s.bg_primary => {
-                        ButtonColor::Primary
-                    }
-                    Some(enums::RichButtonStyle::RichButtonStyle(s)) if s.bg_success => {
-                        ButtonColor::Success
-                    }
-                    _ => ButtonColor::Normal,
-                };
                 BotButton {
                     text: self.plain(&b.text),
                     action: crate::describe::inline_action(&b.r#type),
-                    color,
+                    color: button_color(b.style.as_ref()),
                     icon: None,
                 }
             })
@@ -434,6 +676,10 @@ impl Builder<'_> {
             }
         }
         self.blocks(blocks);
+        // Nothing took the marker: an empty item.
+        if self.article && self.marker.is_some() {
+            self.blank();
+        }
         if self.article {
             self.depth -= 1;
             self.marker = None;
@@ -442,6 +688,10 @@ impl Builder<'_> {
 
     /// A quote's blocks (`Blockquote` over all of them).
     fn quote(&mut self, collapsed: bool, fill: impl FnOnce(&mut Self)) {
+        if self.article {
+            self.frame(FrameKind::Quote { collapsed }, SKIP_BLOCK, fill);
+            return;
+        }
         self.begin(SKIP_BLOCK);
         self.paragraph();
         let from = self.units;
@@ -469,13 +719,25 @@ impl Builder<'_> {
             B::Heading4(b) => self.heading(&b.text, 4),
             B::Heading5(b) => self.heading(&b.text, 5),
             B::Heading6(b) => self.heading(&b.text, 6),
-            B::Paragraph(b) => self.body(&b.text, None),
+            B::Paragraph(b) => self.body_or_blank(&b.text, None),
             B::Footer(b) => {
                 let kind = (!self.article).then_some(EntityKind::Italic);
                 self.line(&b.text, kind, BlockStyle::Footer, SKIP_TEXT);
             }
             B::Thinking(b) => self.body(&b.text, Some(EntityKind::Italic)),
-            B::AuthorDate(b) => self.line(&b.author, None, BlockStyle::Caption, SKIP_TEXT),
+            B::AuthorDate(b) => {
+                self.begin(SKIP_TEXT);
+                self.paragraph();
+                let from = self.units;
+                self.rich(&b.author);
+                if self.article && b.published_date != 0 {
+                    if self.units > from {
+                        self.push(" \u{2022} ");
+                    }
+                    self.push(&date_text(b.published_date));
+                }
+                self.end(from, BlockStyle::Caption);
+            }
             B::Preformatted(b) => self.line(
                 &b.text,
                 Some(EntityKind::Pre {
@@ -498,28 +760,22 @@ impl Builder<'_> {
                 self.end(from, BlockStyle::Body);
             }
             B::Blockquote(b) => self.quote(b.collapsed, |this| {
-                this.body(&b.text, None);
-                if !matches!(b.caption, enums::RichText::TextEmpty) {
-                    // `quoteAuthor`.
-                    this.body(&b.caption, Some(EntityKind::Bold));
+                if !matches!(b.text, enums::RichText::TextEmpty) {
+                    this.body(&b.text, None);
                 }
+                this.author(&b.caption);
             }),
             B::BlockquoteBlocks(b) => self.quote(b.collapsed, |this| {
                 this.blocks(&b.blocks);
-                if !matches!(b.caption, enums::RichText::TextEmpty) {
-                    this.body(&b.caption, Some(EntityKind::Bold));
-                }
+                this.author(&b.caption);
             }),
             B::Pullquote(b) if self.article => {
-                self.line(&b.text, None, BlockStyle::Pull, SKIP_BLOCK);
-                if !matches!(b.caption, enums::RichText::TextEmpty) {
-                    self.line(
-                        &b.caption,
-                        Some(EntityKind::Bold),
-                        BlockStyle::Pull,
-                        SKIP_TEXT,
-                    );
-                }
+                self.frame(FrameKind::Pull, SKIP_BLOCK, |this| {
+                    if !matches!(b.text, enums::RichText::TextEmpty) {
+                        this.body(&b.text, Some(EntityKind::Italic));
+                    }
+                    this.author(&b.caption);
+                });
             }
             B::Pullquote(b) => self.quote(false, |this| this.body(&b.text, None)),
             B::List(b) => {
@@ -564,29 +820,240 @@ impl Builder<'_> {
                     self.item(Marker::Number(format!("{number}.")), text, blocks);
                 }
             }
+            B::Details(b) if self.article => {
+                let skip = if self.after_details { 0 } else { SKIP_TEXT };
+                self.frame(FrameKind::Details { open: b.open }, skip, |this| {
+                    this.body_or_blank(&b.title, None);
+                    this.fresh = false;
+                    // Its body has a gap of its own.
+                    this.begin(0);
+                    this.blocks(&b.blocks);
+                });
+            }
             B::Details(b) => {
                 self.body(&b.title, Some(EntityKind::Bold));
                 self.blocks(&b.blocks);
             }
             B::Cover(b) => self.block(&b.cover),
-            B::Photo(b) => self.media(std::slice::from_ref(block), &b.caption),
-            B::Video(b) => self.media(std::slice::from_ref(block), &b.caption),
-            B::Audio(b) => self.media(std::slice::from_ref(block), &b.caption),
-            B::Document(b) => self.media(std::slice::from_ref(block), &b.caption),
-            B::Collage(b) => self.media(&b.items, &b.caption),
-            B::Slideshow(b) => self.media(&b.items, &b.caption),
+            B::Photo(b) => self.media(std::slice::from_ref(block), &b.caption, false),
+            B::Video(b) => self.media(std::slice::from_ref(block), &b.caption, false),
+            B::Audio(b) => self.media(std::slice::from_ref(block), &b.caption, false),
+            B::Document(b) => self.media(std::slice::from_ref(block), &b.caption, false),
+            B::Collage(b) => self.media(&b.items, &b.caption, false),
+            B::Slideshow(b) => self.media(&b.items, &b.caption, true),
             B::Divider => self.object(Object::Rule),
             B::ButtonRow(b) => self.buttons(b),
+            B::Table(b) if self.article => self.grid(b),
             B::Table(b) => self.table(b),
-            B::Unsupported
-            | B::Anchor(_)
-            | B::Embed(_)
-            | B::EmbedPost(_)
-            | B::Channel(_)
-            | B::RelatedArticles(_)
-            | B::Map(_)
-            | B::InputPageBlockMap(_) => {}
+            B::Map(b) => {
+                if let enums::GeoPoint::GeoPoint(geo) = &b.geo
+                    && b.zoom > 0
+                    && geo.access_hash != 0
+                {
+                    self.object(Object::Map {
+                        geo: GeoView {
+                            lat: geo.lat,
+                            long: geo.long,
+                            access_hash: geo.access_hash,
+                            title: String::new(),
+                            address: String::new(),
+                            live_period: None,
+                        },
+                        w: if b.w > 0 { b.w } else { 400 },
+                        h: if b.h > 0 { b.h } else { 200 },
+                        zoom: b.zoom,
+                    });
+                    self.caption(&b.caption);
+                }
+            }
+            B::Embed(b) => {
+                let url = b.url.clone().unwrap_or_default();
+                self.object(Object::Embed { url });
+                self.caption(&b.caption);
+            }
+            B::EmbedPost(b) => self.post(b),
+            B::Channel(b) => {
+                if let Some(card) = channel_card(&b.channel) {
+                    self.put(Object::Channel(card), SKIP_CHANNEL);
+                }
+            }
+            B::RelatedArticles(b) => self.related(b),
+            B::Unsupported | B::Anchor(_) | B::InputPageBlockMap(_) => {}
         }
+    }
+
+    /// A quote's author under it (`quoteAuthor`).
+    fn author(&mut self, text: &enums::RichText) {
+        if !matches!(text, enums::RichText::TextEmpty) {
+            self.line(text, Some(EntityKind::Bold), BlockStyle::Caption, SKIP_TEXT);
+        }
+    }
+
+    fn post(&mut self, post: &tdr_tl::types::PageBlockEmbedPost) {
+        let author = post.author.trim();
+        if !self.article {
+            if !author.is_empty() {
+                self.paragraph();
+                self.push(author);
+            }
+            self.blocks(&post.blocks);
+            self.caption(&post.caption);
+            return;
+        }
+        let photo = self
+            .find_photo(post.author_photo_id)
+            .and_then(crate::media::photo_ref);
+        let avatar = photo.map(|photo| {
+            Arc::new(MediaView::Photo {
+                photo,
+                spoiler: false,
+            })
+        });
+        let header = !author.is_empty() as u8 + (post.date != 0) as u8;
+        self.frame(FrameKind::Post { avatar, header }, SKIP_BLOCK, |this| {
+            if !author.is_empty() {
+                this.paragraph();
+                let from = this.units;
+                this.push(author);
+                this.mark(from, EntityKind::Bold);
+                this.end(from, BlockStyle::Heading(4));
+            }
+            if post.date != 0 {
+                this.begin(0);
+                this.paragraph();
+                let from = this.units;
+                this.push(&date_text(post.date));
+                this.end(from, BlockStyle::Footer);
+            }
+            if header > 0 {
+                this.begin(10);
+            }
+            if post.blocks.is_empty() {
+                this.paragraph();
+                let from = this.units;
+                this.push(post.url.trim());
+                this.mark(from, EntityKind::Url);
+                this.end(from, BlockStyle::Body);
+            } else {
+                this.blocks(&post.blocks);
+            }
+        });
+        self.caption(&post.caption);
+    }
+
+    fn related(&mut self, related: &tdr_tl::types::PageBlockRelatedArticles) {
+        if related.articles.is_empty() {
+            return;
+        }
+        if !matches!(related.title, enums::RichText::TextEmpty) {
+            self.heading(&related.title, 4);
+        }
+        for article in &related.articles {
+            let enums::PageRelatedArticle::PageRelatedArticle(a) = article;
+            let text = |s: &Option<String>| s.as_deref().unwrap_or("").trim().to_string();
+            let photo = (a.photo_id.and_then(|id| self.find_photo(id)))
+                .and_then(crate::media::photo_ref)
+                .map(|photo| MediaView::Photo {
+                    photo,
+                    spoiler: false,
+                });
+            let mut card = RelatedArticle {
+                url: a.url.clone(),
+                title: text(&a.title),
+                description: text(&a.description),
+                author: text(&a.author),
+                date: a.published_date,
+                photo,
+            };
+            if card.title.is_empty()
+                && card.description.is_empty()
+                && card.author.is_empty()
+                && card.date.is_none()
+            {
+                card.title = a.url.trim().to_string();
+            }
+            if self.article {
+                self.put(Object::Related(Box::new(card)), 0);
+            } else {
+                self.paragraph();
+                self.push(&card.title);
+            }
+        }
+    }
+
+    /// `PrepareCanonicalNativeIvTableBlock`: the cells at their slots.
+    fn grid(&mut self, source: &tdr_tl::types::PageBlockTable) {
+        let rows = source.rows.len().min(TABLE_ROWS);
+        let mut taken: Vec<Vec<bool>> = vec![Vec::new(); rows];
+        let mut table = Table {
+            title: !matches!(source.title, enums::RichText::TextEmpty),
+            bordered: source.bordered,
+            striped: source.striped,
+            compact: source.compact,
+            rows: rows as u16,
+            ..Default::default()
+        };
+        let mut texts: Vec<Option<&enums::RichText>> = Vec::new();
+        for (r, row) in source.rows.iter().take(rows).enumerate() {
+            let enums::PageTableRow::PageTableRow(row) = row;
+            for cell in &row.cells {
+                let enums::PageTableCell::PageTableCell(cell) = cell;
+                let rowspan = (cell.rowspan.unwrap_or(1).max(1) as usize).min(rows - r);
+                let wanted = cell.colspan.unwrap_or(1).clamp(1, i32::from(TABLE_COLUMNS)) as usize;
+                let limit = usize::from(TABLE_COLUMNS);
+                let free = |column: usize, span: usize| {
+                    (r..r + rowspan).all(|y| {
+                        (column..column + span).all(|x| !taken[y].get(x).copied().unwrap_or(false))
+                    })
+                };
+                let Some(column) = (0..limit).find(|c| free(*c, wanted.min(limit - c))) else {
+                    continue;
+                };
+                let colspan = wanted.min(limit - column);
+                for slots in &mut taken[r..r + rowspan] {
+                    if slots.len() < column + colspan {
+                        slots.resize(column + colspan, false);
+                    }
+                    slots[column..column + colspan].fill(true);
+                }
+                let align = |center: bool, end: bool| match (center, end) {
+                    (_, true) => Align::End,
+                    (true, _) => Align::Center,
+                    _ => Align::Start,
+                };
+                table.cells.push(Cell {
+                    row: r as u16,
+                    column: column as u16,
+                    rowspan: rowspan as u16,
+                    colspan: colspan as u16,
+                    header: cell.header,
+                    align: align(cell.align_center, cell.align_right),
+                    valign: align(cell.valign_middle, cell.valign_bottom),
+                });
+                texts.push(
+                    (cell.text.as_ref()).filter(|t| !matches!(t, enums::RichText::TextEmpty)),
+                );
+            }
+        }
+        table.columns = taken.iter().map(Vec::len).max().unwrap_or(0) as u16;
+        if table.cells.is_empty() && !table.title {
+            return;
+        }
+        let headers: Vec<bool> = table.cells.iter().map(|c| c.header).collect();
+        let kind = FrameKind::Table(Arc::new(table));
+        self.frame(kind, SKIP_BLOCK, |this| {
+            if !matches!(source.title, enums::RichText::TextEmpty) {
+                this.body(&source.title, None);
+            }
+            for (k, text) in texts.iter().enumerate() {
+                let Some(text) = text else { continue };
+                this.fresh = false;
+                this.frame(FrameKind::Cell(k as u16), 0, |this| {
+                    this.fresh = true;
+                    this.body(text, headers[k].then_some(EntityKind::Bold));
+                });
+            }
+        });
     }
 
     /// A table as lines, the cells of a row divided by bars.
@@ -633,7 +1100,73 @@ impl<'a> Builder<'a> {
             fresh: true,
             depth: 0,
             marker: None,
+            frames: 0,
+            after_details: false,
         }
+    }
+}
+
+fn button_color(style: Option<&enums::RichButtonStyle>) -> ButtonColor {
+    match style {
+        Some(enums::RichButtonStyle::RichButtonStyle(s)) if s.bg_danger => ButtonColor::Danger,
+        Some(enums::RichButtonStyle::RichButtonStyle(s)) if s.bg_primary => ButtonColor::Primary,
+        Some(enums::RichButtonStyle::RichButtonStyle(s)) if s.bg_success => ButtonColor::Success,
+        _ => ButtonColor::Normal,
+    }
+}
+
+/// The character's raised or lowered form.
+fn script_char(c: char, up: bool) -> Option<char> {
+    const PLAIN: &str = "0123456789+-=()";
+    const UP: &str = "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾";
+    const DOWN: &str = "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎";
+    match (c, up) {
+        ('n', true) => Some('ⁿ'),
+        ('i', true) => Some('ⁱ'),
+        _ => {
+            let at = PLAIN.chars().position(|p| p == c)?;
+            (if up { UP } else { DOWN }).chars().nth(at)
+        }
+    }
+}
+
+/// `NativeIvDateText`: "5 March 2026".
+pub fn date_text(date: i32) -> String {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    // Days to a civil date (Howard Hinnant's algorithm).
+    let z = i64::from(date).div_euclid(86400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{day} {} {year}", MONTHS[(month - 1) as usize])
+}
+
+fn channel_card(chat: &enums::Chat) -> Option<ChannelCard> {
+    match chat {
+        enums::Chat::Channel(c) if !c.title.is_empty() => Some(ChannelCard {
+            id: c.id,
+            title: c.title.clone(),
+            username: c.username.clone(),
+        }),
+        _ => None,
     }
 }
 
@@ -663,21 +1196,59 @@ pub fn article_of(raw: &Option<(i32, Vec<u8>)>) -> Option<Flat> {
     }
 }
 
-/// Every picture and file of an article.
-pub fn media(flat: &Flat) -> impl Iterator<Item = &MediaView> {
-    flat.entities
-        .iter()
+/// Every picture, map and file of an article.
+pub fn media(flat: &Flat) -> Vec<MediaView> {
+    let mut out = Vec::new();
+    for e in &flat.entities {
+        match &e.kind {
+            EntityKind::Block(Block {
+                style: BlockStyle::Object(object),
+                ..
+            }) => out.extend(object.media()),
+            EntityKind::Frame(Frame {
+                kind:
+                    FrameKind::Post {
+                        avatar: Some(avatar),
+                        ..
+                    },
+                ..
+            }) => out.push(MediaView::clone(avatar)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The pictures of an article's maps.
+pub fn maps(flat: &Flat) -> Vec<crate::media::FileLoc> {
+    (flat.entities.iter())
         .filter_map(|e| match &e.kind {
             EntityKind::Block(Block {
                 style: BlockStyle::Object(object),
                 ..
-            }) => match object.as_ref() {
-                Object::Media(views) => Some(views.iter()),
-                _ => None,
-            },
+            }) => object.map(),
             _ => None,
         })
-        .flatten()
+        .collect()
+}
+
+impl Object {
+    /// Its pictures and files.
+    pub fn media(&self) -> Vec<MediaView> {
+        match self {
+            Object::Media(views) | Object::Slideshow(views) => views.clone(),
+            Object::Related(card) => card.photo.iter().cloned().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The map's picture.
+    pub fn map(&self) -> Option<crate::media::FileLoc> {
+        match self {
+            Object::Map { geo, w, h, zoom } => Some(geo.map_sized((*w, *h), *zoom)),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -778,12 +1349,121 @@ mod tests {
             blocks,
             vec![
                 (0, 0, false),
-                (SKIP_BLOCK, 0, false),
+                // The gap over the quote is its frame's.
+                (0, 0, false),
                 (SKIP_TEXT, 0, false),
                 (SKIP_TEXT, 1, true),
                 (SKIP_TEXT, 1, true),
                 (SKIP_BLOCK, 0, false),
             ]
         );
+        let frames: Vec<_> = (flat.entities.iter())
+            .filter_map(|e| match &e.kind {
+                EntityKind::Frame(f) => Some((e.offset, e.length, f.skip)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frames, vec![(2, 3, SKIP_BLOCK)]);
+    }
+
+    fn article_of_blocks(blocks: Vec<enums::PageBlock>) -> Flat {
+        article(
+            &types::RichMessage {
+                rtl: false,
+                part: false,
+                blocks,
+                photos: Vec::new(),
+                documents: Vec::new(),
+            }
+            .into(),
+        )
+    }
+
+    fn paragraph(s: &str) -> enums::PageBlock {
+        let text = if s.is_empty() {
+            enums::RichText::TextEmpty
+        } else {
+            plain(s)
+        };
+        enums::PageBlock::Paragraph(Box::new(types::PageBlockParagraph { text }))
+    }
+
+    #[test]
+    fn empty_paragraphs_are_lines() {
+        let flat = article_of_blocks(vec![paragraph("a"), paragraph(""), paragraph("b")]);
+        assert_eq!(flat.text, "a\n\u{fffc}\nb");
+        assert!(flat.entities.iter().any(|e| matches!(
+            &e.kind,
+            EntityKind::Block(Block { style: BlockStyle::Object(o), skip: SKIP_TEXT, .. })
+                if **o == Object::Blank
+        )));
+    }
+
+    #[test]
+    fn tables_place_their_cells() {
+        let cell = |s: &str, colspan, rowspan| -> enums::PageTableCell {
+            types::PageTableCell {
+                header: false,
+                align_center: false,
+                align_right: true,
+                valign_middle: false,
+                valign_bottom: false,
+                text: Some(plain(s)),
+                colspan,
+                rowspan,
+            }
+            .into()
+        };
+        let row = |cells| -> enums::PageTableRow { types::PageTableRow { cells }.into() };
+        let flat = article_of_blocks(vec![enums::PageBlock::Table(Box::new(
+            types::PageBlockTable {
+                bordered: true,
+                striped: false,
+                compact: false,
+                title: enums::RichText::TextEmpty,
+                rows: vec![
+                    row(vec![cell("a", None, Some(2)), cell("b", Some(2), None)]),
+                    row(vec![cell("c", None, None), cell("d", None, Some(9))]),
+                ],
+            },
+        ))]);
+        assert_eq!(flat.text, "a\nb\nc\nd");
+        let table = (flat.entities.iter())
+            .find_map(|e| match &e.kind {
+                EntityKind::Frame(Frame {
+                    kind: FrameKind::Table(t),
+                    ..
+                }) => Some(t.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!((table.columns, table.rows), (3, 2));
+        let slots: Vec<_> = (table.cells.iter())
+            .map(|c| (c.row, c.column, c.rowspan, c.colspan))
+            .collect();
+        // "c" goes beside the cell that reaches down, "d" ends with the table.
+        assert_eq!(
+            slots,
+            [(0, 0, 2, 1), (0, 1, 1, 2), (1, 1, 1, 1), (1, 2, 1, 1)]
+        );
+        assert_eq!(table.cells[0].align, Align::End);
+    }
+
+    #[test]
+    fn dates_are_written_out() {
+        assert_eq!(date_text(0), "1 January 1970");
+        assert_eq!(date_text(951_782_400), "29 February 2000");
+        assert_eq!(date_text(1_772_668_800), "5 March 2026");
+    }
+
+    #[test]
+    fn small_digits() {
+        let text = enums::RichText::TextSuperscript(Box::new(types::TextSuperscript {
+            text: plain("12"),
+        }));
+        let flat = article_of_blocks(vec![enums::PageBlock::Paragraph(Box::new(
+            types::PageBlockParagraph { text },
+        ))]);
+        assert_eq!(flat.text, "¹²");
     }
 }

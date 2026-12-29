@@ -133,6 +133,8 @@ pub enum MenuAction {
     CancelDownload(String),
     ShowInFolder(std::path::PathBuf),
     SaveAs(i32),
+    /// "Save Image" over an article's photo.
+    SaveArticlePhoto(i32, Box<tdr_data::media::PhotoRef>),
     /// "Delete all files" (the Downloads).
     DeleteAllDownloads,
     DeleteSelected,

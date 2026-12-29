@@ -3919,21 +3919,6 @@ upstream = "Telegram/Resources/icons/settings/premium/rich.svg"
 sha256 = "e5f5448d76032660f047e55e0abc1f2db44e0447e59fd3fd0f763ded0bb0bc91"
 
 [[vendored]]
-path = "assets/tdesktop-icons/settings__premium__arrow.png"
-upstream = "Telegram/Resources/icons/settings/premium/arrow.png"
-sha256 = "b7073b50f42546e283bddd659097d402008ea735cee7339226d02d65c34e6bcf"
-
-[[vendored]]
-path = "assets/tdesktop-icons/settings__premium__arrow@2x.png"
-upstream = "Telegram/Resources/icons/settings/premium/arrow@2x.png"
-sha256 = "cc25eb092b9688399dba05e8116bef97094f84ede63cc026340aa9647fa631ce"
-
-[[vendored]]
-path = "assets/tdesktop-icons/settings__premium__arrow@3x.png"
-upstream = "Telegram/Resources/icons/settings/premium/arrow@3x.png"
-sha256 = "90c45a840cf1a4e6f6356c984a5f1ebeaa3e8ecea286845cdfd551428dc0a1cb"
-
-[[vendored]]
 path = "assets/tdesktop-icons/info__info_rights_lock.png"
 upstream = "Telegram/Resources/icons/info/info_rights_lock.png"
 sha256 = "806a5b29c0be62e633bb7e092182d8c66adf63f6ab7e7bbf5a5a02f3cbb98a85"
@@ -4757,3 +4742,18 @@ sha256 = "482a9583a892e440aafadda5ef8532908d1d6effade477dd2c0f2e3d0695ce9a"
 path = "assets/tdesktop-icons/menu__news.svg"
 upstream = "Telegram/Resources/icons/menu/news.svg"
 sha256 = "2541eee23b1b6a576fe577af416cc7ba56955a8e209295a545f05a5a592a4e18"
+
+[[vendored]]
+path = "assets/tdesktop-art/premium__star.obj"
+upstream = "Telegram/Resources/art/premium/star.obj"
+sha256 = "e2483e41d5b6f0f936e9308ebfbfc74e555d9d848da9cc156a41fdc56d4bfdf9"
+
+[[vendored]]
+path = "assets/tdesktop-art/premium__flecks.png"
+upstream = "Telegram/Resources/art/premium/flecks.png"
+sha256 = "8d3fe3e8488b6cf26f9c3a149a9ca35e646edc1c1d5fc0ceb713f67481d4f38d"
+
+[[vendored]]
+path = "assets/tdesktop-art/premium__star_texture.svg"
+upstream = "Telegram/Resources/art/premium/star_texture.svg"
+sha256 = "a87f566075f3b5ca8ed034cbbe94b2b82bca576adc09dab37ee58919111db9a9"
