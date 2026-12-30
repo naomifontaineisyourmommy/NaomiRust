@@ -115,6 +115,11 @@ pub(super) enum LayerBox {
     InfoBlock,
     /// "Are you sure you want to delete ... from your contact list?".
     InfoDeleteContact,
+    /// A gift of a profile and the boxes over it (`ui/info/gift_box.rs`).
+    Gift,
+    GiftValue,
+    GiftTraits,
+    ShortInfo,
     /// Its language list (`ChooseLanguageBox`), over the AI Editor.
     AiLanguage,
     /// "New Style" (`CreateAiToneBox`), over the AI Editor.
@@ -385,6 +390,13 @@ impl Layers {
             Some(LayerBox::CalendarMonth | LayerBox::CalendarClear)
         ) {
             self.start(Action::ShowLayer(LayerBox::Calendar));
+            return;
+        }
+        if matches!(
+            self.layer,
+            Some(LayerBox::GiftValue | LayerBox::GiftTraits | LayerBox::ShortInfo)
+        ) {
+            self.start(Action::ShowLayer(LayerBox::Gift));
             return;
         }
         if self.layer == Some(LayerBox::AiToneIcon) {
@@ -1436,6 +1448,10 @@ impl MainView {
                 LayerBox::About => self.render_about(window, cx),
                 LayerBox::InfoBlock => self.render_info_question(true, window, cx),
                 LayerBox::InfoDeleteContact => self.render_info_question(false, window, cx),
+                LayerBox::Gift => self.render_gift_box(window, cx),
+                LayerBox::GiftValue => self.render_gift_value(window, cx),
+                LayerBox::GiftTraits => self.render_gift_traits(window, cx),
+                LayerBox::ShortInfo => self.render_short_info(window, cx),
                 LayerBox::OpenLink => self.render_open_link(window, cx),
                 LayerBox::Community(peer) => self.render_community_box(peer, window, cx),
                 LayerBox::Ungroup(peer) => self.render_ungroup(peer, window, cx),

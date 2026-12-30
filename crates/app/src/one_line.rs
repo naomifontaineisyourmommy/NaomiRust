@@ -37,6 +37,64 @@ pub struct OneLine {
     /// Byte ranges in italic, underlined, struck through or monospace
     /// (`bridge::PREVIEW_*` flags).
     formats: Vec<(std::ops::Range<usize>, u8)>,
+    /// Runs round and round when it doesn't fit (`Ui::MarqueeLabel`).
+    running: bool,
+}
+
+/// `marqueeLabel*`: the gap between the two copies, the faded edges, how far from
+/// the start and the end it is slower, the speeds (pixels a second).
+const RUN_GAP: f32 = 16.;
+const RUN_FADE: f32 = 6.;
+const RUN_FADE_RAMP: f32 = 10.;
+const RUN_SLOWDOWN: f32 = 100.;
+const RUN_SPEED: f32 = 50.;
+const RUN_SPEED_SLOW: f32 = 30.;
+/// `kMarqueeDelay` (seconds).
+const RUN_DELAY: f32 = 0.5;
+const RUN_FRAME_MS: u64 = 33;
+
+/// Where a running line of `total` (its gap too) is after `t` seconds
+/// (`MarqueeLabel::marqueeStep`): speeding up at the start, slowing down at the end.
+fn run_offset(t: f32, total: f32) -> f32 {
+    let slowdown = RUN_SLOWDOWN.min(total / 2.);
+    let k = (RUN_SPEED - RUN_SPEED_SLOW) / slowdown;
+    let ramp = (RUN_SPEED / RUN_SPEED_SLOW).ln() / k;
+    let middle = (total - 2. * slowdown) / RUN_SPEED;
+    let round = RUN_DELAY + 2. * ramp + middle;
+    let t = t % round - RUN_DELAY;
+    let near = |t: f32| RUN_SPEED_SLOW / k * ((k * t).exp() - 1.);
+    if t <= 0. {
+        0.
+    } else if t < ramp {
+        near(t)
+    } else if t < ramp + middle {
+        slowdown + (t - ramp) * RUN_SPEED
+    } else {
+        total - near((2. * ramp + middle - t).max(0.))
+    }
+}
+
+/// Since when this text has been running: again from the start once it was away.
+fn running_for(text: &SharedString) -> f32 {
+    use std::time::Instant;
+    type Seen = (SharedString, Instant, Instant);
+    thread_local! {
+        static SEEN: std::cell::RefCell<Vec<Seen>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let now = Instant::now();
+    SEEN.with_borrow_mut(|seen| {
+        seen.retain(|(_, _, last)| now.duration_since(*last).as_millis() < 500);
+        match seen.iter_mut().find(|(t, _, _)| t == text) {
+            Some((_, start, last)) => {
+                *last = now;
+                now.duration_since(*start).as_secs_f32()
+            }
+            None => {
+                seen.push((text.clone(), now, now));
+                0.
+            }
+        }
+    })
 }
 
 /// One line of `text` in the current text style, as wide as its parent, cut with "…".
@@ -53,6 +111,7 @@ pub fn one_line(text: impl Into<SharedString>) -> OneLine {
         colored_color: None,
         custom: Vec::new(),
         formats: Vec::new(),
+        running: false,
     }
 }
 
@@ -60,6 +119,12 @@ impl OneLine {
     /// Cut in the middle with "…", the end kept (`elisionMiddle`).
     pub fn middle(mut self) -> Self {
         self.middle = true;
+        self
+    }
+
+    /// Runs when it doesn't fit, in place of "…".
+    pub fn running(mut self) -> Self {
+        self.running = true;
         self
     }
 
@@ -138,6 +203,8 @@ pub struct Prepaint {
     spoilers: Vec<(Pixels, Pixels)>,
     /// The emoji images: their spaces' x and the emoji.
     emoji: Vec<(Pixels, crate::emoji::Glyph)>,
+    /// How far a running line is, in its whole way.
+    run: Option<(Pixels, Pixels)>,
 }
 
 impl Element for OneLine {
@@ -360,6 +427,20 @@ impl Element for OneLine {
                 line_height,
                 spoilers,
                 emoji,
+                run: None,
+            };
+        }
+        if self.running {
+            let unit = crate::scale::lg(1.);
+            let total = f32::from(full.width) / unit + RUN_GAP;
+            let offset = run_offset(running_for(&text), total);
+            crate::repaint::after_ms(RUN_FRAME_MS);
+            return Prepaint {
+                line: full,
+                line_height,
+                spoilers: Vec::new(),
+                emoji,
+                run: Some((px(offset * unit), px(total * unit))),
             };
         }
         if self.middle {
@@ -391,6 +472,7 @@ impl Element for OneLine {
                 line_height,
                 spoilers: Vec::new(),
                 emoji,
+                run: None,
             };
         }
         let ellipsis_width = shape(window, ELLIPSIS.into(), 0).0.width;
@@ -424,6 +506,7 @@ impl Element for OneLine {
             line_height,
             spoilers,
             emoji,
+            run: None,
         }
     }
 
@@ -438,6 +521,10 @@ impl Element for OneLine {
         cx: &mut App,
     ) {
         let mut origin = bounds.origin;
+        if let Some((offset, total)) = prepaint.run {
+            paint_running(prepaint, bounds, (offset, total), window, cx);
+            return;
+        }
         if self.centered {
             origin.x += ((bounds.size.width - prepaint.line.width) / 2.)
                 .max(px(0.))
@@ -474,5 +561,80 @@ impl Element for OneLine {
                 crate::spoiler::schedule();
             }
         });
+    }
+}
+
+/// `MarqueeLabel::paintMarquee`: two copies one after the other, the edges fading.
+fn paint_running(
+    line: &Prepaint,
+    bounds: Bounds<Pixels>,
+    (offset, total): (Pixels, Pixels),
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let unit = crate::scale::lg(1.);
+    let width = bounds.size.width;
+    let near = f32::from(offset.min(total - offset)) / unit;
+    // The left edge fades only while something is hidden there.
+    let ramp = (near / RUN_FADE_RAMP).min(1.);
+    let fade = px((RUN_FADE * unit).min(f32::from(width) / 2.));
+    const STEPS: usize = 4;
+    let mut slices = vec![(fade, width - fade, 1.)];
+    for i in 0..STEPS {
+        let (a, b) = (
+            fade * (i as f32 / STEPS as f32),
+            fade * ((i + 1) as f32 / STEPS as f32),
+        );
+        let shown = (i as f32 + 0.5) / STEPS as f32;
+        slices.push((a, b, 1. - ramp * (1. - shown)));
+        slices.push((width - b, width - a, shown));
+    }
+    let color = window.text_style().color;
+    for (a, b, alpha) in slices {
+        let clip = Bounds::new(
+            gpui::point(bounds.origin.x + a, bounds.origin.y),
+            gpui::size(b - a, bounds.size.height),
+        );
+        window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
+            window.with_element_opacity(Some(alpha), |window| {
+                for shift in [px(0.), total] {
+                    let at = gpui::point(bounds.origin.x - offset + shift, bounds.origin.y);
+                    if at.x > clip.right() || at.x + line.line.width < clip.left() {
+                        continue;
+                    }
+                    let _ = line.line.paint(at, line.line_height, window, cx);
+                    for (x, glyph) in &line.emoji {
+                        crate::emoji::paint_glyph(
+                            *glyph,
+                            at.x + *x,
+                            at.y,
+                            line.line_height,
+                            color,
+                            window,
+                        );
+                    }
+                }
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_name_runs_round() {
+        assert_eq!(run_offset(0.4, 400.), 0.);
+        // Slowly at first, in a second after the wait about 30 pixels.
+        let first = run_offset(1.5, 400.);
+        assert!((30. ..36.).contains(&first), "{first}");
+        let mut last = 0.;
+        for i in 0..80 {
+            let at = run_offset(RUN_DELAY + i as f32 * 0.1, 400.);
+            assert!(at >= last && at <= 400.);
+            last = at;
+        }
+        assert!(last > 280.);
     }
 }

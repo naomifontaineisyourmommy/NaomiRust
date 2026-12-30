@@ -54,6 +54,8 @@ pub enum Request {
     /// The calendar's pictures from `since` to `till`.
     Days {
         peer: PeerKey,
+        /// Only this media (a profile's list), else photos and videos.
+        filter: Option<search::MediaFilter>,
         since: i32,
         till: i32,
     },
@@ -1026,10 +1028,15 @@ pub async fn handle(
                 });
             }
         }
-        Request::Days { peer, since, till } => {
+        Request::Days {
+            peer,
+            filter,
+            since,
+            till,
+        } => {
             if let Some(input) = sync.input_peer(peer) {
                 spawn(commands, async move {
-                    let days = search::day_pictures(&client, input, since, till).await;
+                    let days = search::day_pictures(&client, input, filter, since, till).await;
                     Some(Got::Days {
                         peer,
                         days: or_log("days", days)?,
@@ -1551,7 +1558,9 @@ pub fn demo(
             list.extend(people.cloned());
             let _ = tx.send(Update::Search(Answer::Members { peer, query, list }));
         }
-        Request::Days { peer, since, till } => {
+        Request::Days {
+            peer, since, till, ..
+        } => {
             // The demo's pictures are all of one day: one goes to each day back.
             let list = sent.get(&peer).into_iter().flatten().rev();
             let days = list
@@ -1606,7 +1615,8 @@ pub(super) fn demo_kind(m: &MessageItem, want: search::MediaFilter) -> bool {
         (Some(MediaView::Poll(_)), F::Poll) => true,
         (Some(MediaView::Document { doc, .. }), want) => match doc.kind {
             DocKind::Video => want == F::Video,
-            DocKind::Voice | DocKind::Round => want == F::RoundVoice,
+            DocKind::Voice => matches!(want, F::RoundVoice | F::Voice),
+            DocKind::Round => matches!(want, F::RoundVoice | F::Round),
             DocKind::Audio => want == F::Music,
             DocKind::File => want == F::File,
             DocKind::Gif => want == F::Gif,

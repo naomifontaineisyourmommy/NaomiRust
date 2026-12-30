@@ -641,6 +641,12 @@ pub fn lastseen_text(status: Lastseen, now: DateTime<Local>) -> String {
 /// "1 member", "1,234 members" (`lng_chat_status_members` with `count_decimal`:
 /// grouped digits, `%L1`).
 pub fn count_text(count: i32, one: &str, many: &str) -> String {
+    let word = if count == 1 { one } else { many };
+    format!("{} {word}", count_decimal(count))
+}
+
+/// `Lang::FormatCountDecimal`: "185,684".
+pub fn count_decimal(count: i32) -> String {
     let digits = count.to_string();
     let mut grouped = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -649,7 +655,7 @@ pub fn count_text(count: i32, one: &str, many: &str) -> String {
         }
         grouped.push(c);
     }
-    format!("{grouped} {}", if count == 1 { one } else { many })
+    grouped
 }
 
 /// `Lang::FormatCountToShort`: "987", "9999", then "12.3K", "1.2M", "1B" (rounded

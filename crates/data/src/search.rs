@@ -516,9 +516,22 @@ pub enum MediaFilter {
     Music,
     /// Voice and round video messages.
     RoundVoice,
-    /// These two only in a profile's shared media.
+    /// These only in a profile's shared media.
     Gif,
     Poll,
+    Voice,
+    Round,
+}
+
+/// Which page of a list is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageAt {
+    /// Older than this message (0: the newest ones).
+    Older(i32),
+    /// Newer than this message.
+    Newer(i32),
+    /// Sent before this time.
+    Till(i32),
 }
 
 impl MediaFilter {
@@ -532,6 +545,8 @@ impl MediaFilter {
             MediaFilter::RoundVoice => enums::MessagesFilter::InputMessagesFilterRoundVoice,
             MediaFilter::Gif => enums::MessagesFilter::InputMessagesFilterGif,
             MediaFilter::Poll => enums::MessagesFilter::InputMessagesFilterPoll,
+            MediaFilter::Voice => enums::MessagesFilter::InputMessagesFilterVoice,
+            MediaFilter::Round => enums::MessagesFilter::InputMessagesFilterRoundVideo,
         }
     }
 }
@@ -763,7 +778,16 @@ pub async fn in_chat(
 ) -> Result<FoundMessages> {
     let filter = enums::MessagesFilter::InputMessagesFilterEmpty;
     let narrow = (topic, filter, PER_PAGE);
-    search_page(client, input, from, narrow, tags, query, offset_id).await
+    search_page(
+        client,
+        input,
+        from,
+        narrow,
+        tags,
+        query,
+        PageAt::Older(offset_id),
+    )
+    .await
 }
 
 /// The same for one kind of media: `(topic, filter, limit)`.
@@ -772,9 +796,9 @@ pub(crate) async fn in_chat_filtered(
     input: enums::InputPeer,
     narrow: (Option<i32>, enums::MessagesFilter, i32),
     query: &str,
-    offset_id: i32,
+    at: PageAt,
 ) -> Result<FoundMessages> {
-    search_page(client, input, None, narrow, &[], query, offset_id).await
+    search_page(client, input, None, narrow, &[], query, at).await
 }
 
 async fn search_page(
@@ -784,8 +808,13 @@ async fn search_page(
     (topic, filter, limit): (Option<i32>, enums::MessagesFilter, i32),
     tags: &[ReactionKey],
     query: &str,
-    offset_id: i32,
+    at: PageAt,
 ) -> Result<FoundMessages> {
+    let (offset_id, add_offset, max_date) = match at {
+        PageAt::Older(id) => (id, 0, 0),
+        PageAt::Newer(id) => (id, -limit, 0),
+        PageAt::Till(date) => (0, 0, date),
+    };
     let answer = client
         .invoke(&functions::messages::Search {
             peer: input.clone(),
@@ -796,9 +825,9 @@ async fn search_page(
             top_msg_id: topic,
             filter,
             min_date: 0,
-            max_date: 0,
+            max_date,
             offset_id,
-            add_offset: 0,
+            add_offset,
             limit,
             max_id: 0,
             min_id: 0,
@@ -808,7 +837,7 @@ async fn search_page(
     // Everything in one answer: there is no next page.
     let whole = matches!(answer, enums::messages::Messages::Messages(_));
     let mut found = found(answer, None, false);
-    let more = !whole && (offset_id > 0 || found.total > found.rows.len() as i32);
+    let more = !whole && (offset_id > 0 || max_date > 0 || found.total > found.rows.len() as i32);
     found.next = found.rows.last().filter(|_| more).map(|last| Cursor {
         rate: 0,
         peer: last.peer,
@@ -931,9 +960,14 @@ const CALENDAR_PAGES: usize = 12;
 pub async fn day_pictures(
     client: &Client,
     input: enums::InputPeer,
+    filter: Option<MediaFilter>,
     since: i32,
     till: i32,
 ) -> Result<Vec<DayPicture>> {
+    let filter = filter.map_or(
+        enums::MessagesFilter::InputMessagesFilterPhotoVideo,
+        MediaFilter::tl,
+    );
     let mut found = Vec::new();
     let (mut offset_id, mut offset_date) = (0, till);
     for _ in 0..CALENDAR_PAGES {
@@ -941,7 +975,7 @@ pub async fn day_pictures(
             .invoke(&functions::messages::GetSearchResultsCalendar {
                 peer: input.clone(),
                 saved_peer_id: None,
-                filter: enums::MessagesFilter::InputMessagesFilterPhotoVideo,
+                filter: filter.clone(),
                 offset_id,
                 offset_date,
             })

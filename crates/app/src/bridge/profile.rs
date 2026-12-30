@@ -5,8 +5,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tdr_api::Client;
+use tdr_data::gifts::{self, Gift, GiftsFilter, Post, Traits, Value};
+use tdr_data::media::PhotoRef;
 use tdr_data::profile::{self, Counts, Found, Member, Members, MembersOf, Profile, Role};
-use tdr_data::search::{FoundMessages, MediaFilter};
+use tdr_data::search::{FoundMessages, MediaFilter, PageAt};
 use tdr_data::tdr_storage::{PeerKey, PeerKind, PeerRow, Storage};
 use tdr_data::tdr_tl::enums;
 use tdr_data::{Sync, describe};
@@ -36,6 +38,18 @@ impl ProfileKey {
     }
 }
 
+/// Which part of a media list is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaPage {
+    First,
+    /// After what was loaded last.
+    Older,
+    /// Newer than this message, for a list that begins in the past.
+    Newer(i32),
+    /// The list anew, from what was sent before this time (the calendar).
+    Till(i32),
+}
+
 #[derive(Debug, Clone)]
 pub enum Request {
     /// The profile is shown: [`Answer::View`] from the cache, then on every change.
@@ -46,13 +60,30 @@ pub enum Request {
         key: ProfileKey,
         filter: MediaFilter,
         query: String,
-        more: bool,
+        page: MediaPage,
     },
     Members {
         peer: PeerKey,
         of: MembersOf,
         more: bool,
     },
+    /// The gifts: the first page, or the one after the last sent.
+    Gifts {
+        peer: PeerKey,
+        filter: GiftsFilter,
+        more: bool,
+    },
+    /// The stories on it, likewise.
+    Posts {
+        peer: PeerKey,
+        more: bool,
+    },
+    /// What a kind of collectible gifts can look like.
+    Traits(i64),
+    /// What a collectible costs, by its slug.
+    Value(String),
+    /// A person's photos.
+    Photos(PeerKey),
     /// Groups in common with a person.
     Common(PeerKey),
     Block {
@@ -89,11 +120,25 @@ pub enum Got {
         key: ProfileKey,
         filter: MediaFilter,
         query: String,
-        more: bool,
+        page: MediaPage,
         /// `None`: the request failed.
         found: Option<FoundMessages>,
     },
     Blocked(PeerKey, bool, bool),
+    Gifts {
+        peer: PeerKey,
+        filter: GiftsFilter,
+        more: bool,
+        found: Option<gifts::Gifts>,
+    },
+    Posts {
+        peer: PeerKey,
+        more: bool,
+        found: Option<gifts::Posts>,
+    },
+    Traits(i64, Traits, Vec<enums::Document>),
+    Value(String, Option<Value>),
+    Photos(PeerKey, Vec<PhotoRef>),
 }
 
 /// A profile as the window draws it.
@@ -128,6 +173,8 @@ pub struct MemberItem {
     pub item: DialogItem,
     pub role: Role,
     pub rank: Option<String>,
+    /// A bot that reads every message (`botInfo->readsAllHistory`).
+    pub reads: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -137,8 +184,9 @@ pub enum Answer {
         key: ProfileKey,
         filter: MediaFilter,
         query: String,
-        more: bool,
+        page: MediaPage,
         items: Vec<FoundItem>,
+        /// There is more in the page's direction.
         next: bool,
     },
     Members {
@@ -153,6 +201,27 @@ pub enum Answer {
         peer: PeerKey,
         list: Vec<DialogItem>,
     },
+    /// Chats named by the answer after this one.
+    Known(Vec<DialogItem>),
+    Gifts {
+        peer: PeerKey,
+        filter: GiftsFilter,
+        more: bool,
+        list: Vec<Gift>,
+        total: i32,
+        next: bool,
+    },
+    Posts {
+        peer: PeerKey,
+        more: bool,
+        list: Vec<Post>,
+        total: i32,
+        next: bool,
+    },
+    Traits(i64, Arc<Traits>),
+    /// `None`: it is not known.
+    Value(String, Option<Value>),
+    Photos(PeerKey, Vec<PhotoRef>),
     /// Similar channels or bots, and how many Premium shows.
     Similar {
         peer: PeerKey,
@@ -174,6 +243,9 @@ pub struct State {
     members: HashSet<(PeerKey, MembersOf)>,
     /// How many members are loaded.
     offsets: HashMap<(PeerKey, MembersOf), i32>,
+    /// Where the next page of the gifts, of the stories begins.
+    gifts: HashMap<(PeerKey, GiftsFilter), String>,
+    posts: HashMap<PeerKey, i32>,
     colors_asked: bool,
     zones_asked: bool,
 }
@@ -388,6 +460,9 @@ fn member_items(store: &Storage, list: Vec<Member>) -> Vec<MemberItem> {
                 item: person(store, &ctx, m.peer)?,
                 role: m.role,
                 rank: m.rank,
+                reads: store.peer(m.peer).ok().flatten().is_some_and(|r| {
+                    matches!(describe::user(&r), Some(enums::User::User(u)) if u.bot_chat_history)
+                }),
             })
         })
         .collect()
@@ -607,13 +682,15 @@ pub(super) async fn handle(
             key,
             filter,
             query,
-            more,
+            page,
         } => {
             let id: MediaKey = (key, filter, query.clone());
-            let (peer, offset) = match (more, state.cursors.get(&id)) {
-                (false, _) => (key.peer, 0),
-                (true, Some(cursor)) => *cursor,
-                (true, None) => return Ok(false),
+            let (peer, offset) = match (page, state.cursors.get(&id)) {
+                (MediaPage::First, _) => (key.peer, PageAt::Older(0)),
+                (MediaPage::Newer(id), _) => (key.peer, PageAt::Newer(id)),
+                (MediaPage::Till(date), _) => (key.peer, PageAt::Till(date)),
+                (MediaPage::Older, Some((peer, id))) => (*peer, PageAt::Older(*id)),
+                (MediaPage::Older, None) => return Ok(false),
             };
             let Some(input) = sync.input_peer(peer) else {
                 return Ok(false);
@@ -628,13 +705,65 @@ pub(super) async fn handle(
                     key,
                     filter,
                     query,
-                    more,
+                    page,
                     found: or_log("media", found),
                 })
             });
         }
         Request::Members { peer, of, more } => {
             ask_members(sync, state, commands, (peer, of, more));
+        }
+        Request::Gifts { peer, filter, more } => {
+            let offset = match state.gifts.remove(&(peer, filter)) {
+                Some(next) if more => next,
+                None if more => return Ok(false),
+                _ => String::new(),
+            };
+            if let Some(input) = sync.input_peer(peer) {
+                spawn(commands, async move {
+                    let found = gifts::saved(&client, input, filter, &offset).await;
+                    Some(Got::Gifts {
+                        peer,
+                        filter,
+                        more,
+                        found: or_log("gifts", found),
+                    })
+                });
+            }
+        }
+        Request::Posts { peer, more } => {
+            let after = match state.posts.remove(&peer) {
+                Some(next) if more => next,
+                None if more => return Ok(false),
+                _ => 0,
+            };
+            if let Some(input) = sync.input_peer(peer) {
+                spawn(commands, async move {
+                    let found = gifts::posts(&client, input, after).await;
+                    Some(Got::Posts {
+                        peer,
+                        more,
+                        found: or_log("posts", found),
+                    })
+                });
+            }
+        }
+        Request::Traits(kind) => spawn(commands, async move {
+            let found = gifts::traits(&client, kind).await;
+            let (traits, docs) = or_log("gift traits", found)?;
+            Some(Got::Traits(kind, traits, docs))
+        }),
+        Request::Value(slug) => spawn(commands, async move {
+            let found = gifts::value(&client, &slug).await;
+            Some(Got::Value(slug, or_log("gift value", found)))
+        }),
+        Request::Photos(peer) => {
+            if let Some(user) = sync.input_user(peer) {
+                spawn(commands, async move {
+                    let found = profile::photos(&client, user).await;
+                    Some(Got::Photos(peer, or_log("photos", found)?))
+                });
+            }
         }
         Request::Common(peer) => {
             if let Some(user) = sync.input_user(peer) {
@@ -772,6 +901,56 @@ async fn received(
                 .collect();
             let _ = tx.send(Update::Profile(Answer::Similar { peer, list, total }));
         }
+        Got::Gifts {
+            peer,
+            filter,
+            more,
+            found,
+        } => {
+            let found = found.unwrap_or_default();
+            found.docs.iter().for_each(super::know_document);
+            sync.store_peers(&found.peers)?;
+            let ctx = Context::load(sync.store());
+            let known = (found.peers.iter())
+                .filter_map(|r| row_item(sync.store(), &ctx, r.key))
+                .collect();
+            let _ = tx.send(Update::Profile(Answer::Known(known)));
+            let next = found.next.is_some();
+            if let Some(offset) = found.next {
+                state.gifts.insert((peer, filter), offset);
+            }
+            let _ = tx.send(Update::Profile(Answer::Gifts {
+                peer,
+                filter,
+                more,
+                list: found.gifts,
+                total: found.total,
+                next,
+            }));
+        }
+        Got::Posts { peer, more, found } => {
+            let found = found.unwrap_or_default();
+            if let Some(after) = found.next {
+                state.posts.insert(peer, after);
+            }
+            let _ = tx.send(Update::Profile(Answer::Posts {
+                peer,
+                more,
+                next: found.next.is_some(),
+                list: found.list,
+                total: found.total,
+            }));
+        }
+        Got::Traits(kind, traits, docs) => {
+            docs.iter().for_each(super::know_document);
+            let _ = tx.send(Update::Profile(Answer::Traits(kind, Arc::new(traits))));
+        }
+        Got::Value(slug, value) => {
+            let _ = tx.send(Update::Profile(Answer::Value(slug, value)));
+        }
+        Got::Photos(peer, photos) => {
+            let _ = tx.send(Update::Profile(Answer::Photos(peer, photos)));
+        }
         Got::Common(peer, rows) => {
             sync.store_peers(&rows)?;
             let ctx = Context::load(sync.store());
@@ -813,7 +992,7 @@ async fn received(
             key,
             filter,
             query,
-            more,
+            page,
             found,
         } => {
             let id: MediaKey = (key, filter, query.clone());
@@ -824,14 +1003,30 @@ async fn received(
                     key,
                     filter,
                     query,
-                    more: true,
+                    page: match page {
+                        MediaPage::Newer(_) => page,
+                        _ => MediaPage::Older,
+                    },
                     items: Vec::new(),
                     next: false,
                 }));
                 return Ok(false);
             };
             sync.store_peers(&found.peers)?;
-            let from = if more {
+            if matches!(page, MediaPage::Newer(_)) {
+                let next = found.rows.len() > 1;
+                let items = search.found_items(sync, &found.rows, "", false)?;
+                let _ = tx.send(Update::Profile(Answer::Media {
+                    key,
+                    filter,
+                    query,
+                    page,
+                    items,
+                    next,
+                }));
+                return Ok(false);
+            }
+            let from = if page == MediaPage::Older {
                 state.cursors.get(&id).map_or(key.peer, |c| c.0)
             } else {
                 key.peer
@@ -853,7 +1048,7 @@ async fn received(
                 key,
                 filter,
                 query,
-                more,
+                page,
                 items,
                 next: next.is_some(),
             }));
@@ -932,7 +1127,7 @@ pub(super) fn demo(
             key,
             filter,
             query,
-            more,
+            page,
         } => {
             let Some(chat) = find(key.peer) else { return };
             let mut items: Vec<FoundItem> = messages(key.peer)
@@ -947,12 +1142,22 @@ pub(super) fn demo(
                 })
                 .map(|m| super::search::demo_found(&chat, m))
                 .collect();
+            items.extend(demo_media(&items));
             items.sort_by_key(|i| std::cmp::Reverse(i.message.date));
+            match page {
+                MediaPage::Till(date) => items.retain(|i| i.message.date <= date),
+                MediaPage::Newer(id) => {
+                    let since = items.iter().find(|i| i.message.id == id);
+                    let since = since.map_or(i32::MAX, |i| i.message.date);
+                    items.retain(|i| i.message.date > since);
+                }
+                _ => {}
+            }
             let _ = tx.send(Update::Profile(Answer::Media {
                 key,
                 filter,
                 query,
-                more,
+                page,
                 items,
                 next: false,
             }));
@@ -967,6 +1172,43 @@ pub(super) fn demo(
                 of,
                 list,
             }));
+        }
+        Request::Gifts { peer, filter, .. } => {
+            let list = super::gifts::demo_gifts(peer, filter);
+            let _ = tx.send(Update::Profile(Answer::Gifts {
+                peer,
+                filter,
+                more: false,
+                total: list.len() as i32,
+                list,
+                next: false,
+            }));
+        }
+        Request::Posts { peer, .. } => {
+            let list = super::gifts::demo_posts(peer, sent.values().flatten());
+            let _ = tx.send(Update::Profile(Answer::Posts {
+                peer,
+                more: false,
+                total: list.len() as i32,
+                list,
+                next: false,
+            }));
+        }
+        Request::Traits(kind) => {
+            let traits = Arc::new(super::gifts::demo_traits());
+            let _ = tx.send(Update::Profile(Answer::Traits(kind, traits)));
+        }
+        Request::Value(slug) => {
+            let value = Some(super::gifts::demo_value());
+            let _ = tx.send(Update::Profile(Answer::Value(slug, value)));
+        }
+        Request::Photos(peer) => {
+            let photo = |m: &MessageItem| match m.media_view.as_deref()? {
+                tdr_data::media::MediaView::Photo { photo, .. } => Some(photo.clone()),
+                _ => None,
+            };
+            let photos = sent.values().flatten().filter_map(photo).take(3).collect();
+            let _ = tx.send(Update::Profile(Answer::Photos(peer, photos)));
         }
         Request::Common(peer) => {
             let groups = all().filter(|d| d.kind == ChatKind::Group).cloned();
@@ -1000,6 +1242,21 @@ pub(super) fn demo(
         }
         Request::Close(_) | Request::Got(_) => {}
     }
+}
+
+/// Copies of a chat's media sent on the days and months before, so that the lists
+/// have several sections and something to scroll.
+fn demo_media(items: &[FoundItem]) -> Vec<FoundItem> {
+    let copy = |i: usize| {
+        let mut item = items[i % items.len()].clone();
+        let mut message = (*item.message).clone();
+        message.id = 500_000 + i as i32;
+        message.date -= 86_400 * (1 + (i as i32 * i as i32) / 6);
+        item.message = Arc::new(message);
+        item
+    };
+    let count = if items.is_empty() { 0 } else { 40 };
+    (0..count).map(copy).collect()
 }
 
 /// Someone who only wrote in the demo's groups.
@@ -1074,7 +1331,12 @@ fn demo_members(chats: &[DialogItem], of: MembersOf) -> Vec<MemberItem> {
                     2 | 4 => Role::Admin,
                     _ => Role::Member,
                 },
-                rank: (i == 4).then(|| "designer".to_string()),
+                rank: match i {
+                    4 => Some("designer".to_string()),
+                    5 => Some("newcomer".to_string()),
+                    _ => None,
+                },
+                reads: false,
             }
         })
         .filter(|m| match &of {
@@ -1160,12 +1422,14 @@ fn demo_view(
         common_groups: if user { 3 } else { 0 },
         blocked: state.blocked.contains(&key.peer),
         can_call: user,
-        gifts: if alice { 12 } else { 0 },
+        gifts: super::gifts::demo_count(key.peer),
+        stories: super::gifts::demo_count(key.peer) > 0,
         unofficial: item.name.starts_with("Daniel"),
         privacy_policy: bot.then(|| "https://telegram.org/privacy-tpa".into()),
         help: bot,
         settings: bot,
         members: (item.kind == ChatKind::Group).then_some(14),
+        add_members: item.kind == ChatKind::Group,
         view_members: item.kind == ChatKind::Group,
         color: alice.then_some(1),
         level: alice.then_some(5),

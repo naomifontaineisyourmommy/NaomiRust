@@ -90,6 +90,7 @@ mod threads;
 mod transcripts;
 mod userpics;
 
+pub(crate) use info::{ListAct, Place};
 pub(crate) use media_list::{ListId, RowAct};
 pub(crate) use search::SearchAct;
 
@@ -3948,6 +3949,10 @@ impl MainView {
     /// Viewport height, scrollable height and offset of a list (the history counts
     /// loaded messages only, as in tdesktop).
     fn scroll_metrics(&self, area: Area) -> (f32, f32, f32) {
+        if let Some(polls) = self.polls_of(area) {
+            let (viewport, max, offset) = polls.metrics();
+            return (viewport, max, offset.clamp(0., max.max(0.)));
+        }
         let (viewport, max, offset) = match area {
             Area::History => (
                 f32::from(self.messages_state.viewport_bounds().size.height),
@@ -4011,6 +4016,12 @@ impl MainView {
     }
 
     fn set_scroll(&mut self, area: Area, target: f32) {
+        if let Some(polls) = self.polls_of(area) {
+            polls
+                .list
+                .set_offset_from_scrollbar(point(px(0.), px(-target)));
+            return;
+        }
         match area {
             Area::History => {
                 self.messages_state
@@ -4070,6 +4081,19 @@ impl MainView {
             || item.extra.community.is_some()
             || self.communities.contains_key(&item.peer);
         let radius = size * if square { 0.3 } else { 0.5 };
+        self.userpic_rounded(
+            size,
+            radius,
+            Some(item.peer),
+            item.photo,
+            &item.initials,
+            item.color,
+            item.is_saved,
+        )
+    }
+
+    /// The userpic as a square with round corners of `radius`.
+    pub(super) fn square_userpic(&self, size: f32, radius: f32, item: &DialogItem) -> AnyElement {
         self.userpic_rounded(
             size,
             radius,
@@ -4212,7 +4236,38 @@ impl MainView {
         skip: f32,
         window: &Window,
     ) -> AnyElement {
-        let name = self.badge_after(name, badge, size, active, window);
+        self.name_line(
+            (name, badge, verification),
+            size,
+            active,
+            skip,
+            false,
+            window,
+        )
+    }
+
+    /// The same, but a name that doesn't fit runs (`Ui::MarqueeLabel`).
+    fn name_running(
+        &self,
+        name: (&str, crate::bridge::PeerBadge, Option<i64>),
+        size: f32,
+        active: bool,
+        skip: f32,
+        window: &Window,
+    ) -> AnyElement {
+        self.name_line(name, size, active, skip, true, window)
+    }
+
+    fn name_line(
+        &self,
+        (name, badge, verification): (&str, crate::bridge::PeerBadge, Option<i64>),
+        size: f32,
+        active: bool,
+        skip: f32,
+        running: bool,
+        window: &Window,
+    ) -> AnyElement {
+        let name = self.badge_after(name, badge, size, active, running, window);
         match self.verification(verification, active, skip) {
             Some((icon, _)) => div()
                 .w_full()
@@ -4233,7 +4288,7 @@ impl MainView {
         active: bool,
         window: &Window,
     ) -> AnyElement {
-        self.badge_after(name, badge, FONT_SIZE, active, window)
+        self.badge_after(name, badge, FONT_SIZE, active, false, window)
     }
 
     fn badge_after(
@@ -4242,8 +4297,13 @@ impl MainView {
         badge: crate::bridge::PeerBadge,
         size: f32,
         active: bool,
+        running: bool,
         window: &Window,
     ) -> AnyElement {
+        let line = |name: &str| {
+            let line = one_line(name.to_string());
+            if running { line.running() } else { line }
+        };
         let p = self.palette();
         let (bg, fg) = if active {
             (
@@ -4254,7 +4314,7 @@ impl MainView {
             (p.dialogs_verified_icon_bg, p.dialogs_verified_icon_fg)
         };
         let icon_el = match badge {
-            crate::bridge::PeerBadge::None => return one_line(name.to_string()).into_any_element(),
+            crate::bridge::PeerBadge::None => return line(name).into_any_element(),
             crate::bridge::PeerBadge::Verified => div()
                 .relative()
                 .child(icon(Icon::VerifiedStar, bg, window))
@@ -5066,11 +5126,22 @@ impl MainView {
         window: &Window,
         view: &WeakEntity<Self>,
     ) -> AnyElement {
+        self.render_message_wide(pane, i, self.chat_width(window), window, view)
+    }
+
+    /// The same in a list `chat_width` wide.
+    fn render_message_wide(
+        &self,
+        pane: PaneRef,
+        i: usize,
+        chat_width: f32,
+        window: &Window,
+        view: &WeakEntity<Self>,
+    ) -> AnyElement {
         let Some(item) = pane.messages.get(i) else {
             return div().into_any_element();
         };
         let p = self.palette();
-        let chat_width = self.chat_width(window);
         let column = service_column(chat_width);
         let day = present::day_of(item.date);
         let new_day = i == 0 || present::day_of(pane.messages[i - 1].date) != day;
@@ -7712,6 +7783,9 @@ impl MainView {
 
     /// The list's top in window coordinates.
     fn area_top(&self, area: Area) -> f32 {
+        if let Some(polls) = self.polls_of(area) {
+            return f32::from(polls.list.viewport_bounds().origin.y);
+        }
         match area {
             Area::History => f32::from(self.messages_state.viewport_bounds().origin.y),
             Area::Dialogs => f32::from(self.dialogs_scroll.bounds().origin.y),
@@ -8758,7 +8832,7 @@ impl MainView {
                     .track_focus(&self.focus)
                     // Enter sends a locked recording (the field is not focused then).
                     .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
-                        if this.record_key(e, cx) {
+                        if this.record_key(e, cx) || this.zoom_key(e, window, cx) {
                             cx.stop_propagation();
                         } else if matches!(e.keystroke.key.as_str(), "delete" | "backspace")
                             && this.focus.is_focused(window)

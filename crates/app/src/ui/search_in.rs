@@ -264,6 +264,8 @@ impl FromBox {
 pub(super) struct CalendarBox {
     peer: PeerKey,
     topic: Option<i32>,
+    /// Over a profile's list: its days, a chosen one scrolls the list.
+    media: Option<(super::info::Place, tdr_data::search::MediaFilter)>,
     grid: Grid,
     highlighted: NaiveDate,
     scroll: ScrollHandle,
@@ -1673,17 +1675,29 @@ impl MainView {
             }
             highlighted = day(self.messages_state.logical_scroll_top().item_ix);
         }
+        let highlighted = asked.or(highlighted).unwrap_or(max);
+        self.open_calendar(peer, topic, None, (min, max), highlighted, cx);
+    }
+
+    /// The calendar with the days of a profile's media.
+    pub(super) fn open_calendar(
+        &mut self,
+        peer: PeerKey,
+        topic: Option<i32>,
+        media: Option<(super::info::Place, tdr_data::search::MediaFilter)>,
+        (min, max): (NaiveDate, NaiveDate),
+        highlighted: NaiveDate,
+        cx: &mut Context<Self>,
+    ) {
         let grid = Grid::new(min, max, present::first_weekday());
-        let highlighted = asked
-            .or(highlighted)
-            .unwrap_or(max)
-            .clamp(grid.min, grid.max);
+        let highlighted = highlighted.clamp(grid.min, grid.max);
         let scroll = ScrollHandle::new();
         let to = grid.row_of(month_of(highlighted)) as f32 * lg(CELL.1);
         scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-to)));
         self.search_ui.calendar = Some(CalendarBox {
             peer,
             topic,
+            media,
             grid,
             highlighted,
             scroll,
@@ -1769,6 +1783,7 @@ impl MainView {
             if inside && b.asked.insert(month) {
                 let _ = self.commands.send(Command::Search(Request::Days {
                     peer: b.peer,
+                    filter: b.media.map(|m| m.1),
                     since: present::start_of_day(month),
                     till: present::start_of_day(month + Months::new(1)) - 1,
                 }));
@@ -2205,6 +2220,12 @@ impl MainView {
         let Some(b) = &self.search_ui.calendar else {
             return;
         };
+        if let Some((place, _)) = b.media {
+            self.layers.hide_layer();
+            self.media_list_from(place, day);
+            cx.notify();
+            return;
+        }
         let _ = self.commands.send(Command::Search(Request::Date {
             peer: b.peer,
             topic: b.topic,
@@ -2551,7 +2572,9 @@ impl MainView {
             .children(floating);
         let focus = b.focus.clone();
         // The days of a private chat can be cleared (`allowsSelection`).
-        let can_select = peer.kind == tdr_data::tdr_storage::PeerKind::User && b.topic.is_none();
+        let can_select = peer.kind == tdr_data::tdr_storage::PeerKind::User
+            && b.topic.is_none()
+            && b.media.is_none();
         let right = match selecting {
             Some(_) => self.box_button(
                 "calendar-cancel",

@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info};
 
 pub mod community;
+pub mod gifts;
 pub mod profile;
 pub mod search;
 pub mod stories;

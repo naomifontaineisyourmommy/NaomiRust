@@ -1207,6 +1207,7 @@ impl MainView {
             MenuAction::MediaRow(id, key, act) => {
                 self.media_row_action(id, key, act, window, cx);
             }
+            MenuAction::InfoList(place, act) => self.info_list_act(place, act, window, cx),
             MenuAction::Search(act) => self.search_act(act, window, cx),
             MenuAction::CancelDownload(key) => self.cancel_file_download(&key),
             MenuAction::ShowInFolder(path) => cx.reveal_path(&path),

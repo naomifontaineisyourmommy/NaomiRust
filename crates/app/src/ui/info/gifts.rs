@@ -1,0 +1,909 @@
+//! A profile's gifts (`Info::PeerGifts`): the page with its cards, its menu and the
+//! collectibles pinned round the userpic.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui::{
+    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, RenderImage, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
+    div, point,
+};
+use resvg::tiny_skia::{
+    Color as SkColor, FillRule, Paint, PathBuilder, Pixmap, PremultipliedColorU8, Rect, Transform,
+};
+use tdr_data::gifts::{Backdrop, Gift, GiftKind, GiftsFilter, Unique};
+use tdr_data::tdr_storage::PeerKey;
+
+use super::{InfoPage, ListAct, Place};
+use crate::anim;
+use crate::bridge::profile::Request;
+use crate::icons::{Icon, icon};
+use crate::popup_menu::{Entry as MenuEntry, MenuAction, PopupMenu};
+use crate::present;
+use crate::scale::{self, lg, px};
+use crate::ui::layers::LayerBox;
+use crate::ui::{MainView, c, text_width};
+
+/// `giftBoxPadding`, `giftBoxGiftSkip`, `giftBoxGiftSmall`, `giftBoxGiftRadius`.
+const PADDING: f32 = 11.;
+const TOP: f32 = 24.;
+const SKIP: (f32, f32) = (10., 8.);
+/// `boxWideWidth` holds three cards.
+const CARD_MIN: f32 = (364. - 2. * PADDING - 2. * SKIP.0) / 3.;
+const CARD_H: f32 = 108.;
+pub(super) const CARD_RADIUS: f32 = 12.;
+const STICKER: f32 = 80.;
+/// `giftBoxSmallStickerTop`.
+const STICKER_TOP: f32 = 16.;
+const BADGE_SIDE: f32 = 24.;
+const BADGE_SKIP: f32 = 2.;
+const BADGE_FONT: f32 = 10.;
+/// `giftListAboutMargin`.
+const ABOUT_MARGIN: f32 = 24.;
+const ABOUT_SIDE: f32 = 12.;
+const ABOUT_FONT: f32 = 14.;
+const ABOUT_LINE: f32 = 20.;
+
+/// The pinned gifts of a header: how many, their size and glow, how long they
+/// appear.
+const MAX_PINNED: usize = 6;
+const PINNED: f32 = 20.;
+const PINNED_GLOW: f32 = 40.;
+const PINNED_MS: f32 = 400.;
+
+#[derive(Default)]
+pub(super) struct GiftList {
+    pub(super) list: Vec<Gift>,
+    pub(super) total: i32,
+    pub(super) next: bool,
+    pub(super) loading: bool,
+    pub(super) loaded: bool,
+    pub(super) came: Option<Instant>,
+}
+
+/// A symbol of the pattern: its place as parts of the cover, its scale and opacity.
+const PATTERN: [(f32, f32, bool, f32); 18] = [
+    (0.5, 0.066, false, 0.2),
+    (0.177, 0.168, false, 0.2),
+    (0.822, 0.168, false, 0.2),
+    (0.37, 0.168, true, 0.3),
+    (0.63, 0.168, true, 0.3),
+    (0.277, 0.308, false, 0.3),
+    (0.723, 0.308, false, 0.3),
+    (0.13, 0.42, false, 0.2),
+    (0.87, 0.42, false, 0.2),
+    (0.27, 0.533, true, 0.3),
+    (0.73, 0.533, true, 0.3),
+    (0.2, 0.73, false, 0.2),
+    (0.8, 0.73, false, 0.2),
+    (0.302, 0.825, true, 0.3),
+    (0.698, 0.825, true, 0.3),
+    (0.5, 0.876, true, 0.2),
+    (0.144, 0.936, false, 0.2),
+    (0.856, 0.936, false, 0.2),
+];
+
+/// `PaintBgPoints`: a backdrop's symbols over `(left, top, w, h)`, small on a
+/// card, larger on a box's cover.
+pub(super) fn pattern(
+    symbol: i64,
+    color: u32,
+    (left, top, w, h): (f32, f32, f32, f32),
+    small: bool,
+) -> Vec<AnyElement> {
+    let base = crate::custom_emoji::size_large() as f32 / scale::get();
+    let color = gpui::Hsla::from(gpui::rgb(color));
+    let scales = if small { (0.45, 0.55) } else { (0.7, 0.85) };
+    (PATTERN.iter())
+        .map(|&(x, y, large, opacity)| {
+            let side = base * if large { scales.1 } else { scales.0 };
+            let device = (side * scale::get()).round().max(1.) as u32;
+            div()
+                .absolute()
+                .left(gpui::px(left + x * w - side / 2.))
+                .top(gpui::px(top + y * h - side / 2.))
+                .size(gpui::px(side))
+                .opacity(opacity)
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            crate::custom_emoji::paint_still_in(
+                                symbol, device, bounds, color, window,
+                            );
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element()
+        })
+        .collect()
+}
+
+/// A rounded picture with a backdrop's gradient: its middle is `middle` (parts of
+/// the size), it ends at half of the width.
+pub(super) fn gradient(
+    (w, h): (f32, f32),
+    (radius, only_top): (f32, bool),
+    middle: f32,
+    (center, edge): (u32, u32),
+) -> Option<Arc<RenderImage>> {
+    let k = scale::get();
+    let (dw, dh) = (
+        (w * k).round().max(1.) as u32,
+        (h * k).round().max(1.) as u32,
+    );
+    let r = radius * k;
+    let key = (
+        dw,
+        dh,
+        r.to_bits(),
+        only_top,
+        middle.to_bits(),
+        center,
+        edge,
+    );
+    crate::vector::cached_drawing(&key, || {
+        let mut pixmap = Pixmap::new(dw, dh)?;
+        let (fw, fh) = (dw as f32, dh as f32);
+        let part = |v: u32, shift: u32| ((v >> shift) & 0xff) as f32;
+        for (i, pixel) in pixmap.pixels_mut().iter_mut().enumerate() {
+            let x = (i as u32 % dw) as f32 + 0.5;
+            let y = (i as u32 / dw) as f32 + 0.5;
+            let t = ((x - fw / 2.).hypot(y - fh * middle) / (fw / 2.)).min(1.);
+            // How much of the pixel is inside of the round corner.
+            let dx = (r - x).max(x - (fw - r)).max(0.);
+            let dy = (r - y)
+                .max(if only_top { 0. } else { y - (fh - r) })
+                .max(0.);
+            let cover = (r - dx.hypot(dy) + 0.5).clamp(0., 1.);
+            let of = |shift| {
+                let v = part(center, shift) + (part(edge, shift) - part(center, shift)) * t;
+                (v * cover).round() as u8
+            };
+            let a = (255. * cover).round() as u8;
+            if let Some(color) =
+                PremultipliedColorU8::from_rgba(of(16).min(a), of(8).min(a), of(0).min(a), a)
+            {
+                *pixel = color;
+            }
+        }
+        Some(pixmap)
+    })
+}
+
+/// An image of [`gradient`] behind everything of its parent.
+pub(super) fn behind(image: Option<Arc<RenderImage>>) -> Option<AnyElement> {
+    let image = image?;
+    Some(
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let _ = window.paint_image(bounds, Default::default(), image.clone(), 0, false);
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element(),
+    )
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Ribbon {
+    text: String,
+    bg: u32,
+    /// Drawn over the first at half strength.
+    second: Option<u32>,
+    fg: u32,
+}
+
+/// `ValidateRotatedBadge`: the ribbon over a card's top right corner, and how wide
+/// its square picture is (logical pixels).
+fn ribbon(ribbon: &Ribbon, corner: f32, window: &Window) -> Option<(Arc<RenderImage>, f32)> {
+    let font = scale::font(BADGE_FONT);
+    let line = f32::from(font.line_height());
+    let own = text_width(window, &ribbon.text, BADGE_FONT, FontWeight::SEMIBOLD).ceil();
+    let side = own + 2. * line;
+    let k = scale::get();
+    let device = (side * k).ceil().max(1.) as u32;
+    let key = (ribbon.clone(), device, corner.to_bits());
+    let image = crate::vector::cached_drawing(&key, || {
+        let mut pixmap = Pixmap::new(device, device)?;
+        let skip = (own / std::f32::consts::SQRT_2).ceil();
+        let turned = Transform::from_scale(k, k)
+            .pre_translate(side - skip, 0.)
+            .pre_rotate(45.);
+        let fill = |rgb: u32, a: f32| {
+            let part = |shift: u32| ((rgb >> shift) & 0xff) as f32 / 255.;
+            let mut paint = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
+            if let Some(color) = SkColor::from_rgba(part(16), part(8), part(0), a) {
+                paint.set_color(color);
+            }
+            paint
+        };
+        let band = PathBuilder::from_rect(Rect::from_xywh(-5. * own, 0., 12. * own, line)?);
+        pixmap.fill_path(&band, &fill(ribbon.bg, 1.), FillRule::Winding, turned, None);
+        if let Some(second) = ribbon.second {
+            pixmap.fill_path(&band, &fill(second, 0.5), FillRule::Winding, turned, None);
+        }
+        let ascent = line * 0.78;
+        crate::round_overlay::draw_text(
+            &mut pixmap,
+            &ribbon.text,
+            f32::from(font.size),
+            &fill(ribbon.fg, 1.),
+            turned.pre_translate(0., ascent),
+        );
+        // The card's round corner.
+        let r = corner * k;
+        let edge = device as f32 - r;
+        for (i, pixel) in pixmap.pixels_mut().iter_mut().enumerate() {
+            let x = (i as u32 % device) as f32 + 0.5;
+            let y = (i as u32 / device) as f32 + 0.5;
+            if x > edge && y < r {
+                let cover = (r - (x - edge).hypot(r - y) + 0.5).clamp(0., 1.);
+                let of = |v: u8| (f32::from(v) * cover) as u8;
+                let a = of(pixel.alpha());
+                *pixel = PremultipliedColorU8::from_rgba(
+                    of(pixel.red()).min(a),
+                    of(pixel.green()).min(a),
+                    of(pixel.blue()).min(a),
+                    a,
+                )?;
+            }
+        }
+        Some(pixmap)
+    })?;
+    Some((image, device as f32 / k))
+}
+
+/// How many cards stand in a row and how wide they are.
+fn columns(width: f32, count: usize) -> (usize, f32) {
+    let (skip, min) = (lg(SKIP.0), lg(CARD_MIN).floor());
+    let room = width - 2. * lg(PADDING);
+    let fit = ((room + skip) / (min + skip)).floor().max(1.) as usize;
+    let per_row = fit.min(count.max(1));
+    let one = ((room + skip) / per_row as f32 - skip)
+        .floor()
+        .min(2. * min);
+    (per_row, one)
+}
+
+/// Where the gifts round a userpic stand: from its center, by the size of it
+/// (`aw`), and the delay of each while the header folds.
+fn pinned_place(i: usize, (acx, top, side): (f32, f32, f32)) -> (f32, f32, f32) {
+    let l = lg;
+    let acy = top + side / 2.;
+    match i {
+        0 => (acx / 2. - l(15.), acy - l(13.), 1.6),
+        1 => (acx * 2. / 3. - l(4.), top - l(4.), 0.),
+        2 => (acx * 2. / 3. - l(9.), top + side - l(16.), 0.9),
+        3 => (acx + side / 2. + l(50.), acy - l(13.), 1.6),
+        4 => (acx + side / 3. + l(30.), top - l(4.), 0.9),
+        _ => (acx + side / 3. + l(40.), top + side - l(13.), 0.),
+    }
+}
+
+/// How much of a gift is still there: `t` is 1 for an open header.
+fn pinned_shown(t: f32, delay: f32) -> f32 {
+    const MOST: f32 = 0.32;
+    let delay = delay * 0.2;
+    if t >= 1. - delay {
+        1.
+    } else {
+        ((t - MOST + delay) / (1. - MOST)).clamp(0., 1.)
+    }
+}
+
+impl MainView {
+    pub(super) fn ask_gifts(&mut self, peer: PeerKey, filter: GiftsFilter, more: bool) {
+        let gifts = self.info.gifts.entry((peer, filter)).or_default();
+        if gifts.loading {
+            return;
+        }
+        gifts.loading = true;
+        self.send_profile(Request::Gifts { peer, filter, more });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn gifts_page(
+        &self,
+        place: Place,
+        peer: PeerKey,
+        filter: GiftsFilter,
+        width: f32,
+        (offset, view): (f32, f32),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = self.palette();
+        let page = div()
+            .w(gpui::px(width))
+            .min_h(gpui::px(view))
+            .flex()
+            .flex_col()
+            .bg(c(p.box_divider_bg));
+        let Some(gifts) = self.info.gifts.get(&(peer, filter)).filter(|g| g.loaded) else {
+            return page;
+        };
+        if gifts.list.is_empty() {
+            return page.child(self.no_gifts(place, width, view, cx));
+        }
+        let (per_row, one) = columns(width, gifts.list.len());
+        let (skip, step) = (lg(SKIP.0), lg(CARD_H) + lg(SKIP.1));
+        let rows = gifts.list.len().div_ceil(per_row);
+        let used = per_row as f32 * (one + skip) - skip;
+        let left = ((width - used) / 2.).floor();
+        let shown = |row: usize| {
+            let y = lg(TOP) + row as f32 * step;
+            y + step > offset - view && y < offset + 2. * view
+        };
+        let cards = (gifts.list.iter().enumerate())
+            .filter(|(i, _)| shown(i / per_row))
+            .map(|(i, gift)| {
+                let at = (
+                    left + (i % per_row) as f32 * (one + skip),
+                    lg(TOP) + (i / per_row) as f32 * step,
+                );
+                self.gift_card((place, i), peer, gift, at, (one, lg(CARD_H)), window, cx)
+            });
+        page.child(
+            div()
+                .relative()
+                .flex_none()
+                .w_full()
+                .h(gpui::px(lg(TOP) + rows as f32 * step - lg(SKIP.1)))
+                .children(cards),
+        )
+        .child(self.gifts_about(peer, width, window))
+    }
+
+    fn gifts_about(&self, peer: PeerKey, width: f32, window: &Window) -> Div {
+        let mine = self.me_peer() == Some(peer);
+        let name = (self.chat_item(peer))
+            .map(|item| match item.name.split_once(' ') {
+                Some((first, _)) if item.kind == tdr_data::describe::PeerKind::User => {
+                    first.to_string()
+                }
+                _ => item.name.clone(),
+            })
+            .unwrap_or_default();
+        let parts: Vec<(String, bool)> = if mine {
+            vec![(
+                "These gifts were sent to you by other users. Click on a gift to convert it \
+                 to Stars or change its privacy settings."
+                    .into(),
+                false,
+            )]
+        } else {
+            vec![
+                ("These gifts were sent to ".into(), false),
+                (name, true),
+                (" by other users.".into(), false),
+            ]
+        };
+        div()
+            .flex_none()
+            .w_full()
+            .py(px(ABOUT_MARGIN))
+            .px(px(ABOUT_SIDE))
+            .text_color(c(self.palette().window_sub_text_fg))
+            .child(centered_words(
+                &parts,
+                ABOUT_FONT,
+                ABOUT_LINE,
+                width - 2. * lg(ABOUT_SIDE),
+                window,
+            ))
+    }
+
+    /// "No matching gifts" with a way back to all of them.
+    fn no_gifts(&self, place: Place, width: f32, view: f32, cx: &mut Context<Self>) -> Div {
+        let p = self.palette();
+        let font = scale::font(ABOUT_FONT);
+        div()
+            .w(gpui::px(width))
+            .h(gpui::px(view))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .text_size(font.size)
+            .line_height(font.line_height())
+            .text_color(c(p.window_sub_text_fg))
+            .child("No matching gifts")
+            .child(
+                div()
+                    .id("gifts-view-all")
+                    .cursor_pointer()
+                    .text_color(c(p.window_active_text_fg))
+                    .child("View All Gifts")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.show_gifts(place, GiftsFilter::default());
+                        cx.notify();
+                    })),
+            )
+    }
+
+    pub(super) fn show_gifts(&mut self, place: Place, filter: GiftsFilter) {
+        if let Some(entry) = self.info.stack_mut(place).pages.last_mut()
+            && entry.gifts != filter
+        {
+            entry.gifts = filter;
+            entry.scroll.set_offset(Default::default());
+            self.page_opened(place);
+        }
+    }
+
+    /// `GiftButton::paint`.
+    #[allow(clippy::too_many_arguments)]
+    fn gift_card(
+        &self,
+        (place, index): (Place, usize),
+        owner: PeerKey,
+        gift: &Gift,
+        (x, y): (f32, f32),
+        (w, h): (f32, f32),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette();
+        let id: SharedString = format!("gift-{}-{index}", place == Place::Side).into();
+        let over = self.button_hovered.as_ref() == Some(&id);
+        let unique = gift.unique.as_ref();
+        let mut card = div()
+            .id(id.clone())
+            .absolute()
+            .left(gpui::px(x))
+            .top(gpui::px(y))
+            .w(gpui::px(w))
+            .h(gpui::px(h))
+            .overflow_hidden()
+            .rounded(px(CARD_RADIUS))
+            .cursor_pointer();
+        card = match unique {
+            Some(u) => card.children(self.gift_background(&u.backdrop, u.symbol.doc, (w, h))),
+            None => card.bg(c(p.window_bg)).shadow(vec![gpui::BoxShadow {
+                color: gpui::hsla(0., 0., 0., 0.12),
+                offset: point(gpui::px(0.), gpui::px(1.)),
+                blur_radius: px(4.),
+                spread_radius: gpui::px(0.),
+            }]),
+        };
+        let side = lg(STICKER);
+        card = card.child(sticker(
+            gift.doc,
+            ((w - side) / 2., lg(STICKER_TOP)),
+            side,
+            over,
+        ));
+        if gift.hidden {
+            card = card.child(
+                div()
+                    .absolute()
+                    .left(gpui::px((w - lg(32.)) / 2.))
+                    .top(gpui::px(lg(STICKER_TOP) + (side - lg(32.)) / 2.))
+                    .size(px(32.))
+                    .rounded_full()
+                    .bg(c(p.msg_date_img_bg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(Icon::GiftHidden, p.premium_button_fg, window)),
+            );
+        }
+        // Who gave it, then the pin.
+        let mut left = BADGE_SKIP;
+        let badge = |left: f32| {
+            div()
+                .absolute()
+                .left(px(left))
+                .top(px(BADGE_SKIP))
+                .size(px(BADGE_SIDE))
+        };
+        if let Some(from) = gift.from.and_then(|from| self.chat_item(from)) {
+            card = card.child(badge(left).child(self.chat_userpic(BADGE_SIDE, from)));
+            left += BADGE_SIDE + BADGE_SKIP;
+        } else if gift.from.is_none() && unique.is_none() {
+            card = card.child(
+                badge(left)
+                    .rounded_full()
+                    .bg(c(p.history_peer5_userpic_bg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(Icon::GiftHidden, p.premium_button_fg, window)),
+            );
+            left += BADGE_SIDE + BADGE_SKIP;
+        }
+        if let Some(u) = unique.filter(|_| gift.pinned) {
+            card = card.child(
+                badge(left)
+                    .rounded_full()
+                    .bg(gpui::rgb(u.backdrop.pattern))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(Icon::DialogsPinned, p.premium_button_fg, window)),
+            );
+        }
+        let white = 0xff_ffff;
+        let rgb = |color: tdr_theme::Color| color.rgba() >> 8;
+        let look = match unique {
+            Some(u) if u.on_sale => Some(Ribbon {
+                text: "sale".into(),
+                bg: rgb(p.box_text_fg_good),
+                second: None,
+                fg: rgb(p.window_bg),
+            }),
+            Some(u) => Some(Ribbon {
+                text: format!("#{}", present::count_decimal(u.num)),
+                bg: u.backdrop.edge,
+                second: Some(u.backdrop.pattern),
+                fg: white,
+            }),
+            None if gift.total > 0 => Some(Ribbon {
+                text: match gift.total {
+                    1 => "unique".into(),
+                    n if n % 1000 != 0 && n < 10_000 => {
+                        format!("1 of {}", present::count_decimal(n))
+                    }
+                    n => format!("1 of {}", present::count_short(n)),
+                },
+                bg: rgb(p.window_active_text_fg),
+                second: None,
+                fg: rgb(p.window_bg),
+            }),
+            None => None,
+        };
+        if let Some((image, side)) = look.and_then(|look| ribbon(&look, lg(CARD_RADIUS), window)) {
+            card = card.children(behind(Some(image)).map(|picture| {
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .size(gpui::px(side))
+                    .child(picture)
+            }));
+        }
+        let hover = id.clone();
+        let opened = gift.clone();
+        let link = unique.map(|u| u.slug.clone());
+        card.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            if *hovered {
+                this.button_hovered = Some(hover.clone());
+            } else if this.button_hovered.as_ref() == Some(&hover) {
+                this.button_hovered = None;
+            }
+            cx.notify();
+        }))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.open_gift(owner, opened.clone());
+            cx.notify();
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                if let Some(slug) = &link {
+                    this.open_gift_menu(place, slug.clone(), e.position, false);
+                }
+                cx.notify();
+            }),
+        )
+        .into_any_element()
+    }
+
+    /// A backdrop's gradient and symbols on a card.
+    pub(super) fn gift_background(
+        &self,
+        backdrop: &Backdrop,
+        symbol: i64,
+        (w, h): (f32, f32),
+    ) -> Vec<AnyElement> {
+        let colors = (backdrop.center, backdrop.edge);
+        let picture = gradient((w, h), (lg(CARD_RADIUS), false), 0.5, colors);
+        let mut out: Vec<_> = behind(picture).into_iter().collect();
+        if symbol != 0 {
+            let more = w / 3.;
+            out.extend(pattern(
+                symbol,
+                backdrop.pattern,
+                (-more, 0., w + 2. * more, h),
+                true,
+            ));
+        }
+        out
+    }
+
+    /// The menu of a collectible.
+    pub(super) fn open_gift_menu(
+        &mut self,
+        place: Place,
+        slug: String,
+        at: gpui::Point<gpui::Pixels>,
+        right: bool,
+    ) {
+        self.info.gift_link = slug;
+        let act = |act| MenuAction::InfoList(place, act);
+        let entries = vec![
+            MenuEntry::action("Copy Link", Icon::MenuCopy, act(ListAct::GiftLink)),
+            MenuEntry::action("Share", Icon::MenuShare, act(ListAct::Stub)),
+            MenuEntry::action("Offer to Buy", Icon::MenuEarn, act(ListAct::Stub)),
+        ];
+        let menu = PopupMenu::new(entries, true, at);
+        self.open_popup(if right { menu.top_right_origin() } else { menu });
+    }
+
+    /// The page's "⋮" (`InnerWidget::fillMenu`).
+    pub(super) fn gifts_menu(&self, place: Place, now: GiftsFilter) -> Vec<MenuEntry> {
+        let act = |filter| MenuAction::InfoList(place, ListAct::Gifts(filter));
+        let sorted = GiftsFilter {
+            by_value: !now.by_value,
+            ..now
+        };
+        let mut e = vec![
+            if now.by_value {
+                MenuEntry::action("Sort by Date", Icon::MenuCalendar, act(sorted))
+            } else {
+                MenuEntry::action("Sort by Value", Icon::MenuEarn, act(sorted))
+            },
+            MenuEntry::Separator,
+        ];
+        for (label, kind) in [
+            ("Unlimited", GiftKind::Unlimited),
+            ("Limited", GiftKind::Limited),
+            ("Upgradeable", GiftKind::Upgradable),
+            ("Unique", GiftKind::Unique),
+        ] {
+            e.push(MenuEntry::check(
+                label,
+                act(now.toggled(kind)),
+                now.shows(kind),
+            ));
+        }
+        e
+    }
+
+    pub(super) fn open_gift(&mut self, owner: PeerKey, gift: Gift) {
+        self.info.gift_box.open(owner, gift);
+        self.layers.show_layer(LayerBox::Gift);
+    }
+
+    pub(super) fn open_gifts(&mut self, place: Place, peer: PeerKey, cx: &mut Context<Self>) {
+        self.push_page(place, InfoPage::Gifts(peer), cx);
+    }
+
+    /// The collectibles pinned to a profile, round its userpic
+    /// (`TopBar::setupPinnedToTopGifts`). `t`: how open the header is.
+    pub(super) fn pinned_gifts(
+        &self,
+        place: Place,
+        peer: PeerKey,
+        (left, top, side): (f32, f32, f32),
+        t: f32,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let Some(gifts) = self.info.gifts.get(&(peer, GiftsFilter::default())) else {
+            return Vec::new();
+        };
+        let since = gifts.came.map_or(1., |at| {
+            (at.elapsed().as_secs_f32() * 1000. / PINNED_MS).min(1.)
+        });
+        if since < 1. {
+            crate::repaint::after_ms(16);
+        }
+        let appeared = anim::ease_out_quint(since);
+        let acx = left + side / 2.;
+        let acy = top + side / 2.;
+        let own = lg(PINNED);
+        let glow = lg(PINNED_GLOW);
+        let pinned: Vec<(&Gift, &Unique)> = (gifts.list.iter())
+            .filter(|g| g.pinned)
+            .filter_map(|g| Some((g, g.unique.as_ref()?)))
+            .take(MAX_PINNED)
+            .collect();
+        // They stand in a random order, the same while the profile is open.
+        let turn = peer.id.unsigned_abs() as usize % MAX_PINNED;
+        (pinned.into_iter().enumerate())
+            .filter_map(|(i, (gift, u))| {
+                let (x, y, delay) = pinned_place((i * 5 + turn) % MAX_PINNED, (acx, top, side));
+                let shown = pinned_shown(t, delay) * appeared;
+                if shown <= 0. {
+                    return None;
+                }
+                let (cx0, cy0) = (x + own / 2., y + own / 2.);
+                let eased = 1. - (1. - shown) * (1. - shown);
+                let mx = acx + (cx0 - acx) * eased;
+                let my = acy + (cy0 - acy) * shown;
+                let opened = gift.clone();
+                let light = pinned_glow(glow, u.backdrop.center);
+                Some(
+                    div()
+                        .absolute()
+                        .left(gpui::px(mx - glow / 2.))
+                        .top(gpui::px(my - glow / 2.))
+                        .size(gpui::px(glow))
+                        .opacity(shown)
+                        .children(behind(light))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "pinned-gift-{}-{}",
+                                    place == Place::Side,
+                                    gift.key
+                                )))
+                                .absolute()
+                                .left(gpui::px((glow - own) / 2.))
+                                .top(gpui::px((glow - own) / 2.))
+                                .size(gpui::px(own))
+                                .cursor_pointer()
+                                .child(sticker(gift.doc, (0., 0.), own, false))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_gift(peer, opened.clone());
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// The light behind a pinned gift.
+fn pinned_glow(side: f32, color: u32) -> Option<Arc<RenderImage>> {
+    let device = (side * scale::get()).round().max(1.) as u32;
+    crate::vector::cached_drawing(&("pinned-glow", device, color), || {
+        let mut pixmap = Pixmap::new(device, device)?;
+        let half = device as f32 / 2.;
+        for (i, pixel) in pixmap.pixels_mut().iter_mut().enumerate() {
+            let x = (i as u32 % device) as f32 + 0.5 - half;
+            let y = (i as u32 / device) as f32 + 0.5 - half;
+            let a = 1. - (x.hypot(y) / half).min(1.);
+            let of = |shift: u32| (((color >> shift) & 0xff) as f32 * a) as u8;
+            *pixel =
+                PremultipliedColorU8::from_rgba(of(16), of(8), of(0), (255. * a).round() as u8)?;
+        }
+        Some(pixmap)
+    })
+}
+
+/// A gift's picture; it moves only when `plays`.
+pub(super) fn sticker(doc: i64, (x, y): (f32, f32), side: f32, plays: bool) -> Div {
+    let device = (side * scale::get()).round().max(1.) as u32;
+    div()
+        .absolute()
+        .left(gpui::px(x.round()))
+        .top(gpui::px(y.round()))
+        .size(gpui::px(side))
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    if plays {
+                        crate::custom_emoji::paint(
+                            doc,
+                            bounds.origin,
+                            device,
+                            gpui::Hsla::default(),
+                            window,
+                        );
+                    } else {
+                        crate::custom_emoji::paint_still(doc, bounds.origin, device, window);
+                    }
+                },
+            )
+            .size_full(),
+        )
+}
+
+/// Centered text with bold parts, broken into lines by its words (GPUI measures
+/// wrapped text wrong). The color is the parent's.
+pub(super) fn centered_words(
+    parts: &[(String, bool)],
+    size: f32,
+    line_h: f32,
+    room: f32,
+    window: &Window,
+) -> Div {
+    let weight = |bold: bool| {
+        if bold {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        }
+    };
+    let space = text_width(window, "a a", size, FontWeight::NORMAL)
+        - text_width(window, "aa", size, FontWeight::NORMAL);
+    // Words; a part that begins without a space sticks to the word before it.
+    let mut words: Vec<Vec<(String, bool)>> = Vec::new();
+    let mut open = false;
+    for (text, bold) in parts {
+        for (i, piece) in text.split(' ').enumerate() {
+            if i > 0 {
+                open = false;
+            }
+            if piece.is_empty() {
+                continue;
+            }
+            if open && let Some(last) = words.last_mut() {
+                last.push((piece.to_string(), *bold));
+            } else {
+                words.push(vec![(piece.to_string(), *bold)]);
+            }
+            open = true;
+        }
+    }
+    let wide = |word: &[(String, bool)]| -> f32 {
+        (word.iter())
+            .map(|(t, bold)| text_width(window, t, size, weight(*bold)))
+            .sum()
+    };
+    let mut lines: Vec<Vec<Vec<(String, bool)>>> = Vec::new();
+    let mut used = 0.;
+    for word in words {
+        let own = wide(&word);
+        match lines.last_mut() {
+            Some(line) if used + space + own <= room => {
+                used += space + own;
+                line.push(word);
+            }
+            _ => {
+                used = own;
+                lines.push(vec![word]);
+            }
+        }
+    }
+    div()
+        .w(gpui::px(room))
+        .flex()
+        .flex_col()
+        .text_size(scale::font(size).size)
+        .line_height(px(line_h))
+        .children(lines.into_iter().map(|line| {
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .gap(gpui::px(space))
+                .children(line.into_iter().map(|word| {
+                    div()
+                        .flex()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .children(word.into_iter().map(|(text, bold)| {
+                            div().flex_none().font_weight(weight(bold)).child(text)
+                        }))
+                }))
+        }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cards_in_rows() {
+        let (count, one) = columns(lg(392.), 20);
+        assert_eq!(count, 3);
+        assert!(one >= lg(CARD_MIN).floor());
+        // One gift is a wide card.
+        let (count, one) = columns(lg(392.), 1);
+        assert_eq!((count, one), (1, 2. * lg(CARD_MIN).floor()));
+    }
+
+    #[test]
+    fn pinned_go_into_the_userpic() {
+        assert_eq!(pinned_shown(1., 0.), 1.);
+        assert_eq!(pinned_shown(0., 0.9), 0.);
+        // The delayed ones stay longer.
+        assert!(pinned_shown(0.7, 1.6) > pinned_shown(0.7, 0.));
+    }
+}

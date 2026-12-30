@@ -18,6 +18,7 @@ pub mod drafts;
 pub mod emoji_keywords;
 pub mod emoji_sets;
 pub mod filters;
+pub mod gifts;
 pub mod login;
 pub mod media;
 pub mod message_actions;

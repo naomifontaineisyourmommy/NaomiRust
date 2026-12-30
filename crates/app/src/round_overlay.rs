@@ -183,6 +183,25 @@ impl ttf_parser::OutlineBuilder for Outline {
     }
 }
 
+/// A line of semibold text; `transform` puts its baseline's start in place.
+pub fn draw_text(pixmap: &mut Pixmap, text: &str, size: f32, paint: &Paint, transform: Transform) {
+    let Ok(face) = ttf_parser::Face::parse(FONT, 0) else {
+        return;
+    };
+    let units = size / f32::from(face.units_per_em());
+    let mut x = 0.;
+    for glyph in text.chars().filter_map(|ch| face.glyph_index(ch)) {
+        let mut outline = Outline(PathBuilder::new());
+        if face.outline_glyph(glyph, &mut outline).is_some()
+            && let Some(path) = outline.0.finish()
+        {
+            let at = transform.pre_translate(x, 0.).pre_scale(units, -units);
+            pixmap.fill_path(&path, paint, FillRule::Winding, at, None);
+        }
+        x += face.glyph_hor_advance(glyph).map_or(0., f32::from) * units;
+    }
+}
+
 /// One letter of an arc: its center's angle (degrees clockwise from the
 /// top), its rotation and its shift along the baseline.
 struct Placed {

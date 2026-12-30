@@ -521,7 +521,7 @@ impl MainView {
         line.into_any_element()
     }
 
-    fn copy_link(&mut self, link: &str, cx: &mut Context<Self>) {
+    pub(super) fn copy_link(&mut self, link: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.to_string()));
         self.show_toast(
             "Link copied to clipboard.",
@@ -983,6 +983,20 @@ impl MainView {
         let peer = view.key.peer;
         let look = (p.window_bold_fg, ROW_LEFT, FontWeight::NORMAL);
         let mut rows = Vec::new();
+        let posts = self.posts_total(peer);
+        if view.key.topic.is_none() && posts > 0 {
+            rows.push(self.info_row(
+                place,
+                "posts",
+                Some(Icon::InfoMediaStories),
+                count_text(posts, "post", "posts"),
+                look,
+                width,
+                window,
+                cx,
+                move |this, _, cx| this.open_posts(place, peer, cx),
+            ));
+        }
         if view.key.topic.is_none() && view.info.gifts > 0 {
             rows.push(self.info_row(
                 place,
@@ -993,7 +1007,7 @@ impl MainView {
                 width,
                 window,
                 cx,
-                |this, _, _| this.show_toast("Gifts are not available yet.", None),
+                move |this, _, cx| this.open_gifts(place, peer, cx),
             ));
         }
         rows.extend(self.media_buttons(place, view, width, window, cx));

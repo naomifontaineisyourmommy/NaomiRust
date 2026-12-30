@@ -9,7 +9,8 @@ use tdr_storage::{PeerKey, PeerKind, PeerRow};
 use tdr_tl::{enums, functions, types};
 
 use crate::describe::{self, Entity};
-use crate::search::{FoundMessages, MediaFilter};
+use crate::media::{PhotoRef, photo_ref};
+use crate::search::{FoundMessages, MediaFilter, PageAt};
 use crate::{Applied, Result, Sync, convert};
 
 /// `kSharedMediaLimit`-like pages: a screenful of photos and more.
@@ -183,6 +184,27 @@ pub struct Profile {
     pub level: Option<i32>,
     /// It has pinned stories or posts.
     pub stories: bool,
+    /// `canAddMembers`.
+    pub add_members: bool,
+    /// Its photo in all the sizes.
+    pub photo: Option<PhotoRef>,
+}
+
+/// A person's photos, the newest first (`photos.getUserPhotos`).
+pub async fn photos(client: &Client, user: enums::InputUser) -> Result<Vec<PhotoRef>> {
+    let answer = client
+        .invoke(&functions::photos::GetUserPhotos {
+            user_id: user,
+            offset: 0,
+            max_id: 0,
+            limit: 48,
+        })
+        .await?;
+    let photos = match &answer {
+        enums::photos::Photos::Photos(p) => &p.photos,
+        enums::photos::Photos::Slice(p) => &p.photos,
+    };
+    Ok(photos.iter().filter_map(photo_ref).collect())
 }
 
 fn peer_color(color: &Option<enums::PeerColor>) -> (Option<u8>, Option<i64>) {
@@ -236,6 +258,9 @@ pub fn profile(row: &PeerRow, full: &Option<(i32, Vec<u8>)>) -> Profile {
                 out.usernames = active(c.username.as_ref(), c.usernames.as_deref());
                 (out.color, out.pattern) = peer_color(&c.profile_color);
             }
+            if let Some(chat) = describe::parse::<enums::Chat>(&row.raw) {
+                out.add_members = can_add_members(&chat);
+            }
             match describe::parse::<enums::ChatFull>(full) {
                 Some(enums::ChatFull::ChannelFull(f)) => {
                     out.full = true;
@@ -246,6 +271,7 @@ pub fn profile(row: &PeerRow, full: &Option<(i32, Vec<u8>)>) -> Profile {
                     out.linked_chat = f.linked_chat_id;
                     out.gifts = f.stargifts_count.unwrap_or(0);
                     out.stories = f.stories_pinned_available;
+                    out.photo = photo_ref(&f.chat_photo);
                     if let Some(enums::ChannelLocation::ChannelLocation(l)) = &f.location {
                         out.location = Some(Location {
                             address: l.address.clone(),
@@ -256,6 +282,7 @@ pub fn profile(row: &PeerRow, full: &Option<(i32, Vec<u8>)>) -> Profile {
                 Some(enums::ChatFull::ChatFull(f)) => {
                     out.full = true;
                     out.about = f.about.clone();
+                    out.photo = f.chat_photo.as_ref().and_then(photo_ref);
                     if let enums::ChatParticipants::ChatParticipants(p) = &f.participants {
                         out.members = Some(p.participants.len() as i32);
                         out.view_members = true;
@@ -268,9 +295,40 @@ pub fn profile(row: &PeerRow, full: &Option<(i32, Vec<u8>)>) -> Profile {
     out
 }
 
+/// `canAddMembers` of a group (`ChatRestriction::AddParticipants`); a channel's
+/// needs its admin's right.
+fn can_add_members(chat: &enums::Chat) -> bool {
+    let banned = |r: &Option<enums::ChatBannedRights>| {
+        r.as_ref()
+            .is_some_and(|enums::ChatBannedRights::ChatBannedRights(r)| r.invite_users)
+    };
+    let admin = |r: &Option<enums::ChatAdminRights>| {
+        r.as_ref()
+            .is_some_and(|enums::ChatAdminRights::ChatAdminRights(r)| r.invite_users)
+    };
+    match chat {
+        enums::Chat::Chat(c) => {
+            !c.left
+                && !c.deactivated
+                && (c.creator || admin(&c.admin_rights) || !banned(&c.default_banned_rights))
+        }
+        enums::Chat::Channel(c) if c.megagroup => {
+            c.creator
+                || admin(&c.admin_rights)
+                || !(banned(&c.banned_rights) || banned(&c.default_banned_rights))
+        }
+        enums::Chat::Channel(c) => c.creator || admin(&c.admin_rights),
+        _ => false,
+    }
+}
+
 fn user_details(out: &mut Profile, f: &types::UserFull) {
     out.full = true;
     out.about = f.about.clone().unwrap_or_default();
+    out.photo = [&f.personal_photo, &f.profile_photo, &f.fallback_photo]
+        .into_iter()
+        .flatten()
+        .find_map(photo_ref);
     out.birthday = f
         .birthday
         .as_ref()
@@ -534,7 +592,7 @@ impl Counts {
             MediaFilter::Music => self.music,
             MediaFilter::Link => self.links,
             MediaFilter::Poll => self.polls,
-            MediaFilter::RoundVoice => self.voice,
+            MediaFilter::RoundVoice | MediaFilter::Voice | MediaFilter::Round => self.voice,
             MediaFilter::Gif => self.gifs,
         }
     }
@@ -547,7 +605,7 @@ impl Counts {
             MediaFilter::Music => &mut self.music,
             MediaFilter::Link => &mut self.links,
             MediaFilter::Poll => &mut self.polls,
-            MediaFilter::RoundVoice => &mut self.voice,
+            MediaFilter::RoundVoice | MediaFilter::Voice | MediaFilter::Round => &mut self.voice,
             MediaFilter::Gif => &mut self.gifs,
         } = count;
     }
@@ -606,23 +664,16 @@ pub async fn counts(client: &Client, peer: enums::InputPeer, topic: Option<i32>)
     Ok(out)
 }
 
-/// A page of a chat's media of one kind, older than `offset_id` (0: the newest).
+/// A page of a chat's media of one kind.
 pub async fn media(
     client: &Client,
     peer: enums::InputPeer,
     topic: Option<i32>,
     filter: MediaFilter,
     query: &str,
-    offset_id: i32,
+    at: PageAt,
 ) -> Result<FoundMessages> {
-    crate::search::in_chat_filtered(
-        client,
-        peer,
-        (topic, filter.tl(), MEDIA_PAGE),
-        query,
-        offset_id,
-    )
-    .await
+    crate::search::in_chat_filtered(client, peer, (topic, filter.tl(), MEDIA_PAGE), query, at).await
 }
 
 /// `messages.getCommonChats` after `max_id`.

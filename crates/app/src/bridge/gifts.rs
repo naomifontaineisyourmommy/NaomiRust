@@ -1,0 +1,185 @@
+//! A profile's gifts and posted stories: the demo's (the real ones are asked for in
+//! `bridge/profile.rs`).
+
+use tdr_data::gifts::Value;
+use tdr_data::gifts::{Backdrop, Details, Gift, GiftsFilter, Post, Rarity, Trait, Traits, Unique};
+use tdr_data::media::{DocKind, MediaView};
+use tdr_data::tdr_storage::PeerKey;
+
+use super::{DEMO_CUSTOM_EMOJI, MessageItem};
+
+/// Who has gifts and posts in the demo: Alice many, the channel one.
+pub fn demo_count(peer: PeerKey) -> i32 {
+    demo_gifts(peer, GiftsFilter::default()).len() as i32
+}
+
+const BACKDROPS: [(&str, u32, u32, u32, u32); 5] = [
+    ("Black", 0x363738, 0x0e0f0f, 0x6c6868, 0xa9a7a6),
+    ("Azure Blue", 0x5db1cb, 0x448bab, 0x0a7992, 0xc3eaf5),
+    ("Mint Green", 0x7ecb82, 0x3f9e6b, 0x0b7a3d, 0xc8f3cf),
+    ("Fire Engine", 0xf05f4e, 0xb9342c, 0x8f0f10, 0xffd7cf),
+    ("Lavender", 0xb789e4, 0x8a5abc, 0x5f2d96, 0xeedcff),
+];
+
+fn backdrop(i: usize) -> Backdrop {
+    let (name, center, edge, pattern, text) = BACKDROPS[i % BACKDROPS.len()];
+    Backdrop {
+        name: name.into(),
+        id: i as i32,
+        center,
+        edge,
+        pattern,
+        text,
+        rarity: Rarity::Permille(10 + 5 * i as i32),
+    }
+}
+
+fn picture(name: &str, i: usize, permille: i32) -> Trait {
+    Trait {
+        name: name.into(),
+        doc: DEMO_CUSTOM_EMOJI[i % DEMO_CUSTOM_EMOJI.len()].0,
+        rarity: Rarity::Permille(permille),
+        crafted: false,
+    }
+}
+
+const MODELS: [&str; 6] = [
+    "Hello",
+    "Birthday",
+    "Crystal",
+    "Robot",
+    "Night Sky",
+    "Classic",
+];
+const SYMBOLS: [&str; 4] = ["Wave", "Candle", "Gem", "Gear"];
+
+fn unique(owner: PeerKey, i: usize) -> Unique {
+    Unique {
+        id: 700 + i as i64,
+        title: "Demo Diamond".into(),
+        slug: format!("DemoDiamond-{}", 1200 + i),
+        num: 1200 + i as i32,
+        owner: Some(owner),
+        owner_name: String::new(),
+        owner_address: String::new(),
+        model: picture(MODELS[i % 6], i + 2, 20),
+        symbol: picture(SYMBOLS[i % 4], i, 7),
+        backdrop: backdrop(i),
+        details: (i == 0).then(|| Details {
+            from: Some(PeerKey::user(7)),
+            to: owner,
+            date: 1_735_000_000,
+            message: "Happy birthday!".into(),
+        }),
+        issued: 18_568,
+        total: 19_856,
+        value: Some((4_210 + 100 * i as i64, "USD".into())),
+        value_usd: 4_210,
+        value_week_ago_usd: 4_100,
+        on_sale: false,
+    }
+}
+
+pub fn demo_gifts(peer: PeerKey, filter: GiftsFilter) -> Vec<Gift> {
+    let count = match peer.id {
+        1 => 14,
+        4 => 1,
+        _ => return Vec::new(),
+    };
+    let mut list: Vec<Gift> = (0..count)
+        .map(|i| {
+            let collectible = (i < 6).then(|| unique(peer, i));
+            Gift {
+                key: i as i64 + 1,
+                from: (i % 3 != 2).then(|| PeerKey::user([2, 7][i % 2])),
+                date: 1_735_000_000 - 86_400 * i as i32,
+                message: if i == 7 {
+                    "Congratulations!".into()
+                } else {
+                    String::new()
+                },
+                pinned: i < 4 && collectible.is_some(),
+                hidden: false,
+                kind: if collectible.is_some() {
+                    50
+                } else {
+                    60 + i as i64
+                },
+                doc: DEMO_CUSTOM_EMOJI[(i + 2) % DEMO_CUSTOM_EMOJI.len()].0,
+                stars: 50 * (i as i64 + 1),
+                left: if i % 2 == 0 { 0 } else { 1200 },
+                total: if (6..10).contains(&i) { 25_000 } else { 0 },
+                upgradable: i == 8,
+                unique: collectible,
+            }
+        })
+        .filter(|g| filter.takes(g))
+        .collect();
+    if filter.by_value {
+        list.sort_by_key(|g| {
+            let value = g.unique.as_ref().and_then(|u| u.value.as_ref());
+            std::cmp::Reverse(value.map_or(g.stars, |v| v.0 * 100))
+        });
+    }
+    list
+}
+
+pub fn demo_traits() -> Traits {
+    Traits {
+        models: (0..12)
+            .map(|i| picture(MODELS[i % 6], i, 5 + 3 * i as i32))
+            .collect(),
+        symbols: (0..8)
+            .map(|i| picture(SYMBOLS[i % 4], i, 4 + 2 * i as i32))
+            .collect(),
+        backdrops: (0..BACKDROPS.len()).map(backdrop).collect(),
+    }
+}
+
+pub fn demo_value() -> Value {
+    Value {
+        currency: "USD".into(),
+        value: 4_210,
+        average: false,
+        initial_date: 1_719_000_000,
+        initial_stars: 25,
+        initial_price: 47,
+        last_date: 1_734_000_000,
+        last_price: 4_210,
+        last_on_fragment: false,
+        minimum: 3_990,
+        average_price: 4_120,
+        on_telegram: 1_934,
+        on_fragment: 12,
+    }
+}
+
+/// Every photo and video of the demo's chats as a story.
+pub fn demo_posts<'a>(peer: PeerKey, sent: impl Iterator<Item = &'a MessageItem>) -> Vec<Post> {
+    if !matches!(peer.id, 1 | 4) {
+        return Vec::new();
+    }
+    let mut list: Vec<Post> = sent
+        .filter_map(|m| {
+            let media = m.media_view.as_deref()?.clone();
+            let shown = match &media {
+                MediaView::Photo { .. } => true,
+                MediaView::Document { doc, .. } => doc.kind == DocKind::Video,
+                _ => false,
+            };
+            shown.then_some(Post {
+                id: 0,
+                date: m.date,
+                media,
+                pinned: false,
+            })
+        })
+        .take(11)
+        .collect();
+    let count = list.len() as i32;
+    for (i, post) in list.iter_mut().enumerate() {
+        post.id = count - i as i32;
+        post.pinned = i == 0;
+    }
+    list
+}

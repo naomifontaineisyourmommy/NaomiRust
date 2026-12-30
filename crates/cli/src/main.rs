@@ -128,6 +128,8 @@ async fn main() -> Result<()> {
         ["probe", "folders"] => probe_folders().await,
         ["probe", "posts-left", query] => probe_posts_left(query).await,
         ["probe", "stories"] => probe_stories().await,
+        ["probe", "gifts"] => probe_gifts(None).await,
+        ["probe", "gifts", username] => probe_gifts(Some(username)).await,
         ["probe", "members"] => probe_members().await,
         ["probe", "post", channel, from, to] => probe_post(
             channel.parse().context("channel id")?,
@@ -1833,6 +1835,137 @@ async fn probe_stories() -> Result<()> {
         counts.len(),
         peers.iter().filter(|p| counts.contains_key(p)).count()
     );
+    Ok(())
+}
+
+/// Gifts and posted stories of the first chats that have them, or of one peer by
+/// its username (counts only, nothing is sent).
+async fn probe_gifts(username: Option<&str>) -> Result<()> {
+    use tdr_data::gifts;
+    let client = logged_in()?;
+    let mut sync = Sync::new(client.clone(), open_cache()?)?;
+    let peers: Vec<_> = match username {
+        Some(name) => sync.resolve_username(name).await?.into_iter().collect(),
+        None => (sync.store().dialogs(0, 60)?.iter())
+            .map(|d| d.dialog.peer)
+            .collect(),
+    };
+    if let (Some(_), Some(peer)) = (username, peers.first()) {
+        probe_gift_pages(&client, &sync, *peer).await?;
+    }
+    let (mut asked, mut with_gifts, mut with_posts) = (0, 0, 0);
+    for peer in peers {
+        if peer.kind == tdr_data::tdr_storage::PeerKind::Chat {
+            continue;
+        }
+        let Some(input) = sync.input_peer(peer) else {
+            continue;
+        };
+        asked += 1;
+        let filter = gifts::GiftsFilter::default();
+        match gifts::saved(&client, input.clone(), filter, "").await {
+            Ok(found) if found.total > 0 => {
+                with_gifts += 1;
+                let uniques: Vec<_> = (found.gifts.iter())
+                    .filter_map(|g| g.unique.as_ref().map(|u| (g.kind, u)))
+                    .collect();
+                println!(
+                    "gifts: {} of {}, {} unique, {} pinned, {} without a picture",
+                    found.gifts.len(),
+                    found.total,
+                    uniques.len(),
+                    found.gifts.iter().filter(|g| g.pinned).count(),
+                    found.gifts.iter().filter(|g| g.doc == 0).count(),
+                );
+                if let Some((kind, unique)) = uniques.first() {
+                    let (traits, docs) = gifts::traits(&client, *kind).await?;
+                    println!(
+                        "  traits: {} models, {} symbols, {} backdrops, {} documents",
+                        traits.models.len(),
+                        traits.symbols.len(),
+                        traits.backdrops.len(),
+                        docs.len()
+                    );
+                    let value = gifts::value(&client, &unique.slug).await;
+                    println!("  value: {}", value.is_ok());
+                }
+            }
+            Ok(_) => {}
+            Err(e) => println!("gifts: {e}"),
+        }
+        match gifts::posts(&client, input, 0).await {
+            Ok(found) if found.total > 0 => {
+                with_posts += 1;
+                println!("posts: {} of {}", found.list.len(), found.total);
+            }
+            Ok(_) => {}
+            Err(e) => println!("posts: {e}"),
+        }
+        if (with_gifts >= 4 && with_posts >= 3) || asked >= 30 {
+            break;
+        }
+    }
+    println!("asked {asked} chats: {with_gifts} with gifts, {with_posts} with posts");
+    Ok(())
+}
+
+/// Several pages of gifts with every filter: how many came and how they parsed.
+async fn probe_gift_pages(
+    client: &Client,
+    sync: &Sync,
+    peer: tdr_data::tdr_storage::PeerKey,
+) -> Result<()> {
+    use tdr_data::gifts::{self, GiftsFilter};
+    let input = sync.input_peer(peer).context("no such peer")?;
+    let none = GiftsFilter::default();
+    let filters = [
+        ("all", none),
+        (
+            "by value",
+            GiftsFilter {
+                by_value: true,
+                ..none
+            },
+        ),
+        (
+            "without unique",
+            GiftsFilter {
+                skip_unique: true,
+                ..none
+            },
+        ),
+    ];
+    for (name, filter) in filters {
+        let (mut offset, mut list) = (String::new(), Vec::new());
+        let (mut pages, mut came, mut unique, mut valued, mut owned) = (0, 0, 0, 0, 0);
+        let (mut pinned, mut total) = (0, 0);
+        let started = std::time::Instant::now();
+        while pages < 12 {
+            let page = gifts::saved(client, input.clone(), filter, &offset).await?;
+            pages += 1;
+            total = page.total;
+            came += page.gifts.len();
+            for g in &page.gifts {
+                pinned += usize::from(g.pinned);
+                if let Some(u) = &g.unique {
+                    unique += 1;
+                    valued += usize::from(u.value.is_some());
+                    owned += usize::from(u.owner.is_some());
+                }
+            }
+            gifts::add_page(&mut list, page.gifts);
+            match page.next {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        println!(
+            "{name}: {came} of {total} in {pages} pages, {} in the list, {unique} unique \
+             ({valued} with a value, {owned} with an owner), {pinned} pinned, {} ms",
+            list.len(),
+            started.elapsed().as_millis()
+        );
+    }
     Ok(())
 }
 

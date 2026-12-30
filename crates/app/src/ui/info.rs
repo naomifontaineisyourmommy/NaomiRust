@@ -3,8 +3,12 @@
 //! open chat. Each place has its own stack of pages.
 
 mod body;
+mod gift_box;
+mod gifts;
 mod header;
 mod people;
+mod polls;
+mod posts;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -17,19 +21,21 @@ use gpui::{
     Window, canvas, div, point, prelude::FluentBuilder,
 };
 use tdr_data::describe::PeerKind as ChatKind;
+use tdr_data::gifts::GiftsFilter;
 use tdr_data::profile::MembersOf;
 use tdr_data::search::MediaFilter;
 use tdr_data::tdr_storage::{PeerKey, PeerKind};
 
 use super::layers::{BOX_RADIUS, Special, box_shadow};
-use super::media_list::{ListId, MediaKind, MediaList, message_row};
+use super::media_list::{self, ListId, MediaKind, MediaList, message_row};
 use super::{Area, MainView, c};
 use crate::anim::{self, Simple};
-use crate::bridge::profile::{Answer, MemberItem, ProfileKey, ProfileView, Request};
+use crate::bridge::profile::{Answer, MediaPage, MemberItem, ProfileKey, ProfileView, Request};
 use crate::bridge::search::FoundItem;
 use crate::bridge::{Command, DialogItem};
-use crate::icons::Icon;
+use crate::icons::{Icon, icon};
 use crate::one_line::one_line;
+use crate::popup_menu::{Entry as MenuEntry, MenuAction, PopupMenu};
 use crate::scale::{self, lg, px};
 use crate::text_input::TextInput;
 
@@ -47,6 +53,14 @@ const PAGE_SLIDE_MS: f32 = 240.;
 /// More of a list is asked for this many screens before its end.
 const PRELOAD: f32 = 3.;
 const SIDE_PREF: &str = "info_column";
+/// `mediaGridZoomStep` of the settings.
+const ZOOM_PREF: &str = "media_grid_zoom";
+/// `infoLayerMediaSearch`: the search's row under the layer's title.
+const SEARCH_ROW: f32 = 46.;
+const SEARCH_ICON: (f32, f32) = (17., 15.);
+const SEARCH_FIELD: (f32, f32, f32) = (42., 13., 54.);
+/// `infoLayerTopBarMenuPosition`.
+const MENU_AT: (f32, f32) = (48., 37.);
 
 /// Where a profile is shown (`Info::Wrap`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -71,15 +85,20 @@ pub(super) enum InfoPage {
     },
     Common(PeerKey),
     Similar(PeerKey),
+    Gifts(PeerKey),
+    /// "Posted Stories".
+    Posts(PeerKey),
 }
 
 impl InfoPage {
     fn key(&self) -> ProfileKey {
         match self {
             InfoPage::Profile(key) | InfoPage::Saved(key) | InfoPage::Media(key, _) => *key,
-            InfoPage::Members { peer, .. } | InfoPage::Common(peer) | InfoPage::Similar(peer) => {
-                ProfileKey::of(*peer)
-            }
+            InfoPage::Members { peer, .. }
+            | InfoPage::Common(peer)
+            | InfoPage::Similar(peer)
+            | InfoPage::Gifts(peer)
+            | InfoPage::Posts(peer) => ProfileKey::of(*peer),
         }
     }
 
@@ -87,12 +106,28 @@ impl InfoPage {
     fn searches(&self) -> bool {
         match self {
             InfoPage::Media(_, kind) => {
-                matches!(kind, MediaKind::File | MediaKind::Link | MediaKind::Music)
+                matches!(
+                    kind,
+                    MediaKind::File | MediaKind::Link | MediaKind::Music | MediaKind::Poll
+                )
             }
             InfoPage::Members { admins, .. } => !admins,
             _ => false,
         }
     }
+}
+
+/// What the "⋮" menu of a list does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ListAct {
+    ZoomIn,
+    ZoomOut,
+    Calendar,
+    Voice(MediaFilter),
+    Gifts(GiftsFilter),
+    /// Copies the link of the collectible of the menu.
+    GiftLink,
+    Stub,
 }
 
 /// A page of a stack, with its own scroll and search.
@@ -107,7 +142,15 @@ struct Entry {
     /// Where the list of people starts in the content.
     list_top: Rc<Cell<f32>>,
     search: Option<Entity<TextInput>>,
+    /// It is a row under the title that stays there.
+    search_row: bool,
     query: String,
+    /// Which voice messages are shown.
+    voice: MediaFilter,
+    /// Which gifts are shown, their order.
+    gifts: GiftsFilter,
+    /// How wide the page was in its last frame.
+    width: Rc<Cell<f32>>,
     /// The business hours show every day; in the owner's time.
     hours_open: bool,
     hours_theirs: bool,
@@ -122,12 +165,33 @@ impl Entry {
             height: Rc::default(),
             list_top: Rc::default(),
             search: None,
+            search_row: false,
             query: String::new(),
+            voice: MediaFilter::RoundVoice,
+            gifts: GiftsFilter::default(),
+            width: Rc::default(),
             hours_open: false,
             hours_theirs: false,
         }
     }
+
+    fn filter(&self, kind: MediaKind) -> MediaFilter {
+        match kind {
+            MediaKind::Voice => self.voice,
+            _ => filter_of(kind),
+        }
+    }
+
+    /// The media page's place among the lists loaded.
+    fn media_id(&self) -> Option<MediaId> {
+        match self.page {
+            InfoPage::Media(key, kind) => Some((key, self.filter(kind), self.query.clone())),
+            _ => None,
+        }
+    }
 }
+
+type MediaId = (ProfileKey, MediaFilter, String);
 
 struct PageSlide {
     start: Instant,
@@ -142,6 +206,8 @@ struct Stack {
     snap: Option<Simple>,
     /// The rows of the media page on top.
     list: MediaList,
+    /// The polls page on top.
+    polls: Option<polls::Polls>,
 }
 
 #[derive(Default)]
@@ -156,6 +222,8 @@ struct People {
 struct Pages {
     items: Vec<FoundItem>,
     next: bool,
+    /// It begins in the past: newer ones can be asked for.
+    newer: bool,
     loading: bool,
     loaded: bool,
 }
@@ -173,11 +241,18 @@ pub(super) struct InfoUi {
     side_shown: bool,
     views: HashMap<ProfileKey, ProfileView>,
     people: HashMap<(PeerKey, MembersOf), People>,
-    media: HashMap<(ProfileKey, MediaKind, String), Pages>,
+    media: HashMap<MediaId, Pages>,
     common: HashMap<PeerKey, Vec<DialogItem>>,
     similar: HashMap<PeerKey, (Vec<DialogItem>, i32)>,
+    gifts: HashMap<(PeerKey, GiftsFilter), gifts::GiftList>,
+    posts: HashMap<PeerKey, posts::PostList>,
+    pub(super) gift_box: gift_box::GiftBox,
+    /// The collectible whose menu is open.
+    gift_link: String,
     /// The profiles the data side keeps us told about.
     watched: Vec<ProfileKey>,
+    /// How large the cells of photos and videos are.
+    zoom: Cell<Option<i32>>,
     /// Whom the open question is about (`LayerBox::InfoBlock`, `InfoDeleteContact`).
     pub(super) asked: Option<PeerKey>,
 }
@@ -188,6 +263,16 @@ impl InfoUi {
             demo,
             ..Default::default()
         }
+    }
+
+    pub(super) fn zoom(&self) -> i32 {
+        let read = || match self.demo {
+            true => 0,
+            false => crate::device_settings::pref(ZOOM_PREF).parse().unwrap_or(0),
+        };
+        let zoom = self.zoom.get().unwrap_or_else(read);
+        self.zoom.set(Some(zoom));
+        zoom
     }
 
     fn stack(&self, place: Place) -> &Stack {
@@ -232,19 +317,6 @@ fn filter_of(kind: MediaKind) -> MediaFilter {
         MediaKind::Voice => MediaFilter::RoundVoice,
         MediaKind::Gif => MediaFilter::Gif,
         MediaKind::Poll => MediaFilter::Poll,
-    }
-}
-
-fn kind_of(filter: MediaFilter) -> MediaKind {
-    match filter {
-        MediaFilter::Photo => MediaKind::Photo,
-        MediaFilter::Video => MediaKind::Video,
-        MediaFilter::File => MediaKind::File,
-        MediaFilter::Link => MediaKind::Link,
-        MediaFilter::Music => MediaKind::Music,
-        MediaFilter::RoundVoice => MediaKind::Voice,
-        MediaFilter::Gif => MediaKind::Gif,
-        MediaFilter::Poll => MediaKind::Poll,
     }
 }
 
@@ -391,6 +463,7 @@ impl MainView {
             });
         }
         stack.snap = None;
+        stack.polls = None;
         stack.list.clear();
         stack.pages.push(Entry::new(page));
         self.page_opened(place);
@@ -416,6 +489,7 @@ impl MainView {
             });
         }
         stack.snap = None;
+        stack.polls = None;
         stack.list.clear();
         self.page_opened(place);
         self.restore_focus(window, cx);
@@ -432,11 +506,8 @@ impl MainView {
             self.info.layer.list.selected.clear();
             return true;
         }
-        if self
-            .info
-            .top(Place::Layer)
-            .is_some_and(|e| e.search.is_some())
-        {
+        let searching = |e: &Entry| e.search.is_some() && (!e.search_row || !e.query.is_empty());
+        if self.info.top(Place::Layer).is_some_and(searching) {
             self.close_info_search(Place::Layer, window, cx);
             return true;
         }
@@ -453,10 +524,11 @@ impl MainView {
         let query = entry.query.clone();
         match entry.page.clone() {
             InfoPage::Profile(_) | InfoPage::Saved(_) => {}
-            InfoPage::Media(key, kind) => {
-                let id = (key, kind, query);
-                if !self.info.media.contains_key(&id) {
-                    self.ask_media(id, false);
+            InfoPage::Media(..) => {
+                if let Some(id) = entry.media_id()
+                    && !self.info.media.contains_key(&id)
+                {
+                    self.ask_media(id, MediaPage::First);
                 }
                 self.media_rows(place);
             }
@@ -474,6 +546,17 @@ impl MainView {
             }
             InfoPage::Common(peer) => self.send_profile(Request::Common(peer)),
             InfoPage::Similar(_) => {}
+            InfoPage::Gifts(peer) => {
+                let filter = entry.gifts;
+                if !self.info.gifts.contains_key(&(peer, filter)) {
+                    self.ask_gifts(peer, filter, false);
+                }
+            }
+            InfoPage::Posts(peer) => {
+                if !self.info.posts.contains_key(&peer) {
+                    self.ask_posts(peer, false);
+                }
+            }
         }
     }
 
@@ -481,18 +564,18 @@ impl MainView {
         let _ = self.commands.send(Command::Profile(request));
     }
 
-    fn ask_media(&mut self, id: (ProfileKey, MediaKind, String), more: bool) {
+    fn ask_media(&mut self, id: MediaId, page: MediaPage) {
         let pages = self.info.media.entry(id.clone()).or_default();
         if pages.loading {
             return;
         }
         pages.loading = true;
-        let (key, kind, query) = id;
+        let (key, filter, query) = id;
         self.send_profile(Request::Media {
             key,
-            filter: filter_of(kind),
+            filter,
             query,
-            more,
+            page,
         });
     }
 
@@ -516,8 +599,16 @@ impl MainView {
                 }
             }
         }
+        if let Some(peer) = self.info.gift_box.short {
+            let key = ProfileKey::of(peer);
+            if !wanted.contains(&key) {
+                wanted.push(key);
+            }
+        }
         for key in std::mem::take(&mut self.info.watched) {
             if !wanted.contains(&key) {
+                self.info.gifts.retain(|(p, _), _| *p != key.peer);
+                self.info.posts.remove(&key.peer);
                 self.send_profile(Request::Close(key));
                 self.info.media.retain(|(k, _, _), _| *k != key);
                 self.info
@@ -609,8 +700,28 @@ impl MainView {
             self.info.layer = Stack::default();
             self.watch_profiles();
         }
+        // The short profile over a gift is closed.
+        if self.info.gift_box.short.is_some()
+            && self.layers.current_box() != Some(super::layers::LayerBox::ShortInfo)
+        {
+            self.info.gift_box.short = None;
+            self.watch_profiles();
+        }
+        self.step_info_search(window, cx);
         for place in [Place::Layer, Place::Side] {
             let stack = self.info.stack_mut(place);
+            if let Some(polls) = &mut stack.polls
+                && polls.step()
+            {
+                window.request_animation_frame();
+            }
+            if let Some(zoom) = &stack.list.zoom {
+                if zoom.progress() >= 1. {
+                    stack.list.zoom = None;
+                } else {
+                    window.request_animation_frame();
+                }
+            }
             if let Some(slide) = &stack.slide {
                 if slide.start.elapsed().as_secs_f32() * 1000. >= PAGE_SLIDE_MS {
                     stack.slide = None;
@@ -643,17 +754,38 @@ impl MainView {
         let Some(entry) = self.info.top(place) else {
             return;
         };
+        if let Some(polls) = &self.info.stack(place).polls {
+            let id = entry.media_id();
+            if let Some(id) = id.filter(|_| polls.wants_more())
+                && (self.info.media.get(&id)).is_some_and(|p| p.next && !p.loading)
+            {
+                self.ask_media(id, MediaPage::Older);
+            }
+            return;
+        }
         let view = f32::from(entry.scroll.bounds().size.height);
+        // A list that begins in the past: what is before it.
+        if let Some(id) = entry.media_id()
+            && view > 0.
+            && -f32::from(entry.scroll.offset().y) < PRELOAD * view
+            && let Some(pages) = self.info.media.get(&id)
+            && pages.newer
+            && !pages.loading
+            && let Some(first) = pages.items.first().map(|i| i.message.id)
+        {
+            self.ask_media(id, MediaPage::Newer(first));
+            return;
+        }
         let left = f32::from(entry.scroll.max_offset().height) + f32::from(entry.scroll.offset().y);
         if view <= 0. || left > PRELOAD * view {
             return;
         }
         let query = entry.query.clone();
         match entry.page.clone() {
-            InfoPage::Media(key, kind) => {
-                let id = (key, kind, query);
+            InfoPage::Media(..) => {
+                let Some(id) = entry.media_id() else { return };
                 if (self.info.media.get(&id)).is_some_and(|p| p.next && !p.loading) {
-                    self.ask_media(id, true);
+                    self.ask_media(id, MediaPage::Older);
                 }
             }
             InfoPage::Members { peer, admins } if !admins => {
@@ -663,6 +795,17 @@ impl MainView {
                     MembersOf::Query(query)
                 };
                 self.more_people(peer, of);
+            }
+            InfoPage::Gifts(peer) => {
+                let filter = entry.gifts;
+                if (self.info.gifts.get(&(peer, filter))).is_some_and(|g| g.next && !g.loading) {
+                    self.ask_gifts(peer, filter, true);
+                }
+            }
+            InfoPage::Posts(peer) => {
+                if (self.info.posts.get(&peer)).is_some_and(|p| p.next && !p.loading) {
+                    self.ask_posts(peer, true);
+                }
             }
             InfoPage::Profile(key) if key.topic.is_none() => {
                 self.more_people(key.peer, MembersOf::Recent);
@@ -691,34 +834,28 @@ impl MainView {
                 for other in [&view.linked, &view.personal].into_iter().flatten() {
                     self.know_chat(other);
                 }
-                if self.info.watched.contains(&view.key) {
-                    self.info.views.insert(view.key, *view);
+                let (key, info) = (view.key, &view.info);
+                if self.info.watched.contains(&key) {
+                    let (gifts, posts) = (info.gifts > 0, info.stories);
+                    self.info.views.insert(key, *view);
+                    // The pinned gifts are in the header, the posts' count in its row.
+                    let first = (key.peer, GiftsFilter::default());
+                    if gifts && !self.info.gifts.contains_key(&first) {
+                        self.ask_gifts(first.0, first.1, false);
+                    }
+                    if posts && !self.info.posts.contains_key(&key.peer) {
+                        self.ask_posts(key.peer, false);
+                    }
                 }
             }
             Answer::Media {
                 key,
                 filter,
                 query,
-                more,
+                page,
                 items,
                 next,
-            } => {
-                let pages = self
-                    .info
-                    .media
-                    .entry((key, kind_of(filter), query))
-                    .or_default();
-                if !more {
-                    pages.items.clear();
-                }
-                pages.items.extend(items);
-                pages.next = next;
-                pages.loading = false;
-                pages.loaded = true;
-                for place in [Place::Layer, Place::Side] {
-                    self.media_rows(place);
-                }
-            }
+            } => self.media_came((key, filter, query), page, items, next),
             Answer::Members {
                 peer,
                 of,
@@ -745,12 +882,337 @@ impl MainView {
                 list.iter().for_each(|c| self.know_chat(c));
                 self.info.common.insert(peer, list);
             }
+            Answer::Known(list) => list.iter().for_each(|c| self.know_chat(c)),
+            Answer::Gifts {
+                peer,
+                filter,
+                more,
+                list,
+                total,
+                next,
+            } => {
+                // Not for a profile closed meanwhile.
+                if let Some(gifts) = self.info.gifts.get_mut(&(peer, filter)) {
+                    if more {
+                        tdr_data::gifts::add_page(&mut gifts.list, list);
+                    } else {
+                        gifts.list = list;
+                        gifts.total = total;
+                        gifts.came = Some(Instant::now());
+                    }
+                    gifts.next = next;
+                    gifts.loading = false;
+                    gifts.loaded = true;
+                }
+            }
+            Answer::Posts {
+                peer,
+                more,
+                list,
+                total,
+                next,
+            } => {
+                if let Some(posts) = self.info.posts.get_mut(&peer) {
+                    if more {
+                        let known =
+                            |p: &tdr_data::gifts::Post| posts.list.iter().any(|k| k.id == p.id);
+                        let fresh: Vec<_> = list.into_iter().filter(|p| !known(p)).collect();
+                        posts.list.extend(fresh);
+                    } else {
+                        posts.list = list;
+                        posts.total = total;
+                    }
+                    posts.next = next;
+                    posts.loading = false;
+                }
+            }
+            Answer::Traits(kind, traits) => self.info.gift_box.traits_came(kind, traits),
+            Answer::Value(slug, value) => self.info.gift_box.value_came(slug, value),
+            Answer::Photos(peer, photos) => self.info.gift_box.photos_came(peer, photos),
             Answer::Similar { peer, list, total } => {
                 list.iter().for_each(|c| self.know_chat(c));
                 self.info.similar.insert(peer, (list, total));
             }
         }
         cx.notify();
+    }
+
+    fn media_came(&mut self, id: MediaId, page: MediaPage, items: Vec<FoundItem>, next: bool) {
+        let pages = self.info.media.entry(id.clone()).or_default();
+        pages.loading = false;
+        pages.loaded = true;
+        if let MediaPage::Newer(_) = page {
+            let known = |i: &FoundItem| pages.items.iter().any(|p| p.message.id == i.message.id);
+            let mut items: Vec<_> = items.into_iter().filter(|i| !known(i)).collect();
+            pages.newer = next && !items.is_empty();
+            items.append(&mut pages.items);
+            pages.items = items;
+        } else {
+            if page != MediaPage::Older {
+                pages.items.clear();
+            }
+            pages.newer = matches!(page, MediaPage::Till(_));
+            pages.items.extend(items);
+            pages.next = next;
+        }
+        for place in [Place::Layer, Place::Side] {
+            let shown = self
+                .info
+                .top(place)
+                .filter(|e| e.media_id().as_ref() == Some(&id));
+            let Some(entry) = shown.cloned() else {
+                continue;
+            };
+            let kept = match page {
+                MediaPage::Newer(_) => self.media_place(place, (0., 0.)),
+                _ => None,
+            };
+            self.media_rows(place);
+            if matches!(page, MediaPage::Till(_)) {
+                entry.scroll.set_offset(Default::default());
+                entry.last.set(0.);
+            }
+            // The rows on the screen stay where they are.
+            if let Some(kept) = kept {
+                self.keep_media_place(place, kept, 0.);
+            }
+        }
+    }
+
+    /// The row at a point of the view, for a grid.
+    fn media_place(
+        &self,
+        place: Place,
+        (x, y): (f32, f32),
+    ) -> Option<(super::media_list::RowKey, f32)> {
+        let entry = self.info.top(place)?;
+        let InfoPage::Media(_, kind) = entry.page else {
+            return None;
+        };
+        let at = (x, y + entry.last.get());
+        kind.zooms().then_some(())?;
+        let list = self.info.list(place);
+        list.cell_at(kind, entry.width.get(), self.info.zoom(), at)
+    }
+
+    /// Scrolls so that a point of a row is `y` under the view's top.
+    fn keep_media_place(&self, place: Place, kept: (super::media_list::RowKey, f32), y: f32) {
+        let Some(entry) = self.info.top(place) else {
+            return;
+        };
+        let InfoPage::Media(_, kind) = entry.page else {
+            return;
+        };
+        let list = self.info.list(place);
+        let zoom = self.info.zoom();
+        if let Some((top, height)) = list.cell_top(kind, entry.width.get(), zoom, kept) {
+            let most = (height - f32::from(entry.scroll.bounds().size.height)).max(0.);
+            let to = (top - y).clamp(0., most);
+            entry.scroll.set_offset(point(gpui::px(0.), gpui::px(-to)));
+            entry.last.set(to);
+        }
+    }
+
+    // ----- The menu of a list -----
+
+    /// `Wrap::showTopBarMenu` for a list of media.
+    fn open_media_menu(&mut self, place: Place, bar: f32) {
+        let Some(entry) = self.info.top(place) else {
+            return;
+        };
+        let kind = match entry.page {
+            InfoPage::Media(_, kind) => Some(kind),
+            InfoPage::Gifts(_) => None,
+            _ => return,
+        };
+        let bounds = entry.scroll.bounds();
+        let at = point(
+            bounds.right() - px(MENU_AT.0) + px(40.),
+            bounds.top() - gpui::px(bar) + px(MENU_AT.1),
+        );
+        let act = |act| MenuAction::InfoList(place, act);
+        let Some(kind) = kind else {
+            let e = self.gifts_menu(place, entry.gifts);
+            self.open_popup(PopupMenu::new(e, true, at).top_right_origin());
+            return;
+        };
+        let mut e = Vec::new();
+        if kind == MediaKind::Voice {
+            let (voice, round) = match entry.voice {
+                MediaFilter::Voice => (true, false),
+                MediaFilter::Round => (false, true),
+                _ => (true, true),
+            };
+            // One of the two always stays (`setChangeAllowed`).
+            let then =
+                |on: bool, other: bool, own: MediaFilter, rest: MediaFilter| match (on, other) {
+                    (true, true) => rest,
+                    (true, false) => own,
+                    _ => MediaFilter::RoundVoice,
+                };
+            let (v, r) = (MediaFilter::Voice, MediaFilter::Round);
+            let first = act(ListAct::Voice(then(voice, round, v, r)));
+            let second = act(ListAct::Voice(then(round, voice, r, v)));
+            e.push(MenuEntry::check("Voice Messages", first, voice));
+            e.push(MenuEntry::check("Video Messages", second, round));
+        } else {
+            let (width, zoom) = (entry.width.get(), self.info.zoom());
+            if media_list::zoomed(width, kind, zoom, true).is_some() {
+                e.push(MenuEntry::action(
+                    "Zoom In",
+                    Icon::MenuZoomIn,
+                    act(ListAct::ZoomIn),
+                ));
+            }
+            if media_list::zoomed(width, kind, zoom, false).is_some() {
+                e.push(MenuEntry::action(
+                    "Zoom Out",
+                    Icon::MenuZoomOut,
+                    act(ListAct::ZoomOut),
+                ));
+            }
+            e.push(MenuEntry::action(
+                "Calendar",
+                Icon::MenuCalendar,
+                act(ListAct::Calendar),
+            ));
+        }
+        self.open_popup(PopupMenu::new(e, true, at).top_right_origin());
+    }
+
+    pub(super) fn info_list_act(
+        &mut self,
+        place: Place,
+        act: ListAct,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match act {
+            ListAct::ZoomIn | ListAct::ZoomOut => {
+                self.zoom_media(place, act == ListAct::ZoomIn, None, cx);
+            }
+            ListAct::Calendar => self.show_media_calendar(place, cx),
+            ListAct::Gifts(filter) => self.show_gifts(place, filter),
+            ListAct::GiftLink => {
+                let link = format!("https://t.me/nft/{}", self.info.gift_link);
+                self.copy_link(&link, cx);
+            }
+            ListAct::Stub => self.show_toast("This is not available yet.", None),
+            ListAct::Voice(filter) => {
+                if let Some(entry) = self.info.stack_mut(place).pages.last_mut()
+                    && entry.voice != filter
+                {
+                    entry.voice = filter;
+                    entry.scroll.set_offset(Default::default());
+                    self.page_opened(place);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// `ListWidget::applyGridZoom`: the cell under `at` (else in the middle of the
+    /// view) stays there. `false`: nothing to zoom.
+    fn zoom_media(
+        &mut self,
+        place: Place,
+        closer: bool,
+        at: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(entry) = self.info.top(place).cloned() else {
+            return false;
+        };
+        let InfoPage::Media(_, kind) = entry.page else {
+            return false;
+        };
+        if !kind.zooms() || self.info.list(place).rows.is_empty() {
+            return false;
+        }
+        let (width, zoom) = (entry.width.get(), self.info.zoom());
+        let Some(next) = media_list::zoomed(width, kind, zoom, closer) else {
+            return true;
+        };
+        let view = f32::from(entry.scroll.bounds().size.height);
+        let anchor = at.unwrap_or((width / 2., view / 2.));
+        let kept = self.media_place(place, anchor);
+        let offset = entry.last.get();
+        self.info.zoom.set(Some(next));
+        if !self.info.demo {
+            crate::device_settings::set_pref(ZOOM_PREF, &next.to_string());
+        }
+        self.info.list_mut(place).zoom = Some(media_list::Zoom {
+            start: Instant::now(),
+            from: zoom,
+            offset,
+            anchor,
+        });
+        if let Some(kept) = kept {
+            self.keep_media_place(place, kept, anchor.1);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Ctrl and a plus or a minus over a grid of photos.
+    pub(super) fn zoom_key(
+        &mut self,
+        e: &gpui::KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !e.keystroke.modifiers.control || self.layers.current().is_some() {
+            return false;
+        }
+        let closer = match e.keystroke.key.as_str() {
+            "+" | "=" => true,
+            "-" | "_" => false,
+            _ => return false,
+        };
+        let place = if self.layers.special() == Some(Special::Profile) {
+            Place::Layer
+        } else {
+            Place::Side
+        };
+        self.zoom_media(place, closer, None, cx)
+    }
+
+    /// `Media::ShowCalendar`: the days with this media.
+    fn show_media_calendar(&mut self, place: Place, cx: &mut Context<Self>) {
+        let Some(entry) = self.info.top(place) else {
+            return;
+        };
+        let (Some(id), InfoPage::Media(key, _)) = (entry.media_id(), &entry.page) else {
+            return;
+        };
+        let key = *key;
+        let today = chrono::Local::now().date_naive();
+        let Some(pages) = self.info.media.get(&id) else {
+            return;
+        };
+        let day = |i: Option<&FoundItem>| crate::present::day_of(i?.message.date);
+        let mut min = chrono::NaiveDate::from_ymd_opt(2013, 8, 1).unwrap_or(today);
+        let mut max = today;
+        if !pages.next {
+            min = day(pages.items.last()).unwrap_or(min);
+        }
+        if !pages.newer {
+            max = day(pages.items.first()).unwrap_or(max);
+        }
+        let top = self.media_place(place, (0., 0.)).map(|(row, _)| row.1);
+        let shown = pages.items.iter().find(|i| Some(i.message.id) == top);
+        let highlighted = day(shown).unwrap_or(max);
+        let media = Some((place, id.1));
+        self.open_calendar(key.peer, key.topic, media, (min, max), highlighted, cx);
+    }
+
+    /// The list from a day chosen in the calendar.
+    pub(super) fn media_list_from(&mut self, place: Place, day: chrono::NaiveDate) {
+        let next = day.succ_opt().unwrap_or(day);
+        let till = crate::present::start_of_day(next);
+        if let Some(id) = self.info.top(place).and_then(Entry::media_id) {
+            self.ask_media(id, MediaPage::Till(till));
+        }
     }
 
     fn know_chat(&mut self, chat: &DialogItem) {
@@ -767,22 +1229,33 @@ impl MainView {
         let InfoPage::Media(key, kind) = entry.page else {
             return;
         };
-        let rows = self
+        let rows: Vec<super::media_list::MediaRow> = self
             .info
             .media
-            .get(&(key, kind, entry.query.clone()))
+            .get(&(key, entry.filter(kind), entry.query.clone()))
             .map(|pages| {
                 let row = |i: &FoundItem| {
-                    let name = match &i.sender {
-                        Some(sender) => sender.name.clone(),
-                        None => i.from.clone(),
+                    // `Voice::updateName`: where it is from, else its sender.
+                    let forward = (i.message.forwarded.as_ref())
+                        .filter(|_| kind == MediaKind::Voice)
+                        .map(|f| format!("Forwarded from {}", f.name));
+                    let name = match (forward, &i.sender) {
+                        (Some(forward), _) => forward,
+                        (None, Some(sender)) => sender.name.clone(),
+                        (None, None) => i.from.clone(),
                     };
                     message_row(kind, i.chat.item.peer, &i.message, name)
                 };
                 pages.items.iter().filter_map(row).collect()
             })
             .unwrap_or_default();
-        self.info.list_mut(place).set_rows(rows);
+        let stack = self.info.stack_mut(place);
+        if kind == MediaKind::Poll {
+            let messages = (rows.iter().rev()).filter_map(|r| r.message.as_deref().cloned());
+            let messages = messages.collect();
+            stack.polls.get_or_insert_default().set(messages);
+        }
+        stack.list.set_rows(rows);
     }
 
     /// Messages of a chat are gone: the lists shown lose them too.
@@ -798,6 +1271,44 @@ impl MainView {
     }
 
     // ----- Search in a page -----
+
+    /// `ContentMemento::searchEnabledByContent`: there is something to search in.
+    fn page_searches(&self, entry: &Entry) -> bool {
+        if !entry.page.searches() {
+            return false;
+        }
+        if !entry.query.is_empty() {
+            return true;
+        }
+        match &entry.page {
+            InfoPage::Media(..) => (entry.media_id())
+                .and_then(|id| self.info.media.get(&id))
+                .is_some_and(|p| !p.items.is_empty()),
+            InfoPage::Members { peer, .. } => (self.info.people)
+                .get(&(*peer, MembersOf::Recent))
+                .is_some_and(|p| p.total >= people::SEARCH_FROM),
+            _ => false,
+        }
+    }
+
+    /// The layer's page has its search under the title from the start
+    /// (`WrapWidget`'s `refreshSearchField`), elsewhere it is a button.
+    fn step_info_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let section = self.one_column();
+        let Some(entry) = self.info.top(Place::Layer) else {
+            return;
+        };
+        if entry.search_row && section {
+            self.close_info_search(Place::Layer, window, cx);
+        } else if !section && !entry.search_row && self.page_searches(entry) {
+            if entry.search.is_none() {
+                self.open_info_search(Place::Layer, window, cx);
+            }
+            if let Some(entry) = self.info.layer.pages.last_mut() {
+                entry.search_row = true;
+            }
+        }
+    }
 
     fn open_info_search(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         let palette = self.palette();
@@ -827,7 +1338,16 @@ impl MainView {
     }
 
     fn close_info_search(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        let section = self.one_column();
         if let Some(entry) = self.info.stack_mut(place).pages.last_mut() {
+            if entry.search_row
+                && !section
+                && let Some(field) = entry.search.clone()
+            {
+                field.update(cx, |f, cx| f.set_text(String::new(), cx));
+                return;
+            }
+            entry.search_row = false;
             entry.search = None;
             entry.query.clear();
         }
@@ -850,7 +1370,7 @@ impl MainView {
             SECTION_BAR
         } else {
             LAYER_BAR
-        });
+        }) + if entry.search_row { lg(SEARCH_ROW) } else { 0. };
         let full = match &entry.page {
             InfoPage::Profile(key) => {
                 if key.topic.is_none() && self.has_actions(place, *key) {
@@ -888,6 +1408,19 @@ impl MainView {
         let ScrollDelta::Lines(lines) = e.delta else {
             return;
         };
+        if e.modifiers.control
+            && let Some(entry) = self.info.top(place).cloned()
+        {
+            let bounds = entry.scroll.bounds();
+            let at = e.position - bounds.origin;
+            // The wheel scrolled the page already.
+            let back = point(gpui::px(0.), gpui::px(-entry.last.get()));
+            entry.scroll.set_offset(back);
+            let at = (f32::from(at.x), f32::from(at.y));
+            if lines.y != 0. && self.zoom_media(place, lines.y > 0., Some(at), cx) {
+                return;
+            }
+        }
         let (bar, full) = heights;
         if lines.y.abs() < 1. || full <= bar {
             return;
@@ -1061,6 +1594,7 @@ impl MainView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        entry.width.set(width);
         let heights = self.header_heights(place, entry, section);
         let (bar, full) = heights;
         let scrolled = -f32::from(entry.scroll.offset().y);
@@ -1072,9 +1606,12 @@ impl MainView {
             }
             InfoPage::Saved(key) => self.saved_body(place, *key, width, window, cx),
             InfoPage::Media(key, kind) => {
-                let id = (*key, *kind, entry.query.clone());
+                let id = (*key, entry.filter(*kind), entry.query.clone());
                 let loaded = self.info.media.get(&id).is_some_and(|p| p.loaded);
-                if loaded && live {
+                if *kind == MediaKind::Poll {
+                    let size = (width, viewport.1);
+                    self.polls_page(place, key.peer, loaded && live, size, window, cx)
+                } else if loaded && live {
                     self.render_media_list(
                         ListId::Profile(place),
                         *kind,
@@ -1091,8 +1628,13 @@ impl MainView {
             InfoPage::Members { peer, admins } => {
                 self.members_page(place, entry, *peer, *admins, width, viewport, window, cx)
             }
+            InfoPage::Gifts(peer) => {
+                self.gifts_page(place, *peer, entry.gifts, width, viewport, window, cx)
+            }
+            InfoPage::Posts(peer) => self.posts_page(place, *peer, width, viewport, window, cx),
             InfoPage::Common(peer) => self.chats_page(
                 place,
+                false,
                 self.info.common.get(peer).map(Vec::as_slice),
                 width,
                 viewport.1,
@@ -1101,6 +1643,7 @@ impl MainView {
             ),
             InfoPage::Similar(peer) => self.chats_page(
                 place,
+                true,
                 self.info.similar.get(peer).map(|s| s.0.as_slice()),
                 width,
                 viewport.1,
@@ -1208,12 +1751,17 @@ impl MainView {
         let colors = (p.box_title_close_fg, p.box_title_close_fg_over);
         let ripple = ((4., (bar - 40.) / 2.), 40.);
         let ids = match place {
-            Place::Layer => ("info-search", "info-search-cancel"),
-            Place::Side => ("info-side-search", "info-side-search-cancel"),
+            Place::Layer => ("info-search", "info-search-cancel", "info-list-menu"),
+            Place::Side => (
+                "info-side-search",
+                "info-side-search-cancel",
+                "info-side-list-menu",
+            ),
         };
         let mut right = div().absolute().top_0().right_0().flex();
+        let row = entry.search.clone().filter(|_| entry.search_row);
         let middle = match &entry.search {
-            Some(field) => {
+            Some(field) if row.is_none() => {
                 right = right.child(self.icon_button(
                     ids.1,
                     Icon::InfoClose,
@@ -1227,8 +1775,8 @@ impl MainView {
                 ));
                 div().w_full().child(field.clone()).into_any_element()
             }
-            None => {
-                if entry.page.searches() {
+            _ => {
+                if row.is_none() && self.page_searches(entry) {
                     right = right.child(self.icon_button(
                         ids.0,
                         Icon::TopBarSearch,
@@ -1241,15 +1789,42 @@ impl MainView {
                         move |this, window, cx| this.open_info_search(place, window, cx),
                     ));
                 }
+                let menu = match entry.page {
+                    InfoPage::Media(_, kind) => {
+                        (kind.zooms() && !self.info.list(place).rows.is_empty())
+                            || kind == MediaKind::Voice
+                    }
+                    InfoPage::Gifts(_) => true,
+                    _ => false,
+                };
+                if menu {
+                    right = right.child(self.icon_button(
+                        ids.2,
+                        Icon::MenuDots,
+                        (40., bar),
+                        None,
+                        ((0., (bar - 40.) / 2.), 40.),
+                        colors,
+                        window,
+                        cx,
+                        move |this, _, _| this.open_media_menu(place, lg(bar)),
+                    ));
+                }
                 right = right.children(self.close_button(place, section, colors, window, cx));
                 one_line(title).into_any_element()
             }
         };
+        let titled = entry.search.is_none() || row.is_some();
+        let search_row =
+            row.map(|field| self.info_search_row(place, entry, field, bar, window, cx));
         div()
             .relative()
             .w_full()
-            .h(px(bar))
+            .h(gpui::px(
+                lg(bar) + if entry.search_row { lg(SEARCH_ROW) } else { 0. },
+            ))
             .bg(c(p.box_bg))
+            .children(search_row)
             .children(back.then(|| self.back_button(place, section, colors, window, cx)))
             .child(
                 div()
@@ -1257,15 +1832,15 @@ impl MainView {
                     .left(px(left))
                     .right(px(100.))
                     .top_0()
-                    .h_full()
+                    .h(px(bar))
                     .flex()
                     .items_center()
                     .text_size(font.size)
                     .line_height(font.line_height())
-                    .font_weight(if entry.search.is_some() {
-                        FontWeight::NORMAL
-                    } else {
+                    .font_weight(if titled {
                         FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
                     })
                     .text_color(c(p.box_title_fg))
                     .child(middle),
@@ -1282,6 +1857,82 @@ impl MainView {
                         .bg(c(p.shadow_fg)),
                 )
             })
+    }
+
+    /// `CreateSearchFieldRow`: the field with lines over and under it.
+    fn info_search_row(
+        &self,
+        place: Place,
+        entry: &Entry,
+        field: Entity<TextInput>,
+        bar: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette();
+        let line = || {
+            div()
+                .absolute()
+                .left_0()
+                .w_full()
+                .h(gpui::px(1.))
+                .bg(c(p.shadow_fg))
+        };
+        let font = scale::font(14.);
+        let focus = field.clone();
+        div()
+            .absolute()
+            .top(px(bar))
+            .left_0()
+            .w_full()
+            .h(px(SEARCH_ROW))
+            .cursor(gpui::CursorStyle::IBeam)
+            .child(line().top_0())
+            .child(line().bottom_0())
+            .child(
+                div()
+                    .absolute()
+                    .left(px(SEARCH_ICON.0))
+                    .top(px(SEARCH_ICON.1))
+                    .child(icon(Icon::BoxSearch, p.menu_icon_fg, window)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(SEARCH_FIELD.0))
+                    .top(px(SEARCH_FIELD.1))
+                    .right(px(SEARCH_FIELD.2))
+                    .text_size(font.size)
+                    .line_height(font.line_height())
+                    .text_color(c(p.window_fg))
+                    .child(field),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_, _, window, cx| {
+                    window.focus(&gpui::Focusable::focus_handle(focus.read(cx), cx));
+                }),
+            )
+            .when(!entry.query.is_empty(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .right(px(6.))
+                        .top(px(2.))
+                        .child(self.icon_button(
+                            "info-search-clear",
+                            Icon::InfoClose,
+                            (42., 42.),
+                            None,
+                            ((3., 3.), 36.),
+                            (p.menu_icon_fg, p.menu_icon_fg_over),
+                            window,
+                            cx,
+                            move |this, window, cx| this.close_info_search(place, window, cx),
+                        )),
+                )
+            })
+            .into_any_element()
     }
 }
 

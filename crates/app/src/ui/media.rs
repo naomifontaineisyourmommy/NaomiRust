@@ -950,6 +950,12 @@ impl MainView {
         self.stream_frame(doc.file(), doc.size.max(0) as usize, side)
     }
 
+    /// A GIF of a profile's list playing in a `w` x `h` cell.
+    pub(super) fn gif_cell(&self, doc: &DocRef, size: (f32, f32)) -> Option<AnyElement> {
+        let (image, frame) = self.video_frame(doc, size)?.frame?;
+        Some(frame_canvas(image, frame, Corners::default()))
+    }
+
     /// A video file playing (streamed while it downloads) at `side` device
     /// pixels: asked for on the first call, then its frame.
     fn stream_frame(&self, loc: FileLoc, size: usize, side: u32) -> Option<Playing> {

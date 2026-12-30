@@ -498,7 +498,7 @@
   `ui/stories.rs` (the strip in the search field and open under it, `with_story_ring` for chat
   rows; the archive's strip stands in its header, `StoriesView.hidden`), rings
   `vector::paint_ring`. Nothing opens stories yet. The demo has several;
-  `tdr probe stories` loads the real ones (counts only).
+  `tdr probe stories` loads the real ones, `tdr probe gifts` gifts and posted stories (counts only).
 - A chat's userpic is `MainView::chat_userpic` (forums are rounded squares), not `userpic`.
   A new `Area` with a scrollbar must be added to `MainView::dragging`, or it can't be dragged.
 - Third-party verification icons: `MainView::verification`, `author_verification`; hidden by
@@ -597,3 +597,12 @@
   `item.kind`, not by the key: the demo's groups have user keys.
 - `demo.ps1` needs `--demo` in its arguments: without it the exe opens the user's real account
   (it happened once). The script refuses to start then; keep that check in new scripts.
+- Media lists of a profile: sections and grids are pure functions in `ui/media_list/sections.rs`;
+  the polls page is real bubbles (`ui/info/polls.rs`, `render_message_wide`), the "⋮" menus of pages
+  are `ListAct`, a list opened at a day loads both ways (`MediaPage`).
+- Gifts: `tdr_data::gifts` (also the posted stories, and the rules of the filter), the page and the
+  pinned ones round the userpic `ui/info/gifts.rs`, the boxes `ui/info/gift_box.rs` (`GiftBox`:
+  the gift, its value, traits, the short profile of its owner; the last three go back to the gift).
+  A gift's pictures are documents given to `know_document`. Nothing is ever bought.
+  Demo: Alice (`--open=1`) has gifts and posts, the channel (`--open=4`) one gift.
+- Don't send a file of tens of kilobytes through a shell heredoc: it hangs. Use the Write tool.

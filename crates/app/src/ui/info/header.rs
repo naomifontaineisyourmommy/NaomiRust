@@ -3,8 +3,7 @@
 
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Rgba, StatefulInteractiveElement, Styled, Window, canvas, div, img, point,
-    prelude::FluentBuilder,
+    Rgba, StatefulInteractiveElement, Styled, Window, canvas, div, point, prelude::FluentBuilder,
 };
 use tdr_data::describe::PeerKind as ChatKind;
 use tdr_data::tdr_storage::{PeerKey, PeerKind};
@@ -284,7 +283,7 @@ impl MainView {
     }
 
     /// `StatusLabel`: under the name, and whether it is a link to the members.
-    fn info_status(&self, key: ProfileKey, item: &DialogItem) -> (String, bool) {
+    pub(super) fn info_status(&self, key: ProfileKey, item: &DialogItem) -> (String, bool) {
         let view = self.info.views.get(&key);
         if key.topic.is_some() {
             // `lng_forum_topic_...`: the topic's group.
@@ -423,6 +422,10 @@ impl MainView {
                     (false, false) => "Members",
                 };
                 self.plain_bar(place, section, entry, title.into(), window, cx)
+            }
+            InfoPage::Gifts(_) => self.plain_bar(place, section, entry, "Gifts".into(), window, cx),
+            InfoPage::Posts(_) => {
+                self.plain_bar(place, section, entry, "Posted Stories".into(), window, cx)
             }
             InfoPage::Common(_) => {
                 self.plain_bar(place, section, entry, "Groups in common".into(), window, cx)
@@ -582,14 +585,35 @@ impl MainView {
                 center,
                 edge,
             );
+            // Only the part in the folded header is painted: its own corners are
+            // the header's.
+            let radius = if round { px(BOX_RADIUS) } else { gpui::px(0.) };
+            let from = ((full - height) / 2. * scale).round().max(0.) as i32;
             cover = cover.bg(edge).child(
-                img(glow)
-                    .absolute()
-                    .left_0()
-                    .top(gpui::px(((height - full) / 2.).round()))
-                    .w(gpui::px(width))
-                    .h(gpui::px(full))
-                    .when(round, |d| d.rounded_t(px(BOX_RADIUS))),
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let size = glow.size(0);
+                        let h = (f32::from(bounds.size.height) * scale).round() as i32;
+                        let source = gpui::Bounds::new(
+                            point(gpui::DevicePixels(0), gpui::DevicePixels(from)),
+                            gpui::size(
+                                size.width,
+                                gpui::DevicePixels(h.min(size.height.0 - from).max(1)),
+                            ),
+                        );
+                        let corners = gpui::Corners {
+                            top_left: radius,
+                            top_right: radius,
+                            ..Default::default()
+                        };
+                        let _ = window.paint_image_cropped(bounds, corners, glow, 0, source);
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
             );
         }
         if let Some(id) = view.and_then(|v| v.info.pattern)
@@ -613,6 +637,11 @@ impl MainView {
                         None => self.chat_userpic(photo, &item),
                     }),
             );
+        }
+
+        if key.topic.is_none() && t > 0. {
+            let at = (photo_left, photo_top, lg(photo));
+            cover = cover.children(self.pinned_gifts(place, key.peer, at, t, cx));
         }
 
         // The name with its badges and the status.
@@ -653,7 +682,7 @@ impl MainView {
                 .line_height(font.line_height())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(c(look.name))
-                .child(self.name_sized(
+                .child(self.name_running(
                     (&name, badge, verification),
                     TITLE_FONT,
                     look.glow.is_some(),

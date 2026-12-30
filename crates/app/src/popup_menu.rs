@@ -127,6 +127,8 @@ pub enum MenuAction {
         (tdr_data::tdr_storage::PeerKey, i32),
         crate::ui::RowAct,
     ),
+    /// The menu of a profile's page (`ui/info.rs`).
+    InfoList(crate::ui::Place, crate::ui::ListAct),
     /// The search's menus (`ui/search.rs`).
     Search(crate::ui::SearchAct),
     /// A document's download: stop it, its file, "Save As..." (a message).
@@ -278,6 +280,19 @@ impl Entry {
         Entry::Action {
             label: label.to_string().into(),
             icon: Some(icon),
+            action,
+            attention: false,
+            check: Some(checked),
+            shortcut: None,
+            submenu: None,
+        }
+    }
+
+    /// The same without an icon (`Menu::ItemWithCheck`).
+    pub fn check(label: &str, action: MenuAction, checked: bool) -> Self {
+        Entry::Action {
+            label: label.to_string().into(),
+            icon: None,
             action,
             attention: false,
             check: Some(checked),

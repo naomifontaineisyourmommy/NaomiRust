@@ -2,14 +2,15 @@
 //! (`Info::Profile::Members`), groups in common, similar channels.
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Styled, Window, canvas, div,
+    AnyElement, Context, Div, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window,
+    canvas, div, prelude::FluentBuilder,
 };
 use tdr_data::profile::{MembersOf, Role};
-use tdr_data::tdr_storage::{PeerKey, PeerKind};
+use tdr_data::tdr_storage::PeerKey;
 
 use super::{Entry, InfoPage, People, Place};
 use crate::bridge::DialogItem;
+use crate::bridge::profile::MemberItem;
 use crate::icons::{Icon, icon};
 use crate::one_line::one_line;
 use crate::present;
@@ -23,14 +24,26 @@ const HEADER_TITLE: (f32, f32) = (79., 17.);
 const HEADER_BUTTON: f32 = 38.;
 const HEADER_RIGHT: f32 = 12.;
 /// `infoMembersList.item`.
-const ROW: f32 = 54.;
+const ROW: f32 = 58.;
 const PHOTO: f32 = 42.;
 const PHOTO_AT: (f32, f32) = (18., 6.);
-const NAME_AT: (f32, f32) = (79., 9.);
-const STATUS_TOP: f32 = 29.;
+const NAME_AT: (f32, f32) = (79., 11.);
+const STATUS_TOP: f32 = 31.;
 const FONT: f32 = 14.;
 const STATUS_FONT: f32 = 13.;
 const RIGHT: f32 = 20.;
+/// `rightActionMargins`: the skip before a role and what is after it.
+const ROLE_SKIP: f32 = 8.;
+const ROLE_RIGHT: f32 = 18. + ROLE_SKIP;
+/// `memberTagPillPadding`.
+const ROLE_PADDING: f32 = 5.;
+/// `infoCommonGroupsListItem`: the row, the photo and its place, the name's.
+const GROUP_ROW: f32 = 52.;
+const GROUP_PHOTO: f32 = 40.;
+const GROUP_PHOTO_AT: (f32, f32) = (16., 6.);
+const GROUP_NAME_AT: (f32, f32) = (71., 15.);
+/// `kEnableSearchMembersAfterCount`.
+pub(super) const SEARCH_FROM: i32 = 20;
 
 /// Which rows of `count` are on the screen: their list starts at `top` of the
 /// content, `offset` of it is scrolled away.
@@ -43,21 +56,45 @@ fn rows_shown(count: usize, row: f32, top: f32, (offset, view): (f32, f32)) -> (
 struct RowText {
     status: String,
     online: bool,
-    right: Option<String>,
+    right: Option<RoleTag>,
+}
+
+/// A member's role: a pill for the owner and the admins, a plain text for a
+/// member with a title (`MemberListRow::TagMode`).
+struct RoleTag {
+    text: String,
+    color: tdr_theme::Color,
+    pill: bool,
 }
 
 impl MainView {
-    fn person_text(&self, item: &DialogItem, role: Role, rank: Option<&str>) -> RowText {
+    fn person_text(&self, member: &MemberItem) -> RowText {
+        let (item, role) = (&member.item, member.role);
         let status = match item.lastseen {
+            // `refreshStatus`: what a bot sees in the group.
+            _ if item.kind == tdr_data::describe::PeerKind::Bot => {
+                if member.reads || role != Role::Member {
+                    "has access to messages".into()
+                } else {
+                    "has no access to messages".into()
+                }
+            }
             Some(seen) => present::lastseen_text(seen, chrono::Local::now()),
-            None if item.kind == tdr_data::describe::PeerKind::Bot => "bot".into(),
             None => item.status.clone(),
         };
-        let right = match (rank, role) {
-            (Some(rank), _) => Some(rank.to_string()),
-            (None, Role::Creator) => Some("owner".into()),
-            (None, Role::Admin) => Some("admin".into()),
-            (None, Role::Member) => None,
+        let p = self.palette();
+        let tag = |text: &str, color, pill| {
+            Some(RoleTag {
+                text: text.to_string(),
+                color,
+                pill,
+            })
+        };
+        let rank = member.rank.as_deref();
+        let right = match role {
+            Role::Creator => tag(rank.unwrap_or("owner"), p.rank_owner_fg, true),
+            Role::Admin => tag(rank.unwrap_or("admin"), p.rank_admin_fg, true),
+            Role::Member => rank.and_then(|r| tag(r, p.rank_user_fg, false)),
         };
         RowText {
             online: status == "online",
@@ -89,11 +126,20 @@ impl MainView {
         let peer = item.peer;
         let font = scale::font(FONT);
         let small = scale::font(STATUS_FONT);
-        let right_w = text.right.as_ref().map_or(0., |r| {
-            text_width(window, r, STATUS_FONT, FontWeight::NORMAL).ceil() + lg(8.)
+        // Groups in common have a name alone, in the middle.
+        let group = list == "chat" && text.status.is_empty();
+        let (row_h, photo, photo_at, name_at) = if group {
+            (GROUP_ROW, GROUP_PHOTO, GROUP_PHOTO_AT, GROUP_NAME_AT)
+        } else {
+            (ROW, PHOTO, PHOTO_AT, NAME_AT)
+        };
+        let right_w = text.right.as_ref().map_or(lg(RIGHT), |r| {
+            let own = text_width(window, &r.text, STATUS_FONT, FontWeight::NORMAL).ceil();
+            let padding = if r.pill { 2. * lg(ROLE_PADDING) } else { 0. };
+            own + padding + lg(ROLE_SKIP) + lg(ROLE_RIGHT)
         });
         let known = item.clone();
-        self.hovered_row(id, width, Some(lg(ROW)), cx, move |this, window, cx| {
+        self.hovered_row(id, width, Some(lg(row_h)), cx, move |this, window, cx| {
             this.know_chat(&known);
             use tdr_data::describe::PeerKind as Kind;
             if matches!(known.kind, Kind::User | Kind::Bot) {
@@ -105,18 +151,16 @@ impl MainView {
         .child(
             div()
                 .absolute()
-                .left(px(PHOTO_AT.0))
-                .top(px(PHOTO_AT.1))
-                .child(self.chat_userpic(PHOTO, item)),
+                .left(px(photo_at.0))
+                .top(px(photo_at.1))
+                .child(self.chat_userpic(photo, item)),
         )
         .child(
             div()
                 .absolute()
-                .left(px(NAME_AT.0))
-                .top(px(NAME_AT.1))
-                .w(gpui::px(
-                    (width - lg(NAME_AT.0) - lg(RIGHT) - right_w).max(0.),
-                ))
+                .left(px(name_at.0))
+                .top(px(name_at.1))
+                .w(gpui::px((width - lg(name_at.0) - right_w).max(0.)))
                 .text_size(font.size)
                 .line_height(font.line_height())
                 .font_weight(FontWeight::SEMIBOLD)
@@ -133,7 +177,7 @@ impl MainView {
             div()
                 .absolute()
                 .left(px(NAME_AT.0))
-                .right(px(RIGHT))
+                .w(gpui::px((width - lg(NAME_AT.0) - right_w).max(0.)))
                 .top(px(STATUS_TOP))
                 .text_size(small.size)
                 .line_height(small.line_height())
@@ -145,14 +189,27 @@ impl MainView {
                 .child(one_line(text.status)),
         )
         .children(text.right.map(|right| {
+            let line = f32::from(small.line_height());
+            // `memberTagPillPadding`: a pixel less at the top.
+            let h = if right.pill { line - lg(1.) } else { line };
+            let tint = gpui::Rgba {
+                a: 0.15,
+                ..c(right.color)
+            };
             div()
                 .absolute()
-                .right(px(RIGHT))
-                .top(px(NAME_AT.1))
+                .right(px(ROLE_RIGHT))
+                .top(gpui::px(((lg(row_h) - h) / 2.).floor()))
+                .h(gpui::px(h))
+                .flex()
+                .items_center()
                 .text_size(small.size)
-                .line_height(font.line_height())
-                .text_color(c(p.window_sub_text_fg))
-                .child(right)
+                .line_height(small.line_height())
+                .text_color(c(right.color))
+                .when(right.pill, |d| {
+                    d.px(px(ROLE_PADDING)).rounded_full().bg(tint)
+                })
+                .child(right.text)
         }))
         .into_any_element()
     }
@@ -174,7 +231,7 @@ impl MainView {
         let (first, last) = rows_shown(count, row, entry.list_top.get(), viewport);
         let rows: Vec<_> = (people.list[first..last].iter().enumerate())
             .map(|(i, member)| {
-                let text = self.person_text(&member.item, member.role, member.rank.as_deref());
+                let text = self.person_text(member);
                 div()
                     .absolute()
                     .left_0()
@@ -229,41 +286,78 @@ impl MainView {
         }
         let p = self.palette();
         let font = scale::font(FONT);
-        let id = match place {
-            Place::Layer => "info-members-search",
-            Place::Side => "info-side-members-search",
+        let total = people.total.max(people.list.len() as i32);
+        let title = present::count_text(total, "member", "members").to_uppercase();
+        let ids = match place {
+            Place::Layer => (
+                "info-members-add",
+                "info-members-search",
+                "info-members-all",
+            ),
+            Place::Side => (
+                "info-side-members-add",
+                "info-side-members-search",
+                "info-side-members-all",
+            ),
         };
-        let search = (peer.kind == PeerKind::Channel).then(|| {
-            div()
-                .absolute()
-                .right(px(HEADER_RIGHT))
-                .top(gpui::px(((lg(HEADER) - lg(HEADER_BUTTON)) / 2.).floor()))
-                .child(self.icon_button(
-                    id,
-                    Icon::InfoSearch,
-                    (HEADER_BUTTON, HEADER_BUTTON),
+        let add =
+            (self.info.views.get(&super::ProfileKey::of(peer))).is_some_and(|v| v.info.add_members);
+        let page = InfoPage::Members {
+            peer,
+            admins: false,
+        };
+        let searched = page.clone();
+        let colors = (p.window_bold_fg, p.window_bold_fg);
+        let size = (HEADER_BUTTON, HEADER_BUTTON);
+        // The buttons take their clicks from the header.
+        let buttons = div()
+            .absolute()
+            .right(px(HEADER_RIGHT))
+            .top(gpui::px(((lg(HEADER) - lg(HEADER_BUTTON)) / 2.).floor()))
+            .flex()
+            .when(add, |d| {
+                d.child(self.icon_button(
+                    ids.0,
+                    Icon::InfoAddMember,
+                    size,
                     None,
                     ((0., 0.), HEADER_BUTTON),
-                    (p.window_bold_fg, p.window_bold_fg),
+                    colors,
+                    window,
+                    cx,
+                    |this, _, cx| {
+                        cx.stop_propagation();
+                        this.show_toast("Adding members is not available yet.", None);
+                    },
+                ))
+            })
+            .when(total >= SEARCH_FROM, |d| {
+                d.child(self.icon_button(
+                    ids.1,
+                    Icon::InfoSearch,
+                    size,
+                    None,
+                    ((0., 0.), HEADER_BUTTON),
+                    colors,
                     window,
                     cx,
                     move |this, window, cx| {
-                        let page = InfoPage::Members {
-                            peer,
-                            admins: false,
-                        };
-                        this.push_page(place, page, cx);
+                        cx.stop_propagation();
+                        this.push_page(place, searched.clone(), cx);
                         this.open_info_search(place, window, cx);
                     },
                 ))
-        });
-        let total = people.total.max(people.list.len() as i32);
-        let title = present::count_text(total, "member", "members").to_uppercase();
-        let header = div()
-            .relative()
-            .flex_none()
-            .w(gpui::px(width))
-            .h(px(HEADER))
+            });
+        let header = self
+            .hovered_row(
+                ids.2.into(),
+                width,
+                Some(lg(HEADER)),
+                cx,
+                move |this, _, cx| {
+                    this.push_page(place, page.clone(), cx);
+                },
+            )
             .child(
                 div()
                     .absolute()
@@ -273,7 +367,6 @@ impl MainView {
             )
             .child(
                 div()
-                    .id("info-members-title")
                     .absolute()
                     .left(px(HEADER_TITLE.0))
                     .top(px(HEADER_TITLE.1))
@@ -283,7 +376,7 @@ impl MainView {
                     .text_color(c(p.window_bold_fg))
                     .child(title),
             )
-            .children(search);
+            .child(buttons);
         Some(
             div()
                 .flex()
@@ -327,9 +420,11 @@ impl MainView {
     }
 
     /// Groups in common, similar channels.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn chats_page(
         &self,
         place: Place,
+        statuses: bool,
         chats: Option<&[DialogItem]>,
         width: f32,
         height: f32,
@@ -347,7 +442,11 @@ impl MainView {
         }
         page.children(chats.iter().map(|chat| {
             let text = RowText {
-                status: chat.status.clone(),
+                status: if statuses {
+                    chat.status.clone()
+                } else {
+                    String::new()
+                },
                 online: false,
                 right: None,
             };

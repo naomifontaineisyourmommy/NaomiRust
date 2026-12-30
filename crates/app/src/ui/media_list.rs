@@ -2,6 +2,8 @@
 //! (`Info::Media::ListWidget` with `overview/overview_layout.cpp`): the
 //! Downloads window and the tabs of the search.
 
+mod sections;
+
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -12,6 +14,9 @@ use gpui::{
 };
 use tdr_data::media::{DocKind, DocRef, MediaView, PhotoRef, WebPageView};
 use tdr_data::tdr_storage::PeerKey;
+
+pub(super) use sections::zoomed;
+use sections::{Layout, Rect, Split};
 
 use super::media::{MediaAct, format_duration, format_size, radial_circle};
 use super::{MainView, c, px};
@@ -84,6 +89,11 @@ impl MediaKind {
     /// Cells in a grid, not rows.
     fn grid(self) -> bool {
         matches!(self, MediaKind::Photo | MediaKind::Video | MediaKind::Gif)
+    }
+
+    /// Its cells can be larger and smaller (`supportsGridZoom`).
+    pub(super) fn zooms(self) -> bool {
+        matches!(self, MediaKind::Photo | MediaKind::Video)
     }
 
     /// The title of its page (`SharedMediaTitle`).
@@ -184,8 +194,29 @@ pub(super) struct MediaRow {
 pub(super) struct MediaList {
     pub(super) rows: Vec<MediaRow>,
     pub(super) selected: BTreeSet<RowKey>,
+    /// The size of its cells changes.
+    pub(super) zoom: Option<Zoom>,
     /// Links' heights by their row and the width (device pixels).
     heights: RefCell<HashMap<(RowKey, u32), f32>>,
+}
+
+/// `ListWidget::GridZoomAnimation`: the cells as they were fade into the new ones,
+/// both scaled about a point of the view.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Zoom {
+    pub(super) start: std::time::Instant,
+    /// The step and the scroll before.
+    pub(super) from: i32,
+    pub(super) offset: f32,
+    pub(super) anchor: (f32, f32),
+}
+
+const ZOOM_MS: f32 = 200.;
+
+impl Zoom {
+    pub(super) fn progress(&self) -> f32 {
+        (self.start.elapsed().as_secs_f32() * 1000. / ZOOM_MS).min(1.)
+    }
 }
 
 impl MediaList {
@@ -214,13 +245,11 @@ impl MediaList {
 
 /// `langDateTime`: "Dec 28 at 04:25", the year when it is far.
 pub(super) fn date_time(date: i32) -> String {
-    use chrono::Datelike;
     let Some(day) = crate::present::day_of(date) else {
         return String::new();
     };
     let today = chrono::Local::now().date_naive();
-    let months = |d: chrono::NaiveDate| d.year() * 12 + d.month() as i32;
-    let far = day.year() != today.year() && (months(day) - months(today)).abs() > 3;
+    let far = sections::with_year(day, today);
     let shown = if far {
         day.format("%b %-d, %Y")
     } else {
@@ -380,15 +409,6 @@ pub(super) fn link_row(item: &MessageItem, page: Option<&WebPageView>) -> LinkRo
     }
 }
 
-/// Where a grid's cells go: columns, a cell's side, the left edge.
-fn grid(width: f32) -> (usize, f32, f32) {
-    let (skip, left, min) = (lg(GRID_SKIP), lg(GRID_LEFT), lg(GRID_MIN));
-    let columns = (((width - 2. * left + skip) / (min + skip)).floor() as usize).max(1);
-    let side = ((width - 2. * left + skip) / columns as f32).floor() - skip;
-    let left = ((width - (side + skip) * columns as f32 + skip) / 2.).floor();
-    (columns, side, left)
-}
-
 /// `FormatSongName::textWithEntities`: how much of a name is semibold: a
 /// song's performer when it has one, else the whole name.
 fn semibold_part(name: &str, performer: &str, title: &str) -> usize {
@@ -405,6 +425,88 @@ fn media_name(row: &MediaRow, color: tdr_theme::Color) -> crate::one_line::OneLi
         _ => row.name.len(),
     };
     one_line(row.name.clone()).marked(std::iter::once(0..part).collect(), color)
+}
+
+fn section_title(title: &str, fg: tdr_theme::Color, top: f32) -> gpui::Div {
+    let font = scale::font(FONT);
+    div()
+        .pl(px(LIST_LEFT))
+        .pt(gpui::px(top))
+        .text_size(font.size)
+        .line_height(font.line_height())
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .text_color(c(fg))
+        .child(title.to_string())
+}
+
+impl MediaList {
+    /// Where the rows are, in sections in a profile's list.
+    fn places(
+        &self,
+        kind: MediaKind,
+        profile: bool,
+        width: f32,
+        zoom: i32,
+        rows_at: (f32, f32),
+        row: &dyn Fn(usize) -> f32,
+    ) -> Layout {
+        let split = if profile {
+            sections::split_of(kind)
+        } else {
+            Split::None
+        };
+        let day = |r: &MediaRow| crate::present::day_of(r.date);
+        let days: Vec<_> = self.rows.iter().map(day).collect();
+        let gif = |i: usize| {
+            let size = self.rows[i].doc.as_ref().map_or((0, 0), |d| {
+                if d.w > 0 && d.h > 0 {
+                    (d.w, d.h)
+                } else {
+                    d.thumb().map_or((0, 0), |t| (t.w, t.h))
+                }
+            });
+            sections::gif_width(size.0, size.1)
+        };
+        let at = sections::Place {
+            kind,
+            split,
+            width,
+            zoom: if profile { zoom } else { 0 },
+            row,
+            gif: &gif,
+            rows_at,
+        };
+        sections::layout(&days, chrono::Local::now().date_naive(), at)
+    }
+
+    /// The row of a grid at a point of its content, and where in the row it is.
+    pub(super) fn cell_at(
+        &self,
+        kind: MediaKind,
+        width: f32,
+        zoom: i32,
+        (x, y): (f32, f32),
+    ) -> Option<(RowKey, f32)> {
+        let places = self.places(kind, true, width, zoom, (0., 0.), &|_| 0.);
+        let i = places.row_at(x, y)?;
+        let r = places.cells[i];
+        Some((self.rows[i].key, (y - r.y) / r.h.max(1.)))
+    }
+
+    /// Where that point of the row is now, and the height of the grid.
+    pub(super) fn cell_top(
+        &self,
+        kind: MediaKind,
+        width: f32,
+        zoom: i32,
+        (key, part): (RowKey, f32),
+    ) -> Option<(f32, f32)> {
+        let i = self.rows.iter().position(|r| r.key == key)?;
+        let places = self.places(kind, true, width, zoom, (0., 0.), &|_| 0.);
+        let r = places.cells[i];
+        Some((r.y + r.h * part, places.height))
+    }
 }
 
 impl MainView {
@@ -501,64 +603,173 @@ impl MainView {
         }
         // Two screens around the visible one keep a fast scroll filled.
         let (from, till) = (offset - 2. * height, offset + 3. * height);
-        let mut root = div().relative().w(gpui::px(width)).flex_none();
-        let mut y = lg(6.);
-        if kind.grid() {
-            let (columns, side, left) = grid(width);
-            let step = side + lg(GRID_SKIP);
-            y += lg(GRID_SKIP);
-            for (i, row) in list.rows.iter().enumerate() {
-                let (line, column) = (i / columns, i % columns);
-                let top = y + line as f32 * step;
-                if top + side < from || top > till {
-                    continue;
+        let zoom = self.info.zoom();
+        let places = self.list_layout(id, kind, width, zoom, window);
+        let mut root = div()
+            .relative()
+            .w(gpui::px(width))
+            .flex_none()
+            .h(gpui::px(places.height));
+        // The cells of another size are drawn over each other, scaled to meet.
+        let zooming = list.zoom.filter(|z| kind.zooms() && z.progress() < 1.);
+        if let Some(z) = zooming {
+            let t = crate::anim::ease_out_circ(z.progress());
+            let was = self.list_layout(id, kind, width, z.from, window);
+            let side = |l: &Layout| l.cells.first().map_or(1., |c| c.w.max(1.));
+            let ratio = side(&places) / side(&was);
+            let scaled = |k: f32, scroll: f32| {
+                move |r: &Rect| Rect {
+                    x: z.anchor.0 + (r.x - z.anchor.0) * k,
+                    y: offset + z.anchor.1 + (r.y - scroll - z.anchor.1) * k,
+                    w: r.w * k,
+                    h: r.h * k,
                 }
-                root = root.child(
-                    div()
-                        .absolute()
-                        .left(gpui::px(left + column as f32 * step))
-                        .top(gpui::px(top))
-                        .size(gpui::px(side))
-                        .child(self.render_media_cell(id, row, i, side, window, cx)),
-                );
-            }
-            y += list.rows.len().div_ceil(columns) as f32 * step;
-        } else {
-            let indent = match kind {
-                MediaKind::File | MediaKind::Link | MediaKind::Poll => lg(LIST_LEFT),
-                _ => 0.,
             };
-            let row_w = (width - 2. * indent).min(lg(MAX_WIDTH));
-            for (i, row) in list.rows.iter().enumerate() {
-                let h = match kind {
-                    MediaKind::Link | MediaKind::Poll => self.link_height(list, row, row_w, window),
-                    MediaKind::File if !self.song_layout(id, row) => {
-                        lg(FILE_PADDING.0) + lg(FILE_THUMB) + lg(FILE_PADDING.2) + lg(BORDER)
-                    }
-                    _ => {
-                        let voice = if kind == MediaKind::Voice {
-                            lg(BORDER)
-                        } else {
-                            0.
-                        };
-                        lg(SONG_PADDING.1) + lg(SONG_THUMB) + lg(SONG_PADDING.3) + voice
-                    }
-                };
-                if y + h >= from && y <= till {
-                    root = root.child(
-                        div()
-                            .absolute()
-                            .left(gpui::px(indent))
-                            .top(gpui::px(y))
-                            .w(gpui::px(row_w))
-                            .h(gpui::px(h))
-                            .child(self.render_media_row(id, row, i, (row_w, h), window, cx)),
-                    );
-                }
-                y += h;
-            }
+            let old = scaled(crate::anim::mix(1., ratio, t), z.offset);
+            let new = scaled(crate::anim::mix(1. / ratio, 1., t), offset);
+            let shown = (offset, offset + height);
+            let mut layer = |name: &'static str, l: &Layout, at: &dyn Fn(&Rect) -> Rect| {
+                self.media_cells(id, l, shown, at, window, cx)
+                    .id(name)
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+            };
+            let below = layer("zoom-old", &was, &old);
+            let above = layer("zoom-new", &places, &new).opacity(t);
+            return root.overflow_hidden().child(below).child(above);
         }
-        root.h(gpui::px(y + lg(2.)))
+        if kind.grid() {
+            return root.child(self.media_cells(id, &places, (from, till), &|r| *r, window, cx));
+        }
+        for (i, row) in list.rows.iter().enumerate() {
+            let r = places.cells[i];
+            if r.y + r.h < from || r.y > till {
+                continue;
+            }
+            let line = !places.is_first(i);
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(gpui::px(r.x))
+                    .top(gpui::px(r.y))
+                    .w(gpui::px(r.w))
+                    .h(gpui::px(r.h))
+                    .child(self.render_media_row(id, row, (i, line), (r.w, r.h), window, cx)),
+            );
+        }
+        root = root.children(self.section_titles(&places, (from, till), &|r| *r));
+        // `ListSection::paintFloatingHeader`.
+        let head = lg(sections::HEADER);
+        let floating = (places.sections.iter())
+            .find(|s| offset > s.top + lg(3.) && offset < s.bottom)
+            .filter(|s| !s.title.is_empty() && matches!(kind, MediaKind::File | MediaKind::Link));
+        root.children(floating.map(|s| {
+            let top = offset.min(s.bottom - head + lg(3.));
+            section_title(&s.title, p.window_fg, lg(3.))
+                .absolute()
+                .left_0()
+                .top(gpui::px(top))
+                .w_full()
+                .h(gpui::px(head))
+                .bg(gpui::Rgba {
+                    a: 0.9,
+                    ..c(p.box_bg)
+                })
+        }))
+    }
+
+    /// Where a list's rows are.
+    fn list_layout(
+        &self,
+        id: ListId,
+        kind: MediaKind,
+        width: f32,
+        zoom: i32,
+        window: &Window,
+    ) -> Layout {
+        let list = self.list(id);
+        let indent = match kind {
+            MediaKind::File | MediaKind::Link => lg(LIST_LEFT),
+            _ => 0.,
+        };
+        let row_w = (width - 2. * indent).min(lg(MAX_WIDTH));
+        let row_h = |i: usize| {
+            let row = &list.rows[i];
+            match kind {
+                MediaKind::Link => self.link_height(list, row, row_w, window),
+                MediaKind::File if !self.song_layout(id, row) => {
+                    lg(FILE_PADDING.0) + lg(FILE_THUMB) + lg(FILE_PADDING.2) + lg(BORDER)
+                }
+                _ => {
+                    let border = if kind == MediaKind::Voice {
+                        lg(BORDER)
+                    } else {
+                        0.
+                    };
+                    lg(SONG_PADDING.1) + lg(SONG_THUMB) + lg(SONG_PADDING.3) + border
+                }
+            }
+        };
+        let profile = matches!(id, ListId::Profile(_));
+        list.places(kind, profile, width, zoom, (indent, row_w), &row_h)
+    }
+
+    /// The cells of a grid and its months' names, moved by `at`.
+    fn media_cells(
+        &self,
+        id: ListId,
+        places: &Layout,
+        (from, till): (f32, f32),
+        at: &dyn Fn(&Rect) -> Rect,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut root = div();
+        for (i, row) in self.list(id).rows.iter().enumerate() {
+            let r = at(&places.cells[i]);
+            if r.y + r.h < from || r.y > till {
+                continue;
+            }
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(gpui::px(r.x))
+                    .top(gpui::px(r.y))
+                    .w(gpui::px(r.w))
+                    .h(gpui::px(r.h))
+                    .child(self.render_media_cell(id, row, i, (r.w, r.h), window, cx)),
+            );
+        }
+        root.children(self.section_titles(places, (from, till), at))
+    }
+
+    /// `ListSection::paint`: the months or the days.
+    fn section_titles(
+        &self,
+        places: &Layout,
+        (from, till): (f32, f32),
+        at: &dyn Fn(&Rect) -> Rect,
+    ) -> Vec<gpui::Div> {
+        let fg = self.palette().window_fg;
+        let shown = places.sections.iter().filter(|s| !s.title.is_empty());
+        shown
+            .filter_map(|s| {
+                let r = at(&Rect {
+                    x: 0.,
+                    y: s.top,
+                    w: 0.,
+                    h: lg(sections::HEADER),
+                });
+                (r.y + r.h >= from && r.y <= till).then(|| {
+                    section_title(&s.title, fg, lg(6.))
+                        .absolute()
+                        .left_0()
+                        .top(gpui::px(r.y))
+                })
+            })
+            .collect()
     }
 
     /// `songLayout`: music in a list of files (the Downloads have their own
@@ -674,20 +885,18 @@ impl MainView {
         &self,
         id: ListId,
         row: &MediaRow,
-        index: usize,
+        (index, line): (usize, bool),
         size: (f32, f32),
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.media_ui.set_origin(Some(row.key));
         match row.kind {
-            MediaKind::Link | MediaKind::Poll => {
-                self.render_link_row(id, row, index, size, window, cx)
-            }
+            MediaKind::Link => self.render_link_row(id, row, (index, line), size, window, cx),
             MediaKind::Voice | MediaKind::Music => {
                 self.render_song_row(id, row, index, size, window, cx)
             }
-            _ => self.render_file_row(id, row, index, size, window, cx),
+            _ => self.render_file_row(id, row, (index, line), size, window, cx),
         }
     }
 
@@ -696,7 +905,7 @@ impl MainView {
         &self,
         id: ListId,
         row: &MediaRow,
-        index: usize,
+        (index, over): (usize, bool),
         (w, h): (f32, f32),
         window: &Window,
         cx: &mut Context<Self>,
@@ -805,8 +1014,8 @@ impl MainView {
         let list = self.list(id);
         let check = lg(FILE_THUMB) - lg(CHECK_SKIP) - lg(CHECK);
         frame
-            // `skipBorder`: not over the list's first row.
-            .when(index > 0, |d| {
+            // `skipBorder`: not over a section's first row.
+            .when(over, |d| {
                 d.child(
                     div()
                         .absolute()
@@ -1042,18 +1251,30 @@ impl MainView {
                     .left(gpui::px(left))
                     .top(gpui::px(status_top))
                     .w(gpui::px((status_w + 1.).min(text_w)))
-                    .child(
-                        self.row_area(id, row.key, "date".into(), cx, move |this, row, w, cx| {
-                            if row.kind == MediaKind::Voice {
-                                this.show_row_message(row, w, cx);
-                            }
-                        })
-                        .w_full()
-                        .text_size(font.size)
-                        .line_height(font.line_height())
-                        .text_color(c(p.media_in_fg))
-                        .child(one_line(status)),
-                    ),
+                    .flex()
+                    .text_size(font.size)
+                    .line_height(font.line_height())
+                    .text_color(c(p.media_in_fg))
+                    .map(|d| {
+                        if music {
+                            return d.child(one_line(status));
+                        }
+                        // The date is a link (`Voice::Voice`'s `_details`).
+                        d.whitespace_nowrap()
+                            .child(
+                                self.row_area(
+                                    id,
+                                    row.key,
+                                    "date".into(),
+                                    cx,
+                                    |this, row, window, cx| this.show_row_message(row, window, cx),
+                                )
+                                .flex_none()
+                                .hover(|s| s.underline())
+                                .child(date_time(row.date)),
+                            )
+                            .child(format!(", {duration}"))
+                    }),
             )
             .children(unread)
             .children(caption)
@@ -1065,7 +1286,7 @@ impl MainView {
         &self,
         id: ListId,
         row: &MediaRow,
-        index: usize,
+        (index, over): (usize, bool),
         (w, h): (f32, f32),
         window: &Window,
         cx: &mut Context<Self>,
@@ -1134,7 +1355,7 @@ impl MainView {
             }
         };
         let mut root = frame
-            .when(index > 0, |d| {
+            .when(over, |d| {
                 d.child(
                     div()
                         .absolute()
@@ -1222,19 +1443,20 @@ impl MainView {
         root.into_any_element()
     }
 
-    /// `Photo::paint`, `Video::paint`: a square cell.
+    /// `Photo::paint`, `Video::paint`: a cell of a grid; `Gif::paint` in a row.
     fn render_media_cell(
         &self,
         id: ListId,
         row: &MediaRow,
         index: usize,
-        side: f32,
+        (w, h): (f32, f32),
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use super::media::DocState;
         self.media_ui.set_origin(Some(row.key));
         let p = self.palette();
+        let side = w.min(h);
         let need = (side * scale::get()).ceil() as i32;
         let round = row.doc.as_ref().is_some_and(|d| d.kind == DocKind::Round);
         let corners = Corners::all(gpui::px(if round { side / 2. } else { 0. }));
@@ -1261,14 +1483,21 @@ impl MainView {
             ),
             _ => (None, None),
         };
-        let picture = self.cover_canvas(
-            loc.filter(|_| !row.spoiler),
-            stripped,
-            p.window_bg_over,
-            corners,
-            false,
-            None,
-        );
+        let gif = row.kind == MediaKind::Gif;
+        let playing = (row.doc.as_ref())
+            .filter(|_| gif && !row.spoiler)
+            .and_then(|doc| self.gif_cell(doc, (w, h)));
+        let poster = |loc: Option<tdr_data::media::FileLoc>, stripped| {
+            self.cover_canvas(
+                loc.filter(|_| !row.spoiler),
+                stripped,
+                p.window_bg_over,
+                corners,
+                false,
+                None,
+            )
+        };
+        let picture = playing.unwrap_or_else(|| poster(loc, stripped));
         let selected = self.list(id).selected.contains(&row.key);
         let selecting = !self.list(id).selected.is_empty();
         let font = scale::font(FONT);
@@ -1278,8 +1507,8 @@ impl MainView {
                 let inner = lg(SONG_THUMB);
                 return div()
                     .absolute()
-                    .left(gpui::px((side - inner) / 2.))
-                    .top(gpui::px((side - inner) / 2.))
+                    .left(gpui::px((w - inner) / 2.))
+                    .top(gpui::px((h - inner) / 2.))
                     .child(radial_circle(
                         inner,
                         bytes,
@@ -1288,6 +1517,9 @@ impl MainView {
                         window,
                     ))
                     .into_any_element();
+            }
+            if gif {
+                return div().into_any_element();
             }
             div()
                 .absolute()
@@ -1311,8 +1543,8 @@ impl MainView {
                 .child(format_duration(doc.duration.floor() as i64))
                 .into_any_element()
         });
-        let check = side - lg(CHECK_SKIP) - lg(CHECK);
-        self.row_frame(id, row, index, (side, side), cx)
+        let check = |v: f32| v - lg(CHECK_SKIP) - lg(CHECK);
+        self.row_frame(id, row, index, (w, h), cx)
             .child(
                 self.row_area(id, row.key, "cell".into(), cx, |this, row, window, cx| {
                     this.media_row_act(row, MediaAct::Toggle, window, cx);
@@ -1333,7 +1565,7 @@ impl MainView {
                 .children(self.media_check(
                     self.list(id),
                     row.key,
-                    (check, check),
+                    (check(w), check(h)),
                     window,
                 )),
             )
@@ -1387,7 +1619,7 @@ impl MainView {
     }
 
     /// `ListWidget::showContextMenu`.
-    fn open_media_row_menu(&mut self, id: ListId, key: RowKey, at: Point<Pixels>) {
+    pub(super) fn open_media_row_menu(&mut self, id: ListId, key: RowKey, at: Point<Pixels>) {
         let list = self.list(id);
         let Some(row) = list.rows.iter().find(|r| r.key == key).cloned() else {
             return;
@@ -1777,23 +2009,8 @@ pub(super) fn message_row(
             row.doc = Some(Arc::new(doc.clone()));
             row.spoiler = *spoiler;
         }
-        (MediaKind::Poll, Some(MediaView::Poll(poll))) => {
-            let votes = match poll.total_voters {
-                0 => "No votes".to_string(),
-                n => crate::present::count_text(n, "vote", "votes"),
-            };
-            row.link = Some(Arc::new(LinkRow {
-                title: poll.question.clone(),
-                text: votes,
-                letter: poll
-                    .question
-                    .chars()
-                    .find(|c| c.is_alphanumeric())
-                    .map(|c| c.to_uppercase().to_string())
-                    .unwrap_or_default(),
-                ..Default::default()
-            }));
-        }
+        // Drawn as in the chat (`ui/info/polls.rs`).
+        (MediaKind::Poll, Some(MediaView::Poll(_))) => {}
         _ => return None,
     }
     Some(row)
@@ -1822,13 +2039,6 @@ mod tests {
             Some(("E".into(), "Example".into()))
         );
         assert_eq!(site_of("localhost"), None);
-    }
-
-    #[test]
-    fn grids_fill_the_width() {
-        let (columns, side, left) = grid(400.);
-        assert_eq!(columns, 4);
-        assert!(left >= 0. && (side + 2.) * 4. <= 402.);
     }
 
     #[test]
