@@ -2,7 +2,10 @@
 //! (`HistoryInner::enumerateUserpics`), so one stays where it is while its
 //! author's messages are scrolled or a new one comes.
 
-use gpui::{AnyElement, IntoElement, Styled, WeakEntity, canvas, point};
+use gpui::{
+    AnyElement, Bounds, CursorStyle, HitboxBehavior, IntoElement, MouseButton, MouseDownEvent,
+    MouseUpEvent, Styled, WeakEntity, canvas, point,
+};
 
 use super::{LIST_PADDING, MSG_MARGIN_BOTTOM, MSG_PHOTO_SIZE, MainView, lg};
 use crate::bridge::Author;
@@ -47,13 +50,14 @@ impl MainView {
     pub(super) fn render_userpics(&self, view: &WeakEntity<Self>) -> AnyElement {
         let slots = self.userpic_slots.clone();
         slots.borrow_mut().clear();
-        let view = view.clone();
+        let made = view.clone();
+        let clicked = view.clone();
         canvas(
             move |bounds, window, cx| {
                 let slots = std::mem::take(&mut *slots.borrow_mut());
                 let bottom = f32::from(bounds.bottom()) - lg(LIST_PADDING) - lg(MSG_MARGIN_BOTTOM);
                 let size = lg(MSG_PHOTO_SIZE);
-                let Some(view) = view.upgrade() else {
+                let Some(view) = made.upgrade() else {
                     return Vec::new();
                 };
                 let mut elements = Vec::new();
@@ -73,14 +77,49 @@ impl MainView {
                         window,
                         cx,
                     );
-                    elements.push(element);
+                    let place = Bounds::new(
+                        point(gpui::px(left), gpui::px(top)),
+                        gpui::size(gpui::px(size), gpui::px(size)),
+                    )
+                    .intersect(&bounds);
+                    let button = (author.key)
+                        .map(|peer| (peer, window.insert_hitbox(place, HitboxBehavior::Normal)));
+                    elements.push((element, button));
                 }
                 elements
             },
-            |bounds, elements, window, cx| {
+            move |bounds, elements, window, cx| {
                 window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                    for mut element in elements {
+                    for (mut element, button) in elements {
                         element.paint(window, cx);
+                        let Some((peer, hitbox)) = button else {
+                            continue;
+                        };
+                        // `HistoryInner`: a click on a userpic shows its owner.
+                        window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
+                        let (view, over) = (clicked.clone(), hitbox.clone());
+                        window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+                            if phase.bubble()
+                                && e.button == MouseButton::Left
+                                && over.is_hovered(window)
+                            {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                let _ = view.update(cx, |this, _| {
+                                    this.userpic_pressed = Some(peer);
+                                });
+                            }
+                        });
+                        let view = clicked.clone();
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
+                            if phase.bubble() && hitbox.is_hovered(window) {
+                                let _ = view.update(cx, |this, cx| {
+                                    if this.userpic_pressed.take() == Some(peer) {
+                                        this.show_peer(peer, window, cx);
+                                    }
+                                });
+                            }
+                        });
                     }
                 });
             },

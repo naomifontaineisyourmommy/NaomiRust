@@ -68,6 +68,8 @@ pub(super) enum Special {
     IntroSettings,
     /// "Downloads" (`Info::Downloads`, `ui/downloads.rs`).
     Downloads,
+    /// A profile (`Info::LayerWidget`, `ui/info.rs`).
+    Profile,
 }
 
 /// A box over everything.
@@ -109,6 +111,10 @@ pub(super) enum LayerBox {
     DiscardRecording,
     /// The AI Editor (`ComposeAiBox`, `ui/ai_compose.rs`).
     AiCompose,
+    /// "Do you want to block ...?" (`MainView::info.asked`).
+    InfoBlock,
+    /// "Are you sure you want to delete ... from your contact list?".
+    InfoDeleteContact,
     /// Its language list (`ChooseLanguageBox`), over the AI Editor.
     AiLanguage,
     /// "New Style" (`CreateAiToneBox`), over the AI Editor.
@@ -320,6 +326,16 @@ impl Layers {
     /// Settings shown or not.
     pub fn settings_shown(&self) -> bool {
         self.special == Some(Special::Settings)
+    }
+
+    /// The special layer shown.
+    pub(super) fn special(&self) -> Option<Special> {
+        self.special
+    }
+
+    /// The same, also while it fades out.
+    pub(super) fn special_drawn(&self) -> Option<Special> {
+        self.special_drawn
     }
 
     /// This box is on top.
@@ -1267,8 +1283,10 @@ impl MainView {
         let layer_op = self.layers.layer_opacity();
         // In a narrow window Settings is a section over the content, not a layer
         // (`Info::LayerWidget::parentResized` moves it into one): no dim under it.
-        let section = matches!(special, Some(Special::Settings | Special::Downloads))
-            && w < lg(INFO_MINIMAL_WIDTH);
+        let section = matches!(
+            special,
+            Some(Special::Settings | Special::Downloads | Special::Profile)
+        ) && w < lg(INFO_MINIMAL_WIDTH);
         let bg = if section && layer.is_none() {
             bg * (1. - special_op)
         } else {
@@ -1341,10 +1359,14 @@ impl MainView {
                         .left(gpui::px(left + coord))
                         .w(gpui::px(width))
                         .h_full()
-                        .child(if special == Some(Special::Downloads) {
-                            self.render_downloads(true, width, h, window, cx)
-                        } else {
-                            self.render_settings_section(left, width, window, cx)
+                        .child(match special {
+                            Some(Special::Downloads) => {
+                                self.render_downloads(true, width, h, window, cx)
+                            }
+                            Some(Special::Profile) => {
+                                self.render_info_layer(true, width, h, window, cx)
+                            }
+                            _ => self.render_settings_section(left, width, window, cx),
                         })
                         .when(over > 0., |d| {
                             d.child(
@@ -1392,6 +1414,7 @@ impl MainView {
                         Special::Downloads => {
                             self.render_downloads(false, width, max_h, window, cx)
                         }
+                        Special::Profile => self.render_info_layer(false, width, max_h, window, cx),
                     })
                     .when(over > 0., |d| {
                         d.child(
@@ -1411,6 +1434,8 @@ impl MainView {
         if let Some(b) = layer {
             let content = match b {
                 LayerBox::About => self.render_about(window, cx),
+                LayerBox::InfoBlock => self.render_info_question(true, window, cx),
+                LayerBox::InfoDeleteContact => self.render_info_question(false, window, cx),
                 LayerBox::OpenLink => self.render_open_link(window, cx),
                 LayerBox::Community(peer) => self.render_community_box(peer, window, cx),
                 LayerBox::Ungroup(peer) => self.render_ungroup(peer, window, cx),

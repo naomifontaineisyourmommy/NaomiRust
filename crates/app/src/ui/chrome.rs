@@ -1962,6 +1962,7 @@ impl MainView {
             ));
         }
         if !one_column {
+            let info_peer = chat.peer;
             row = row.child(self.icon_button(
                 "top-info",
                 Icon::TopBarProfile,
@@ -1971,7 +1972,7 @@ impl MainView {
                 colors,
                 window,
                 cx,
-                |_, _, _| {},
+                move |this, window, cx| this.info_button_clicked(info_peer, window, cx),
             ));
         }
         row = row.child(div().w(px(TOP_BAR_SKIP)));

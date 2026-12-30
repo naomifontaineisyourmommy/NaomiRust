@@ -57,6 +57,7 @@ mod emoji_suggest_box;
 mod focus;
 mod forward_options;
 mod important_tooltip;
+mod info;
 mod interface_scale;
 mod kira;
 mod layers;
@@ -464,6 +465,7 @@ fn paint_tail(bounds: gpui::Bounds<Pixels>, right_side: bool, fill: Rgba, window
 /// A grey rounded "service" pill (dates, service messages, `msgServiceBg`).
 fn service_pill(p: &Palette, text: String, width: f32) -> gpui::Div {
     div()
+        .relative()
         .flex_none()
         .w(px(width + 2. * SERVICE_PADDING_X))
         .px(px(SERVICE_PADDING_X))
@@ -967,6 +969,8 @@ enum Area {
     Search,
     /// The chats of "Share to".
     Share,
+    /// The profile in the third column.
+    Info,
 }
 
 /// Where a chat's row stands.
@@ -990,7 +994,12 @@ impl Area {
             Area::History => (12., 3.),
             // The emoji panel's too: tdesktop's `emojiScroll` (7 px, a 3 px bar)
             // is too thin to grab (docs/ARCHITECTURE.md).
-            Area::Dialogs | Area::Settings | Area::Emoji | Area::Search | Area::Share => (10., 2.),
+            Area::Dialogs
+            | Area::Settings
+            | Area::Emoji
+            | Area::Search
+            | Area::Share
+            | Area::Info => (10., 2.),
         }
     }
 }
@@ -1116,6 +1125,10 @@ pub struct MainView {
     bot_commands: bot_commands::BotCommands,
     search_bar: Scrollbar,
     share_bar: Scrollbar,
+    info_bar: Scrollbar,
+    info: info::InfoUi,
+    /// The userpic beside the messages the mouse went down on.
+    userpic_pressed: Option<PeerKey>,
     /// The middle button's scrolling.
     autoscroll: Option<autoscroll::Autoscroll>,
     autoscroll_serial: u64,
@@ -1576,6 +1589,9 @@ impl MainView {
             bot_commands: Default::default(),
             search_bar: Default::default(),
             share_bar: Default::default(),
+            info_bar: Default::default(),
+            info: info::InfoUi::new(accounts.read(cx).is_demo()),
+            userpic_pressed: None,
             autoscroll: None,
             autoscroll_serial: 0,
             clear_revoke: false,
@@ -2021,7 +2037,9 @@ impl MainView {
         if self.one_column() {
             return body;
         }
-        body - self.dialogs_width(window) - self.emoji_section_width(window)
+        body - self.dialogs_width(window)
+            - self.emoji_section_width(window)
+            - self.info_column_width(window)
     }
 
     /// In one column, the chat goes back to the list with the slide; the chat closes
@@ -2201,6 +2219,7 @@ impl MainView {
             || self.emoji_bar.drag.is_some()
             || self.search_bar.drag.is_some()
             || self.share_bar.drag.is_some()
+            || self.info_bar.drag.is_some()
             || self.table_drag.is_some()
             || self.record.held()
             || self.scale_held()
@@ -2230,6 +2249,7 @@ impl MainView {
         self.drag_scrollbar(Area::Settings, e.position.y, cx);
         self.drag_scrollbar(Area::Search, e.position.y, cx);
         self.drag_scrollbar(Area::Share, e.position.y, cx);
+        self.drag_scrollbar(Area::Info, e.position.y, cx);
         self.drag_scrollbar(Area::Emoji, e.position.y, cx);
         self.table_drag_moved(f32::from(e.position.x), cx);
         self.record_mouse_moved(e.position, cx);
@@ -2254,6 +2274,7 @@ impl MainView {
         self.end_drag(Area::Settings, cx);
         self.end_drag(Area::Search, cx);
         self.end_drag(Area::Share, cx);
+        self.end_drag(Area::Info, cx);
         self.end_drag(Area::Emoji, cx);
         self.record_released(cx);
         self.scale_released(window, cx);
@@ -2710,6 +2731,7 @@ impl MainView {
                 self.search_answered(answer);
                 cx.notify();
             }
+            Update::Profile(answer) => self.profile_answered(answer, cx),
             Update::Community(view) => {
                 self.community_came(*view, cx);
                 cx.notify();
@@ -3083,6 +3105,7 @@ impl MainView {
                 self.folders = list;
             }
             Update::Deleted { peer, ids } => {
+                self.info_deleted(peer, &ids);
                 if self.selected == Some(peer) {
                     self.dissolve.deleted(ids);
                 }
@@ -3097,7 +3120,16 @@ impl MainView {
             Update::AiToneSaved(result) => self.ai_tone_saved(result, cx),
             Update::PhoneResolved { phone, user } => self.phone_resolved(&phone, user),
             Update::BankCard { number, data } => self.bank_card_resolved(&number, data),
-            Update::Resolved { peer, msg_id } => {
+            Update::Resolved {
+                peer,
+                profile: true,
+                ..
+            } => self.show_peer_info(peer, cx),
+            Update::Resolved { peer, msg_id, .. } => {
+                // From a profile's text: the chat takes its place.
+                if self.layers.special() == Some(layers::Special::Profile) {
+                    self.layers.hide_all();
+                }
                 self.text_ui.pending_open = Some((peer, msg_id));
                 // The Premium bot's chat opens from its page.
                 if self.layers.settings_shown() && self.layers.page() == layers::Page::Premium {
@@ -3503,6 +3535,7 @@ impl MainView {
             Area::Emoji => &mut self.emoji_bar,
             Area::Search => &mut self.search_bar,
             Area::Share => &mut self.share_bar,
+            Area::Info => &mut self.info_bar,
         }
     }
 
@@ -3514,6 +3547,7 @@ impl MainView {
             Area::Emoji => &self.emoji_bar,
             Area::Search => &self.search_bar,
             Area::Share => &self.share_bar,
+            Area::Info => &self.info_bar,
         }
     }
 
@@ -3697,7 +3731,7 @@ impl MainView {
         }
         if self.hide_menu() || (!self.layers.any() && self.hide_place_menu()) {
         } else if self.layers.any() {
-            if !self.calendar_cancel_selection() {
+            if !self.calendar_cancel_selection() && !self.info_escape(window, cx) {
                 self.layers.hide_current();
             }
         } else if self.search_focused() {
@@ -3948,6 +3982,14 @@ impl MainView {
                     -f32::from(s.offset().y),
                 )
             }
+            Area::Info => {
+                let s = self.info.side_scroll();
+                (
+                    f32::from(s.bounds().size.height),
+                    f32::from(s.max_offset().height),
+                    -f32::from(s.offset().y),
+                )
+            }
             Area::Search => {
                 let s = self.search_scroll();
                 (
@@ -3976,6 +4018,10 @@ impl MainView {
             }
             Area::Dialogs => {
                 self.dialogs_scroll.set_offset(point(px(0.), px(-target)));
+            }
+            Area::Info => {
+                let scroll = self.info.side_scroll();
+                scroll.set_offset(point(px(0.), px(-target)));
             }
             Area::Search => {
                 self.search_scroll().set_offset(point(px(0.), px(-target)));
@@ -4154,7 +4200,19 @@ impl MainView {
         skip: f32,
         window: &Window,
     ) -> AnyElement {
-        let name = self.name_with_badge(name, badge, active, window);
+        self.name_sized((name, badge, verification), FONT_SIZE, active, skip, window)
+    }
+
+    /// [`Self::name_with_verification`] in a font of another size.
+    fn name_sized(
+        &self,
+        (name, badge, verification): (&str, crate::bridge::PeerBadge, Option<i64>),
+        size: f32,
+        active: bool,
+        skip: f32,
+        window: &Window,
+    ) -> AnyElement {
+        let name = self.badge_after(name, badge, size, active, window);
         match self.verification(verification, active, skip) {
             Some((icon, _)) => div()
                 .w_full()
@@ -4172,6 +4230,17 @@ impl MainView {
         &self,
         name: &str,
         badge: crate::bridge::PeerBadge,
+        active: bool,
+        window: &Window,
+    ) -> AnyElement {
+        self.badge_after(name, badge, FONT_SIZE, active, window)
+    }
+
+    fn badge_after(
+        &self,
+        name: &str,
+        badge: crate::bridge::PeerBadge,
+        size: f32,
         active: bool,
         window: &Window,
     ) -> AnyElement {
@@ -4200,7 +4269,7 @@ impl MainView {
                 // ones take the star's color (`premiumFg`).
                 let side = crate::custom_emoji::size_normal();
                 let side_l = side as f32 / scale::get();
-                let line_h = f32::from(scale::font(FONT_SIZE).line_height());
+                let line_h = f32::from(scale::font(size).line_height());
                 let color: gpui::Hsla = c(bg).into();
                 let status = div()
                     .w(gpui::px(side_l + lg(4.)))
@@ -4231,7 +4300,7 @@ impl MainView {
                 div().flex().children(check).child(status)
             }
         };
-        let name_w = text_width_emoji(window, name, FONT_SIZE, FontWeight::SEMIBOLD);
+        let name_w = text_width_emoji(window, name, size, FontWeight::SEMIBOLD);
         div()
             .w_full()
             .flex()
@@ -5055,7 +5124,12 @@ impl MainView {
                     .pb(px(SERVICE_MARGIN_BOTTOM))
                     .child(match &item.community {
                         Some(card) => self.render_community_card(item.id, card, window, view),
-                        None => service_pill(p, text.clone(), w),
+                        None => service_pill(p, text.clone(), w).children(
+                            (pane.live && !item.service_names.is_empty())
+                                .then(|| self.service_links(item, text, w, window, view))
+                                .into_iter()
+                                .flatten(),
+                        ),
                     })
                     .when(pane.live, |d| {
                         d.child(self.select.track(item.id, selection::Part::Row))
@@ -6173,6 +6247,18 @@ impl MainView {
                                 .min_w(px(0.))
                                 .text_color(c(name_color(p, *color)))
                                 .child(one_line(name.clone()))
+                                .id(SharedString::from(format!(
+                                    "from-{}-{}",
+                                    text_key.0.id, item.id
+                                )))
+                                .when_some(item.author.key.filter(|_| pane.live), |d, peer| {
+                                    let view = view.clone();
+                                    d.cursor_pointer().on_click(move |_, window, cx| {
+                                        let _ = view.update(cx, |this, cx| {
+                                            this.show_peer(peer, window, cx);
+                                        });
+                                    })
+                                })
                         }))
                         .children(sender.zip(name_status).map(|((_, color), status)| {
                             self.render_name_status(status, name_color(p, *color), window)
@@ -6227,11 +6313,16 @@ impl MainView {
                         "fwd-{}-{}",
                         text_key.0.id, item.id
                     )))
-                    .when_some(f.link.filter(|_| pane.live), |d, (peer, post)| {
+                    .when_some(f.opens().filter(|_| pane.live), |d, (peer, post)| {
                         let view = view.clone();
                         d.cursor_pointer().on_click(move |_, window, cx| {
                             let _ = view.update(cx, |this, cx| {
-                                this.go_to_original(peer, post, window, cx);
+                                // `JumpToMessageClickHandler`, or a name's click.
+                                if post.is_some() {
+                                    this.go_to_original(peer, post, window, cx);
+                                } else {
+                                    this.show_peer(peer, window, cx);
+                                }
                             });
                         })
                     })
@@ -7245,7 +7336,12 @@ impl MainView {
                 p.history_scroll_bar_bg,
                 p.history_scroll_bar_bg_over,
             ),
-            Area::Dialogs | Area::Settings | Area::Emoji | Area::Search | Area::Share => (
+            Area::Dialogs
+            | Area::Settings
+            | Area::Emoji
+            | Area::Search
+            | Area::Share
+            | Area::Info => (
                 p.scroll_bg,
                 p.scroll_bg_over,
                 p.scroll_bar_bg,
@@ -7273,6 +7369,7 @@ impl MainView {
             Area::Emoji => "emoji-scrollbar",
             Area::Search => "search-scrollbar",
             Area::Share => "share-scrollbar",
+            Area::Info => "info-scrollbar",
         };
         Some(
             div()
@@ -7334,6 +7431,7 @@ impl MainView {
                                 Area::Emoji => "emoji-scroll-bar",
                                 Area::Search => "search-scroll-bar",
                                 Area::Share => "share-scroll-bar",
+                                Area::Info => "info-scroll-bar",
                             })
                             .absolute()
                             .top(gpui::px(bar_top))
@@ -7620,6 +7718,7 @@ impl MainView {
             Area::Settings => f32::from(self.layers.settings_scroll.bounds().origin.y),
             Area::Emoji => f32::from(self.emoji_panel.scroll.bounds().origin.y),
             Area::Search => f32::from(self.search_scroll().bounds().origin.y),
+            Area::Info => f32::from(self.info.side_scroll().bounds().origin.y),
             Area::Share => f32::from(match &self.share_box {
                 Some(b) => b.scroll.0.borrow().base_handle.bounds().origin.y,
                 None => self.layers.community_scroll.bounds().origin.y,
@@ -7695,6 +7794,7 @@ impl MainView {
     ) -> impl IntoElement + use<> {
         let p = self.palette();
         let thread_header = self.thread_header();
+        let info_peer = chat.peer;
         let status = match (&thread_header, chat.lastseen) {
             (Some((_, status)), _) => status.clone(),
             (None, Some(lastseen)) => present::lastseen_text(lastseen, chrono::Local::now()),
@@ -7746,6 +7846,16 @@ impl MainView {
                     .justify_center()
                     .pl(px(if back { 0. } else { 16. }))
                     .pr(px(16.))
+                    // `TopBarWidget::mousePressEvent`: the chat's info.
+                    .id("chat-header-info")
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.header_clicked(info_peer, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -7777,6 +7887,47 @@ impl MainView {
             .border_color(border)
             .when(shown < 1., |d| d.child(contents))
             .children(selection)
+    }
+}
+
+impl MainView {
+    /// The names in a service message that fits on a line: each opens its owner
+    /// (`PeerClickHandler`).
+    fn service_links(
+        &self,
+        item: &MessageItem,
+        text: &str,
+        width: f32,
+        window: &Window,
+        view: &WeakEntity<Self>,
+    ) -> Vec<AnyElement> {
+        let measure = |t: &str| text_width(window, t, FONT_SIZE, FontWeight::SEMIBOLD);
+        let whole = measure(text);
+        if whole > width {
+            return Vec::new();
+        }
+        let from = lg(SERVICE_PADDING_X) + (lg(width) - whole) / 2.;
+        item.service_names
+            .iter()
+            .enumerate()
+            .filter(|(_, (range, _))| text.get(range.clone()).is_some_and(|t| !t.is_empty()))
+            .map(|(i, (range, peer))| {
+                let (view, peer) = (view.clone(), *peer);
+                let left = measure(&text[..range.start]);
+                div()
+                    .id(SharedString::from(format!("service-{}-{i}", item.id)))
+                    .absolute()
+                    .top_0()
+                    .left(gpui::px(from + left))
+                    .w(gpui::px(measure(&text[range.clone()])))
+                    .h_full()
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |this, cx| this.show_peer(peer, window, cx));
+                    })
+                    .into_any_element()
+            })
+            .collect()
     }
 }
 
@@ -7816,6 +7967,7 @@ impl Render for MainView {
         }
         self.custom_locked.set(self.custom_emoji_locked(cx));
         self.step_download_bar(window);
+        self.step_info(window, cx);
         self.step_focus(window, cx);
         self.step_chat_switch(window, cx);
         self.step_search(window, cx);
@@ -7948,6 +8100,7 @@ impl MainView {
             Area::Emoji,
             Area::Search,
             Area::Share,
+            Area::Info,
         ] {
             let (_, max, _) = self.scroll_metrics(area);
             if self
@@ -7963,7 +8116,8 @@ impl MainView {
             | self.dialogs_bar.tick()
             | self.settings_bar.tick()
             | self.search_bar.tick()
-            | self.share_bar.tick();
+            | self.share_bar.tick()
+            | self.info_bar.tick();
         // The floating date: shown while scrolling, hidden a second later, fading.
         let date_on = self
             .history_bar
@@ -8574,6 +8728,9 @@ impl MainView {
             let mut columns = vec![left.into_any_element(), right.into_any_element()];
             if let Some(section) = self.render_emoji_section(body_h, window, cx) {
                 columns.push(section);
+            }
+            if let Some(column) = self.render_info_column(body_h, window, cx) {
+                columns.push(column);
             }
             columns
         };

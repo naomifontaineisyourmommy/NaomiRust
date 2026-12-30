@@ -516,6 +516,24 @@ pub enum MediaFilter {
     Music,
     /// Voice and round video messages.
     RoundVoice,
+    /// These two only in a profile's shared media.
+    Gif,
+    Poll,
+}
+
+impl MediaFilter {
+    pub(crate) fn tl(self) -> enums::MessagesFilter {
+        match self {
+            MediaFilter::Photo => enums::MessagesFilter::InputMessagesFilterPhotos,
+            MediaFilter::Video => enums::MessagesFilter::InputMessagesFilterVideo,
+            MediaFilter::Link => enums::MessagesFilter::InputMessagesFilterUrl,
+            MediaFilter::File => enums::MessagesFilter::InputMessagesFilterDocument,
+            MediaFilter::Music => enums::MessagesFilter::InputMessagesFilterMusic,
+            MediaFilter::RoundVoice => enums::MessagesFilter::InputMessagesFilterRoundVoice,
+            MediaFilter::Gif => enums::MessagesFilter::InputMessagesFilterGif,
+            MediaFilter::Poll => enums::MessagesFilter::InputMessagesFilterPoll,
+        }
+    }
 }
 
 /// Where the next page begins.
@@ -599,14 +617,7 @@ pub async fn messages(
         Scope::Media(_) | Scope::MediaMessages(_) | Scope::Posts | Scope::InChat { .. } => Some(0),
     };
     let filter = match scope {
-        Scope::Media(f) | Scope::MediaMessages(f) => match f {
-            MediaFilter::Photo => enums::MessagesFilter::InputMessagesFilterPhotos,
-            MediaFilter::Video => enums::MessagesFilter::InputMessagesFilterVideo,
-            MediaFilter::Link => enums::MessagesFilter::InputMessagesFilterUrl,
-            MediaFilter::File => enums::MessagesFilter::InputMessagesFilterDocument,
-            MediaFilter::Music => enums::MessagesFilter::InputMessagesFilterMusic,
-            MediaFilter::RoundVoice => enums::MessagesFilter::InputMessagesFilterRoundVoice,
-        },
+        Scope::Media(f) | Scope::MediaMessages(f) => f.tl(),
         _ => enums::MessagesFilter::InputMessagesFilterEmpty,
     };
     let media = matches!(scope, Scope::Media(_) | Scope::MediaMessages(_));
@@ -750,6 +761,31 @@ pub async fn in_chat(
     query: &str,
     offset_id: i32,
 ) -> Result<FoundMessages> {
+    let filter = enums::MessagesFilter::InputMessagesFilterEmpty;
+    let narrow = (topic, filter, PER_PAGE);
+    search_page(client, input, from, narrow, tags, query, offset_id).await
+}
+
+/// The same for one kind of media: `(topic, filter, limit)`.
+pub(crate) async fn in_chat_filtered(
+    client: &Client,
+    input: enums::InputPeer,
+    narrow: (Option<i32>, enums::MessagesFilter, i32),
+    query: &str,
+    offset_id: i32,
+) -> Result<FoundMessages> {
+    search_page(client, input, None, narrow, &[], query, offset_id).await
+}
+
+async fn search_page(
+    client: &Client,
+    input: enums::InputPeer,
+    from: Option<enums::InputPeer>,
+    (topic, filter, limit): (Option<i32>, enums::MessagesFilter, i32),
+    tags: &[ReactionKey],
+    query: &str,
+    offset_id: i32,
+) -> Result<FoundMessages> {
     let answer = client
         .invoke(&functions::messages::Search {
             peer: input.clone(),
@@ -758,12 +794,12 @@ pub async fn in_chat(
             saved_peer_id: None,
             saved_reaction: (!tags.is_empty()).then(|| tags.iter().map(ReactionKey::tl).collect()),
             top_msg_id: topic,
-            filter: enums::MessagesFilter::InputMessagesFilterEmpty,
+            filter,
             min_date: 0,
             max_date: 0,
             offset_id,
             add_offset: 0,
-            limit: PER_PAGE,
+            limit,
             max_id: 0,
             min_id: 0,
             hash: 0,

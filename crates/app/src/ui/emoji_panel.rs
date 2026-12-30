@@ -846,6 +846,8 @@ impl MainView {
             self.ensure_emoji_search(cx);
         } else if self.can_show_emoji_section(window) {
             self.emoji_panel.section = true;
+            // One of them stands beside the chat.
+            self.set_side(false, cx);
             self.emoji_panel.show = Show::Shown;
             self.emoji_panel.hide_at = None;
             self.emoji_panel.refresh();
@@ -853,6 +855,14 @@ impl MainView {
             self.emoji_panel.hide_animated();
         }
         cx.notify();
+    }
+
+    /// The profile takes the third column.
+    pub(super) fn undock_emoji(&mut self) {
+        if self.emoji_panel.section {
+            self.emoji_panel.section = false;
+            self.emoji_panel.show = Show::Hidden;
+        }
     }
 
     /// `canShowThirdSection`: the chat keeps `columnMinimalWidthMain` beside it.

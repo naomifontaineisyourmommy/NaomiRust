@@ -108,6 +108,15 @@ impl MainView {
             } else {
                 Entry::action("Copy Link", Icon::MenuCopy, MenuAction::Copy(text, None))
             }],
+            CoverLabel::Info(copy) => vec![if selected {
+                Entry::action(
+                    "Copy Selected Text",
+                    Icon::MenuCopy,
+                    MenuAction::CopySelected,
+                )
+            } else {
+                Entry::action(copy, Icon::MenuCopy, MenuAction::Copy(text, None))
+            }],
             CoverLabel::Phone { hidden } => {
                 // `CopyPhoneToClipboard`: the digits without spaces and dashes.
                 let digits: String = text.chars().filter(|c| *c != ' ' && *c != '-').collect();
@@ -188,13 +197,14 @@ impl MainView {
         }
         // `addInfo`.
         if !chat.is_saved {
-            entries.push(if user {
-                stub("View profile", Icon::MenuProfile)
+            let (label, icon) = if user {
+                ("View profile", Icon::MenuProfile)
             } else if channel {
-                stub("View channel info", Icon::MenuInfo)
+                ("View channel info", Icon::MenuInfo)
             } else {
-                stub("View group info", Icon::MenuInfo)
-            });
+                ("View group info", Icon::MenuInfo)
+            };
+            entries.push(Entry::action(label, icon, MenuAction::ViewProfile(peer)));
         }
         // `addViewAsMessages`, `addSearchTopics`.
         if r.forum {
@@ -1213,12 +1223,16 @@ impl MainView {
             MenuAction::Ungroup(peer) => {
                 self.layers.show_layer(super::layers::LayerBox::Ungroup(peer));
             }
+            MenuAction::ViewProfile(peer) => self.show_peer_info(peer, cx),
+            MenuAction::InfoAddContact(peer) => self.add_contact(peer),
+            MenuAction::InfoDeleteContact(peer) => self.ask_delete_contact(peer),
+            MenuAction::InfoBlock(peer, on) => self.ask_block(peer, on, window, cx),
+            MenuAction::InfoLinked(peer) => self.linked_from_menu(peer, window, cx),
             MenuAction::CommunityInfo(peer) => self.show_community(peer),
             MenuAction::CommunitySearch(peer) => self.search_in_community(peer, window, cx),
             MenuAction::ForumSearch(peer) => self.search_in_forum(peer, window, cx),
             MenuAction::AddContact
             | MenuAction::AddToCalendar
-            | MenuAction::ViewProfile(_)
             | MenuAction::ToggleNotifications
             | MenuAction::TrayShow
             | MenuAction::TrayHide

@@ -1,0 +1,1134 @@
+//! The profile's header (`Info::Profile::TopBar`): the photo, the name and the
+//! status that go into the bar as the page is scrolled, the buttons under them.
+
+use gpui::{
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Rgba, StatefulInteractiveElement, Styled, Window, canvas, div, img, point,
+    prelude::FluentBuilder,
+};
+use tdr_data::describe::PeerKind as ChatKind;
+use tdr_data::tdr_storage::{PeerKey, PeerKind};
+use tdr_theme::Color;
+
+use super::{COVER_ACTIONS, Entry, InfoPage, LAYER_BAR, Place};
+use crate::anim::mix;
+use crate::bridge::profile::{ProfileKey, ProfileView};
+use crate::bridge::{Command, Compose, DialogItem};
+use crate::icons::{self, Icon, icon};
+use crate::one_line::one_line;
+use crate::popup_menu::{Entry as MenuEntry, MenuAction, PopupMenu};
+use crate::present::{self, count_text};
+use crate::scale::{self, lg, px};
+use crate::ui::layers::{BOX_RADIUS, LayerBox};
+use crate::ui::{MainView, c, text_width_emoji};
+
+/// `infoProfileTopBarPhotoSize`, `...PhotoTop`, `...TitleTop`, `...StatusTop`.
+const PHOTO: f32 = 80.;
+const PHOTO_TOP: f32 = 24.;
+const TITLE_TOP: f32 = 113.;
+const STATUS_TOP: f32 = 134.;
+/// `titleWithSubtitlePosition`, `subtitlePosition`.
+const TITLE_MIN: (f32, f32) = (16., 9.);
+const STATUS_MIN: (f32, f32) = (16., 30.);
+const TITLE_FONT: f32 = 14.;
+const STATUS_FONT: f32 = 13.;
+/// `infoLayerTopBarBack`, `infoLayerTopBarClose`.
+const BACK_WIDTH: f32 = 60.;
+const CLOSE_WIDTH: f32 = 48.;
+/// `infoProfileTopBarActionButton*`.
+const ACTION: f32 = 52.;
+const ACTION_SPACE: f32 = 10.;
+const ACTION_PADDING: f32 = 18.;
+const ACTION_BOTTOM: f32 = 16.;
+const ACTION_ICON: f32 = 23.;
+const ACTION_ICON_TOP: f32 = 6.;
+const ACTION_TEXT_TOP: f32 = 30.;
+const ACTION_FONT: f32 = 11.;
+const ACTION_BG_OPACITY: f32 = 0.16;
+/// `kIconFadeStart`.
+const ICON_FADE: f32 = 0.4;
+/// `infoProfileTopBarPhotoBgShift`, `...NoActionsShift`.
+const GLOW_SHIFT: f32 = 55.;
+const GLOW_SHIFT_NO_ACTIONS: f32 = 30.;
+/// `emojiSize`, `kMinPatternRadius`.
+const PATTERN: f32 = 18.;
+const PATTERN_MIN: f32 = 1.5;
+
+const WHITE: Color = Color(0xff_ff_ff_ff);
+const BLACK: Color = Color(0x00_00_00_ff);
+
+/// A button under the name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum CoverAct {
+    Message,
+    Join,
+    Mute,
+    Unmute,
+    Call,
+    Discuss,
+    Manage,
+    LiveStream,
+    VideoChat,
+    Gift,
+    Report,
+    Leave,
+    More,
+}
+
+impl CoverAct {
+    fn look(self) -> (&'static str, Icon) {
+        match self {
+            CoverAct::Message => ("Message", Icon::ProfileMessage),
+            CoverAct::Join => ("Join", Icon::ProfileJoin),
+            CoverAct::Mute => ("Mute", Icon::ProfileMute),
+            CoverAct::Unmute => ("Unmute", Icon::ProfileUnmute),
+            CoverAct::Call => ("Call", Icon::ProfileCall),
+            CoverAct::Discuss => ("Discuss", Icon::ProfileMessage),
+            CoverAct::Manage => ("Manage", Icon::ProfileManage),
+            CoverAct::LiveStream => ("Live stream", Icon::ProfileLiveStream),
+            CoverAct::VideoChat => ("Video chat", Icon::ProfileLiveStream),
+            CoverAct::Gift => ("Gift", Icon::ProfileGift),
+            CoverAct::Report => ("Report", Icon::ProfileReport),
+            CoverAct::Leave => ("Leave", Icon::ProfileLeave),
+            CoverAct::More => ("More", Icon::ProfileMore),
+        }
+    }
+}
+
+/// What the buttons depend on (`TopBar::setupActions`).
+#[derive(Clone, Copy, Default, Debug)]
+pub(super) struct ActsOf {
+    pub side: bool,
+    pub me: bool,
+    pub user: bool,
+    pub muted: bool,
+    pub calls: bool,
+    pub channel: bool,
+    /// A group or channel we are not in.
+    pub out: bool,
+    pub discussion: bool,
+    pub admin: bool,
+    pub group_call: bool,
+    pub gifts: bool,
+    pub topic: bool,
+}
+
+pub(super) fn cover_acts(of: ActsOf) -> Vec<CoverAct> {
+    const MOST: usize = 3;
+    let mut list = Vec::new();
+    if of.user {
+        list.push(CoverAct::Message);
+    }
+    if of.out && !of.topic {
+        list.push(CoverAct::Join);
+    }
+    if !of.me {
+        list.push(if of.muted {
+            CoverAct::Unmute
+        } else {
+            CoverAct::Mute
+        });
+    }
+    let group = !of.user;
+    let rest = [
+        (!of.side && of.calls, CoverAct::Call),
+        (of.discussion, CoverAct::Discuss),
+        (group && of.admin && !of.out, CoverAct::Manage),
+        (
+            group && of.group_call,
+            if of.channel {
+                CoverAct::LiveStream
+            } else {
+                CoverAct::VideoChat
+            },
+        ),
+        (of.gifts, CoverAct::Gift),
+        (group && of.out && !of.admin && !of.topic, CoverAct::Report),
+        (group && !of.out && !of.topic, CoverAct::Leave),
+    ];
+    for (shown, act) in rest {
+        if list.len() < MOST && shown {
+            list.push(act);
+        }
+    }
+    if !of.side && !of.me {
+        list.push(CoverAct::More);
+    }
+    list
+}
+
+/// `CountContrast` with a background: which text is read on it.
+fn luminance(v: Rgba) -> f32 {
+    let channel = |x: f32| {
+        if x <= 0.03928 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(v.r) + 0.7152 * channel(v.g) + 0.0722 * channel(v.b)
+}
+
+/// How the header is painted: over the profile's color, or plainly.
+struct Look {
+    /// The middle and the edge.
+    glow: Option<(Rgba, Rgba)>,
+    name: Color,
+    status: Color,
+    online: Color,
+    buttons: Color,
+    button_bg: Rgba,
+    button_over: Rgba,
+}
+
+/// A piece of the pattern: its middle, its size, when it goes into the photo.
+type Point = (f32, f32, f32, f32, f32);
+
+/// `GenerateAnimatedPattern` around the photo.
+fn pattern_points(ax: f32, ay: f32, aw: f32) -> Vec<Point> {
+    let k = 0.8;
+    let ah = aw;
+    let (acx, acy) = (ax + aw / 2., ay + ah / 2.);
+    let r48 = (48. * k + aw / 2.) * 120f32.to_radians().cos();
+    let r16 = (16. * k + ah / 2.) * 160f32.to_radians().cos();
+    let p = |v: f32| v * k;
+    vec![
+        (acx, ay - p(24.), 20., 0.02, 0.42),
+        (acx, ay + ah + p(24.), 20., 0., 0.32),
+        (ax - p(16.), acy - ah / 4. - p(8.), 23., 0., 0.4),
+        (ax + aw + p(16.), acy - ah / 4. - p(8.), 18., 0., 0.4),
+        (ax - p(16.), acy + ah / 4. + p(8.), 24., 0., 0.4),
+        (ax + aw + p(12.), acy + ah / 4. + p(8.), 24., 0., 0.4),
+        (ax - p(48.), acy, 19., 0.14, 0.6),
+        (ax + aw + p(48.), acy, 19., 0.16, 0.64),
+        (acx + r48, ay - p(36.), 17., 0.14, 0.7),
+        (acx - r48, ay - p(36.), 17., 0.14, 0.9),
+        (acx + r48, ay + ah + p(36.), 20., 0.2, 0.75),
+        (acx - r48, ay + ah + p(36.), 20., 0.2, 0.85),
+        (ax - p(56.), acy + r16, 20., 0.09, 0.45),
+        (ax - p(56.), acy - r16, 21., 0.09, 0.45),
+        (ax + aw + p(56.), acy + r16, 19., 0.09, 0.45),
+        (ax + aw + p(56.), acy - r16, 18., 0.11, 0.45),
+        (ax - p(96.), acy, 19., 0.14, 0.75),
+        (ax + aw + p(96.), acy, 19., 0.2, 0.8),
+    ]
+}
+
+/// Where the actions' buttons are: their top in the header and their height
+/// (`TopBar::finalizeActions`).
+fn actions_place(height: f32) -> (f32, f32) {
+    let ratio = height / (lg(COVER_ACTIONS) + lg(LAYER_BAR));
+    let full = lg(ACTION);
+    let h = if ratio >= 1. {
+        full
+    } else if ratio <= 0.5 {
+        0.
+    } else {
+        (full * (ratio - 0.5) / 0.5).floor()
+    };
+    (height - lg(ACTION_BOTTOM) - h, h)
+}
+
+impl MainView {
+    /// The chat of a profile: as the profile has it, else as the window knows it.
+    pub(super) fn info_item(&self, key: ProfileKey) -> Option<DialogItem> {
+        let known = self.chat_item(key.peer);
+        match self.info.views.get(&key) {
+            Some(view) => {
+                let mut item = view.item.clone();
+                // Muted in the list a moment ago.
+                if let Some(known) = known.filter(|k| !k.is_saved) {
+                    item.muted = known.muted;
+                }
+                Some(item)
+            }
+            None => known.cloned(),
+        }
+    }
+
+    pub(super) fn info_acts(&self, place: Place, key: ProfileKey) -> Vec<CoverAct> {
+        let Some(item) = self.info_item(key) else {
+            return Vec::new();
+        };
+        let view = self.info.views.get(&key);
+        let user = matches!(item.kind, ChatKind::User | ChatKind::Bot);
+        let me = view.is_some_and(|v| v.me);
+        let bot = item.kind == ChatKind::Bot;
+        let deleted = view.is_some_and(|v| v.deleted);
+        let gifts = match item.compose {
+            Compose::Join { gift, .. } | Compose::MuteUnmute { gift, .. } => gift,
+            _ => user && !me && !bot && !deleted,
+        };
+        let muted = match view.and_then(|v| v.topic.as_ref()) {
+            Some(topic) => topic.muted,
+            None => item.muted,
+        };
+        cover_acts(ActsOf {
+            side: place == Place::Side,
+            me,
+            user,
+            muted,
+            calls: user && !bot && view.is_some_and(|v| v.info.can_call),
+            channel: item.kind == ChatKind::Channel,
+            out: item.rights.left,
+            discussion: view.is_some_and(|v| v.linked.is_some()) && item.kind == ChatKind::Channel,
+            admin: item.rights.creator || item.rights.admin,
+            group_call: item.rights.group_call,
+            gifts,
+            topic: key.topic.is_some(),
+        })
+    }
+
+    pub(super) fn has_actions(&self, place: Place, key: ProfileKey) -> bool {
+        !self.info_acts(place, key).is_empty()
+    }
+
+    /// `StatusLabel`: under the name, and whether it is a link to the members.
+    fn info_status(&self, key: ProfileKey, item: &DialogItem) -> (String, bool) {
+        let view = self.info.views.get(&key);
+        if key.topic.is_some() {
+            // `lng_forum_topic_...`: the topic's group.
+            return (format!("in {}", item.name), true);
+        }
+        if let Some(lastseen) = item.lastseen {
+            return (
+                present::lastseen_text(lastseen, chrono::Local::now()),
+                false,
+            );
+        }
+        let channel = item.kind == ChatKind::Channel;
+        if !channel && item.kind != ChatKind::Group {
+            return (item.status.clone(), false);
+        }
+        let people = self
+            .info
+            .people
+            .get(&(key.peer, tdr_data::profile::MembersOf::Recent));
+        let total = (view.and_then(|v| v.info.members))
+            .or_else(|| people.map(|p| p.total))
+            .unwrap_or(0);
+        if total <= 0 {
+            let text = match (channel, item.rights.public) {
+                (true, true) => "public channel",
+                (true, false) => "private channel",
+                (false, true) => "public group",
+                (false, false) => "private group",
+            };
+            return (text.into(), false);
+        }
+        if channel {
+            return (count_text(total, "subscriber", "subscribers"), false);
+        }
+        let online = people
+            .and_then(|p| crate::bridge::profile::online_text(total, &p.list, self.me_peer()));
+        (
+            online.unwrap_or_else(|| count_text(total, "member", "members")),
+            key.peer.kind == PeerKind::Channel,
+        )
+    }
+
+    fn info_look(&self, view: Option<&ProfileView>) -> Look {
+        let p = self.palette();
+        let set = view.and_then(|v| v.color.as_ref()).map(|color| {
+            if self.dark && !color.dark.is_empty() {
+                &color.dark
+            } else {
+                &color.light
+            }
+        });
+        let rgba = |v: u32| gpui::rgba((v << 8) | 0xff);
+        let faded = |color: Rgba, a: f32| Rgba {
+            a: color.a * a,
+            ..color
+        };
+        match set.filter(|s| !s.is_empty()) {
+            Some(set) => {
+                let edge = rgba(set[0]);
+                let center = rgba(*set.get(1).unwrap_or(&set[0]));
+                // White unless the edge is a light color.
+                let contrast = 1.05 / (luminance(edge) + 0.05);
+                let fg = if contrast >= 1.6 { WHITE } else { BLACK };
+                let pale = Color((fg.0 & 0xff_ff_ff_00) | 0xb4);
+                let bg = Rgba {
+                    r: mix(edge.r, 0., ACTION_BG_OPACITY),
+                    g: mix(edge.g, 0., ACTION_BG_OPACITY),
+                    b: mix(edge.b, 0., ACTION_BG_OPACITY),
+                    a: 1.,
+                };
+                Look {
+                    glow: Some((center, edge)),
+                    name: fg,
+                    status: pale,
+                    online: fg,
+                    buttons: fg,
+                    button_bg: bg,
+                    button_over: faded(c(fg), 0.125),
+                }
+            }
+            None => Look {
+                glow: None,
+                name: p.window_bold_fg,
+                status: p.window_sub_text_fg,
+                online: p.window_active_text_fg,
+                buttons: p.window_bold_fg,
+                button_bg: faded(c(p.box_bg), 1. - ACTION_BG_OPACITY),
+                button_over: faded(c(p.window_bg_over), 0.6),
+            },
+        }
+    }
+
+    /// What is over a page's content.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn info_header(
+        &self,
+        place: Place,
+        section: bool,
+        entry: &Entry,
+        (width, height): (f32, f32),
+        heights: (f32, f32),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let bar = match &entry.page {
+            InfoPage::Profile(key) => {
+                return self.info_cover(place, section, *key, (width, height), heights, window, cx);
+            }
+            InfoPage::Saved(_) => {
+                self.plain_bar(place, section, entry, "Saved Messages".into(), window, cx)
+            }
+            InfoPage::Media(_, kind) => {
+                let bar = if section || place == Place::Side {
+                    super::SECTION_BAR
+                } else {
+                    LAYER_BAR
+                };
+                let title = kind.title();
+                let selection = self.render_media_selection(
+                    super::ListId::Profile(place),
+                    *kind,
+                    bar,
+                    window,
+                    cx,
+                );
+                self.plain_bar(place, section, entry, title.into(), window, cx)
+                    .children(selection)
+            }
+            InfoPage::Members { peer, admins } => {
+                let channel = self
+                    .chat_item(*peer)
+                    .is_some_and(|c| c.kind == ChatKind::Channel);
+                let title = match (admins, channel) {
+                    (true, _) => "Administrators",
+                    (false, true) => "Subscribers",
+                    (false, false) => "Members",
+                };
+                self.plain_bar(place, section, entry, title.into(), window, cx)
+            }
+            InfoPage::Common(_) => {
+                self.plain_bar(place, section, entry, "Groups in common".into(), window, cx)
+            }
+            InfoPage::Similar(peer) => {
+                let bot = self
+                    .chat_item(*peer)
+                    .is_some_and(|c| c.kind == ChatKind::Bot);
+                let title = if bot {
+                    "Similar bots"
+                } else {
+                    "Similar channels"
+                };
+                self.plain_bar(place, section, entry, title.into(), window, cx)
+            }
+        };
+        let round = place == Place::Layer && !section;
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .w_full()
+            .when(round, |d| d.rounded_t(px(BOX_RADIUS)).overflow_hidden())
+            .occlude()
+            .child(bar)
+            .into_any_element()
+    }
+
+    /// `_back` (a section goes back to the chat with it).
+    pub(super) fn back_button(
+        &self,
+        place: Place,
+        section: bool,
+        colors: (Color, Color),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = match place {
+            Place::Layer => "info-back",
+            Place::Side => "info-side-back",
+        };
+        self.icon_button(
+            id,
+            Icon::Back,
+            (BACK_WIDTH, LAYER_BAR),
+            Some((
+                10.,
+                ((LAYER_BAR - icons::style_size(Icon::Back).1) / 2.).floor(),
+            )),
+            ((6., 8.), 40.),
+            colors,
+            window,
+            cx,
+            move |this, window, cx| {
+                if !this.info_back(place, window, cx) && section {
+                    this.layers.hide_all();
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .into_any_element()
+    }
+
+    /// `_close`: the layer goes, the column goes; a section has none.
+    pub(super) fn close_button(
+        &self,
+        place: Place,
+        section: bool,
+        colors: (Color, Color),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if section {
+            return None;
+        }
+        let id = match place {
+            Place::Layer => "info-close",
+            Place::Side => "info-side-close",
+        };
+        Some(
+            self.icon_button(
+                id,
+                Icon::InfoClose,
+                (CLOSE_WIDTH, LAYER_BAR),
+                None,
+                ((4., 8.), 40.),
+                colors,
+                window,
+                cx,
+                move |this, _, cx| match place {
+                    Place::Layer => this.layers.hide_all(),
+                    Place::Side => this.set_side(false, cx),
+                },
+            )
+            .into_any_element(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn info_cover(
+        &self,
+        place: Place,
+        section: bool,
+        key: ProfileKey,
+        (width, height): (f32, f32),
+        (_, full): (f32, f32),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette();
+        let round = place == Place::Layer && !section;
+        let mut cover = div()
+            .id("info-cover")
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(gpui::px(width))
+            .h(gpui::px(height))
+            .overflow_hidden()
+            .when(round, |d| d.rounded_t(px(BOX_RADIUS)))
+            .bg(c(p.box_divider_bg));
+        let Some(item) = self.info_item(key) else {
+            return cover
+                .children(self.close_button(
+                    place,
+                    section,
+                    (p.box_title_close_fg, p.box_title_close_fg_over),
+                    window,
+                    cx,
+                ))
+                .into_any_element();
+        };
+        let view = self.info.views.get(&key);
+        let look = self.info_look(view);
+        let acts = self.info_acts(place, key);
+        let actions = key.topic.is_none() && !acts.is_empty();
+        // `progressForHeight`: all of it goes into the bar before the buttons do.
+        let min = lg(LAYER_BAR) + if actions { lg(COVER_ACTIONS) } else { 0. };
+        let t = ((height - min) / (full - min).max(1.)).clamp(0., 1.);
+
+        let photo = mix(PHOTO * 0.25, PHOTO, t);
+        let photo_left = ((width - lg(photo)) / 2.).floor();
+        let photo_top = mix(-lg(PHOTO * 0.25), lg(PHOTO_TOP), t);
+        if let Some((center, edge)) = look.glow {
+            let scale = window.scale_factor();
+            let shift = lg(if actions {
+                GLOW_SHIFT
+            } else {
+                GLOW_SHIFT_NO_ACTIONS
+            });
+            let glow = icons::glow_image(
+                (width * scale).round() as u32,
+                (full * scale).round() as u32,
+                shift * scale,
+                center,
+                edge,
+            );
+            cover = cover.bg(edge).child(
+                img(glow)
+                    .absolute()
+                    .left_0()
+                    .top(gpui::px(((height - full) / 2.).round()))
+                    .w(gpui::px(width))
+                    .h(gpui::px(full))
+                    .when(round, |d| d.rounded_t(px(BOX_RADIUS))),
+            );
+        }
+        if let Some(id) = view.and_then(|v| v.info.pattern)
+            && t > 0.
+        {
+            cover = cover.children(self.cover_pattern(
+                id,
+                look.glow.is_some(),
+                (photo_left, photo_top, lg(photo)),
+                t,
+            ));
+        }
+        if t > 0. {
+            cover = cover.child(
+                div()
+                    .absolute()
+                    .left(gpui::px(photo_left))
+                    .top(gpui::px(photo_top.round()))
+                    .child(match view.and_then(|v| v.topic.as_ref()) {
+                        Some(topic) => self.topic_picture(topic, photo, p.window_bold_fg, window),
+                        None => self.chat_userpic(photo, &item),
+                    }),
+            );
+        }
+
+        // The name with its badges and the status.
+        let back = section || self.info.stack(place).pages.len() > 1;
+        let close = if section { 0. } else { lg(CLOSE_WIDTH) };
+        let most_left = |x: f32| if back { lg(BACK_WIDTH) } else { lg(x) };
+        let name = match view.and_then(|v| v.topic.as_ref()) {
+            Some(topic) => topic.title.clone(),
+            None => item.name.clone(),
+        };
+        let badge = if key.topic.is_some() {
+            crate::bridge::PeerBadge::None
+        } else {
+            item.badge
+        };
+        let verification = item.verification.filter(|_| key.topic.is_none());
+        let place_line = |own: f32, min_left: f32| {
+            let left_most = mix(most_left(min_left), lg(ACTION_PADDING), t);
+            let room = width - left_most - mix(close, lg(ACTION_PADDING), t);
+            let own = own.min(room.max(0.));
+            (mix(most_left(min_left), (width - own) / 2., t).floor(), own)
+        };
+        let name_w = text_width_emoji(window, &name, TITLE_FONT, FontWeight::SEMIBOLD).ceil()
+            + 2.
+            + self.badge_width(badge, window)
+            + self
+                .verification(verification, false, 2.)
+                .map_or(0., |(_, w)| w);
+        let (left, own) = place_line(name_w, TITLE_MIN.0);
+        let font = scale::font(TITLE_FONT);
+        cover = cover.child(
+            div()
+                .absolute()
+                .left(gpui::px(left))
+                .top(gpui::px(mix(lg(TITLE_MIN.1), lg(TITLE_TOP), t).round()))
+                .w(gpui::px(own))
+                .text_size(font.size)
+                .line_height(font.line_height())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c(look.name))
+                .child(self.name_sized(
+                    (&name, badge, verification),
+                    TITLE_FONT,
+                    look.glow.is_some(),
+                    2.,
+                    window,
+                )),
+        );
+        let (status, members) = self.info_status(key, &item);
+        let status_w =
+            text_width_emoji(window, &status, STATUS_FONT, FontWeight::NORMAL).ceil() + 2.;
+        let (left, own) = place_line(status_w, STATUS_MIN.0);
+        let font = scale::font(STATUS_FONT);
+        let status_fg = if status == "online" {
+            look.online
+        } else {
+            look.status
+        };
+        cover = cover.child(
+            div()
+                .id("info-status")
+                .absolute()
+                .left(gpui::px(left))
+                .top(gpui::px(mix(lg(STATUS_MIN.1), lg(STATUS_TOP), t).round()))
+                .w(gpui::px(own))
+                .text_size(font.size)
+                .line_height(font.line_height())
+                .text_color(c(status_fg))
+                .child(one_line(status))
+                .when(members, |d| {
+                    d.cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if key.topic.is_some() {
+                                this.show_peer_info(key.peer, cx);
+                            } else {
+                                let page = InfoPage::Members {
+                                    peer: key.peer,
+                                    admins: false,
+                                };
+                                this.push_page(place, page, cx);
+                            }
+                        }))
+                }),
+        );
+
+        if actions {
+            cover = cover
+                .child(self.cover_actions(place, key, &acts, &look, width, height, window, cx));
+        }
+        let colors = if look.glow.is_some() {
+            (look.name, look.name)
+        } else {
+            (p.box_title_close_fg, p.box_title_close_fg_over)
+        };
+        cover
+            .children(back.then(|| self.back_button(place, section, colors, window, cx)))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .children(self.close_button(place, section, colors, window, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// `TopBar::paintAnimatedPattern`.
+    fn cover_pattern(
+        &self,
+        id: i64,
+        colored: bool,
+        (left, top, photo): (f32, f32, f32),
+        t: f32,
+    ) -> Vec<AnyElement> {
+        let base = scale::get();
+        let unit = lg(1.);
+        let side = (lg(PATTERN) * base).round().max(1.) as u32;
+        // Black over a color, else grey.
+        let color = if colored {
+            gpui::black()
+        } else if self.dark {
+            gpui::hsla(0., 0., 0.5, 1.)
+        } else {
+            gpui::hsla(0., 0., 0.3, 1.)
+        };
+        let strength = if colored { 0.8 } else { 0.6 };
+        let (acx, acy) = (left + photo / 2., top + photo / 2.);
+        let points = pattern_points(left / unit, top / unit, photo / unit);
+        points
+            .into_iter()
+            .filter_map(|(x, y, size_at, start, end)| {
+                let gone = 1. - t;
+                let shown = if gone <= start {
+                    1.
+                } else {
+                    1. - ((gone - start) / (end - start)).clamp(0., 1.)
+                };
+                if shown <= 0. {
+                    return None;
+                }
+                let (mut x, mut y) = (x * unit, (y - 12. * gone) * unit);
+                let mut r = size_at / 2.;
+                if shown < 1. {
+                    x = acx + (x - acx) * shown;
+                    y = acy + (y - acy) * shown;
+                    r = PATTERN_MIN + (r - PATTERN_MIN) * shown;
+                }
+                let far = ((x - acx).hypot(y - acy) / (photo * 2.)).clamp(0., 1.);
+                let under = top + photo + PATTERN_MIN * unit;
+                let low = if y > under {
+                    1. - ((y - under) / (56. * unit)).clamp(0., 1.)
+                } else {
+                    1.
+                };
+                let mut alpha = t * (1. - far) * 0.5 * low;
+                if shown < 1. {
+                    alpha *= shown;
+                }
+                let half = lg(PATTERN) / 2. * (r / (size_at / 2.));
+                Some(
+                    div()
+                        .absolute()
+                        .left(gpui::px(x - half))
+                        .top(gpui::px(y - half))
+                        .size(gpui::px(half * 2.))
+                        .opacity(alpha * strength)
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    crate::custom_emoji::paint_still_in(
+                                        id, side, bounds, color, window,
+                                    );
+                                },
+                            )
+                            .size_full(),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
+    /// `TopBarActionButton`s.
+    #[allow(clippy::too_many_arguments)]
+    fn cover_actions(
+        &self,
+        place: Place,
+        key: ProfileKey,
+        acts: &[CoverAct],
+        look: &Look,
+        width: f32,
+        height: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (top, h) = actions_place(height);
+        let shown = h / lg(ACTION);
+        let count = acts.len() as f32;
+        let room = width - 2. * lg(ACTION_PADDING) - (count - 1.) * lg(ACTION_SPACE);
+        let own = (room / count).floor();
+        let icon_shown = ((shown - ICON_FADE) / (1. - ICON_FADE)).clamp(0., 1.);
+        let font = scale::font(ACTION_FONT);
+        let shadow = !self.dark && look.glow.is_none();
+        let side = lg(ACTION_ICON);
+        let button = |i: usize, act: CoverAct, cx: &mut Context<Self>| {
+            let (label, glyph) = act.look();
+            let id: gpui::SharedString =
+                format!("info-act-{}-{act:?}", place == Place::Side).into();
+            let over = self.button_hovered.as_ref() == Some(&id);
+            let hover_id = id.clone();
+            let press_id = id.clone();
+            let left = lg(ACTION_PADDING) + i as f32 * (own + lg(ACTION_SPACE));
+            let ripple = Rgba {
+                a: 0.125,
+                ..c(look.buttons)
+            };
+            div()
+                .id(id.clone())
+                .absolute()
+                .left(gpui::px(left))
+                .top(gpui::px(top))
+                .w(gpui::px(own))
+                .h(gpui::px(h))
+                .rounded(px(BOX_RADIUS))
+                .overflow_hidden()
+                .opacity(shown)
+                .bg(look.button_bg)
+                .when(shadow, |d| {
+                    d.shadow(vec![gpui::BoxShadow {
+                        color: gpui::hsla(0., 0., 0., 0.12),
+                        offset: point(gpui::px(0.), gpui::px(0.)),
+                        blur_radius: gpui::px(lg(1.)),
+                        spread_radius: gpui::px(0.),
+                    }])
+                })
+                .cursor_pointer()
+                .when(over, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .rounded(px(BOX_RADIUS))
+                            .bg(look.button_over),
+                    )
+                })
+                .children(self.ripple_layer_rgba(&id, own, h, ripple, false))
+                .when(icon_shown > 0., |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(gpui::px(((own - side) / 2.).floor()))
+                            .top(px(ACTION_ICON_TOP))
+                            .size(gpui::px(side))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(icon_shown)
+                            .child(icon(glyph, look.buttons, window)),
+                    )
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(2.))
+                        .right(px(2.))
+                        // It goes up with the bottom of the button.
+                        .top(gpui::px(lg(ACTION_TEXT_TOP) - (lg(ACTION) - h) / 2.))
+                        .flex()
+                        .justify_center()
+                        .text_size(font.size)
+                        .line_height(font.line_height())
+                        .text_color(c(look.buttons))
+                        .child(label),
+                )
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.button_hovered = Some(hover_id.clone());
+                    } else if this.button_hovered.as_ref() == Some(&hover_id) {
+                        this.button_hovered = None;
+                    }
+                    cx.notify();
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.press_button(press_id.clone(), (own / 2., h / 2.));
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.release_buttons();
+                        cx.notify();
+                    }),
+                )
+                .on_click(cx.listener(move |this, e: &gpui::ClickEvent, window, cx| {
+                    this.release_buttons();
+                    this.cover_clicked(key, act, e.position(), window, cx);
+                    cx.notify();
+                }))
+        };
+        let buttons: Vec<_> = acts
+            .iter()
+            .enumerate()
+            .map(|(i, act)| button(i, *act, cx))
+            .collect();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .children(buttons)
+            .into_any_element()
+    }
+
+    fn cover_clicked(
+        &mut self,
+        key: ProfileKey,
+        act: CoverAct,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let peer = key.peer;
+        match act {
+            CoverAct::Message => self.open_from_info(peer, None, window, cx),
+            CoverAct::Join => {
+                let _ = self.commands.send(Command::Join(peer));
+            }
+            CoverAct::Mute | CoverAct::Unmute => {
+                let mute = act == CoverAct::Mute;
+                let _ = self.commands.send(Command::SetMuted { peer, mute });
+            }
+            CoverAct::Discuss => {
+                let linked = (self.info.views.get(&key))
+                    .and_then(|v| v.linked.as_ref())
+                    .map(|l| l.peer);
+                if let Some(linked) = linked {
+                    self.open_from_info(linked, None, window, cx);
+                }
+            }
+            CoverAct::Leave => self.layers.show_layer(LayerBox::Leave(peer)),
+            CoverAct::More => self.open_profile_menu(key, at),
+            // Calls, gifts, editing and reports are sections of their own.
+            CoverAct::Call
+            | CoverAct::Manage
+            | CoverAct::LiveStream
+            | CoverAct::VideoChat
+            | CoverAct::Gift
+            | CoverAct::Report => self.show_toast("This is not available yet.", None),
+        }
+    }
+
+    /// A chat opens in place of the profile.
+    pub(super) fn open_from_info(
+        &mut self,
+        peer: PeerKey,
+        msg_id: Option<i32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.layers.hide_all();
+        self.go_to_original(peer, msg_id, window, cx);
+    }
+
+    /// "More" (`Filler::fillProfileActions`).
+    fn open_profile_menu(&mut self, key: ProfileKey, at: gpui::Point<gpui::Pixels>) {
+        let Some(item) = self.info_item(key) else {
+            return;
+        };
+        let peer = key.peer;
+        let view = self.info.views.get(&key);
+        let r = item.rights;
+        let stub = |label: &str, icon: Icon| MenuEntry::action(label, icon, MenuAction::ChatStub);
+        let mut e = Vec::new();
+        let user = item.kind == ChatKind::User;
+        let bot = item.kind == ChatKind::Bot;
+        let channel = item.kind == ChatKind::Channel;
+        if user && let Some(v) = view.filter(|v| !v.deleted) {
+            if v.contact {
+                e.push(stub("Edit contact", Icon::MenuEdit));
+            } else {
+                e.push(MenuEntry::action(
+                    "Add to contacts",
+                    Icon::MenuInvite,
+                    MenuAction::InfoAddContact(peer),
+                ));
+            }
+            e.push(stub("Share this contact", Icon::MenuShare));
+        }
+        if !user && !bot {
+            if r.admin && !r.left {
+                let label = if channel {
+                    "Manage Channel"
+                } else {
+                    "Manage group"
+                };
+                e.push(stub(label, Icon::MenuManage));
+            }
+            if view.is_some_and(|v| v.linked.is_some()) {
+                let label = if channel {
+                    "View discussion"
+                } else {
+                    "View channel"
+                };
+                e.push(MenuEntry::action(
+                    label,
+                    Icon::MenuDiscussion,
+                    MenuAction::InfoLinked(peer),
+                ));
+            }
+        }
+        if !r.noforwards {
+            e.push(stub("Export chat history", Icon::MenuExport));
+        }
+        if (user || bot)
+            && let Some(v) = view.filter(|v| !v.deleted)
+        {
+            let label = match (bot, v.info.blocked) {
+                (false, false) => "Block user",
+                (false, true) => "Unblock user",
+                (true, false) => "Stop and block bot",
+                (true, true) => "Restart bot",
+            };
+            let action = MenuAction::InfoBlock(peer, !v.info.blocked);
+            e.push(if v.info.blocked {
+                MenuEntry::action(label, Icon::MenuBlock, action)
+            } else {
+                MenuEntry::attention(label, Icon::MenuBlock, action)
+            });
+            if user && v.contact {
+                e.push(MenuEntry::attention(
+                    "Delete contact",
+                    Icon::MenuDelete,
+                    MenuAction::InfoDeleteContact(peer),
+                ));
+            }
+        }
+        if !user && !bot {
+            if !r.creator {
+                e.push(stub("Report", Icon::MenuReport));
+            }
+            if !r.left {
+                let label = if channel {
+                    "Leave channel"
+                } else {
+                    "Leave group"
+                };
+                e.push(MenuEntry::attention(
+                    label,
+                    Icon::MenuLeave,
+                    MenuAction::ChatLeave(peer),
+                ));
+            }
+        }
+        self.open_popup(PopupMenu::new(e, true, at).top_right_origin());
+    }
+
+    /// The width a badge takes after a name (`name_with_badge`).
+    fn badge_width(&self, badge: crate::bridge::PeerBadge, window: &Window) -> f32 {
+        use crate::bridge::PeerBadge as B;
+        let status = crate::custom_emoji::size_normal() as f32 / scale::get() + lg(4.);
+        match badge {
+            B::None => 0.,
+            B::Verified => icons::icon_width(Icon::VerifiedStar, window),
+            B::Premium => icons::icon_width(Icon::PremiumStar, window),
+            B::Status { verified, .. } => {
+                status
+                    + if verified {
+                        icons::icon_width(Icon::VerifiedStar, window)
+                    } else {
+                        0.
+                    }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buttons_follow_the_original() {
+        use CoverAct as A;
+        let user = ActsOf {
+            user: true,
+            calls: true,
+            gifts: true,
+            ..Default::default()
+        };
+        assert_eq!(cover_acts(user), [A::Message, A::Mute, A::Call, A::More]);
+        // The column has no calls and no menu.
+        let side = ActsOf { side: true, ..user };
+        assert_eq!(cover_acts(side), [A::Message, A::Mute, A::Gift]);
+        let channel = ActsOf {
+            channel: true,
+            out: true,
+            discussion: true,
+            ..Default::default()
+        };
+        assert_eq!(cover_acts(channel), [A::Join, A::Mute, A::Discuss, A::More]);
+        let group = ActsOf {
+            muted: true,
+            ..Default::default()
+        };
+        assert_eq!(cover_acts(group), [A::Unmute, A::Leave, A::More]);
+        let me = ActsOf {
+            user: true,
+            me: true,
+            ..Default::default()
+        };
+        assert_eq!(cover_acts(me), [A::Message]);
+    }
+}

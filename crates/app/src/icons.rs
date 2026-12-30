@@ -13,6 +13,31 @@ use tdr_theme::Color;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Icon {
+    // The profiles (`info.style`, `info_profile_top_bar.style`).
+    InfoAddMember,
+    InfoSearch,
+    InfoMembers,
+    InfoMediaPhoto,
+    InfoMediaVideo,
+    InfoMediaGif,
+    InfoMediaFile,
+    InfoMediaAudio,
+    InfoMediaLink,
+    InfoMediaVoice,
+    InfoCommonGroups,
+    InfoBlock,
+    InfoReport,
+    ProfileMessage,
+    ProfileMute,
+    ProfileUnmute,
+    ProfileCall,
+    ProfileGift,
+    ProfileJoin,
+    ProfileReport,
+    ProfileLeave,
+    ProfileLiveStream,
+    ProfileMore,
+    ProfileManage,
     // The Downloads bar and the media lists (`overview.style`).
     DialogsDownloads,
     FastToOriginal,
@@ -474,6 +499,30 @@ impl Icon {
     fn source(self) -> Source {
         match self {
             Icon::Folder(f) => Source::Png(folder_files(f)),
+            Icon::InfoAddMember => Source::Png(icon_bytes!("info__info_add_member")),
+            Icon::InfoSearch => Source::Png(icon_bytes!("info__info_search")),
+            Icon::InfoMembers => Source::Png(icon_bytes!("info__info_members")),
+            Icon::InfoMediaPhoto => Source::Png(icon_bytes!("info__info_media_photo")),
+            Icon::InfoMediaVideo => Source::Png(icon_bytes!("info__info_media_video")),
+            Icon::InfoMediaGif => Source::Png(icon_bytes!("info__info_media_gif")),
+            Icon::InfoMediaFile => Source::Png(icon_bytes!("info__info_media_file")),
+            Icon::InfoMediaAudio => Source::Png(icon_bytes!("info__info_media_audio")),
+            Icon::InfoMediaLink => Source::Png(icon_bytes!("info__info_media_link")),
+            Icon::InfoMediaVoice => Source::Png(icon_bytes!("info__info_media_voice")),
+            Icon::InfoCommonGroups => Source::Png(icon_bytes!("info__info_common_groups")),
+            Icon::InfoBlock => Source::Png(icon_bytes!("info__info_block")),
+            Icon::InfoReport => Source::Png(icon_bytes!("info__info_report")),
+            Icon::ProfileMore => Source::Png(icon_bytes!("profile__profile_more")),
+            Icon::ProfileManage => Source::Png(icon_bytes!("profile__profile_manage")),
+            Icon::ProfileMessage => svg_bytes!("profile__message", 23, 23),
+            Icon::ProfileMute => svg_bytes!("profile__mute", 23, 23),
+            Icon::ProfileUnmute => svg_bytes!("profile__unmute", 23, 23),
+            Icon::ProfileCall => svg_bytes!("profile__call", 23, 23),
+            Icon::ProfileGift => svg_bytes!("profile__gift", 23, 23),
+            Icon::ProfileJoin => svg_bytes!("profile__join", 23, 23),
+            Icon::ProfileReport => svg_bytes!("profile__report", 23, 23),
+            Icon::ProfileLeave => svg_bytes!("profile__leave", 23, 23),
+            Icon::ProfileLiveStream => svg_bytes!("profile__live_stream", 23, 23),
             Icon::TopBarSearch => Source::Png(icon_bytes!("top_bar_search")),
             Icon::TopBarCall => Source::Png(icon_bytes!("top_bar_call")),
             Icon::TopBarProfile => Source::Png(icon_bytes!("top_bar_profile")),
@@ -1503,6 +1552,47 @@ pub fn radial_image(w: u32, h: u32, center: gpui::Rgba, edge: gpui::Rgba) -> Arc
         out
     )]));
     *last = Some((key, image.clone()));
+    image
+}
+
+/// `Ui::CreateTopBgGradient` with its middle `shift` device pixels higher: a
+/// profile's header. A few are kept (the layer and the column have their own).
+pub fn glow_image(
+    w: u32,
+    h: u32,
+    shift: f32,
+    center: gpui::Rgba,
+    edge: gpui::Rgba,
+) -> Arc<RenderImage> {
+    type Key = (u32, u32, u32, u32, u32);
+    static KEPT: Mutex<Vec<(Key, Arc<RenderImage>)>> = Mutex::new(Vec::new());
+    let (w, h) = (w.max(1), h.max(1));
+    let key = (w, h, shift.to_bits(), u32::from(center), u32::from(edge));
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, image)) = kept.iter().find(|(k, _)| *k == key) {
+        return image.clone();
+    }
+    let (cx, cy) = (w as f32 / 2., h as f32 / 2. - shift);
+    let radius = h as f32 / 2.;
+    let out = image::RgbaImage::from_fn(w, h, |x, y| {
+        let away = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy) / radius;
+        let t = away.min(1.);
+        let mix = |a: f32, b: f32| ((a + (b - a) * t) * 255.).round() as u8;
+        // GPUI expects BGRA.
+        image::Rgba([
+            mix(center.b, edge.b),
+            mix(center.g, edge.g),
+            mix(center.r, edge.r),
+            255,
+        ])
+    });
+    let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+        out
+    )]));
+    if kept.len() >= 4 {
+        kept.remove(0);
+    }
+    kept.push((key, image.clone()));
     image
 }
 

@@ -1,0 +1,1520 @@
+//! What is in a profile (`Info::Profile::InnerWidget`): the details, what was
+//! shared, the actions and a group's members, in tdesktop's order.
+
+use chrono::{Datelike, Timelike};
+use gpui::{
+    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder,
+};
+use tdr_data::describe::PeerKind as ChatKind;
+use tdr_data::profile::Birthday;
+use tdr_data::tdr_storage::PeerKey;
+use tdr_theme::Color;
+
+use super::{Entry, InfoPage, MediaKind, Place};
+use crate::bridge::profile::{ProfileKey, ProfileView, Request};
+use crate::icons::{Icon, icon};
+use crate::one_line::one_line;
+use crate::present::count_text;
+use crate::rich_text::{Kind, Link, TextEntity};
+use crate::scale::{self, lg, px};
+use crate::ui::layers::LayerBox;
+use crate::ui::message_text::TextKey;
+use crate::ui::settings::CoverLabel;
+use crate::ui::{MainView, c};
+
+/// `infoProfileSkip`.
+const SKIP: f32 = 7.;
+/// `infoProfileLabeledPadding`.
+const LABELED: [f32; 4] = [23., 9., 20., 7.];
+/// `infoProfileButton.padding`; a row is a 20 px line in it.
+const ROW_TOP: f32 = 10.;
+const ROW_BOTTOM: f32 = 8.;
+const ROW_LINE: f32 = 20.;
+pub(super) const ROW_LEFT: f32 = 79.;
+const MAIN_LEFT: f32 = 23.;
+/// `infoSharedMediaButtonIconPosition`, `infoProfileLabeledButtonQr`.
+const ICON_AT: (f32, f32) = (20., 3.);
+const QR: f32 = 34.;
+const QR_INSET: f32 = 5.;
+const FONT: f32 = 14.;
+const LABEL_FONT: f32 = 13.;
+const CHANNEL_PHOTO: f32 = 42.;
+
+/// Keys of the selectable texts (the settings' labels take -1..-9).
+pub(in crate::ui) const FIRST_KEY: i32 = -20;
+const PHONE: i32 = 0;
+const ABOUT: i32 = 1;
+const USERNAME: i32 = 2;
+const BIRTHDAY: i32 = 3;
+const LOCATION: i32 = 4;
+const NOTE: i32 = 5;
+const LINK: i32 = 6;
+
+fn text_key(place: Place, key: ProfileKey, slot: i32) -> TextKey {
+    let place = if place == Place::Side { 10 } else { 0 };
+    let topic = if key.topic.is_some() { 20 } else { 0 };
+    (key.peer, FIRST_KEY - slot - place - topic)
+}
+
+fn slot_of(key: i32) -> i32 {
+    (FIRST_KEY - key) % 10
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// `BirthdayText`, `BirthdayValue`: the date with the age, and its label.
+fn birthday_text(b: Birthday, today: (i32, u32, u32)) -> (String, &'static str) {
+    let month = MONTHS[(b.month as usize).clamp(1, 12) - 1];
+    let mut date = format!("{month} {}", b.day);
+    if let Some(year) = b.year {
+        date.push_str(&format!(", {year}"));
+    }
+    let years = b.age(today).filter(|a| *a > 0).map(|age| {
+        if age == 1 {
+            "(1 year old)".to_string()
+        } else {
+            format!("({age} years old)")
+        }
+    });
+    let is_today = b.is_today(today);
+    let text = match (is_today, years) {
+        (true, Some(years)) => format!("\u{1f382} {date}\n{years}"),
+        (true, None) => format!("\u{1f382} {date}"),
+        (false, Some(years)) => format!("{date} {years}"),
+        (false, None) => date,
+    };
+    let label = if is_today {
+        "Birthday today"
+    } else {
+        "Date of birth"
+    };
+    (text, label)
+}
+
+/// `OpensInText`.
+fn opens_text(minutes: i32) -> String {
+    let hours = (minutes + 59) / 60;
+    if minutes < 60 {
+        format!("opens in {}", count_text(minutes, "minute", "minutes"))
+    } else if hours < 24 {
+        format!("opens in {}", count_text(hours, "hour", "hours"))
+    } else {
+        format!("opens in {}", count_text((hours + 23) / 24, "day", "days"))
+    }
+}
+
+impl MainView {
+    /// Everything under a profile's header.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn profile_body(
+        &self,
+        place: Place,
+        entry: &Entry,
+        key: ProfileKey,
+        width: f32,
+        viewport: (f32, f32),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut body = div().w(gpui::px(width)).flex().flex_col();
+        let Some(view) = self.info.views.get(&key) else {
+            return body;
+        };
+        let mut blocks: Vec<Div> = Vec::new();
+        let skip = || div().flex_none().h(px(SKIP));
+        let block = |rows: Vec<AnyElement>| {
+            div()
+                .flex()
+                .flex_col()
+                .child(skip())
+                .children(rows)
+                .child(skip())
+        };
+        if view.info.unofficial && !view.me {
+            blocks.push(self.unofficial_warning(view, width, window));
+        }
+        if let Some(channel) = self.personal_channel(place, view, width, window, cx) {
+            blocks.push(block(vec![channel]));
+        }
+        let details = self.details(place, entry, view, width, window, cx);
+        if !details.is_empty() {
+            blocks.push(block(details));
+        }
+        let shared = self.shared_rows(place, view, width, window, cx);
+        if !shared.is_empty() {
+            blocks.push(block(shared));
+        }
+        if key.topic.is_none() {
+            let manage = self.channel_rows(place, view, width, window, cx);
+            if !manage.is_empty() {
+                blocks.push(block(manage));
+            }
+            blocks.extend(
+                (self.action_blocks(place, view, width, window, cx))
+                    .into_iter()
+                    .map(block),
+            );
+            if view.item.kind == ChatKind::Group
+                && let Some(members) =
+                    self.members_block(place, entry, key.peer, width, viewport, window, cx)
+            {
+                blocks.push(members);
+            }
+        }
+        for (i, one) in blocks.into_iter().enumerate() {
+            if i > 0 {
+                body = body.child(self.settings_divider());
+            }
+            body = body.child(one);
+        }
+        body
+    }
+
+    /// What is kept in Saved Messages.
+    pub(super) fn saved_body(
+        &self,
+        place: Place,
+        key: ProfileKey,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let rows = match self.info.views.get(&key) {
+            Some(view) => self.media_buttons(place, view, width, window, cx),
+            None => Vec::new(),
+        };
+        div()
+            .w(gpui::px(width))
+            .flex()
+            .flex_col()
+            .py(px(SKIP))
+            .children(rows)
+    }
+
+    /// `lng_unofficial_security_risk`.
+    fn unofficial_warning(&self, view: &ProfileView, width: f32, window: &Window) -> Div {
+        let p = self.palette();
+        let font = scale::font(LABEL_FONT);
+        let name = if view.first_name.is_empty() {
+            view.item.name.clone()
+        } else {
+            view.first_name.clone()
+        };
+        div()
+            .w(gpui::px(width))
+            .flex()
+            .gap(px(12.))
+            .px(px(LABELED[0]))
+            .py(px(12.))
+            .child(icon(Icon::MenuReport, p.attention_button_fg, window).flex_none())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(gpui::px(0.))
+                    .text_size(font.size)
+                    .line_height(font.line_height())
+                    .text_color(c(p.window_sub_text_fg))
+                    .child(format!(
+                        "{name} uses an unofficial Telegram client \u{2014} messages to this \
+                         user may be less secure."
+                    )),
+            )
+    }
+
+    /// A selectable value over its label (`CreateTextWithLabel`).
+    #[allow(clippy::too_many_arguments)]
+    fn detail(
+        &self,
+        key: TextKey,
+        (text, entities): (&str, &[TextEntity]),
+        label: AnyElement,
+        copy: &'static str,
+        width: f32,
+        button: Option<AnyElement>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette();
+        let [l, t, r, b] = LABELED;
+        let room = width - lg(l) - lg(r) - if button.is_some() { lg(QR) } else { 0. };
+        let value = self.selectable_rich(
+            key,
+            text,
+            entities,
+            (FONT, p.window_fg, p.window_active_text_fg),
+            room,
+            CoverLabel::Info(copy),
+            window,
+            cx,
+        );
+        let font = scale::font(LABEL_FONT);
+        div()
+            .relative()
+            .flex_none()
+            .w(gpui::px(width))
+            .pl(px(l))
+            .pt(px(t))
+            .pr(px(r))
+            .pb(px(b))
+            .flex()
+            .flex_col()
+            .child(div().w(gpui::px(room)).child(value))
+            .child(
+                div()
+                    .w(gpui::px(room))
+                    .text_size(font.size)
+                    .line_height(font.line_height())
+                    .text_color(c(p.window_sub_text_fg))
+                    .child(label),
+            )
+            .children(button.map(|b| {
+                div()
+                    .absolute()
+                    .right(px(QR_INSET))
+                    .top_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .child(b)
+            }))
+            .into_any_element()
+    }
+
+    fn qr_button(&self, place: Place, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette();
+        let id = match place {
+            Place::Layer => "info-qr",
+            Place::Side => "info-side-qr",
+        };
+        self.icon_button(
+            id,
+            Icon::MenuQrCode,
+            (QR, QR),
+            None,
+            ((0., 0.), QR),
+            (p.window_active_text_fg, p.window_active_text_fg),
+            window,
+            cx,
+            |this, _, _| this.show_toast("QR codes are not available yet.", None),
+        )
+        .into_any_element()
+    }
+
+    /// `DetailsFiller::setupInfo`.
+    fn details(
+        &self,
+        place: Place,
+        entry: &Entry,
+        view: &ProfileView,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        let key = |slot| text_key(place, view.key, slot);
+        let plain = |label: &'static str| div().child(label).into_any_element();
+        let mention = |text: &str| {
+            vec![TextEntity {
+                range: 0..text.len(),
+                kind: Kind::Mention,
+            }]
+        };
+        let about = |this: &Self, label, cx: &mut Context<Self>| {
+            this.detail(
+                key(ABOUT),
+                (&view.about.0, &view.about.1),
+                plain(label),
+                "Copy Text",
+                width,
+                None,
+                window,
+                cx,
+            )
+        };
+        if let Some(topic) = &view.topic {
+            let base = match view.info.usernames.first() {
+                Some(name) => format!("t.me/{name}"),
+                None => format!("t.me/c/{}", view.key.peer.id),
+            };
+            let link = format!("{base}/{}", topic.id);
+            let label = if view.info.usernames.is_empty() {
+                "This topic link will only work for group members"
+            } else {
+                "Link"
+            };
+            rows.push(self.detail(
+                key(LINK),
+                (&link, &mention(&link)),
+                plain(label),
+                "Copy Link",
+                width,
+                Some(self.qr_button(place, window, cx)),
+                window,
+                cx,
+            ));
+            return rows;
+        }
+        let person = matches!(view.item.kind, ChatKind::User | ChatKind::Bot);
+        if person {
+            if view.deleted {
+                return rows;
+            }
+            let hidden = view.info.usernames.is_empty() && view.about.0.is_empty();
+            if !view.bot && (view.phone.is_some() || (hidden && view.info.full)) {
+                let text = view.phone.clone().unwrap_or_else(|| "Hidden".into());
+                rows.push(self.detail(
+                    key(PHONE),
+                    (&text, &[]),
+                    plain("Mobile"),
+                    "Copy Phone Number",
+                    width,
+                    None,
+                    window,
+                    cx,
+                ));
+            }
+            if !view.about.0.is_empty() {
+                rows.push(about(self, if view.bot { "About" } else { "Bio" }, cx));
+            }
+            if let Some(name) = view.info.usernames.first() {
+                let text = format!("@{name}");
+                let label = self.usernames_label(place, view, cx);
+                rows.push(self.detail(
+                    key(USERNAME),
+                    (&text, &mention(&text)),
+                    label,
+                    "Copy Username",
+                    width,
+                    Some(self.qr_button(place, window, cx)),
+                    window,
+                    cx,
+                ));
+            }
+            if let Some(birthday) = view.info.birthday {
+                let now = chrono::Local::now();
+                let (text, label) = birthday_text(birthday, (now.year(), now.month(), now.day()));
+                rows.push(self.detail(
+                    key(BIRTHDAY),
+                    (&text, &[]),
+                    plain(label),
+                    "Copy Text",
+                    width,
+                    None,
+                    window,
+                    cx,
+                ));
+            }
+            rows.extend(self.working_hours(place, entry, view, width, cx));
+            if let Some((text, entities)) = view.note.as_ref().filter(|n| !n.0.is_empty()) {
+                let label = div()
+                    .flex()
+                    .justify_between()
+                    .child("Notes")
+                    .child("only visible to you")
+                    .into_any_element();
+                rows.push(self.detail(
+                    key(NOTE),
+                    (text, entities),
+                    label,
+                    "Copy Text",
+                    width,
+                    None,
+                    window,
+                    cx,
+                ));
+            }
+        } else if let Some(name) = view.info.usernames.first() {
+            let link = format!("t.me/{name}");
+            let label = if view.info.usernames.len() > 1 {
+                self.usernames_label(place, view, cx)
+            } else {
+                plain("Link")
+            };
+            rows.push(self.detail(
+                key(LINK),
+                (&link, &mention(&link)),
+                label,
+                "Copy Link",
+                width,
+                Some(self.qr_button(place, window, cx)),
+                window,
+                cx,
+            ));
+        }
+        if let Some(place_at) = &view.info.location
+            && !place_at.address.is_empty()
+        {
+            let text = &place_at.address;
+            let link = if place_at.point.is_some() {
+                mention(text)
+            } else {
+                Vec::new()
+            };
+            rows.push(self.detail(
+                key(LOCATION),
+                (text, &link),
+                plain("Location"),
+                "Copy Text",
+                width,
+                None,
+                window,
+                cx,
+            ));
+        }
+        if !person && !view.about.0.is_empty() {
+            rows.push(about(self, "Description", cx));
+        }
+        // "View Channel", "View Group": not when it is the chat beside.
+        let opened = place == Place::Side && self.selected == Some(view.key.peer);
+        let main = match view.item.kind {
+            ChatKind::Channel if !opened => Some("VIEW CHANNEL"),
+            ChatKind::Group if !opened && view.item.rights.left => Some("VIEW GROUP"),
+            _ => None,
+        };
+        if let Some(text) = main {
+            let peer = view.key.peer;
+            rows.push(
+                self.main_row(place, "view", text, width, cx, move |this, window, cx| {
+                    this.open_from_info(peer, None, window, cx);
+                }),
+            );
+        }
+        rows
+    }
+
+    /// "Username", or "also @b, @c": a click copies the link.
+    fn usernames_label(
+        &self,
+        place: Place,
+        view: &ProfileView,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let others = view.info.usernames.get(1..).unwrap_or_default();
+        if others.is_empty() {
+            return div().child("Username").into_any_element();
+        }
+        let p = self.palette();
+        let mut line = div().flex().flex_wrap().child("also\u{a0}");
+        for (i, name) in others.iter().enumerate() {
+            let link = format!("https://t.me/{name}");
+            let comma = if i + 1 < others.len() { ",\u{a0}" } else { "" };
+            line = line
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "info-also-{}-{i}",
+                            place == Place::Side
+                        )))
+                        .text_color(c(p.window_active_text_fg))
+                        .cursor_pointer()
+                        .child(format!("@{name}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.copy_link(&link, cx);
+                        })),
+                )
+                .child(comma);
+        }
+        line.into_any_element()
+    }
+
+    fn copy_link(&mut self, link: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.to_string()));
+        self.show_toast(
+            "Link copied to clipboard.",
+            Some(crate::toast::ToastIcon::Copy),
+        );
+        cx.notify();
+    }
+
+    /// `CreateWorkingHours`.
+    fn working_hours(
+        &self,
+        place: Place,
+        entry: &Entry,
+        view: &ProfileView,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let hours = view
+            .info
+            .hours
+            .as_ref()
+            .filter(|h| !h.intervals.is_empty())?;
+        let p = self.palette();
+        let now = chrono::Local::now();
+        let ours = view.zone_delta;
+        let today = now.weekday().num_days_from_monday() as i32;
+        let minute = today * 24 * 60 + (now.hour() * 60 + now.minute()) as i32;
+        let opens = hours.opens_in(ours, minute);
+        let delta = if entry.hours_theirs { 0 } else { ours };
+        // Today where the hours are shown.
+        let shown_today = if entry.hours_theirs {
+            (minute - ours).rem_euclid(7 * 24 * 60) / (24 * 60)
+        } else {
+            today
+        };
+        let (state, color) = if opens == 0 {
+            ("Open", p.box_text_fg_good)
+        } else {
+            ("Closed", p.box_text_fg_error)
+        };
+        let right = if entry.hours_open || opens == 0 {
+            hours.day_text(shown_today, delta)
+        } else {
+            opens_text(opens)
+        };
+        let [l, t, r, b] = LABELED;
+        let font = scale::font(FONT);
+        let small = scale::font(LABEL_FONT);
+        let line = |left: String, left_fg: Color, right: String| {
+            div()
+                .w_full()
+                .flex()
+                .justify_between()
+                .items_start()
+                .child(div().text_color(c(left_fg)).child(left))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .text_color(c(p.window_sub_text_fg))
+                        .children(right.lines().map(str::to_string).collect::<Vec<_>>()),
+                )
+        };
+        let mut days = div().w_full().flex().flex_col();
+        if entry.hours_open {
+            const NAMES: [&str; 7] = [
+                "Monday",
+                "Tuesday",
+                "Wednesday",
+                "Thursday",
+                "Friday",
+                "Saturday",
+                "Sunday",
+            ];
+            for i in 1..7 {
+                let day = (shown_today + i) % 7;
+                days = days.child(
+                    line(
+                        NAMES[day as usize].into(),
+                        p.window_fg,
+                        hours.day_text(day, delta),
+                    )
+                    .pt(px(6.)),
+                );
+            }
+        }
+        let theirs = entry.hours_theirs;
+        let switch = (ours != 0).then(|| {
+            div()
+                .id(SharedString::from(format!(
+                    "info-hours-zone-{}",
+                    place == Place::Side
+                )))
+                .px(px(6.))
+                .rounded(px(9.))
+                .bg(c(p.window_bg_over))
+                .text_color(c(p.window_active_text_fg))
+                .text_size(scale::font(11.).size)
+                .cursor_pointer()
+                .child(if theirs { "local time" } else { "my time" })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(e) = this.info.stack_mut(place).pages.last_mut() {
+                        e.hours_theirs = !e.hours_theirs;
+                    }
+                    cx.notify();
+                }))
+        });
+        Some(
+            div()
+                .id(SharedString::from(format!(
+                    "info-hours-{}",
+                    place == Place::Side
+                )))
+                .flex_none()
+                .w(gpui::px(width))
+                .pl(px(l))
+                .pt(px(t))
+                .pr(px(r))
+                .pb(px(b))
+                .cursor_pointer()
+                .text_size(font.size)
+                .line_height(font.line_height())
+                .child(line(state.into(), color, right))
+                .child(days)
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_between()
+                        .text_size(small.size)
+                        .line_height(small.line_height())
+                        .text_color(c(p.window_sub_text_fg))
+                        .child("Business hours")
+                        .children(switch),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(e) = this.info.stack_mut(place).pages.last_mut() {
+                        e.hours_open = !e.hours_open;
+                    }
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// The person's own channel with its last post (`setupPersonalChannel`).
+    fn personal_channel(
+        &self,
+        place: Place,
+        view: &ProfileView,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let channel = view.personal.as_deref()?;
+        let p = self.palette();
+        let id: SharedString = format!("info-channel-{}", place == Place::Side).into();
+        let font = scale::font(FONT);
+        let small = scale::font(LABEL_FONT);
+        let peer = channel.peer;
+        let over = self.button_hovered.as_ref() == Some(&id);
+        Some(
+            self.hovered_row(id, width, None, cx, move |this, window, cx| {
+                this.open_from_info(peer, None, window, cx);
+            })
+            .when(over, |d| d.bg(c(p.window_bg_over)))
+            .pl(px(ROW_LEFT))
+            .pt(px(LABELED[1]))
+            .pr(px(LABELED[2]))
+            .pb(px(LABELED[3]))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(18.))
+                    .top(px(LABELED[1]))
+                    .child(self.chat_userpic(CHANNEL_PHOTO, channel)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .text_size(font.size)
+                    .line_height(font.line_height())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(gpui::px(0.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(p.window_bold_fg))
+                            .child(self.name_sized(
+                                (&channel.name, channel.badge, channel.verification),
+                                FONT,
+                                false,
+                                2.,
+                                window,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(small.size)
+                            .text_color(c(p.window_sub_text_fg))
+                            .child(channel.status.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(font.size)
+                    .line_height(font.line_height())
+                    .child(self.render_last_line(
+                        &channel.last,
+                        p.window_sub_text_fg,
+                        p.window_active_text_fg,
+                        window,
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(small.size)
+                    .line_height(small.line_height())
+                    .text_color(c(p.window_sub_text_fg))
+                    .child("Channel"),
+            )
+            .into_any_element(),
+        )
+    }
+
+    /// A row that lights up under the mouse and ripples (`SettingsButton`).
+    pub(super) fn hovered_row(
+        &self,
+        id: SharedString,
+        width: f32,
+        height: Option<f32>,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<Div> {
+        let p = self.palette();
+        let over = self.button_hovered.as_ref() == Some(&id);
+        let ripple =
+            height.and_then(|h| self.ripple_layer(&id, width, h, p.window_bg_ripple, false));
+        let (hover_id, press_id) = (id.clone(), id.clone());
+        let half = height.unwrap_or(0.) / 2.;
+        div()
+            .id(id)
+            .relative()
+            .flex_none()
+            .w(gpui::px(width))
+            .when_some(height, |d, h| d.h(gpui::px(h)).overflow_hidden())
+            .cursor_pointer()
+            .when(over, |d| d.bg(c(p.window_bg_over)))
+            .children(ripple)
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.button_hovered = Some(hover_id.clone());
+                } else if this.button_hovered.as_ref() == Some(&hover_id) {
+                    this.button_hovered = None;
+                }
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.press_button(press_id.clone(), (width / 2., half));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.release_buttons();
+                    cx.notify();
+                }),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.release_buttons();
+                on_click(this, window, cx);
+                cx.notify();
+            }))
+    }
+
+    /// `AddActionButton`: an icon (none: `infoProfileButton`'s empty place) and a
+    /// text.
+    #[allow(clippy::too_many_arguments)]
+    fn info_row(
+        &self,
+        place: Place,
+        id: &str,
+        glyph: Option<Icon>,
+        text: String,
+        (fg, left, weight): (Color, f32, FontWeight),
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let p = self.palette();
+        let id: SharedString = format!("info-row-{}-{id}", place == Place::Side).into();
+        let height = lg(ROW_TOP) + lg(ROW_LINE) + lg(ROW_BOTTOM);
+        let font = scale::font(FONT);
+        // The menu's icons (24 px) stand where the 32 px ones have their middle.
+        let glyph = glyph.map(|glyph| {
+            let (w, h) = crate::icons::style_size(glyph);
+            let shift = |size: f32| ((32. - size) / 2.).max(0.).floor();
+            div()
+                .absolute()
+                .left(px(ICON_AT.0 + shift(w)))
+                .top(px(ICON_AT.1 + shift(h)))
+                .child(icon(glyph, p.window_bold_fg, window))
+        });
+        self.hovered_row(id, width, Some(height), cx, on_click)
+            .children(glyph)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(left))
+                    .right(px(8.))
+                    .top(px(ROW_TOP))
+                    .h(px(ROW_LINE))
+                    .flex()
+                    .items_center()
+                    .text_size(font.size)
+                    .line_height(font.line_height())
+                    .font_weight(weight)
+                    .text_color(c(fg))
+                    .child(one_line(text)),
+            )
+            .into_any_element()
+    }
+
+    /// `AddMainButton`.
+    fn main_row(
+        &self,
+        place: Place,
+        id: &str,
+        text: &str,
+        width: f32,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let p = self.palette();
+        let font = scale::font(FONT);
+        let id: SharedString = format!("info-row-{}-{id}", place == Place::Side).into();
+        let height = lg(ROW_TOP) + lg(ROW_LINE) + lg(ROW_BOTTOM);
+        self.hovered_row(id, width, Some(height), cx, on_click)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(MAIN_LEFT))
+                    .top(px(ROW_TOP))
+                    .h(px(ROW_LINE))
+                    .flex()
+                    .items_center()
+                    .text_size(font.size)
+                    .line_height(font.line_height())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(p.light_button_fg))
+                    .child(text.to_string()),
+            )
+            .into_any_element()
+    }
+
+    /// `AddMediaButton`s: what the chat has.
+    fn media_buttons(
+        &self,
+        place: Place,
+        view: &ProfileView,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let p = self.palette();
+        let n = &view.counts;
+        let key = view.key;
+        let kinds = [
+            (
+                MediaKind::Photo,
+                n.photos,
+                Icon::InfoMediaPhoto,
+                "photo",
+                "photos",
+            ),
+            (
+                MediaKind::Video,
+                n.videos,
+                Icon::InfoMediaVideo,
+                "video",
+                "videos",
+            ),
+            (
+                MediaKind::File,
+                n.files,
+                Icon::InfoMediaFile,
+                "file",
+                "files",
+            ),
+            (
+                MediaKind::Music,
+                n.music,
+                Icon::InfoMediaAudio,
+                "audio file",
+                "audio files",
+            ),
+            (
+                MediaKind::Link,
+                n.links,
+                Icon::InfoMediaLink,
+                "shared link",
+                "shared links",
+            ),
+            (
+                MediaKind::Poll,
+                n.polls,
+                Icon::MenuCreatePoll,
+                "poll",
+                "polls",
+            ),
+            (
+                MediaKind::Voice,
+                n.voice,
+                Icon::InfoMediaVoice,
+                "voice message",
+                "voice messages",
+            ),
+            (MediaKind::Gif, n.gifs, Icon::InfoMediaGif, "GIF", "GIFs"),
+        ];
+        let look = (p.window_bold_fg, ROW_LEFT, FontWeight::NORMAL);
+        let mut rows = Vec::new();
+        for (kind, count, glyph, one, many) in kinds {
+            if count <= 0 {
+                continue;
+            }
+            rows.push(self.info_row(
+                place,
+                one,
+                Some(glyph),
+                count_text(count, one, many),
+                look,
+                width,
+                window,
+                cx,
+                move |this, _, cx| this.push_page(place, InfoPage::Media(key, kind), cx),
+            ));
+        }
+        rows
+    }
+
+    /// `SetupSharedMedia`: with the groups in common and the similar ones.
+    fn shared_rows(
+        &self,
+        place: Place,
+        view: &ProfileView,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let p = self.palette();
+        let peer = view.key.peer;
+        let look = (p.window_bold_fg, ROW_LEFT, FontWeight::NORMAL);
+        let mut rows = Vec::new();
+        if view.key.topic.is_none() && view.info.gifts > 0 {
+            rows.push(self.info_row(
+                place,
+                "gifts",
+                Some(Icon::MenuGiftPremium),
+                count_text(view.info.gifts, "gift", "gifts"),
+                look,
+                width,
+                window,
+                cx,
+                |this, _, _| this.show_toast("Gifts are not available yet.", None),
+            ));
+        }
+        rows.extend(self.media_buttons(place, view, width, window, cx));
+        if view.key.topic.is_some() {
+            return rows;
+        }
+        if view.info.common_groups > 0 && !view.me {
+            let text = count_text(
+                view.info.common_groups,
+                "group in common",
+                "groups in common",
+            );
+            rows.push(self.info_row(
+                place,
+                "common",
+                Some(Icon::InfoCommonGroups),
+                text,
+                look,
+                width,
+                window,
+                cx,
+                move |this, _, cx| this.push_page(place, InfoPage::Common(peer), cx),
+            ));
+        }
+        let similar = (self.info.similar.get(&peer))
+            .map_or(0, |(list, total)| (*total).max(list.len() as i32));
+        if similar > 0 && matches!(view.item.kind, ChatKind::Channel | ChatKind::Bot) {
+            let (glyph, one, many) = if view.bot {
+                (Icon::MenuProfile, "similar bot", "similar bots")
+            } else {
+                (Icon::MenuChannel, "similar channel", "similar channels")
+            };
+            rows.push(self.info_row(
+                place,
+                "similar",
+                Some(glyph),
+                count_text(similar, one, many),
+                look,
+                width,
+                window,
+                cx,
+                move |this, _, cx| this.push_page(place, InfoPage::Similar(peer), cx),
+            ));
+        }
+        rows
+    }
+
+    /// `SetupChannelMembersAndManage`.
+    fn channel_rows(
+        &self,
+        place: Place,
+        view: &ProfileView,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let p = self.palette();
+        let peer = view.key.peer;
+        let look = (p.window_bold_fg, ROW_LEFT, FontWeight::NORMAL);
+        let mut rows = Vec::new();
+        if view.item.kind != ChatKind::Channel {
+            return rows;
+        }
+        let members = view.info.members.unwrap_or(0);
+        if view.info.view_members && members > 0 {
+            rows.push(self.info_row(
+                place,
+                "subscribers",
+                Some(Icon::InfoMembers),
+                count_text(members, "subscriber", "subscribers"),
+                look,
+                width,
+                window,
+                cx,
+                move |this, _, cx| {
+                    let page = InfoPage::Members {
+                        peer,
+                        admins: false,
+                    };
+                    this.push_page(place, page, cx);
+                },
+            ));
+        }
+        if view.info.admins > 0 && (view.item.rights.admin || view.item.rights.creator) {
+            rows.push(self.info_row(
+                place,
+                "admins",
+                Some(Icon::MenuManage),
+                count_text(view.info.admins, "administrator", "administrators"),
+                look,
+                width,
+                window,
+                cx,
+                move |this, _, cx| {
+                    this.push_page(place, InfoPage::Members { peer, admins: true }, cx);
+                },
+            ));
+        }
+        rows
+    }
+
+    /// `ActionsFiller`: blocks of actions.
+    fn action_blocks(
+        &self,
+        place: Place,
+        view: &ProfileView,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Vec<AnyElement>> {
+        let p = self.palette();
+        let peer = view.key.peer;
+        let look = (p.window_bold_fg, ROW_LEFT, FontWeight::NORMAL);
+        let red = (p.attention_button_fg, ROW_LEFT, FontWeight::NORMAL);
+        let later = |this: &mut Self, _: &mut Window, _: &mut Context<Self>| {
+            this.show_toast("This is not available yet.", None);
+        };
+        let mut rows = Vec::new();
+        match view.item.kind {
+            ChatKind::Group => {}
+            ChatKind::Channel => {
+                let r = view.item.rights;
+                if r.left {
+                    rows.push(self.info_row(
+                        place,
+                        "join",
+                        Some(Icon::InfoAddMember),
+                        "Join Channel".into(),
+                        look,
+                        width,
+                        window,
+                        cx,
+                        move |this, _, _| {
+                            let _ = this.commands.send(crate::bridge::Command::Join(peer));
+                        },
+                    ));
+                } else {
+                    rows.push(self.info_row(
+                        place,
+                        "leave",
+                        Some(Icon::MenuLeave),
+                        "Leave channel".into(),
+                        red,
+                        width,
+                        window,
+                        cx,
+                        move |this, _, _| this.layers.show_layer(LayerBox::Leave(peer)),
+                    ));
+                }
+                if !r.creator {
+                    rows.push(self.info_row(
+                        place,
+                        "report",
+                        Some(Icon::InfoReport),
+                        "Report".into(),
+                        red,
+                        width,
+                        window,
+                        cx,
+                        later,
+                    ));
+                }
+            }
+            ChatKind::User | ChatKind::Bot if view.deleted || view.me => {}
+            ChatKind::User => {
+                rows.push(self.info_row(
+                    place,
+                    "share",
+                    Some(Icon::MenuShare),
+                    "Share this contact".into(),
+                    look,
+                    width,
+                    window,
+                    cx,
+                    later,
+                ));
+                if view.contact {
+                    rows.push(self.info_row(
+                        place,
+                        "edit",
+                        Some(Icon::MenuEdit),
+                        "Edit contact".into(),
+                        look,
+                        width,
+                        window,
+                        cx,
+                        later,
+                    ));
+                    rows.push(self.info_row(
+                        place,
+                        "delete",
+                        Some(Icon::MenuDelete),
+                        "Delete contact".into(),
+                        look,
+                        width,
+                        window,
+                        cx,
+                        move |this, _, _| this.ask_delete_contact(peer),
+                    ));
+                } else {
+                    rows.push(self.info_row(
+                        place,
+                        "add",
+                        Some(Icon::InfoAddMember),
+                        "Add to contacts".into(),
+                        look,
+                        width,
+                        window,
+                        cx,
+                        move |this, _, _| this.add_contact(peer),
+                    ));
+                }
+            }
+            ChatKind::Bot => {
+                let invite = view.info.invite;
+                if !invite.no_groups {
+                    rows.push(self.info_row(
+                        place,
+                        "invite",
+                        Some(Icon::InfoAddMember),
+                        if invite.channel_admin {
+                            "Add to Group or Channel".into()
+                        } else {
+                            "Add to Group".into()
+                        },
+                        look,
+                        width,
+                        window,
+                        cx,
+                        later,
+                    ));
+                }
+                for (shown, name, glyph) in [
+                    (view.info.help, "Bot Help", Icon::MenuInfo),
+                    (view.info.settings, "Bot Settings", Icon::MenuManage),
+                ] {
+                    if !shown {
+                        continue;
+                    }
+                    let command = if name == "Bot Help" {
+                        "/help"
+                    } else {
+                        "/settings"
+                    };
+                    rows.push(self.info_row(
+                        place,
+                        name,
+                        Some(glyph),
+                        name.into(),
+                        look,
+                        width,
+                        window,
+                        cx,
+                        move |this, window, cx| {
+                            this.open_from_info(peer, None, window, cx);
+                            this.send_command_text(peer, command.into(), None);
+                        },
+                    ));
+                }
+                let policy = view
+                    .info
+                    .privacy_policy
+                    .clone()
+                    .unwrap_or_else(|| "https://telegram.org/privacy-tpa".into());
+                rows.push(self.info_row(
+                    place,
+                    "policy",
+                    Some(Icon::MenuLock),
+                    "Bot Privacy Policy".into(),
+                    look,
+                    width,
+                    window,
+                    cx,
+                    move |this, window, cx| this.open_hidden_url(&policy, window, cx),
+                ));
+                rows.push(self.info_row(
+                    place,
+                    "report",
+                    Some(Icon::InfoReport),
+                    "Report".into(),
+                    look,
+                    width,
+                    window,
+                    cx,
+                    later,
+                ));
+            }
+        }
+        let people = matches!(view.item.kind, ChatKind::User | ChatKind::Bot);
+        if people && !view.deleted && !view.me {
+            let on = !view.info.blocked;
+            let text = match (view.bot, on) {
+                (false, true) => "Block user",
+                (false, false) => "Unblock user",
+                (true, true) => "Stop and block bot",
+                (true, false) => "Restart bot",
+            };
+            rows.push(self.info_row(
+                place,
+                "block",
+                Some(Icon::InfoBlock),
+                text.into(),
+                if on { red } else { look },
+                width,
+                window,
+                cx,
+                move |this, window, cx| this.ask_block(peer, on, window, cx),
+            ));
+        }
+        if rows.is_empty() {
+            Vec::new()
+        } else {
+            vec![rows]
+        }
+    }
+
+    // ----- What the actions do -----
+
+    pub(in crate::ui) fn add_contact(&mut self, peer: PeerKey) {
+        let Some(view) = self.info.views.get(&ProfileKey::of(peer)) else {
+            return;
+        };
+        let request = Request::AddContact {
+            peer,
+            first: view.first_name.clone(),
+            last: view.last_name.clone(),
+            share_phone: false,
+        };
+        self.send_profile(request);
+    }
+
+    pub(in crate::ui) fn ask_delete_contact(&mut self, peer: PeerKey) {
+        self.info.asked = Some(peer);
+        self.layers.show_layer(LayerBox::InfoDeleteContact);
+    }
+
+    /// `Window::PeerMenuBlockUserBox`; bots and unblocking don't ask.
+    pub(in crate::ui) fn ask_block(
+        &mut self,
+        peer: PeerKey,
+        on: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bot = (self.info.views.get(&ProfileKey::of(peer))).is_some_and(|v| v.bot);
+        if on && !bot {
+            self.info.asked = Some(peer);
+            self.layers.show_layer(LayerBox::InfoBlock);
+            return;
+        }
+        self.send_profile(Request::Block { peer, on });
+        if bot && !on {
+            // `RestartBot`: unblocked, it is started again.
+            self.open_from_info(peer, None, window, cx);
+            self.send_command_text(peer, "/start".into(), None);
+        }
+    }
+
+    pub(in crate::ui) fn linked_from_menu(
+        &mut self,
+        peer: PeerKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let linked = (self.info.views.get(&ProfileKey::of(peer)))
+            .and_then(|v| v.linked.as_ref())
+            .map(|l| l.peer);
+        if let Some(linked) = linked {
+            self.open_from_info(linked, None, window, cx);
+        }
+    }
+
+    pub(in crate::ui) fn render_info_question(
+        &self,
+        block: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = (self.info.asked)
+            .and_then(|peer| self.info_item(ProfileKey::of(peer)))
+            .map(|i| i.name)
+            .unwrap_or_default();
+        if block {
+            return self.question_box(
+                format!("Do you want to block {name} from messaging and calling you on Telegram?"),
+                ("info-block", "Block", true),
+                window,
+                cx,
+                |this, _, _| {
+                    if let Some(peer) = this.info.asked.take() {
+                        this.send_profile(Request::Block { peer, on: true });
+                    }
+                    this.layers.hide_layer();
+                },
+            );
+        }
+        self.question_box(
+            format!("Are you sure you want to delete {name} from your contact list?"),
+            ("info-delete-contact", "Delete", true),
+            window,
+            cx,
+            |this, _, _| {
+                if let Some(peer) = this.info.asked.take() {
+                    this.send_profile(Request::DeleteContact(peer));
+                }
+                this.layers.hide_layer();
+            },
+        )
+    }
+
+    /// A click on a link in a profile's texts. `false`: like in a message.
+    pub(in crate::ui) fn info_link(
+        &mut self,
+        key: TextKey,
+        link: &Link,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if key.1 > FIRST_KEY {
+            return false;
+        }
+        let view = self
+            .info
+            .views
+            .values()
+            .find(|v| v.key.peer == key.0)
+            .cloned();
+        match (slot_of(key.1), link) {
+            (USERNAME, Link::Mention(name)) => {
+                self.copy_link(&format!("https://t.me/{name}"), cx);
+            }
+            (LINK, _) => {
+                let topic = (FIRST_KEY - key.1) >= 20;
+                let view = self
+                    .info
+                    .views
+                    .values()
+                    .find(|v| v.key.peer == key.0 && v.key.topic.is_some() == topic);
+                if let Some(v) = view {
+                    let base = match v.info.usernames.first() {
+                        Some(name) => name.clone(),
+                        None => format!("c/{}", key.0.id),
+                    };
+                    let link = match v.key.topic {
+                        Some(id) => format!("https://t.me/{base}/{id}"),
+                        None => format!("https://t.me/{base}"),
+                    };
+                    self.copy_link(&link, cx);
+                }
+            }
+            (LOCATION, _) => {
+                if let Some((lat, long)) = view.and_then(|v| v.info.location.and_then(|l| l.point))
+                {
+                    cx.open_url(&format!(
+                        "https://maps.google.com/maps?q={lat},{long}&ll={lat},{long}&z=16"
+                    ));
+                }
+            }
+            (_, Link::BotCommand(command)) => {
+                self.open_from_info(key.0, None, window, cx);
+                self.send_command_text(key.0, command.clone(), None);
+            }
+            (_, Link::Email(email)) => cx.open_url(&format!("mailto:{email}")),
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn birthdays_are_said() {
+        let b = |year| Birthday {
+            day: 9,
+            month: 3,
+            year,
+        };
+        let on = |b, today| birthday_text(b, today).0;
+        assert_eq!(on(b(None), (2026, 5, 1)), "Mar 9");
+        assert_eq!(
+            on(b(Some(2000)), (2026, 5, 1)),
+            "Mar 9, 2000 (26 years old)"
+        );
+        assert_eq!(
+            on(b(Some(2000)), (2026, 3, 1)),
+            "Mar 9, 2000 (25 years old)"
+        );
+        assert_eq!(on(b(Some(2025)), (2026, 5, 1)), "Mar 9, 2025 (1 year old)");
+        assert_eq!(
+            birthday_text(b(Some(2000)), (2026, 3, 9)),
+            (
+                "\u{1f382} Mar 9, 2000\n(26 years old)".to_string(),
+                "Birthday today"
+            )
+        );
+    }
+
+    #[test]
+    fn hours_left() {
+        assert_eq!(opens_text(1), "opens in 1 minute");
+        assert_eq!(opens_text(59), "opens in 59 minutes");
+        assert_eq!(opens_text(60), "opens in 1 hour");
+        assert_eq!(opens_text(61), "opens in 2 hours");
+        assert_eq!(opens_text(24 * 60), "opens in 1 day");
+        assert_eq!(opens_text(30 * 60), "opens in 2 days");
+    }
+
+    #[test]
+    fn texts_have_their_slots() {
+        let key = ProfileKey {
+            peer: PeerKey::user(1),
+            topic: Some(3),
+        };
+        for place in [Place::Layer, Place::Side] {
+            for slot in [PHONE, USERNAME, LINK] {
+                assert_eq!(slot_of(text_key(place, key, slot).1), slot);
+            }
+        }
+    }
+}

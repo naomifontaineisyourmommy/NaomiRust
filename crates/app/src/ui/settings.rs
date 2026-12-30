@@ -845,7 +845,7 @@ impl MainView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn selectable_rich(
+    pub(super) fn selectable_rich(
         &self,
         key: super::message_text::TextKey,
         text: &str,
@@ -1863,6 +1863,8 @@ pub(super) enum CoverLabel {
     },
     /// The address in "Open this link?".
     Link,
+    /// A detail of a profile: what its menu copies it as.
+    Info(&'static str),
 }
 
 /// Keys of the cover's selectable labels (message ids are positive).

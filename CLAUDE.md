@@ -589,3 +589,11 @@
   UI may assume 1.25 or ask the display for its scale. A new scale is taken without a restart:
   cache measured sizes with the scale in their key, or reset them in `MainView::scale_changed`.
   Demo: `--scale=N` (percent). Chats without bubbles ("Plain") will not be ported.
+- Profiles: `tdr_data::profile` (parsing, counts, members), `bridge/profile.rs` (`Command::Profile`,
+  `Update::Profile`), `ui/info.rs` (`InfoUi`: a stack of `InfoPage` in the layer and in the third
+  column, `Place`), `ui/info/header.rs` (the folding cover), `body.rs` (details, media, actions),
+  `people.rs` (members, chats). A click on a name goes through `MainView::show_peer`
+  (`PeerClickHandler`'s rules), "View profile" through `show_peer_info`. Tell people from chats by
+  `item.kind`, not by the key: the demo's groups have user keys.
+- `demo.ps1` needs `--demo` in its arguments: without it the exe opens the user's real account
+  (it happened once). The script refuses to start then; keep that check in new scripts.

@@ -541,7 +541,7 @@ impl State {
         })
     }
 
-    fn found_items(
+    pub(super) fn found_items(
         &mut self,
         sync: &Sync,
         rows: &[MessageRow],
@@ -1596,22 +1596,58 @@ fn demo_sender(chat: &DialogItem, m: &MessageItem) -> Option<Box<DialogItem>> {
     Some(Box::new(row))
 }
 
-fn demo_fits(scope: &Scope, query: &str, chat: &DialogItem, m: &MessageItem) -> bool {
+/// Whether a demo message is in the list of this kind of media.
+pub(super) fn demo_kind(m: &MessageItem, want: search::MediaFilter) -> bool {
+    use search::MediaFilter as F;
     use tdr_data::media::{DocKind, MediaView};
-    use tdr_data::search::{ChatFilter, MediaFilter as F};
-    let text = query.is_empty() || !search::highlights(&m.text, query).is_empty();
-    let kind = |want: F| match (m.media_view.as_deref(), want) {
+    match (m.media_view.as_deref(), want) {
         (Some(MediaView::Photo { .. }), F::Photo) => true,
         (Some(MediaView::WebPage(_)), F::Link) => true,
+        (Some(MediaView::Poll(_)), F::Poll) => true,
         (Some(MediaView::Document { doc, .. }), want) => match doc.kind {
             DocKind::Video => want == F::Video,
             DocKind::Voice | DocKind::Round => want == F::RoundVoice,
             DocKind::Audio => want == F::Music,
             DocKind::File => want == F::File,
+            DocKind::Gif => want == F::Gif,
             _ => false,
         },
         _ => false,
-    };
+    }
+}
+
+/// The name of a demo message's file.
+pub(super) fn demo_name(m: &MessageItem) -> String {
+    match m.media_view.as_deref() {
+        Some(tdr_data::media::MediaView::Document { doc, .. }) => {
+            format!("{} {} {}", doc.name, doc.performer, doc.title)
+        }
+        _ => String::new(),
+    }
+}
+
+/// A demo message as a found one.
+pub(super) fn demo_found(chat: &DialogItem, m: &MessageItem) -> FoundItem {
+    FoundItem {
+        chat: SearchPeer {
+            item: chat.clone(),
+            username: None,
+            active_users: None,
+            listed: true,
+            archived: false,
+            unread: false,
+            contact: false,
+        },
+        message: Arc::new(m.clone()),
+        sender: None,
+        from: chat.name.clone(),
+    }
+}
+
+fn demo_fits(scope: &Scope, query: &str, chat: &DialogItem, m: &MessageItem) -> bool {
+    use tdr_data::search::ChatFilter;
+    let text = query.is_empty() || !search::highlights(&m.text, query).is_empty();
+    let kind = |want| demo_kind(m, want);
     match *scope {
         Scope::Archive => text && !m.text.is_empty(),
         Scope::Community(peer) => text && !m.text.is_empty() && chat.extra.linked == Some(peer),

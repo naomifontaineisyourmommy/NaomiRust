@@ -121,6 +121,8 @@ impl Tab {
             Tab::Media(MediaKind::File) => "Files",
             Tab::Media(MediaKind::Music) => "Music",
             Tab::Media(MediaKind::Voice) => "Voice",
+            // Not tabs of the search.
+            Tab::Media(kind @ (MediaKind::Gif | MediaKind::Poll)) => kind.title(),
         }
     }
 
@@ -389,6 +391,8 @@ impl SearchUi {
                     MediaKind::File => MediaFilter::File,
                     MediaKind::Music => MediaFilter::Music,
                     MediaKind::Voice => MediaFilter::RoundVoice,
+                    MediaKind::Gif => MediaFilter::Gif,
+                    MediaKind::Poll => MediaFilter::Poll,
                 };
                 if some && matches!(kind, MediaKind::Photo | MediaKind::Video) {
                     Scope::MediaMessages(filter)

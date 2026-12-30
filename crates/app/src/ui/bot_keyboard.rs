@@ -329,7 +329,7 @@ impl MainView {
                 self.show_toast("Text copied to clipboard.", None);
             }
             BotAction::UserProfile(id) => {
-                self.go_to_original(PeerKey::user(*id), None, window, cx);
+                self.show_peer_info(PeerKey::user(*id), cx);
             }
             BotAction::Text => {}
             // Mini apps, inline mode, games, payments and the requests are

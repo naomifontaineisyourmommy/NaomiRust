@@ -143,6 +143,13 @@ pub enum MenuAction {
     AddToCalendar,
     SetReminder,
     ViewProfile(PeerKey),
+    /// A profile's "More" menu.
+    InfoAddContact(PeerKey),
+    InfoDeleteContact(PeerKey),
+    /// Block or unblock.
+    InfoBlock(PeerKey, bool),
+    /// The discussion of a channel, the channel of a group.
+    InfoLinked(PeerKey),
     ToggleNotifications,
     /// The message's whole text.
     CopyText(PeerKey, i32),

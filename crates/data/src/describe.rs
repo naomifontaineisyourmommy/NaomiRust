@@ -596,7 +596,7 @@ fn utf16_to_byte(text: &str, units: usize) -> Option<usize> {
     (counted >= units).then_some(text.len())
 }
 
-fn entities(list: &[enums::MessageEntity]) -> Vec<Entity> {
+pub(crate) fn entities(list: &[enums::MessageEntity]) -> Vec<Entity> {
     use enums::MessageEntity as E;
     list.iter()
         .filter_map(|e| {

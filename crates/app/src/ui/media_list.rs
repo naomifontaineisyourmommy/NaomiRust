@@ -75,12 +75,29 @@ pub(crate) enum MediaKind {
     Link,
     Music,
     Voice,
+    /// Only in a chat's profile.
+    Gif,
+    Poll,
 }
 
 impl MediaKind {
     /// Cells in a grid, not rows.
     fn grid(self) -> bool {
-        matches!(self, MediaKind::Photo | MediaKind::Video)
+        matches!(self, MediaKind::Photo | MediaKind::Video | MediaKind::Gif)
+    }
+
+    /// The title of its page (`SharedMediaTitle`).
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            MediaKind::Photo => "Photos",
+            MediaKind::Video => "Videos",
+            MediaKind::File => "Files",
+            MediaKind::Link => "Shared links",
+            MediaKind::Music => "Audio files",
+            MediaKind::Voice => "Voice messages",
+            MediaKind::Gif => "GIFs",
+            MediaKind::Poll => "Polls",
+        }
     }
 
     /// `EmptyWidget::setType`, `setSearchQuery`.
@@ -95,6 +112,8 @@ impl MediaKind {
             (MediaKind::Link, false) => (Icon::MediaLinkEmpty, "No shared links here yet"),
             (MediaKind::Link, true) => (Icon::MediaLinkEmpty, "No shared links found"),
             (MediaKind::Voice, false) => (Icon::MediaVoiceEmpty, "No voice messages here yet"),
+            (MediaKind::Gif, _) => (Icon::MediaVideoEmpty, "No GIFs here yet"),
+            (MediaKind::Poll, _) => (Icon::MediaFileEmpty, "No polls here yet"),
             (MediaKind::Voice, true) => (Icon::MediaVoiceEmpty, "No voice messages found"),
         }
     }
@@ -108,6 +127,8 @@ impl MediaKind {
             MediaKind::Link => ("shared link", "shared links"),
             MediaKind::Music => ("Audio file", "Audio files"),
             MediaKind::Voice => ("Voice message", "Voice messages"),
+            MediaKind::Gif => ("GIF", "GIFs"),
+            MediaKind::Poll => ("Poll", "Polls"),
         };
         format!("{count} {}", if count == 1 { one } else { other })
     }
@@ -118,6 +139,8 @@ impl MediaKind {
 pub(crate) enum ListId {
     Downloads,
     Search,
+    /// A page of a profile.
+    Profile(super::info::Place),
 }
 
 /// A link of a message (`Link::LinkEntry`): what it opens, what it says.
@@ -389,6 +412,7 @@ impl MainView {
         match id {
             ListId::Downloads => &self.downloads_ui.list,
             ListId::Search => &self.search_ui.media,
+            ListId::Profile(place) => self.info.list(place),
         }
     }
 
@@ -396,6 +420,7 @@ impl MainView {
         match id {
             ListId::Downloads => &mut self.downloads_ui.list,
             ListId::Search => &mut self.search_ui.media,
+            ListId::Profile(place) => self.info.list_mut(place),
         }
     }
 
@@ -500,13 +525,13 @@ impl MainView {
             y += list.rows.len().div_ceil(columns) as f32 * step;
         } else {
             let indent = match kind {
-                MediaKind::File | MediaKind::Link => lg(LIST_LEFT),
+                MediaKind::File | MediaKind::Link | MediaKind::Poll => lg(LIST_LEFT),
                 _ => 0.,
             };
             let row_w = (width - 2. * indent).min(lg(MAX_WIDTH));
             for (i, row) in list.rows.iter().enumerate() {
                 let h = match kind {
-                    MediaKind::Link => self.link_height(list, row, row_w, window),
+                    MediaKind::Link | MediaKind::Poll => self.link_height(list, row, row_w, window),
                     MediaKind::File if !self.song_layout(id, row) => {
                         lg(FILE_PADDING.0) + lg(FILE_THUMB) + lg(FILE_PADDING.2) + lg(BORDER)
                     }
@@ -656,7 +681,9 @@ impl MainView {
     ) -> AnyElement {
         self.media_ui.set_origin(Some(row.key));
         match row.kind {
-            MediaKind::Link => self.render_link_row(id, row, index, size, window, cx),
+            MediaKind::Link | MediaKind::Poll => {
+                self.render_link_row(id, row, index, size, window, cx)
+            }
             MediaKind::Voice | MediaKind::Music => {
                 self.render_song_row(id, row, index, size, window, cx)
             }
@@ -1577,6 +1604,9 @@ impl MainView {
         messages.sort_by_key(|m| m.id);
         self.list_mut(ListId::Downloads).selected.clear();
         self.list_mut(ListId::Search).selected.clear();
+        for place in [super::info::Place::Layer, super::info::Place::Side] {
+            self.list_mut(ListId::Profile(place)).selected.clear();
+        }
         self.forward_items(from, messages, window, cx);
     }
 
@@ -1601,6 +1631,12 @@ impl MainView {
         let (cancel_id, forward_id, delete_id) = match id {
             ListId::Downloads => ("dl-sel-cancel", "dl-sel-forward", "dl-sel-delete"),
             ListId::Search => ("se-sel-cancel", "se-sel-forward", "se-sel-delete"),
+            ListId::Profile(super::info::Place::Layer) => {
+                ("in-sel-cancel", "in-sel-forward", "in-sel-delete")
+            }
+            ListId::Profile(super::info::Place::Side) => {
+                ("is-sel-cancel", "is-sel-forward", "is-sel-delete")
+            }
         };
         Some(
             div()
@@ -1728,7 +1764,11 @@ pub(super) fn message_row(
             row.spoiler = *spoiler;
         }
         (
-            MediaKind::Video | MediaKind::File | MediaKind::Music | MediaKind::Voice,
+            MediaKind::Video
+            | MediaKind::Gif
+            | MediaKind::File
+            | MediaKind::Music
+            | MediaKind::Voice,
             Some(MediaView::Document { doc, spoiler }),
         ) => {
             if kind != MediaKind::Voice {
@@ -1736,6 +1776,23 @@ pub(super) fn message_row(
             }
             row.doc = Some(Arc::new(doc.clone()));
             row.spoiler = *spoiler;
+        }
+        (MediaKind::Poll, Some(MediaView::Poll(poll))) => {
+            let votes = match poll.total_voters {
+                0 => "No votes".to_string(),
+                n => crate::present::count_text(n, "vote", "votes"),
+            };
+            row.link = Some(Arc::new(LinkRow {
+                title: poll.question.clone(),
+                text: votes,
+                letter: poll
+                    .question
+                    .chars()
+                    .find(|c| c.is_alphanumeric())
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_default(),
+                ..Default::default()
+            }));
         }
         _ => return None,
     }

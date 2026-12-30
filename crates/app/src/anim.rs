@@ -110,6 +110,11 @@ impl Simple {
         }
     }
 
+    /// Where it ends.
+    pub fn to(&self) -> f32 {
+        self.to
+    }
+
     pub fn animating(&self) -> bool {
         self.progress() < 1.
     }

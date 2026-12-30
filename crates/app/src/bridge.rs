@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info};
 
 pub mod community;
+pub mod profile;
 pub mod search;
 pub mod stories;
 
@@ -110,6 +111,9 @@ pub enum Command {
     OpenUsername {
         username: String,
         post: Option<i32>,
+        /// A mention: a person's shows the profile, not the chat
+        /// (`MentionClickHandler`).
+        mention: bool,
     },
     /// A phone number's menu: who has it (`contacts.resolvePhone`).
     ResolvePhone(String),
@@ -427,6 +431,8 @@ pub enum Command {
         peer: PeerKey,
         on: bool,
     },
+    /// What profiles show and do (`bridge/profile.rs`).
+    Profile(profile::Request),
 }
 
 /// A download to the disk on its way to the data loop.
@@ -635,6 +641,7 @@ pub enum Update {
         menu: Option<describe::BotMenu>,
     },
     Community(Box<community::CommunityView>),
+    Profile(profile::Answer),
     /// The chat list of a folder (0: all chats); the window shows the open one's.
     Dialogs {
         folder: i32,
@@ -700,6 +707,8 @@ pub enum Update {
     Resolved {
         peer: PeerKey,
         msg_id: Option<i32>,
+        /// A person mentioned: the profile, not the chat.
+        profile: bool,
     },
     /// Messages were deleted; the list without them comes next.
     Deleted {
@@ -1145,6 +1154,8 @@ struct Folders {
     archive_sent: Option<Option<ArchiveInfo>>,
     /// The communities the window shows.
     communities: Vec<PeerKey>,
+    /// The profiles it shows.
+    profiles: Vec<profile::ProfileKey>,
 }
 
 impl Folders {
@@ -1158,6 +1169,7 @@ impl Folders {
             archive_shown: DIALOGS,
             archive_sent: None,
             communities: Vec::new(),
+            profiles: Vec::new(),
         }
     }
 
@@ -1683,6 +1695,8 @@ pub struct MessageItem {
     pub media: Option<String>,
     /// A service message: centered grey bubble with this text.
     pub service: Option<String>,
+    /// Whose names are in it: a click shows them.
+    pub service_names: Vec<(std::ops::Range<usize>, PeerKey)>,
     pub edited: bool,
     /// Outgoing messages: read by the other side (✓✓) or only sent (✓).
     pub read: Option<bool>,
@@ -2540,6 +2554,14 @@ pub struct ForwardLine {
     pub author: Option<Author>,
 }
 
+impl ForwardLine {
+    /// Where a click on it goes: the post, else the sender.
+    pub fn opens(&self) -> Option<(PeerKey, Option<i32>)> {
+        self.link
+            .or_else(|| Some((self.author.as_ref()?.key?, None)))
+    }
+}
+
 /// Who wrote a message: for the userpic next to it and for grouping.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Author {
@@ -2616,8 +2638,63 @@ fn short_name(store: &Storage, key: PeerKey, self_id: i64) -> String {
     }
 }
 
+/// Whose name stands in a service text: marks around it while the text is made.
+const NAME_OPEN: char = '\u{F0001}';
+const NAME_MID: char = '\u{F0002}';
+const NAME_CLOSE: char = '\u{F0003}';
+
+fn marked_name(store: &Storage, key: PeerKey) -> String {
+    let kind = match key.kind {
+        PeerKind::User => 'u',
+        PeerKind::Chat => 'g',
+        PeerKind::Channel => 'c',
+    };
+    let name = peer_name(store, key);
+    format!("{NAME_OPEN}{kind}{}{NAME_MID}{name}{NAME_CLOSE}", key.id)
+}
+
+/// A service text without the marks, and where the names are in it.
+pub fn split_names(text: &str) -> (String, Vec<(std::ops::Range<usize>, PeerKey)>) {
+    let mut out = String::with_capacity(text.len());
+    let mut names = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(NAME_OPEN) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + NAME_OPEN.len_utf8()..];
+        let parts = after.split_once(NAME_MID).and_then(|(who, tail)| {
+            let (name, tail) = tail.split_once(NAME_CLOSE)?;
+            let id: i64 = who.get(1..)?.parse().ok()?;
+            let key = match who.as_bytes().first()? {
+                b'u' => PeerKey::user(id),
+                b'g' => PeerKey::chat(id),
+                _ => PeerKey::channel(id),
+            };
+            Some((key, name, tail))
+        });
+        let Some((key, name, tail)) = parts else {
+            rest = after;
+            continue;
+        };
+        names.push((out.len()..out.len() + name.len(), key));
+        out.push_str(name);
+        rest = tail;
+    }
+    out.push_str(rest);
+    (out, names)
+}
+
 /// Media caption and service text of a message.
 fn message_content(
+    store: &Storage,
+    m: &MessageRow,
+    is_channel: bool,
+) -> (Option<String>, Option<String>, describe::MessageInfo) {
+    let (media, service, info) = marked_content(store, m, is_channel);
+    (media, service.map(|s| split_names(&s).0), info)
+}
+
+/// [`message_content`] with the names in a service text marked ([`split_names`]).
+fn marked_content(
     store: &Storage,
     m: &MessageRow,
     is_channel: bool,
@@ -2625,7 +2702,7 @@ fn message_content(
     let info = describe::message_info(m);
     let service = info.service.as_ref().map(|s| {
         let from_id = m.from.map(|f| f.id);
-        let from = peer_name(store, m.from.unwrap_or(m.peer));
+        let from = marked_name(store, m.from.unwrap_or(m.peer));
         if *s == describe::Service::PinMessage {
             // `preparePinnedText`: the message's media or "text" once it is
             // here, "Loading..." while asked for, a deleted one otherwise.
@@ -2644,7 +2721,7 @@ fn message_content(
             return text;
         }
         present::service_text(s, &from, from_id, m.out, is_channel, |id| {
-            peer_name(store, PeerKey::user(id))
+            marked_name(store, PeerKey::user(id))
         })
     });
     let media = info.media.as_ref().map(present::media_label);
@@ -2846,6 +2923,7 @@ pub fn local_echo(
         out: true,
         text,
         media: None,
+        service_names: Vec::new(),
         service: None,
         edited: false,
         sending: true,
@@ -3363,7 +3441,11 @@ pub(crate) fn message_items(
         .iter()
         .rev()
         .map(|m| {
-            let (media, service, info) = message_content(store, m, is_channel);
+            let (media, service, info) = marked_content(store, m, is_channel);
+            let (service, service_names) = match service.map(|s| split_names(&s)) {
+                Some((text, names)) => (Some(text), names),
+                None => (None, Vec::new()),
+            };
             let community = (info.service.as_ref())
                 .and_then(|s| community::service(store, m, s, is_channel))
                 .and_then(|(_, card)| card);
@@ -3574,6 +3656,7 @@ pub(crate) fn message_items(
                         Arc::new(v)
                     }),
                 grouped_id: info.grouped_id,
+                service_names,
                 service: service.filter(|_| !call),
                 edited: info.edited,
                 // Saved Messages are never unread: their outgoing ones show ✓✓.
@@ -5085,6 +5168,7 @@ fn send_dialogs(
         let _ = tx.send(Update::Folders(column));
     }
     community::send(store, &folders.communities, tx)?;
+    profile::send(store, &folders.profiles, tx);
     let archive = archive_info(store, &groups)?;
     if folders.archive_sent.as_ref() != Some(&archive) {
         folders.archive_sent = Some(archive.clone());
@@ -5620,6 +5704,7 @@ fn send_history(
                         out: false,
                         text: String::new(),
                         media: None,
+                        service_names: Vec::new(),
                         service: Some("Discussion started".into()),
                         edited: false,
                         sending: false,
@@ -5981,6 +6066,7 @@ async fn run(
     // place in tdesktop): `ReopenChat` shows it again.
     let mut remembered: HashMap<PeerKey, Shown> = HashMap::new();
     let mut search_state = search::State::default();
+    let mut profile_state = profile::State::default();
     let _ = self_tx.send(Command::Search(search::Request::LoadChats));
     // The prices are there before anything offers Premium.
     let _ = self_tx.send(Command::LoadPremium);
@@ -6024,6 +6110,21 @@ async fn run(
                         search::handle(request, &mut sync, &mut search_state, &self_tx, &tx)
                             .await?;
                     }
+                    Command::Profile(request) => {
+                        let changed = profile::handle(
+                            request,
+                            &mut sync,
+                            &mut profile_state,
+                            &mut folders.profiles,
+                            &mut search_state,
+                            &self_tx,
+                            &tx,
+                        )
+                        .await?;
+                        if changed {
+                            send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
+                        }
+                    }
                     Command::StoriesLoaded(loaded) => {
                         let now = sync.client().server_time();
                         if let Err(e) = sync.apply_loaded_stories(&loaded, now) {
@@ -6056,6 +6157,7 @@ async fn run(
                         folders.archive_sent = None;
                         folders.archive_open = false;
                         folders.communities.clear();
+                        folders.profiles.clear();
                         send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
                         send_me(sync.store(), &tx);
                         stories::send(&sync, &tx);
@@ -7431,10 +7533,22 @@ async fn run(
                             send_history(sync.store(), peer, &shown, None, &tx)?;
                         }
                     }
-                    Command::OpenUsername { username, post } => {
+                    Command::OpenUsername {
+                        username,
+                        post,
+                        mention,
+                    } => {
                         match sync.resolve_username(&username).await {
                             Ok(Some(peer)) => {
-                                let _ = tx.send(Update::Resolved { peer, msg_id: post });
+                                let person = mention
+                                    && sync.store().peer(peer)?.is_some_and(|row| {
+                                        describe::peer_info(&row).kind == ChatKind::User
+                                    });
+                                let _ = tx.send(Update::Resolved {
+                                    peer,
+                                    msg_id: post,
+                                    profile: person,
+                                });
                             }
                             Ok(None) => {
                                 // tdesktop says it in a box (`lng_username_not_found`).
@@ -7497,7 +7611,11 @@ async fn run(
                                     if let Err(e) = sync.start_bot(peer, &param).await {
                                         error!("start bot: {e}");
                                     }
-                                    let _ = tx.send(Update::Resolved { peer, msg_id: None });
+                                    let _ = tx.send(Update::Resolved {
+                                        peer,
+                                        msg_id: None,
+                                        profile: false,
+                                    });
                                     send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
                                     true
                                 }
@@ -8909,6 +9027,7 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
                 out,
                 text,
                 media: None,
+                service_names: Vec::new(),
                 service: None,
                 edited: false,
                 sending: false,
@@ -8961,6 +9080,7 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
                     out,
                     text: String::new(),
                     media: None,
+                    service_names: Vec::new(),
                     service: None,
                     edited: false,
                     sending: false,
@@ -9101,6 +9221,7 @@ fn demo_bot_messages(date: i32, id: i32) -> Vec<MessageItem> {
         out: false,
         text: text.into(),
         media: None,
+        service_names: Vec::new(),
         service: None,
         edited: false,
         sending: false,
@@ -9784,6 +9905,7 @@ pub fn start_demo(
                     out,
                     text: body.unwrap_or_default(),
                     media: media.map(Into::into),
+                    service_names: Vec::new(),
                     service: service.map(Into::into),
                     edited: i == 5,
                     sending: false,
@@ -9824,6 +9946,7 @@ pub fn start_demo(
                 out,
                 text,
                 media: None,
+                service_names: Vec::new(),
                 service: None,
                 edited: false,
                 sending: false,
@@ -9865,6 +9988,7 @@ pub fn start_demo(
         let mut demo_forwarded: Vec<(PeerKey, MessageItem)> = Vec::new();
         // The chats' messages as they were last sent.
         let mut demo_sent: HashMap<PeerKey, Vec<MessageItem>> = HashMap::new();
+        let mut demo_profiles = profile::DemoState::default();
         // A "go to original" target, sent once with the next histories.
         let mut focus: Option<(PeerKey, i32)> = None;
         while let Some(cmd) = cmd_rx.blocking_recv() {
@@ -9876,6 +10000,17 @@ pub fn start_demo(
                         &archived,
                         &demo_sent,
                         &mut demo_recent,
+                        &up_tx,
+                    );
+                    continue;
+                }
+                Command::Profile(request) => {
+                    profile::demo(
+                        request,
+                        &dialogs,
+                        &archived,
+                        &demo_sent,
+                        &mut demo_profiles,
                         &up_tx,
                     );
                     continue;
@@ -10039,6 +10174,7 @@ pub fn start_demo(
                         messages.push(MessageItem {
                             id: DISCUSSION_STARTED_ID,
                             text: String::new(),
+                            service_names: Vec::new(),
                             service: Some("Discussion started".into()),
                             forwarded: None,
                             reply: None,
@@ -10056,6 +10192,7 @@ pub fn start_demo(
                             out,
                             text: text.to_string(),
                             media: None,
+                            service_names: Vec::new(),
                             service: None,
                             edited: false,
                             sending: false,
@@ -10667,6 +10804,7 @@ pub fn start_demo(
                                 out: k % 3 == 0,
                                 text: format!("Older message #{}", older_left - 20 + k),
                                 media: None,
+                                service_names: Vec::new(),
                                 service: None,
                                 edited: false,
                                 sending: false,

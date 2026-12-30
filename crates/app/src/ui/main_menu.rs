@@ -82,6 +82,8 @@ struct AccountPic {
 enum RowAction {
     None,
     NightMode,
+    /// "My Profile".
+    Profile,
     Account(u32),
     AddAccount,
     Settings,
@@ -211,6 +213,7 @@ impl MainView {
     fn menu_row_clicked(&mut self, action: RowAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             RowAction::None => {}
+            RowAction::Profile => self.show_my_profile(cx),
             RowAction::NightMode => self.toggle_theme(cx),
             RowAction::Account(id) => {
                 let active = self.accounts.read(cx).registry.active;
@@ -758,7 +761,7 @@ impl MainView {
                 self.row_icon(Icon::MenuProfile, hovered("menu-profile"), window),
                 one_line("My Profile").into_any_element(),
                 None,
-                RowAction::None,
+                RowAction::Profile,
                 cx,
             ))
             .child(skip())

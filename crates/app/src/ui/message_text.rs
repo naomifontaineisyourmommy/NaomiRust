@@ -868,6 +868,9 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.info_link(key, &link, window, cx) {
+            return;
+        }
         let at = window.mouse_position();
         match link {
             Link::Code(code) => {
@@ -885,12 +888,11 @@ impl MainView {
                 let _ = self.commands.send(Command::OpenUsername {
                     username,
                     post: None,
+                    mention: true,
                 });
             }
-            // tdesktop shows the profile; profiles come later, the chat opens.
-            Link::MentionName(user) => {
-                self.go_to_original(PeerKey::user(user), None, window, cx);
-            }
+            // `MentionNameClickHandler`.
+            Link::MentionName(user) => self.show_peer_info(PeerKey::user(user), cx),
             Link::BotCommand(command) => {
                 self.send_command_text(key.0, command, None);
             }
@@ -935,6 +937,7 @@ impl MainView {
                 let _ = self.commands.send(Command::OpenUsername {
                     username: name,
                     post,
+                    mention: false,
                 });
             }
             Some(LocalLink::Channel { id, post }) => {

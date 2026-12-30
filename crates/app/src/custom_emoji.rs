@@ -1005,6 +1005,27 @@ pub fn paint_still_colored(
     )
 }
 
+/// The first frame rendered at `side` device pixels, drawn into `bounds` (any
+/// size: the pattern of a profile's header).
+pub fn paint_still_in(
+    id: i64,
+    side: u32,
+    bounds: Bounds<Pixels>,
+    color: gpui::Hsla,
+    window: &mut Window,
+) -> bool {
+    paint_inner(
+        id,
+        bounds.origin,
+        side,
+        color,
+        Loading::Silhouette,
+        Some(0),
+        Some(bounds),
+        window,
+    )
+}
+
 /// Frame `frame` of `id` rendered at `side` device pixels, drawn into `bounds`
 /// (any size: one-shot animations that grow and shrink keep their frames;
 /// `AnimatedIcon::frame` drawn scaled). False while it is not ready.

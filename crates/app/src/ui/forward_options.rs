@@ -764,6 +764,7 @@ mod tests {
             out: false,
             text: text.into(),
             media: None,
+            service_names: Vec::new(),
             service: None,
             edited: false,
             read: None,
