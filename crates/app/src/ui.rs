@@ -1238,6 +1238,8 @@ pub struct MainView {
     forum: Option<threads::ForumView>,
     /// A closed forum's topics sliding out, and how far they were shown.
     forum_hiding: Option<(threads::ForumView, Instant, f32)>,
+    /// Set while rows are drawn another way than the list's own.
+    rows_view: std::cell::Cell<Option<chat_rows::RowsView>>,
     /// The message each chat's field replies to (`FullReplyTo` of the draft).
     reply_to: HashMap<PeerKey, ReplyDraft>,
     /// Messages selected with the mouse (`ui/selection.rs`).
@@ -1646,6 +1648,7 @@ impl MainView {
             thread: None,
             forum: None,
             forum_hiding: None,
+            rows_view: Default::default(),
             folders: Vec::new(),
             active_folder: 0,
             connection: chrome::Connection::new(),
@@ -1998,6 +2001,9 @@ impl MainView {
     /// The chat list shows userpics only (tdesktop's `narrow` row context; never in
     /// one column).
     fn narrow(&self, window: &Window) -> bool {
+        if let Some(view) = self.rows_view.get() {
+            return view.narrow;
+        }
         // An open forum narrows the chat list to userpics beside its topics (once
         // they slid in: until then they cover the wide list).
         self.forum
@@ -2316,7 +2322,7 @@ impl MainView {
             return;
         };
         // The dragged row's own height, and the one it jumps over (forums are higher).
-        let narrow = self.forum.is_some();
+        let narrow = f32::from(self.forum.is_some());
         let height = chat_rows::row_height(&self.dialogs[index], narrow);
         let now = Instant::now();
         let shown_was = drag.shown_yadd();
@@ -4007,7 +4013,10 @@ impl MainView {
     /// A chat's userpic: a forum's is a square with round corners
     /// (`ForumUserpicRadiusMultiplier`).
     pub(super) fn chat_userpic(&self, size: f32, item: &DialogItem) -> AnyElement {
-        let square = item.rights.forum || item.extra.community.is_some();
+        // `PeerData::userpicShape`.
+        let square = item.rights.forum
+            || item.extra.community.is_some()
+            || self.communities.contains_key(&item.peer);
         let radius = size * if square { 0.3 } else { 0.5 };
         self.userpic_rounded(
             size,
@@ -4352,17 +4361,21 @@ impl MainView {
         let boxed = matches!(place, RowUse::Boxed);
         // A topic's search is a column of its own beside the narrow list.
         let searched = matches!(place, RowUse::Filtered(_) | RowUse::Found(_));
-        let narrow = !boxed && !(searched && self.searching_topic()) && self.narrow(window);
+        let beside = !boxed && !(searched && self.searching_topic());
+        let narrow = beside && self.narrow(window);
+        let ratio = if beside { self.rows_ratio(window) } else { 0. };
         // A found message's row is an ordinary one, whatever its chat is.
-        let topics =
-            (item.extra.topics.as_ref()).filter(|_| !matches!(place, RowUse::Found(_)) && !narrow);
-        let (row_height, text_top) = if topics.is_some() {
-            (
-                chat_rows::row_height(item, narrow),
-                chat_rows::FORUM_TEXT_TOP,
-            )
+        let ordinary = matches!(place, RowUse::Found(_));
+        let topics = (item.extra.topics.as_ref()).filter(|_| !ordinary && !narrow);
+        let row_height = if ordinary {
+            lg(DIALOG_ROW_HEIGHT)
         } else {
-            (lg(DIALOG_ROW_HEIGHT), DIALOG_TEXT_TOP)
+            chat_rows::row_height(item, ratio)
+        };
+        let text_top = if topics.is_some() {
+            chat_rows::FORUM_TEXT_TOP
+        } else {
+            DIALOG_TEXT_TOP
         };
         if listed && !floating && self.pin_drag.as_ref().is_some_and(|d| d.peer == item.peer) {
             return div().h(gpui::px(row_height)).w_full().into_any_element();
@@ -7707,7 +7720,7 @@ impl MainView {
                     .absolute()
                     .right_0()
                     .top(px(BACK_UNREAD_TOP))
-                    .child(self.count_badge(&main_menu::short_count(count), muted, window))
+                    .child(self.count_badge(&archive::badge_count(count), muted, window))
             });
         let back_button = back.then(|| {
             div()
@@ -8124,11 +8137,16 @@ impl MainView {
             .children(self.render_connecting(window, cx));
 
         let one_column = self.one_column();
-        let sub_list = self.archive_open || self.community_open.is_some();
-        let tabs = if sub_list {
+        let sub_list = self.sub_list();
+        let tabs = if sub_list.is_some() {
             None
         } else {
             self.render_folder_tabs(window, cx)
+        };
+        let tabs_height = if tabs.is_some() {
+            lg(chrome::TABS_HEIGHT)
+        } else {
+            0.
         };
         let forum_shown = self.forum_shown();
         let forum_view = self
@@ -8139,7 +8157,7 @@ impl MainView {
         // slide over the wide list.
         let forum_open = self.forum.is_some() && forum_shown >= 1.;
         let top_bar = if forum_open {
-            self.render_forum_strip_header(window, cx)
+            self.render_forum_strip_header(sub_list, 1., window, cx)
         } else if self.archive_open {
             self.render_archive_bar(window, cx)
         } else if let Some(peer) = self.community_open {
@@ -8148,7 +8166,8 @@ impl MainView {
             top_bar
         };
         let strip = lg(threads::FORUM_STRIP_WIDTH).min(dialogs_width);
-        let search_panel = if forum_open || sub_list {
+        let searching_community = self.searching_community().is_some();
+        let search_panel = if forum_open || sub_list.is_some() && !searching_community {
             None
         } else {
             self.render_search_panel(dialogs_width, window, cx)
@@ -8169,6 +8188,8 @@ impl MainView {
         } else {
             0.
         };
+        // Not over a search that opens instead of the forum.
+        let strip_rows = search_panel.is_none() && !loading;
         let live_list = div()
             .relative()
             .when(forum_open, |d| d.w(gpui::px(strip)).flex_none().h_full())
@@ -8212,19 +8233,37 @@ impl MainView {
             Some(forum) => {
                 let topics =
                     self.render_topics_column(&forum, forum_shown, topics_width, window, cx);
-                let strip_header = self.render_forum_strip_header(window, cx);
+                let view = chat_rows::RowsView {
+                    narrow: self.forum.is_some(),
+                    ratio: chat_rows::narrow_ratio(
+                        dialogs_width,
+                        strip,
+                        lg(COLUMN_MIN_LEFT),
+                        forum_shown,
+                    ),
+                    shown: forum_shown,
+                };
+                let strip_header = self.render_forum_strip_header(sub_list, view.ratio, window, cx);
+                let rows = strip_rows.then(|| {
+                    // The folders' tabs give their place to the list.
+                    let top = lg(TOP_BAR_HEIGHT) + (tabs_height * (1. - view.ratio)).round();
+                    self.render_strip_rows(view, strip, dialogs_width, window, cx)
+                        .top(gpui::px(top))
+                });
                 div()
                     .relative()
                     .size_full()
                     .child(live_list)
-                    // The narrow top (back arrow) fades in over the wide one.
+                    .children(rows)
+                    // The narrow top fades in over the wide one; the archive's back
+                    // arrow only moves.
                     .child(
                         div()
                             .absolute()
                             .top_0()
                             .left_0()
                             .w(gpui::px(strip))
-                            .opacity(forum_shown)
+                            .when(sub_list.is_none(), |d| d.opacity(forum_shown))
                             .child(strip_header),
                     )
                     .child(

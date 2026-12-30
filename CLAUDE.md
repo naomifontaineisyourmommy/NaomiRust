@@ -575,3 +575,9 @@
 - Deleted messages fall apart (`ui/dissolve.rs`): `Update::Deleted` names them before the list
   without them comes; rows are captured with GPUI patch 11, so what a row paints must stay inside
   `note_painted`. Texts sent by bot keyboards get a local echo like typed ones.
+- `MainView::rows_view` (`chat_rows::RowsView`) overrides how list rows are drawn (narrow, height
+  ratio) for a copy of the list: the strip beside sliding topics, the archive's snapshot. Set it
+  only around such a call and reset it; `narrow()` and `list_bg()` read it.
+- The archive or a community over the list is `MainView::sub_list`; its bar's arrow is `bar_back`.
+  A search in a bar (forum, topic, community) is `bar_searched`, the field slides by
+  `topic_search_shown`. The demo's archive has "Archived Forum".

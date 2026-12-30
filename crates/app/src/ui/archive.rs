@@ -45,6 +45,25 @@ pub(super) struct ArchiveSlide {
     pub old_row: bool,
     /// The list of a community instead of the archive.
     pub community: Option<PeerKey>,
+    /// The forum that was open beside it, left with it.
+    pub forum: Option<super::threads::ForumView>,
+}
+
+/// A list that took the place of all chats (`_openedFolder`, `_openedCommunity`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum SubList {
+    Archive,
+    Community(PeerKey),
+}
+
+/// `FormatUnreadCounterShort`: "999", "1K", "25M".
+pub(super) fn badge_count(n: u32) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{}K", n / 1_000),
+        1_000_000..1_000_000_000 => format!("{}M", n / 1_000_000),
+        _ => format!("{}B", n / 1_000_000_000),
+    }
 }
 
 /// `Dialogs::ArchiveSlide`: the archive's row comes to the list or leaves it, the
@@ -273,19 +292,79 @@ impl MainView {
         row.into_any_element()
     }
 
+    /// The archive or a community shown instead of all chats.
+    pub(super) fn sub_list(&self) -> Option<SubList> {
+        if self.archive_open {
+            Some(SubList::Archive)
+        } else {
+            self.community_open.map(SubList::Community)
+        }
+    }
+
+    /// `TopBarWidget::updateUnreadBadge`: the unread messages outside of the archive
+    /// (`unreadBadgeIgnoreOne`), grey when all of them are in muted chats.
+    pub(super) fn archive_back_badge(&self, cx: &gpui::App) -> Option<(u32, bool)> {
+        let state = self.accounts.read(cx).active()?.state;
+        let count = state.unread.saturating_sub(state.archive);
+        (count > 0).then_some((count, state.unmuted == 0))
+    }
+
+    /// The back arrow of a list's bar, with the counter on it.
+    pub(super) fn bar_back(
+        &self,
+        id: &'static str,
+        badge: Option<(u32, bool)>,
+        window: &Window,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<Div> {
+        div()
+            .id(id)
+            .flex_none()
+            .w(px(super::BACK_WIDTH))
+            .h_full()
+            .flex()
+            .items_center()
+            .relative()
+            .pl(px(super::BACK_ICON_LEFT))
+            .cursor_pointer()
+            .child(icon(Icon::Back, self.palette().box_title_close_fg, window))
+            .children(badge.map(|(count, muted)| {
+                div()
+                    .absolute()
+                    .right_0()
+                    .top(px(super::BACK_UNREAD_TOP))
+                    .child(self.count_badge(&badge_count(count), muted, window))
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+    }
+
+    /// The back arrow over the userpics beside a forum: out of the archive (or the
+    /// community), the forum goes with it (`changeOpenedFolder`).
+    pub(super) fn leave_sub_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.searching_topic() {
+            self.leave_search(window, cx);
+        }
+        self.search_ui.field = None;
+        let forum = self.forum.take();
+        self.forum_hiding = None;
+        match self.sub_list() {
+            Some(SubList::Archive) => self.close_archive(cx),
+            Some(SubList::Community(_)) => self.close_community(cx),
+            None => {}
+        }
+        if let Some(slide) = &mut self.archive_slide {
+            slide.forum = forum;
+        }
+        cx.notify();
+    }
+
     /// The top bar of the open archive (`HistoryView::TopBarWidget` with the
     /// folder): the back arrow, "Archived chats", the "⋮" menu.
     pub(super) fn render_archive_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
         let font = scale::font(TITLE_FONT);
         let colors = (p.menu_icon_fg, p.menu_icon_fg_over);
-        let unread = self
-            .accounts
-            .read(cx)
-            .active()
-            .map(|s| s.state)
-            .map(|s| (s.unread.saturating_sub(s.archive), s.unread_muted))
-            .filter(|(unread, muted)| *unread > 0 && !muted);
         div()
             .flex_none()
             .relative()
@@ -293,34 +372,13 @@ impl MainView {
             .w_full()
             .flex()
             .bg(c(p.window_bg))
-            .child(
-                div()
-                    .id("archive-back")
-                    .flex_none()
-                    .w(px(super::BACK_WIDTH))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .relative()
-                    .pl(px(super::BACK_ICON_LEFT))
-                    .cursor_pointer()
-                    .child(icon(Icon::Back, p.box_title_close_fg, window))
-                    // `TopBarWidget::updateUnreadBadge`: the unread messages outside
-                    // the archive (`unreadBadgeIgnoreOne`); none when all of
-                    // them are muted.
-                    .children(unread.map(|(count, muted)| {
-                        div()
-                            .absolute()
-                            .right_0()
-                            .top(px(super::BACK_UNREAD_TOP))
-                            .child(self.count_badge(
-                                &super::main_menu::short_count(count),
-                                muted,
-                                window,
-                            ))
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| this.close_archive(cx))),
-            )
+            .child(self.bar_back(
+                "archive-back",
+                self.archive_back_badge(cx),
+                window,
+                cx,
+                |this, _, cx| this.close_archive(cx),
+            ))
             .child(
                 div()
                     .flex_1()
@@ -530,6 +588,7 @@ impl MainView {
             old_offset: offset,
             old_row: self.archive_row_shown(),
             community: None,
+            forum: None,
         });
         self.main_list_offset = offset;
         // The open chat stays open (`changeOpenedFolder` leaves the chat alone): its
@@ -565,6 +624,7 @@ impl MainView {
             old_offset: offset,
             old_row: false,
             community: None,
+            forum: None,
         });
         // An archived chat open stays open: its header data is kept aside.
         if let Some(peer) = self.selected
@@ -587,13 +647,16 @@ impl MainView {
 
     /// The list that was shown, as it was: its top bar and the rows in view.
     fn render_list_snapshot(
-        &self,
+        &mut self,
         slide: &ArchiveSlide,
         dialogs_width: f32,
         narrow: bool,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        if let Some(forum) = &slide.forum {
+            return self.render_strip_snapshot(slide, forum, dialogs_width, window, cx);
+        }
         let p = self.palette();
         let header = if slide.opening {
             self.render_dialogs_header(dialogs_width, narrow, window, cx)
@@ -628,6 +691,50 @@ impl MainView {
             .child(header)
             .child(rows)
             .children(stories)
+    }
+
+    /// The userpics and the topics that were beside them.
+    fn render_strip_snapshot(
+        &mut self,
+        slide: &ArchiveSlide,
+        forum: &super::threads::ForumView,
+        dialogs_width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let strip = lg(super::threads::FORUM_STRIP_WIDTH).min(dialogs_width);
+        let sub = slide.community.map_or(SubList::Archive, SubList::Community);
+        let header = self.render_forum_strip_header(Some(sub), 1., window, cx);
+        self.rows_view.set(Some(super::chat_rows::RowsView {
+            narrow: true,
+            ratio: 1.,
+            shown: 1.,
+        }));
+        let old = self.render_old_rows(&slide.old, false, slide.old_offset, true, window, cx);
+        let bg = self.list_bg();
+        self.rows_view.set(None);
+        let topics = self.render_topics_column(forum, 1., dialogs_width - strip, window, cx);
+        let rows = div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .bg(c(bg))
+            .children(old);
+        div()
+            .size_full()
+            .flex()
+            .child(
+                div()
+                    .w(gpui::px(strip))
+                    .flex_none()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .child(rows),
+            )
+            .child(topics)
     }
 
     /// The chat list column's content, sliding while the archive opens or closes.
@@ -683,6 +790,13 @@ impl MainView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn back_arrow_counter() {
+        assert_eq!(badge_count(999), "999");
+        assert_eq!(badge_count(1_999), "1K");
+        assert_eq!(badge_count(25_400_000), "25M");
+    }
 
     #[test]
     fn entry_text_like_tdesktop() {

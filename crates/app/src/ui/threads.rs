@@ -12,6 +12,7 @@ use gpui::{
 };
 use tdr_data::tdr_storage::PeerKey;
 
+use super::archive::SubList;
 use super::{
     DIALOG_DATE_SKIP, FONT_SIZE, MainView, Slide, UNREAD_FONT_SIZE, UNREAD_HEIGHT, UNREAD_PADDING,
     c, text_width,
@@ -30,7 +31,7 @@ pub(super) const TOPIC_ROW_HEIGHT: f32 = 62.;
 /// `forumTopicRow.unreadMarkDiameter`.
 const TOPIC_DOT: f32 = 8.;
 /// `dialogsFilterSkip` and `dialogsFilterPadding`: the search field's right.
-const SEARCH_RIGHT: f32 = 11.;
+pub(super) const SEARCH_RIGHT: f32 = 11.;
 const TOPIC_PADDING_RIGHT: f32 = 10.;
 const TOPIC_ICON: f32 = 21.;
 const TOPIC_ICON_POSITION: (f32, f32) = (10., 7.);
@@ -328,10 +329,34 @@ impl MainView {
             .map(|f| f.peer)
     }
 
-    /// The narrowed chat list's top: the search, that closes the forum; beside a
-    /// search in it the back arrow.
-    pub(super) fn render_forum_strip_header(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    /// The narrowed chat list's top. All chats: the search, that closes the forum;
+    /// beside a search in it the back arrow. The archive's and a community's bar stays
+    /// (`_subsectionTopBar`): only its back arrow is left, `ratio` of the way to the
+    /// strip's middle.
+    pub(super) fn render_forum_strip_header(
+        &self,
+        sub: Option<SubList>,
+        ratio: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let p = self.palette();
+        if let Some(sub) = sub {
+            let badge = (sub == SubList::Archive)
+                .then(|| self.archive_back_badge(cx))
+                .flatten();
+            let left = (lg(FORUM_STRIP_WIDTH) - lg(super::BACK_WIDTH)) / 2. * ratio;
+            let back = self.bar_back("strip-back", badge, window, cx, |this, window, cx| {
+                this.leave_sub_list(window, cx);
+            });
+            return div()
+                .flex_none()
+                .relative()
+                .h(px(super::TOP_BAR_HEIGHT))
+                .w_full()
+                .bg(c(p.window_bg))
+                .child(back.absolute().top_0().left(gpui::px(left)));
+        }
         // `_searchForNarrowLayout`.
         div()
             .flex_none()

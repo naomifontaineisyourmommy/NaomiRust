@@ -83,6 +83,7 @@ impl MainView {
             old_offset: offset,
             old_row: self.archive_row_shown(),
             community: Some(peer),
+            forum: None,
         });
         self.main_list_offset = offset;
         self.keep_open_chat();
@@ -110,6 +111,7 @@ impl MainView {
             old_offset: offset,
             old_row: false,
             community: Some(peer),
+            forum: None,
         });
         self.leave_community_list();
         let back = self.main_list_offset;
@@ -176,7 +178,9 @@ impl MainView {
     }
 
     /// The top bar of the open community: the back arrow, its userpic, the name,
-    /// "⋮".
+    /// "⋮". All between the arrow and "⋮" opens its box (`infoClicked`). In a search
+    /// the field comes from above in place of the name (`toggleSearch`); tdesktop
+    /// leaves the userpic's place empty then, here it stays.
     pub(super) fn render_community_bar(
         &self,
         peer: PeerKey,
@@ -184,7 +188,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> Div {
         let p = self.palette();
-        let font = scale::font(16.);
+        let font = scale::font(super::archive::TITLE_FONT);
         let item = self.community_title.as_ref().filter(|i| i.peer == peer);
         let narrow = self.narrow(window);
         let bar = div()
@@ -192,54 +196,74 @@ impl MainView {
             .relative()
             .h(px(super::TOP_BAR_HEIGHT))
             .w_full()
+            .overflow_hidden()
             .flex()
             .bg(c(p.window_bg))
             .child(
-                div()
-                    .id("community-back")
-                    .flex_none()
-                    .w(px(super::BACK_WIDTH))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .pl(px(super::BACK_ICON_LEFT))
-                    .cursor_pointer()
-                    .child(icon(Icon::Back, p.box_title_close_fg, window))
-                    .on_click(cx.listener(|this, _, _, cx| this.close_community(cx))),
+                self.bar_back("community-back", None, window, cx, |this, window, cx| {
+                    if this.searching_community().is_some() {
+                        this.leave_search(window, cx);
+                        this.search_ui.field = None;
+                    }
+                    this.close_community(cx);
+                }),
             );
         let Some(item) = item.filter(|_| !narrow) else {
             return bar;
         };
+        let shown = self.topic_search_shown(peer);
+        if self.topic_search_animating() {
+            window.request_animation_frame();
+        }
+        let down = lg(super::TOP_BAR_HEIGHT) * shown;
+        let field = (shown > 0.).then(|| {
+            div()
+                .absolute()
+                .left(px(super::BACK_WIDTH + INFO_BUTTON.0))
+                .right(px(super::threads::SEARCH_RIGHT))
+                .top(gpui::px(down - lg(super::TOP_BAR_HEIGHT)))
+                .h(px(super::TOP_BAR_HEIGHT))
+                .flex()
+                .flex_col()
+                .justify_center()
+                // A click in it is not for what is under it.
+                .occlude()
+                .child(self.render_search(window, cx))
+        });
         bar.child(
             div()
                 .id("community-info")
-                .flex_none()
-                .w(px(INFO_BUTTON.0))
-                .h_full()
-                .flex()
-                .items_center()
-                .pl(px(INFO_PHOTO_LEFT))
-                .cursor_pointer()
-                .child(self.chat_userpic(INFO_BUTTON.1, item))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.show_community(peer);
-                    cx.notify();
-                })),
-        )
-        .child(
-            div()
                 .flex_1()
                 .min_w(px(0.))
                 .h_full()
                 .flex()
                 .items_center()
-                .text_size(font.size)
-                .line_height(font.line_height())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(c(p.dialogs_name_fg))
-                .child(one_line(item.name.clone())),
+                .cursor_pointer()
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(INFO_BUTTON.0))
+                        .pl(px(INFO_PHOTO_LEFT))
+                        .child(self.chat_userpic(INFO_BUTTON.1, item)),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .top(gpui::px(down))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(font.size)
+                        .line_height(font.line_height())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(p.dialogs_name_fg))
+                        .child(one_line(item.name.clone())),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.show_community(peer);
+                    cx.notify();
+                })),
         )
-        .child(self.icon_button(
+        .child(div().relative().top(gpui::px(down)).child(self.icon_button(
             "community-menu",
             Icon::MenuDots,
             (super::chrome::TOP_BAR_MENU, super::TOP_BAR_HEIGHT),
@@ -255,7 +279,8 @@ impl MainView {
                 let at = window.mouse_position();
                 this.open_community_menu(at, peer);
             },
-        ))
+        )))
+        .children(field)
     }
 
     /// A chat of the community that can be read without being in it.

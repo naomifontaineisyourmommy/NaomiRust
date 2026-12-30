@@ -65,6 +65,10 @@ const TAG_PROMO_RIGHT: f32 = 1.;
 pub(super) const FIELD_CALENDAR: f32 = 32.;
 pub(super) const FIELD_FROM: f32 = 29.;
 const FIELD_BUTTON_HEIGHT: f32 = 35.;
+/// `dialogsCalendarTopBar`, `dialogsSearchFromTopBar`.
+pub(super) const BAR_BUTTON: f32 = 26.;
+/// The field's text margin, the placeholder's margins and `dialogsFilterPadding`.
+const BAR_FIELD_SKIP: f32 = 12. + 4. + 7.;
 const FIELD_ICON: (f32, f32) = (1., 6.);
 /// `kSearchPeopleDelay`-like pause before members are asked for by a query.
 const MEMBERS_DELAY: Duration = Duration::from_millis(300);
@@ -536,8 +540,11 @@ impl MainView {
             if self.forum.is_some() && !forum {
                 self.close_forum(cx);
             }
-            self.close_archive(cx);
-            self.leave_community_list();
+            // Beside them the archive (or the community) stays as it is.
+            if !forum {
+                self.close_archive(cx);
+                self.leave_community_list();
+            }
             let place = topic.as_ref().map_or(Place::Chat, InTopic::place);
             if self.chat_item(peer).is_some_and(|d| d.is_saved) {
                 // Their counts may have changed.
@@ -572,10 +579,13 @@ impl MainView {
         if self.forum.is_some() {
             self.close_forum(cx);
         }
-        self.close_archive(cx);
+        // In its open list the field comes to its bar (`_subsectionTopBar`).
         let open = self.community_open == Some(community);
-        self.leave_community_list();
-        self.archive_slide = None;
+        if !open {
+            self.close_archive(cx);
+            self.leave_community_list();
+            self.archive_slide = None;
+        }
         self.start_search_in(InChat {
             peer: None,
             community: Some(community),
@@ -594,9 +604,24 @@ impl MainView {
         cx.notify();
     }
 
-    /// The field stands in a forum's bar (or leaves it).
+    /// The field stands in a forum's or a community's bar (or leaves it).
     pub(super) fn topic_field_shown(&self) -> bool {
-        self.searching_topic() || self.forum.is_some() && self.topic_search_animating()
+        self.searching_topic()
+            || self.searching_community().is_some()
+            || (self.forum.is_some() || self.community_open.is_some())
+                && self.topic_search_animating()
+    }
+
+    /// The open community whose chats are searched.
+    pub(super) fn searching_community(&self) -> Option<PeerKey> {
+        let inside = self.search_ui.in_chat.as_ref()?.community?;
+        (self.search_ui.open && self.community_open == Some(inside)).then_some(inside)
+    }
+
+    /// The search is in the bar of this forum or community.
+    pub(super) fn bar_searched(&self, peer: PeerKey) -> bool {
+        self.searching_community() == Some(peer)
+            || self.searching_topic() && self.forum.as_ref().is_some_and(|f| f.peer == peer)
     }
 
     /// A forum or its topic is searched: the narrow chat list stays, the search is where
@@ -609,7 +634,7 @@ impl MainView {
 
     /// How much of the topics' search field is in their bar (`_searchShown`).
     pub(super) fn topic_search_shown(&self, forum: PeerKey) -> f32 {
-        let on = self.searching_topic();
+        let on = self.bar_searched(forum);
         match &self.search_ui.field {
             Some((peer, to, shown)) if *peer == forum && *to == on => shown.value(),
             _ if on => 1.,
@@ -1308,6 +1333,23 @@ impl MainView {
         })
     }
 
+    /// How much of the calendar's button is in a bar's field: with a query it goes,
+    /// in a narrow field it isn't (`searchJumpToDateFits`).
+    fn bar_calendar(&self, has_text: bool, window: &Window) -> f32 {
+        let column = self.dialogs_width(window) - lg(super::threads::FORUM_STRIP_WIDTH);
+        let field = column - lg(super::BACK_WIDTH) - lg(super::threads::SEARCH_RIGHT);
+        let text = super::text_width(window, "Search", FONT, FontWeight::NORMAL).ceil();
+        let needed = lg(BAR_FIELD_SKIP) + text + 2. * lg(BAR_BUTTON);
+        if field < needed + lg(super::chrome::CANCEL_SIZE) {
+            return 0.;
+        }
+        let shown = &self.search_ui.calendar_shown;
+        if shown.as_ref().is_some_and(Simple::animating) {
+            window.request_animation_frame();
+        }
+        crate::anim::value(shown, f32::from(!has_text))
+    }
+
     /// `_jumpToDate` and `_chooseFromUser` at the field's right.
     pub(super) fn render_search_field_buttons(
         &self,
@@ -1322,12 +1364,29 @@ impl MainView {
         let p = self.palette();
         let colors = (p.dialogs_menu_icon_fg, p.dialogs_menu_icon_fg_over);
         let mut out = Vec::new();
-        // Beside the narrow list the cross stands in the calendar's place.
-        if !has_text && !self.topic_field_shown() {
+        // In a bar both stand left of the cross, that is always there; the first one
+        // gives its place when the calendar goes.
+        let bar = self.topic_field_shown();
+        let calendar = if bar {
+            self.bar_calendar(has_text, window)
+        } else {
+            f32::from(!has_text)
+        };
+        let (calendar_w, from_w) = if bar {
+            (BAR_BUTTON, BAR_BUTTON)
+        } else {
+            (FIELD_CALENDAR, FIELD_FROM)
+        };
+        let cross = if bar {
+            lg(super::chrome::CANCEL_SIZE)
+        } else {
+            0.
+        };
+        if calendar > 0. {
             let button = self.icon_button(
                 "search-date",
                 Icon::DialogsCalendar,
-                (FIELD_CALENDAR, FIELD_BUTTON_HEIGHT),
+                (calendar_w, FIELD_BUTTON_HEIGHT),
                 Some(FIELD_ICON),
                 ((0., 0.), 0.),
                 colors,
@@ -1335,13 +1394,19 @@ impl MainView {
                 cx,
                 |this, _, cx| this.show_calendar(cx),
             );
-            out.push(button.absolute().top_0().right_0());
+            out.push(
+                button
+                    .absolute()
+                    .top_0()
+                    .right(gpui::px(cross))
+                    .opacity(calendar),
+            );
         }
         if self.search_from_available() {
             let button = self.icon_button(
                 "search-choose-from",
                 Icon::DialogsSearchFrom,
-                (FIELD_FROM, FIELD_BUTTON_HEIGHT),
+                (from_w, FIELD_BUTTON_HEIGHT),
                 Some(FIELD_ICON),
                 ((0., 0.), 0.),
                 colors,
@@ -1349,7 +1414,13 @@ impl MainView {
                 cx,
                 |this, window, cx| this.show_from_box(window, cx),
             );
-            out.push(button.absolute().top_0().right(px(FIELD_CALENDAR)));
+            let reserved = lg(calendar_w) * if bar { calendar } else { 1. };
+            out.push(
+                button
+                    .absolute()
+                    .top_0()
+                    .right(gpui::px((cross + reserved).round())),
+            );
         }
         out
     }

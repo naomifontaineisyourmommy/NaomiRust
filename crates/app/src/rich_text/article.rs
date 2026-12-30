@@ -521,7 +521,8 @@ impl Flow<'_> {
                 (Tone::Quote, AUTHOR_LINE)
             }
             Some(BlockStyle::Caption) => (context.caption, 0.),
-            Some(BlockStyle::Footer) => (Tone::Supplementary, 0.),
+            // Only its font is smaller (`messageMarkdownFooterStyle`).
+            Some(BlockStyle::Footer) => (Tone::Text, 0.),
             _ => (Tone::Text, context.line),
         };
         let top = self.y;

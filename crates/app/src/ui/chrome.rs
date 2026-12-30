@@ -73,7 +73,7 @@ const SEARCH_MARGIN_TOP: f32 = 8.;
 const SEARCH_MARGIN_RIGHT: f32 = 30.;
 const MENU_TOGGLE: f32 = 40.;
 /// dialogsCancelSearch: a cross in a 35 px square, its arms 12 px from the sides.
-const CANCEL_SIZE: f32 = 35.;
+pub(super) const CANCEL_SIZE: f32 = 35.;
 const CANCEL_SKIP: f32 = 12.;
 
 // window.style: connecting*.
@@ -1671,7 +1671,12 @@ impl MainView {
             })
             .pl(px(SEARCH_MARGIN_LEFT))
             .pr(px(if self.search_from_available() {
-                SEARCH_MARGIN_RIGHT + super::search_in::FIELD_FROM
+                SEARCH_MARGIN_RIGHT
+                    + if self.topic_field_shown() {
+                        2. * super::search_in::BAR_BUTTON
+                    } else {
+                        super::search_in::FIELD_FROM
+                    }
             } else {
                 SEARCH_MARGIN_RIGHT
             }))

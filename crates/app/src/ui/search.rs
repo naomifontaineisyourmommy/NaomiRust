@@ -48,6 +48,8 @@ const QUERY_PREVIEW: usize = 32;
 /// `dialogsSearchTabs`.
 const TABS_FONT: f32 = 13.;
 const TABS_HEIGHT: f32 = 33.;
+/// `fadeWrapDuration`.
+const FADE: f32 = 200.;
 const TABS_PADDING: f32 = 9.;
 const TABS_SKIP: f32 = 18.;
 const TABS_LABEL_TOP: f32 = 7.;
@@ -244,6 +246,8 @@ pub(super) struct SearchUi {
     pub(super) calendar: Option<CalendarBox>,
     /// The field sliding into a forum's bar (`true`) or out of it.
     pub(super) field: Option<(PeerKey, bool, Simple)>,
+    /// The calendar's button comes or goes with the query (`_jumpToDate`).
+    pub(super) calendar_shown: Option<Simple>,
     /// A whole forum is searched: its topics with such names.
     pub(super) topics: Option<Vec<TopicItem>>,
     /// The day's message came (`Answer::Date`): it opens with the next frame.
@@ -850,14 +854,15 @@ impl MainView {
         ui.opened = None;
         ui.tab = Tab::Chats;
         ui.waiting_since.set(None);
-        let was = match inside.peer {
-            Some(peer) if !self.searching_topic() => self.topic_search_shown(peer),
+        ui.calendar_shown = None;
+        let peer = inside.peer.or(inside.community);
+        let was = match peer {
+            Some(peer) if !self.bar_searched(peer) => self.topic_search_shown(peer),
             _ => 1.,
         };
-        let peer = inside.peer;
         self.search_ui.topics = None;
         self.search_ui.in_chat = Some(inside);
-        if let Some(peer) = peer.filter(|_| was < 1. && self.searching_topic()) {
+        if let Some(peer) = peer.filter(|p| was < 1. && self.bar_searched(*p)) {
             self.slide_topic_search(peer, was, true);
         }
     }
@@ -904,10 +909,10 @@ impl MainView {
     /// The search closed, the focus back in the chat.
     pub(super) fn leave_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_ui.focused = false;
-        // Out of a forum's bar the field slides.
-        let sliding = (self.forum.as_ref())
-            .map(|f| f.peer)
+        // Out of a forum's or a community's bar the field slides.
+        let sliding = (self.forum.as_ref().map(|f| f.peer))
             .filter(|_| self.searching_topic())
+            .or(self.searching_community())
             .map(|peer| (peer, self.topic_search_shown(peer)));
         let inside = self.search_ui.in_chat.take();
         if inside.is_some() {
@@ -947,6 +952,11 @@ impl MainView {
         let ui = &mut self.search_ui;
         if ui.query == query || !ui.open {
             return;
+        }
+        if query.is_empty() != ui.query.is_empty() {
+            let from = value(&ui.calendar_shown, f32::from(ui.query.is_empty()));
+            let to = f32::from(query.is_empty());
+            ui.calendar_shown = Some(Simple::new(from, to, FADE, |t| t));
         }
         ui.query = query;
         // `consumeSearchQuery`.

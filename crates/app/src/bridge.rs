@@ -1008,19 +1008,22 @@ fn account_state(store: &Storage, ctx: &Context) -> AccountState {
     let mut state = AccountState::default();
     let mut mentions = 0u32;
     for row in store.unread_counts().unwrap_or_default() {
-        let archived = row.folder_id == 1;
         let mut unread = row.unread.max(0) as u32;
         let default_mute = match row.peer.kind {
             PeerKind::User => ctx.mute_users,
             PeerKind::Channel if row.broadcast => ctx.mute_broadcasts,
             _ => ctx.mute_chats,
         };
-        // A community's say, and its place in the main list (`chatsListFor`).
+        // A community's say; a collapsed one has its chats in a list of its own, not
+        // in the main one (`chatsListFor`).
         let linked = (unread > 0 || row.mark)
             .then(|| store.peer(row.peer).ok().flatten())
             .flatten()
             .and_then(|p| describe::peer_info(&p).linked_community);
-        let archived = archived && !linked.is_some_and(|id| community::is_collapsed(store, id));
+        if linked.is_some_and(|id| community::is_collapsed(store, id)) {
+            continue;
+        }
+        let archived = row.folder_id == 1;
         let mute = row.mute_until.or_else(|| community_mute(store, linked));
         let muted = mute.map_or(default_mute, i64::from) > ctx.now;
         let mut muted_part = if muted { unread } else { 0 };
@@ -5047,13 +5050,13 @@ fn send_dialogs(
         folder: folders.active,
         list: items,
     });
-    // The main list has the archived chats of its communities too.
-    let main: Vec<ChatTraits> = (everything.iter().zip(&traits))
-        .map(|(d, t)| ChatTraits {
-            archived: t.archived && !groups.inside(d.dialog.peer),
-            ..*t
-        })
-        .collect();
+    // The chats of a collapsed community are in its own list (`chatsListFor`), and
+    // its row adds nothing to the main one's counter.
+    let main = || {
+        (everything.iter().zip(&traits))
+            .filter(|(d, _)| !groups.inside(d.dialog.peer))
+            .map(|(_, t)| t)
+    };
     // The column: "All chats" and the folders, with their unread chats.
     let column: Vec<FolderItem> = if folders.any() {
         folders
@@ -5064,7 +5067,7 @@ fn send_dialogs(
                     id: 0,
                     title: "All chats".into(),
                     icon: FilterIcon::All,
-                    badge: filters::unread_badge(main.iter(), None),
+                    badge: filters::unread_badge(main(), None),
                 },
                 FilterEntry::Folder(f) => FolderItem {
                     id: f.id,
@@ -9548,7 +9551,7 @@ pub fn start_demo(
         "Old Project",
         "Crypto News",
         "School Friends",
-        "Flat Hunting",
+        "Archived Forum",
         "Book Club",
         "Gym Buddies",
         "Travel 2024",
@@ -9569,7 +9572,7 @@ pub fn start_demo(
             photo: None,
             kind: if k % 3 == 1 {
                 ChatKind::Channel
-            } else if k % 3 == 2 {
+            } else if k % 3 == 2 || k == 3 {
                 ChatKind::Group
             } else {
                 ChatKind::User
@@ -9590,9 +9593,15 @@ pub fn start_demo(
             lastseen: None,
             compose: Compose::Field,
             mute_until: Some(i32::MAX),
-            rights: ChatRights::default(),
+            rights: ChatRights {
+                forum: k == 3,
+                ..Default::default()
+            },
             reactions: Some(describe::AllowedReactions::all()),
-            extra: Default::default(),
+            extra: RowExtra {
+                topics: (k == 3).then(demo_topics),
+                ..Default::default()
+            },
         }
     })
     .collect();

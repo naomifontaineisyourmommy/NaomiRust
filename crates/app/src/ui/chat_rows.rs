@@ -66,13 +66,40 @@ pub(super) enum ListRow {
     Requestable(usize),
 }
 
-/// The height of a chat's row; narrow, every row is a userpic's.
-pub(super) fn row_height(item: &DialogItem, narrow: bool) -> f32 {
-    lg(if item.extra.topics.is_some() && !narrow {
-        FORUM_ROW_HEIGHT
+/// How the rows are drawn where it isn't as the list itself: beside the topics that
+/// slide in or out.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RowsView {
+    /// Userpics only.
+    pub(super) narrow: bool,
+    /// `_narrowRatio`.
+    pub(super) ratio: f32,
+    /// `_childListShown`.
+    pub(super) shown: f32,
+}
+
+/// The height of a chat's row (`Row::recountHeight`): narrow (`ratio` is 1), every
+/// row is a userpic's; on the way there a forum's one is between.
+pub(super) fn row_height(item: &DialogItem, ratio: f32) -> f32 {
+    let usual = lg(DIALOG_ROW_HEIGHT);
+    if item.extra.topics.is_none() {
+        return usual;
+    }
+    let height = lg(FORUM_ROW_HEIGHT);
+    let s = scale::get();
+    ((height + (usual - height) * ratio) * s).round() / s
+}
+
+/// `narrowRatio` of `Widget::updateControlsGeometry`: the list gets narrow only once
+/// the topics leave it less than its smallest width.
+pub(super) fn narrow_ratio(width: f32, strip: f32, smallest: f32, shown: f32) -> f32 {
+    let width = width + (strip - width) * shown;
+    let small = smallest - strip;
+    if width < small {
+        ((small - width) / (small - strip)).min(1.)
     } else {
-        DIALOG_ROW_HEIGHT
-    })
+        0.
+    }
 }
 
 /// The jump's two areas joined into one shape (`FillJumpToLastBg`): widths of the
@@ -221,14 +248,14 @@ impl MainView {
         rows
     }
 
-    pub(super) fn list_row_height(&self, row: ListRow, narrow: bool) -> f32 {
+    pub(super) fn list_row_height(&self, row: ListRow, ratio: f32) -> f32 {
         match row {
-            ListRow::Chat(i) => self.dialogs.get(i).map_or(0., |d| row_height(d, narrow)),
+            ListRow::Chat(i) => self.dialogs.get(i).map_or(0., |d| row_height(d, ratio)),
             ListRow::Title(..) => lg(super::search::HEADER_HEIGHT),
             ListRow::Viewable(i) => self
                 .community_open
                 .and_then(|p| self.communities.get(&p)?.viewable.get(i))
-                .map_or(0., |d| row_height(d, narrow)),
+                .map_or(0., |d| row_height(d, ratio)),
             ListRow::Archive | ListRow::Requestable(_) => lg(DIALOG_ROW_HEIGHT),
         }
     }
@@ -237,7 +264,7 @@ impl MainView {
     pub(super) fn chat_row_place(&self, peer: PeerKey, narrow: bool) -> Option<(f32, f32)> {
         let mut top = 0.;
         for row in self.list_rows() {
-            let height = self.list_row_height(row, narrow);
+            let height = self.list_row_height(row, f32::from(narrow));
             if let ListRow::Chat(i) = row
                 && self.dialogs[i].peer == peer
             {
@@ -303,7 +330,57 @@ impl MainView {
     /// (`InnerWidget::currentBg`).
     pub(super) fn list_bg(&self) -> tdr_theme::Color {
         let p = self.palette();
-        super::record_bar::mix_color(p.dialogs_bg, p.dialogs_bg_over, self.forum_shown_now())
+        // While the topics slide only the strip beside them changes.
+        let shown = match self.rows_view.get() {
+            Some(view) => view.shown,
+            None => self.forum_shown_now().floor(),
+        };
+        super::record_bar::mix_color(p.dialogs_bg, p.dialogs_bg_over, shown)
+    }
+
+    /// `_narrowRatio` of the rows being drawn.
+    pub(super) fn rows_ratio(&self, window: &Window) -> f32 {
+        match self.rows_view.get() {
+            Some(view) => view.ratio,
+            None => f32::from(self.narrow(window)),
+        }
+    }
+
+    /// The list beside the topics that slide in or out: its userpics' strip changes
+    /// at once, the rows' heights follow the slide (the rest of the list, under the
+    /// topics, stays as it was, `openChildList` and `closeChildList`).
+    pub(super) fn render_strip_rows(
+        &self,
+        view: RowsView,
+        strip: f32,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        self.rows_view.set(Some(view));
+        let rows = self.render_list_rows(1., window, cx);
+        let bg = self.list_bg();
+        let total: f32 = (self.list_rows().into_iter())
+            .map(|row| self.list_row_height(row, view.ratio))
+            .sum();
+        self.rows_view.set(None);
+        let (viewport, _, offset) = self.scroll_metrics(super::Area::Dialogs);
+        let offset = offset.min((total - viewport).max(0.));
+        div()
+            .id("strip-rows")
+            .absolute()
+            .left_0()
+            .bottom_0()
+            .w(gpui::px(strip))
+            .overflow_hidden()
+            .block_mouse_except_scroll()
+            .bg(c(bg))
+            .child(
+                rows.absolute()
+                    .left_0()
+                    .top(gpui::px(-offset))
+                    .w(gpui::px(width)),
+            )
     }
 
     /// The bar at the open forum's row (`PaintExpandedTopicsBar`): it comes from
@@ -342,14 +419,14 @@ impl MainView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let narrow = self.narrow(window);
+        let ratio = self.rows_ratio(window);
         let (viewport, _, offset) = self.scroll_metrics(super::Area::Dialogs);
         // Nothing measured yet: the window's height.
         let viewport = viewport.max(f32::from(window.viewport_size().height));
         let spare = lg(FORUM_ROW_HEIGHT);
         let (mut top, mut rows) = (0., Vec::new());
         for row in self.list_rows() {
-            let height = self.list_row_height(row, narrow);
+            let height = self.list_row_height(row, ratio);
             if top + height >= offset - spare && top <= offset + viewport + spare {
                 rows.push(
                     div()
@@ -382,13 +459,13 @@ impl MainView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<Div> {
-        let narrow = self.narrow(window);
+        let ratio = self.rows_ratio(window);
         let height = f32::from(window.viewport_size().height);
         let mut rows = Vec::new();
         let mut top = -offset;
         let archive = archive_row.then_some(None);
         for item in archive.into_iter().chain(old.iter().map(Some)) {
-            let h = item.map_or(lg(DIALOG_ROW_HEIGHT), |d| row_height(d, narrow));
+            let h = item.map_or(lg(DIALOG_ROW_HEIGHT), |d| row_height(d, ratio));
             if top >= height {
                 break;
             }
@@ -992,6 +1069,16 @@ fn community_cards(size: f32, color: gpui::Rgba) -> Option<Pixmap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_get_low_late_in_the_slide() {
+        let ratio = |shown| narrow_ratio(330., 66., 260., shown);
+        assert_eq!(ratio(0.), 0.);
+        // 198 px are left: still wide enough.
+        assert_eq!(ratio(0.5), 0.);
+        assert!((ratio(0.75) - 0.484).abs() < 0.01);
+        assert_eq!(ratio(1.), 1.);
+    }
 
     #[test]
     fn jump_areas_join() {
