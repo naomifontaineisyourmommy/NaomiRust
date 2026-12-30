@@ -57,6 +57,7 @@ mod emoji_suggest_box;
 mod focus;
 mod forward_options;
 mod important_tooltip;
+mod interface_scale;
 mod kira;
 mod layers;
 mod live_effects;
@@ -998,6 +999,7 @@ pub struct MainView {
     dark: bool,
     dialogs: Vec<DialogItem>,
     dialogs_scroll: gpui::ScrollHandle,
+    scale_ui: interface_scale::ScaleUi,
     selected: Option<PeerKey>,
     messages: Vec<MessageItem>,
     messages_state: ListState,
@@ -1500,6 +1502,7 @@ impl MainView {
             dark,
             dialogs: Vec::new(),
             dialogs_scroll: gpui::ScrollHandle::new(),
+            scale_ui: Default::default(),
             selected: None,
             messages: Vec::new(),
             messages_state,
@@ -2200,6 +2203,7 @@ impl MainView {
             || self.share_bar.drag.is_some()
             || self.table_drag.is_some()
             || self.record.held()
+            || self.scale_held()
     }
 
     /// The mouse moved while something is dragged: wherever it is, like Qt's mouse grab
@@ -2229,6 +2233,7 @@ impl MainView {
         self.drag_scrollbar(Area::Emoji, e.position.y, cx);
         self.table_drag_moved(f32::from(e.position.x), cx);
         self.record_mouse_moved(e.position, cx);
+        self.scale_moved(e.position.x, false, window, cx);
     }
 
     fn drag_ended(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -2251,6 +2256,7 @@ impl MainView {
         self.end_drag(Area::Share, cx);
         self.end_drag(Area::Emoji, cx);
         self.record_released(cx);
+        self.scale_released(window, cx);
     }
 
     fn pinned_order(&self) -> Vec<PeerKey> {
@@ -7839,7 +7845,10 @@ impl MainView {
         // The sent text's flight, over the whole window.
         let mut flight_el: Option<AnyElement> = None;
         // Every size below is converted for this scale as tdesktop does.
-        scale::set(window.scale_factor());
+        if scale::get() != window.scale_factor() {
+            scale::set(window.scale_factor());
+            self.scale_changed();
+        }
         self.update_quote_color(cx);
         // Custom emoji: last frame's replaced images leave the GPU atlas; the next
         // animation frame (or a look at a loading emoji) is a timer, not every

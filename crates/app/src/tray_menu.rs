@@ -74,7 +74,7 @@ impl Render for TrayMenu {
 
 /// Windows draws a frame (shadow, a line at the top, a border, round corners) around
 /// popup windows: the menu draws its own corners and shadow.
-fn no_frame(window: &gpui::Window) {
+pub(crate) fn no_frame(window: &gpui::Window) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{

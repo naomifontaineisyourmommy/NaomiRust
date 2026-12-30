@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use gpui::Pixels;
 
-/// The window's scale factor (1.25 at 125 %), set every frame.
+/// The window's scale factor (1.25 at 125 %), set every frame: the display's or the
+/// one chosen in Settings (`gpui::set_interface_scale`).
 static SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0
 
 pub fn set(scale_factor: f32) {
@@ -26,7 +27,8 @@ pub fn device(value: f32) -> f32 {
     device_at(value, get())
 }
 
-fn device_at(value: f32, scale: f32) -> f32 {
+/// [`device`] at another scale (`style::ConvertScale(value, scale)`).
+pub fn device_at(value: f32, scale: f32) -> f32 {
     if value < 0. {
         return -device_at(-value, scale);
     }
@@ -90,6 +92,15 @@ fn font_at(size: f32, scale: f32) -> Font {
     }
 }
 
+/// [`font`] at another scale, in device pixels: its size and height.
+pub fn font_device(size: f32, scale: f32) -> (f32, f32) {
+    let device = device_at(size, scale);
+    (
+        device,
+        (device * ASCENT).round() + (device * DESCENT).round(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,5 +126,6 @@ mod tests {
         assert_eq!(f.size, gpui::px(16. / 1.25));
         assert_eq!(font_at(12., 1.25).height * 1.25, 20.);
         assert_eq!(font_at(13., 1.).height, 18.);
+        assert_eq!(font_device(13., 1.25), (16., 22.));
     }
 }

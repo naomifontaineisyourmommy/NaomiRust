@@ -1816,6 +1816,19 @@ impl Window {
         self.scale_factor
     }
 
+    /// tdr patch 12: the scale factor of the window's display, whatever
+    /// [`crate::set_interface_scale`] says.
+    pub fn system_scale_factor(&self) -> f32 {
+        self.platform_window.system_scale_factor()
+    }
+
+    /// tdr patch 12: takes the scale of [`crate::set_interface_scale`]. The window
+    /// keeps its size in logical pixels and its center, as far as the display allows.
+    pub fn update_scale_factor(&mut self, cx: &mut App) {
+        self.platform_window.update_scale_factor();
+        self.bounds_changed(cx);
+    }
+
     /// The size of an em for the base font of the application. Adjusting this value allows the
     /// UI to scale, just like zooming a web page.
     pub fn rem_size(&self) -> Pixels {

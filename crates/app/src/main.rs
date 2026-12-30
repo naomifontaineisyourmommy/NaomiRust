@@ -316,7 +316,9 @@ fn main() {
             "window.txt"
         });
         let window_bounds = placement::load(&placement_path, cx).unwrap_or_else(|| {
-            WindowBounds::Windowed(Bounds::centered(None, size(px(1100.), px(720.)), cx))
+            let available = (cx.primary_display()).map(|d| d.bounds().size);
+            let size = placement::default_size(available.unwrap_or(size(px(1920.), px(1080.))));
+            WindowBounds::Windowed(Bounds::centered(None, size, cx))
         });
         let window = cx
             .open_window(

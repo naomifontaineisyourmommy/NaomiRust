@@ -1940,6 +1940,29 @@ pub fn paint_quote(
 ) {
     let radius = px(scale::lg(QUOTE_RADIUS));
     let outline = px(scale::lg(QUOTE_OUTLINE));
+    paint_quote_sized(r, color, (radius, outline), filled, window);
+    if quote_icon
+        && let Some((image, w, h, pad)) =
+            crate::icons::tinted_image(crate::icons::Icon::MiniQuote, color, window.scale_factor())
+    {
+        let left = r.right() - px(w) - px(scale::lg(BLOCKQUOTE_ICON_POSITION.0));
+        let top = r.origin.y + px(scale::lg(BLOCKQUOTE_ICON_POSITION.1));
+        let image_bounds = Bounds::new(
+            point(left - px(pad), top - px(pad)),
+            size(px(w + 2. * pad), px(h + 2. * pad)),
+        );
+        let _ = window.paint_image(image_bounds, Corners::default(), image, 0, false);
+    }
+}
+
+/// The box of [`paint_quote`] alone, with its corners' radius and outline.
+pub fn paint_quote_sized(
+    r: Bounds<Pixels>,
+    color: Color,
+    (radius, outline): (Pixels, Pixels),
+    filled: bool,
+    window: &mut Window,
+) {
     let rounded = |c: Hsla| gpui::fill(r, c).corner_radii(Corners::all(radius));
     window.with_content_mask(
         Some(ContentMask {
@@ -1957,18 +1980,6 @@ pub fn paint_quote(
         }),
         |window| window.paint_quad(rounded(with_alpha(color, 0.9))),
     );
-    if quote_icon
-        && let Some((image, w, h, pad)) =
-            crate::icons::tinted_image(crate::icons::Icon::MiniQuote, color, window.scale_factor())
-    {
-        let left = r.right() - px(w) - px(scale::lg(BLOCKQUOTE_ICON_POSITION.0));
-        let top = r.origin.y + px(scale::lg(BLOCKQUOTE_ICON_POSITION.1));
-        let image_bounds = Bounds::new(
-            point(left - px(pad), top - px(pad)),
-            size(px(w + 2. * pad), px(h + 2. * pad)),
-        );
-        let _ = window.paint_image(image_bounds, Corners::default(), image, 0, false);
-    }
 }
 
 fn with_alpha(color: Color, alpha: f32) -> Hsla {

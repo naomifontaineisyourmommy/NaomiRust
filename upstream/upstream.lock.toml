@@ -4822,3 +4822,18 @@ sha256 = "47878d25b7592407ea2b26d88f7fa838a295758fc895d9e0f8dd544c7df10150"
 path = "assets/tdesktop-icons/menu__mode_messages@3x.png"
 upstream = "Telegram/Resources/icons/menu/mode_messages@3x.png"
 sha256 = "133a04cd764b5e85164399d3d798fafab2a170159f2a437f55b09de828f6e5e5"
+
+[[vendored]]
+path = "assets/tdesktop-icons/settings__interface_scale.png"
+upstream = "Telegram/Resources/icons/settings/interface_scale.png"
+sha256 = "ad20249f550b6c46d020d6d9160c5cdf624314cbf34303a17504fa8bc7291762"
+
+[[vendored]]
+path = "assets/tdesktop-icons/settings__interface_scale@2x.png"
+upstream = "Telegram/Resources/icons/settings/interface_scale@2x.png"
+sha256 = "fa423c5df86dbde3863cd010c38ec34951458f34db7678e206d77d07b69ea00c"
+
+[[vendored]]
+path = "assets/tdesktop-icons/settings__interface_scale@3x.png"
+upstream = "Telegram/Resources/icons/settings/interface_scale@3x.png"
+sha256 = "5280294fafb7848acac70594d89e5151f2dedfa006ca4f943ea0273ba48d2bfd"

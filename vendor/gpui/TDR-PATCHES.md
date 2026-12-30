@@ -61,5 +61,11 @@ a `tdr patch` comment.
    what an element painted in the shown frame, drawn alone into a texture and
    read back: the picture of a deleted message that falls apart.
 
+12. `set_interface_scale` (`src/platform.rs`), `Window::update_scale_factor`,
+   `Window::system_scale_factor` (`src/window.rs`), `src/platform/windows/window.rs`,
+   `events.rs`, `display.rs`: the app's own scale factor instead of the display's
+   ("Default interface scale" of the settings), taken by open windows at once. The
+   smallest size of a window never exceeds the display's work area.
+
 To update GPUI: copy the new release here, drop its examples the same way and
 apply the patches again.

@@ -89,7 +89,8 @@ impl WindowsWindowState {
     ) -> Result<Self> {
         let scale_factor = {
             let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
-            monitor_dpi / USER_DEFAULT_SCREEN_DPI as f32
+            // tdr patch 12.
+            crate::effective_scale(monitor_dpi / USER_DEFAULT_SCREEN_DPI as f32)
         };
         let origin = logical_point(window_params.x as f32, window_params.y as f32, scale_factor);
         let logical_size = {
@@ -564,6 +565,67 @@ impl PlatformWindow for WindowsWindow {
 
     fn scale_factor(&self) -> f32 {
         self.0.state.borrow().scale_factor
+    }
+
+    // tdr patch 12.
+    fn system_scale_factor(&self) -> f32 {
+        unsafe { GetDpiForWindow(self.0.hwnd) as f32 / USER_DEFAULT_SCREEN_DPI as f32 }
+    }
+
+    // tdr patch 12: the new scale at once (the caller lays out again), the window's
+    // new size a moment later: its messages come back into the app.
+    fn update_scale_factor(&mut self) {
+        let hwnd = self.0.hwnd;
+        let new = crate::effective_scale(self.system_scale_factor());
+        let (factor, resize, work) = {
+            let mut lock = self.0.state.borrow_mut();
+            let old = lock.scale_factor;
+            if old == new {
+                return;
+            }
+            let factor = new / old;
+            let convert = |v: Pixels| px(v.0 / factor);
+            lock.scale_factor = new;
+            lock.origin = lock.origin.map(convert);
+            lock.logical_size = lock.logical_size.map(convert);
+            lock.fullscreen_restore_bounds = lock.fullscreen_restore_bounds.map(convert);
+            lock.display = WindowsDisplay::new_with_handle(lock.display.handle);
+            (
+                factor,
+                !lock.is_maximized() && !lock.is_fullscreen(),
+                lock.display.work_area(),
+            )
+        };
+        if !resize {
+            return;
+        }
+        self.0
+            .executor
+            .spawn(async move {
+                let mut rect = RECT::default();
+                unsafe {
+                    if IsIconic(hwnd).as_bool() || GetWindowRect(hwnd, &mut rect).is_err() {
+                        return;
+                    }
+                }
+                let (was_w, was_h) = (rect.right - rect.left, rect.bottom - rect.top);
+                let mut w = (was_w as f32 * factor).round() as i32;
+                let mut h = (was_h as f32 * factor).round() as i32;
+                let mut x = rect.left + (was_w - w) / 2;
+                let mut y = rect.top + (was_h - h) / 2;
+                if let Some(work) = work {
+                    w = w.min(work.right - work.left);
+                    h = h.min(work.bottom - work.top);
+                    x = x.min(work.right - w).max(work.left);
+                    y = y.min(work.bottom - h).max(work.top);
+                }
+                unsafe {
+                    SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
+                        .context("unable to resize the window to its new scale")
+                        .log_err();
+                }
+            })
+            .detach();
     }
 
     fn appearance(&self) -> WindowAppearance {

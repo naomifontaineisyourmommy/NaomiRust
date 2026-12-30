@@ -101,8 +101,12 @@ impl Root {
     }
 
     pub fn window_activation_changed(&mut self, active: bool, cx: &mut Context<Self>) {
-        self.view
-            .update(cx, |v, _| v.window_activation_changed(active));
+        self.view.update(cx, |v, cx| {
+            v.window_activation_changed(active);
+            if !active {
+                v.hide_scale_preview(cx);
+            }
+        });
     }
 }
 

@@ -165,6 +165,8 @@ impl WindowsWindowInner {
         let min_size = lock.min_size?;
         let scale_factor = lock.scale_factor;
         let boarder_offset = lock.border_offset;
+        // tdr patch 12: at a large interface scale the smallest window may not fit.
+        let work = lock.display.work_area();
         drop(lock);
         unsafe {
             let minmax_info = &mut *(lparam.0 as *mut MINMAXINFO);
@@ -172,6 +174,11 @@ impl WindowsWindowInner {
                 min_size.width.scale(scale_factor).0 as i32 + boarder_offset.width_offset;
             minmax_info.ptMinTrackSize.y =
                 min_size.height.scale(scale_factor).0 as i32 + boarder_offset.height_offset;
+            if let Some(work) = work {
+                let min = &mut minmax_info.ptMinTrackSize;
+                min.x = min.x.min(work.right - work.left);
+                min.y = min.y.min(work.bottom - work.top);
+            }
         }
         Some(0)
     }
@@ -790,7 +797,8 @@ impl WindowsWindowInner {
         let new_dpi = wparam.loword() as f32;
         let mut lock = self.state.borrow_mut();
         let is_maximized = lock.is_maximized();
-        let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
+        // tdr patch 12.
+        let new_scale_factor = crate::effective_scale(new_dpi / USER_DEFAULT_SCREEN_DPI as f32);
         lock.scale_factor = new_scale_factor;
         lock.border_offset.update(handle).log_err();
         drop(lock);

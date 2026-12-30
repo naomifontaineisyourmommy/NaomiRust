@@ -17,6 +17,8 @@ use crate::scale::{self, px};
 // window_main_menu.style, window.style (mainMenu*).
 pub(super) const MENU_WIDTH: f32 = 274.;
 const COVER_HEIGHT: f32 = 134.;
+/// `windowMinHeight`.
+const WINDOW_MIN_HEIGHT: f32 = 480.;
 const USERPIC_LEFT: f32 = 24.;
 const USERPIC_TOP: f32 = 20.;
 const USERPIC_SIZE: f32 = 48.;
@@ -373,6 +375,65 @@ impl MainView {
         }
     }
 
+    /// `MainMenu::ResetScaleButton`: back to 100 % when the scale is so large that the
+    /// smallest window does not fit the screen.
+    fn reset_scale_button(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let screen = window.display(cx)?.bounds().size;
+        if f32::from(screen.width) >= super::WINDOW_MIN_WIDTH
+            && f32::from(screen.height) >= WINDOW_MIN_HEIGHT
+        {
+            return None;
+        }
+        // mainMenuCloudButton, mainMenuCloudSize, mainMenuResetScale*.
+        const HEIGHT: f32 = 48.;
+        const SIZE: f32 = 32.;
+        const LEFT: f32 = 36.;
+        const RIGHT: f32 = 12.;
+        const TOP: f32 = 2.;
+        const ICON_LEFT: f32 = 5.;
+        let p = self.palette();
+        let font = scale::font(20.);
+        let skip = (HEIGHT - SIZE) / 2.;
+        let text_w = super::text_width(window, "100%", 20., FontWeight::SEMIBOLD);
+        Some(
+            div()
+                .id("menu-reset-scale")
+                .absolute()
+                .top(px(skip))
+                .right(px(skip))
+                .h(px(SIZE))
+                .w(gpui::px(scale::lg(LEFT) + text_w + scale::lg(RIGHT)))
+                .rounded_full()
+                .bg(c(p.main_menu_cloud_bg))
+                .cursor_pointer()
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(ICON_LEFT))
+                        .top_0()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .child(icon(Icon::InterfaceScale, p.main_menu_cloud_fg, window)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(LEFT))
+                        .top(px(TOP))
+                        .text_size(font.size)
+                        .line_height(font.line_height())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(p.main_menu_cloud_fg))
+                        .child("100%"),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.set_interface_scale(100, window, cx);
+                }))
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn render_main_menu(
         &self,
         window: &Window,
@@ -493,6 +554,7 @@ impl MainView {
             .relative()
             .flex_none()
             .h(px(COVER_HEIGHT))
+            .children(self.reset_scale_button(window, cx))
             .child(toggle_area)
             .child(arrow)
             .child(

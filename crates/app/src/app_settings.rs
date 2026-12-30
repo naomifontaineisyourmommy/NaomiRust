@@ -34,6 +34,37 @@ static SHOW_DOWNLOAD_SIZES: AtomicBool = AtomicBool::new(true);
 /// others. On by default.
 static SHARE_FILES: AtomicBool = AtomicBool::new(true);
 
+/// `kScaleMin`, `kScaleMax` (`MaxScaleForRatio(1)`), percent.
+pub const SCALE_MIN: u32 = 50;
+pub const SCALE_MAX: u32 = 300;
+/// `cConfigScale`: the interface scale in percent, 0 for the display's
+/// (`kScaleAuto`, "Default interface scale").
+static INTERFACE_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// `style::CheckScale`.
+fn check_scale(percent: u32) -> u32 {
+    if percent == 0 {
+        0
+    } else {
+        percent.clamp(SCALE_MIN, SCALE_MAX)
+    }
+}
+
+pub fn interface_scale() -> u32 {
+    INTERFACE_SCALE.load(Ordering::Relaxed)
+}
+
+pub fn set_interface_scale(percent: u32) {
+    INTERFACE_SCALE.store(check_scale(percent), Ordering::Relaxed);
+    save();
+}
+
+/// Tells GPUI: windows opened from now on have the chosen scale.
+pub fn apply_interface_scale() {
+    let percent = interface_scale();
+    gpui::set_interface_scale((percent != 0).then_some(percent as f32 / 100.));
+}
+
 fn path() -> std::path::PathBuf {
     crate::data_dir().join(if DEMO.load(Ordering::Relaxed) {
         "naomirust-demo.txt"
@@ -66,16 +97,26 @@ pub fn load(demo: bool) {
             "open_links_silently" => OPEN_LINKS_SILENTLY.store(on, Ordering::Relaxed),
             "show_download_sizes" => SHOW_DOWNLOAD_SIZES.store(on, Ordering::Relaxed),
             "share_files" => SHARE_FILES.store(on, Ordering::Relaxed),
+            "interface_scale" => {
+                let percent = check_scale(value.trim().parse().unwrap_or(0));
+                INTERFACE_SCALE.store(percent, Ordering::Relaxed);
+            }
             _ => {}
         }
     }
+    // `-scale` of tdesktop's command line: for this run (demo checks).
+    if let Some(percent) = std::env::args().find_map(|a| a.strip_prefix("--scale=")?.parse().ok()) {
+        INTERFACE_SCALE.store(check_scale(percent), Ordering::Relaxed);
+    }
+    apply_interface_scale();
 }
 
 fn save() {
     let text = format!(
         "highlight_mono={}\nkeep_local_drafts={}\ntranscript_glow={}\n\
          all_media_in_downloads={}\nhide_third_party_verification={}\nhide_news={}\n\
-         menu_skips_muted={}\nopen_links_silently={}\nshow_download_sizes={}\nshare_files={}\n",
+         menu_skips_muted={}\nopen_links_silently={}\nshow_download_sizes={}\nshare_files={}\n\
+         interface_scale={}\n",
         u8::from(highlight_mono()),
         u8::from(keep_local_drafts()),
         u8::from(transcript_glow()),
@@ -86,6 +127,7 @@ fn save() {
         u8::from(open_links_silently()),
         u8::from(show_download_sizes()),
         u8::from(share_files()),
+        interface_scale(),
     );
     if let Err(e) = tdr_api::write_atomic(&path(), text.as_bytes()) {
         tracing::error!("settings: {e}");

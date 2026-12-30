@@ -584,3 +584,8 @@
   `topic_search_shown`. The demo's archive has "Archived Forum".
 - A bar's back arrow is `bar_back` (hover color, ripple, counter): use it for every bar.
   Single-line fields (`set_single_line`) never wrap: they scroll sideways (`scroll_x`).
+- Interface scale (`ui/interface_scale.rs`, `app_settings::interface_scale`, 0 is the display's):
+  it is the window's scale factor (GPUI patch 12, `gpui::set_interface_scale`), so nothing in the
+  UI may assume 1.25 or ask the display for its scale. A new scale is taken without a restart:
+  cache measured sizes with the scale in their key, or reset them in `MainView::scale_changed`.
+  Demo: `--scale=N` (percent). Chats without bubbles ("Plain") will not be ported.

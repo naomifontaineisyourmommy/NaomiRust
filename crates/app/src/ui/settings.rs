@@ -47,10 +47,6 @@ const ROW_FONT: f32 = 14.;
 /// `boxDividerHeight`, `defaultVerticalListSkip`.
 const DIVIDER: f32 = 8.;
 pub(super) const SKIP: f32 = 6.;
-/// `settingsScalePadding`, `settingsScale.seekSize`, the slider's line.
-const SCALE_PADDING: [f32; 4] = [60., 7., 22., 4.];
-const SEEK: f32 = 15.;
-const SLIDER_LINE: f32 = 3.;
 /// The premium star: the 14 px font's ascent.
 const STAR_SIZE: f32 = 15.;
 
@@ -316,17 +312,17 @@ impl MainView {
                     cx.notify();
                 }),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 this.release_buttons();
-                this.settings_row_clicked(id, cx);
+                this.settings_row_clicked(id, window, cx);
                 cx.notify();
             }))
     }
 
     /// What a row opens or switches (most sections come later).
-    fn settings_row_clicked(&mut self, id: &'static str, cx: &mut Context<Self>) {
-        let _ = cx;
+    fn settings_row_clicked(&mut self, id: &'static str, window: &Window, cx: &mut Context<Self>) {
         match id {
+            "settings-scale" | "intro-scale" => self.toggle_default_scale(window, cx),
             "settings-naomi" => self.open_settings_page(Page::Naomi),
             "settings-devices" => self.open_settings_page(Page::Calls),
             "settings-premium" => self.open_settings_page(Page::Premium),
@@ -650,88 +646,6 @@ impl MainView {
         }
     }
 
-    /// `SetupInterfaceScale`'s slider: the scale in use, among 50 %..300 % in 5 %
-    /// steps, its value on the right.
-    fn scale_slider(&self, width: f32, big: bool, window: &Window) -> gpui::Div {
-        let p = self.palette();
-        let percent = (scale::get() * 100.).round();
-        let label = format!("{percent}%");
-        let label_font = 13.;
-        let space = text_width(window, " ", label_font, FontWeight::NORMAL).max(lg(3.));
-        let label_w = text_width(window, &label, label_font, FontWeight::NORMAL).max(text_width(
-            window,
-            "300%",
-            label_font,
-            FontWeight::NORMAL,
-        ));
-        let [pl, pt, pr, pb] = if big {
-            BIG_SCALE_PADDING
-        } else {
-            SCALE_PADDING
-        };
-        let row_h = lg(SEEK).max(scale::font(label_font).height);
-        let slider_w = (width - lg(pl) - lg(pr) - label_w - 2. * space).max(lg(SEEK));
-        let t = ((percent - 50.) / 250.).clamp(0., 1.);
-        let seek = lg(SEEK);
-        let x = seek / 2. + (slider_w - seek) * t;
-        let line = lg(SLIDER_LINE);
-        let line_top = ((row_h - line) / 2.).floor();
-        let font = scale::font(label_font);
-        div()
-            .flex_none()
-            .relative()
-            .h(gpui::px(lg(pt) + row_h + lg(pb)))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(pl))
-                    .top(px(pt))
-                    .w(gpui::px(slider_w))
-                    .h(gpui::px(row_h))
-                    .child(
-                        div()
-                            .absolute()
-                            .left(gpui::px(seek / 2.))
-                            .right(gpui::px(seek / 2.))
-                            .top(gpui::px(line_top))
-                            .h(gpui::px(line))
-                            .rounded(gpui::px(line / 2.))
-                            .bg(c(p.media_player_inactive_fg)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(gpui::px(seek / 2.))
-                            .w(gpui::px(x - seek / 2.))
-                            .top(gpui::px(line_top))
-                            .h(gpui::px(line))
-                            .rounded(gpui::px(line / 2.))
-                            .bg(c(p.media_player_active_fg)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(gpui::px(x - seek / 2.))
-                            .top(gpui::px(((row_h - seek) / 2.).floor()))
-                            .size(gpui::px(seek))
-                            .rounded_full()
-                            .bg(c(p.media_player_active_fg)),
-                    ),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .right(px(pr))
-                    .top(px(pt))
-                    .h(gpui::px(row_h))
-                    .flex()
-                    .items_center()
-                    .text_size(font.size)
-                    .text_color(c(p.window_active_text_fg))
-                    .child(label),
-            )
-    }
-
     /// The cover (`Settings::Cover`): userpic, name, phone, username, QR button.
     fn settings_cover(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let p = self.palette();
@@ -1049,12 +963,12 @@ impl MainView {
                 Lead::Icon(Icon::MenuShowInChat),
                 "Default interface scale",
                 None,
-                Some(true),
+                Some(crate::app_settings::interface_scale() == 0),
                 width,
                 window,
                 cx,
             ))
-            .child(self.scale_slider(width, false, window))
+            .child(self.scale_slider(width, false, window, cx))
             .child(skip())
             // `BuildPremiumSection`.
             .child(self.settings_divider())
@@ -1612,12 +1526,12 @@ impl MainView {
                 Lead::None,
                 "Default interface scale",
                 None,
-                Some(true),
+                Some(crate::app_settings::interface_scale() == 0),
                 width,
                 window,
                 cx,
             ))
-            .child(self.scale_slider(width, true, window))
+            .child(self.scale_slider(width, true, window, cx))
             .child(div().flex_none().h(px(THUMB_SKIP)))
             .child(self.theme_previews(width, window))
             .child(self.accent_palette(width))
@@ -1972,8 +1886,7 @@ const CHECK_TEXT_TOP: f32 = 1.;
 /// `settingsButtonNoIcon`: padding (22, 10, 22, 8).
 const ROW_NO_ICON_LEFT: f32 = 22.;
 const ROW_NO_ICON_BOTTOM: f32 = 8.;
-/// `settingsBigScalePadding`, `settingsThumbSkip`.
-const BIG_SCALE_PADDING: [f32; 4] = [21., 7., 21., 4.];
+/// `settingsThumbSkip`.
 const THUMB_SKIP: f32 = 16.;
 /// `settingsTheme*`.
 const THEME_PREVIEW: (f32, f32) = (80., 92.);

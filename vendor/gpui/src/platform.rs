@@ -85,6 +85,27 @@ pub(crate) use windows::*;
 #[cfg(target_os = "windows")]
 pub use windows::override_cursor;
 
+// tdr patch 12: the app's own interface scale (thousandths, 0 is the system's).
+static INTERFACE_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// tdr patch 12: the scale factor of every window instead of its display's; `None`
+/// goes back to the display's. Windows that are open take it with
+/// [`crate::Window::update_scale_factor`].
+pub fn set_interface_scale(scale: Option<f32>) {
+    let value = scale.map_or(0, |s| (s * 1000.).round().max(1.) as u32);
+    INTERFACE_SCALE.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The scale a display with `system` gets.
+#[allow(dead_code)]
+pub(crate) fn effective_scale(system: f32) -> f32 {
+    match INTERFACE_SCALE.load(std::sync::atomic::Ordering::Relaxed) {
+        // As tdesktop's `cScreenScale`: in steps of 5 %.
+        0 => ((system * 20.).round() / 20.).clamp(0.5, 3.),
+        value => value as f32 / 1000.,
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub use test::{TestDispatcher, TestScreenCaptureSource, TestScreenCaptureStream};
 
@@ -467,6 +488,11 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn content_size(&self) -> Size<Pixels>;
     fn resize(&mut self, size: Size<Pixels>);
     fn scale_factor(&self) -> f32;
+    // tdr patch 12: see `set_interface_scale`.
+    fn system_scale_factor(&self) -> f32 {
+        self.scale_factor()
+    }
+    fn update_scale_factor(&mut self) {}
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;
     fn mouse_position(&self) -> Point<Pixels>;

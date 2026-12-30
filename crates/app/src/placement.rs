@@ -6,9 +6,10 @@ use std::path::Path;
 
 use gpui::{App, Bounds, Pixels, WindowBounds, point, px, size};
 
-/// Smallest size we restore (the window's minimum size).
-const MIN_WIDTH: f32 = 640.;
-const MIN_HEIGHT: f32 = 420.;
+/// Smallest size we restore (at a large interface scale a window is only so many
+/// logical pixels).
+const MIN_WIDTH: f32 = 300.;
+const MIN_HEIGHT: f32 = 240.;
 
 pub fn encode(bounds: &WindowBounds) -> String {
     let (b, maximized) = match bounds {
@@ -57,6 +58,14 @@ pub fn load(path: &Path, cx: &App) -> Option<WindowBounds> {
         .iter()
         .any(|d| d.bounds().intersects(&grip))
         .then_some(saved)
+}
+
+/// The size of a window opened for the first time, in a display `available` large.
+pub fn default_size(available: gpui::Size<Pixels>) -> gpui::Size<Pixels> {
+    size(
+        px(1100.).min(available.width * 0.9),
+        px(720.).min(available.height * 0.85),
+    )
 }
 
 pub fn save(path: &Path, bounds: &WindowBounds) {

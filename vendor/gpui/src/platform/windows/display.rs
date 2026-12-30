@@ -177,6 +177,13 @@ impl WindowsDisplay {
         available_monitors().iter().contains(&hmonitor)
     }
 
+    /// tdr patch 12: the display without its taskbar, device pixels.
+    pub(crate) fn work_area(&self) -> Option<RECT> {
+        get_monitor_info(self.handle)
+            .ok()
+            .map(|info| info.monitorInfo.rcWork)
+    }
+
     pub fn physical_bounds(&self) -> Bounds<DevicePixels> {
         self.physical_bounds
     }
@@ -251,5 +258,8 @@ fn get_scale_factor_for_monitor(monitor: HMONITOR) -> Result<f32> {
     let mut dpi_y = 0;
     unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }?;
     assert_eq!(dpi_x, dpi_y);
-    Ok(dpi_x as f32 / USER_DEFAULT_SCREEN_DPI as f32)
+    // tdr patch 12.
+    Ok(crate::effective_scale(
+        dpi_x as f32 / USER_DEFAULT_SCREEN_DPI as f32,
+    ))
 }
