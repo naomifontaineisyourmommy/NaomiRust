@@ -21,6 +21,7 @@ use crate::icons::{Icon, icon};
 use crate::one_line::one_line;
 use crate::popup_menu::{Entry, MenuAction, PopupMenu};
 use crate::scale::{self, lg, px};
+use tdr_data::tdr_storage::PeerKey;
 
 /// `historySavedFont`: the top bar's "Archived chats".
 pub(super) const TITLE_FONT: f32 = 14.;
@@ -42,6 +43,8 @@ pub(super) struct ArchiveSlide {
     pub old_offset: f32,
     /// The archive's row was over the old list.
     pub old_row: bool,
+    /// The list of a community instead of the archive.
+    pub community: Option<PeerKey>,
 }
 
 /// `Dialogs::ArchiveSlide`: the archive's row comes to the list or leaves it, the
@@ -66,9 +69,20 @@ pub(super) enum ArchiveMenu {
 /// The archive row's second line (`ComposeFolderListEntryText`): the names, unread
 /// chats' names marked, "… and N more chats".
 fn entry_text(info: &ArchiveInfo) -> (String, Vec<std::ops::Range<usize>>) {
+    names_text(&info.names, info.more as i32)
+}
+
+/// A community's row has the same line (`ComposeCommunityListEntryText`).
+pub(super) fn community_text(
+    row: Option<&crate::bridge::CommunityRow>,
+) -> (String, Vec<std::ops::Range<usize>>) {
+    row.map_or_else(Default::default, |r| names_text(&r.names, r.more))
+}
+
+fn names_text(names: &[(String, bool)], more: i32) -> (String, Vec<std::ops::Range<usize>>) {
     let mut text = String::new();
     let mut marked = Vec::new();
-    for (i, (name, unread)) in info.names.iter().enumerate() {
+    for (i, (name, unread)) in names.iter().enumerate() {
         if i > 0 {
             text.push_str(", ");
         }
@@ -78,18 +92,22 @@ fn entry_text(info: &ArchiveInfo) -> (String, Vec<std::ops::Range<usize>>) {
             marked.push(start..text.len());
         }
     }
-    if info.more > 0 && !info.names.is_empty() {
-        let chats = if info.more == 1 { "chat" } else { "chats" };
-        text = format!("{text} and {} more {chats}", info.more);
+    if more > 0 && !names.is_empty() {
+        let chats = if more == 1 { "chat" } else { "chats" };
+        text = format!("{text} and {} more {chats}", more);
     }
     (text, marked)
 }
+
+/// The id of an open community's list: no folder has it.
+const COMMUNITY_LIST: i32 = -2;
 
 impl MainView {
     /// The archive's row is over "All chats" while it has chats and is not in the
     /// main menu (`fixedOnTopIndex`).
     pub(super) fn archive_row_shown(&self) -> bool {
         !self.archive_open
+            && self.community_open.is_none()
             && self.active_folder == 0
             && self.archive.as_ref().is_some_and(|a| !a.in_menu)
     }
@@ -103,12 +121,17 @@ impl MainView {
     /// The shown chat list has not come yet (a folder or the archive opened
     /// for the first time): placeholders stand in.
     pub(super) fn list_loading(&self) -> bool {
+        if let Some(peer) = self.community_open {
+            return !self.communities.contains_key(&peer);
+        }
         self.dialogs.is_empty() && !self.folder_lists.contains_key(&self.shown_list_id())
     }
 
     pub(super) fn shown_list_id(&self) -> i32 {
         if self.archive_open {
             crate::bridge::ARCHIVE_LIST
+        } else if self.community_open.is_some() {
+            COMMUNITY_LIST
         } else {
             self.active_folder
         }
@@ -506,6 +529,7 @@ impl MainView {
             old: self.dialogs.clone(),
             old_offset: offset,
             old_row: self.archive_row_shown(),
+            community: None,
         });
         self.main_list_offset = offset;
         // The open chat stays open (`changeOpenedFolder` leaves the chat alone): its
@@ -540,6 +564,7 @@ impl MainView {
             old: self.dialogs.clone(),
             old_offset: offset,
             old_row: false,
+            community: None,
         });
         // An archived chat open stays open: its header data is kept aside.
         if let Some(peer) = self.selected
@@ -572,36 +597,28 @@ impl MainView {
         let p = self.palette();
         let header = if slide.opening {
             self.render_dialogs_header(dialogs_width, narrow, window, cx)
+        } else if let Some(peer) = slide.community {
+            self.render_community_bar(peer, window, cx)
         } else {
             self.render_archive_bar(window, cx)
         };
-        let stories = (!narrow)
+        let stories = (!narrow && (slide.opening || slide.community.is_none()))
             .then(|| self.render_stories(!slide.opening, dialogs_width, window, cx))
             .flatten();
-        let height = lg(DIALOG_ROW_HEIGHT);
-        let skip = usize::from(slide.old_row);
-        let first = (slide.old_offset / height).floor().max(0.) as usize;
-        let rows_in_view = (f32::from(window.viewport_size().height) / height).ceil() as usize + 1;
-        let mut rows = div().relative().flex_1().min_h(px(0.)).overflow_hidden();
-        for i in first..first + rows_in_view {
-            let top = i as f32 * height - slide.old_offset;
-            let row = if i < skip {
-                self.render_archive_row(window, cx)
-            } else if let Some(item) = slide.old.get(i - skip) {
-                self.render_dialog(item, true, window, cx)
-            } else {
-                break;
-            };
-            rows = rows.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(gpui::px(top))
-                    .h(gpui::px(height))
-                    .child(row),
-            );
-        }
+        let old = self.render_old_rows(
+            &slide.old,
+            slide.old_row,
+            slide.old_offset,
+            true,
+            window,
+            cx,
+        );
+        let rows = div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .children(old);
         div()
             .relative()
             .size_full()

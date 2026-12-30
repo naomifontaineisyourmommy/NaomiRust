@@ -22,6 +22,7 @@ use tdr_data::{Applied, Sync};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info};
 
+pub mod community;
 pub mod search;
 pub mod stories;
 
@@ -415,6 +416,17 @@ pub enum Command {
     },
     /// A forum's topics list.
     OpenForum(PeerKey),
+    /// A community's box or list is shown (`Update::Community` follows, also on
+    /// every change of the chat list), or hidden.
+    WatchCommunity {
+        peer: PeerKey,
+        on: bool,
+    },
+    /// "Show as One Chat".
+    CollapseCommunity {
+        peer: PeerKey,
+        on: bool,
+    },
 }
 
 /// A download to the disk on its way to the data loop.
@@ -617,6 +629,12 @@ pub enum Update {
     },
     /// The archive's row, `None` while the archive is empty.
     Archive(Option<ArchiveInfo>),
+    /// A bot's menu button.
+    BotMenu {
+        peer: PeerKey,
+        menu: Option<(String, String)>,
+    },
+    Community(Box<community::CommunityView>),
     /// The chat list of a folder (0: all chats); the window shows the open one's.
     Dialogs {
         folder: i32,
@@ -682,6 +700,11 @@ pub enum Update {
     Resolved {
         peer: PeerKey,
         msg_id: Option<i32>,
+    },
+    /// Messages were deleted; the list without them comes next.
+    Deleted {
+        peer: PeerKey,
+        ids: Vec<i32>,
     },
     /// Show a toast with this text.
     Toast(String),
@@ -770,6 +793,34 @@ pub struct DialogItem {
     /// The reactions it allows (`PeerAllowedReactions`): everything in private
     /// chats, a group's or channel's from its full info (none until it came).
     pub reactions: Option<describe::AllowedReactions>,
+    pub extra: RowExtra,
+}
+
+/// What only some chats' rows have.
+#[derive(Debug, Clone, Default)]
+pub struct RowExtra {
+    /// A bot with a main mini app: "Open" in its row.
+    pub main_app: bool,
+    /// A bot's menu button by the message field: its text and the app's address.
+    pub bot_menu: Option<(String, String)>,
+    /// A forum's recent topics, the last message's one first (`TopicsView`).
+    pub topics: Option<Vec<TopicItem>>,
+    /// The first of them is unread and has the last message: a click on the two
+    /// lines opens it (`jumpToTopicWidth`).
+    pub jump: bool,
+    /// The community the chat belongs to.
+    pub linked: Option<PeerKey>,
+    /// The row of a whole community.
+    pub community: Option<CommunityRow>,
+}
+
+/// The second line of a community's row (`ComposeCommunityListEntryText`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CommunityRow {
+    /// Its chats' names, the unread ones marked.
+    pub names: Vec<(String, bool)>,
+    /// How many chats we are not in.
+    pub more: i32,
 }
 
 /// Our place in a chat, for its menu (`Window::Filler`'s checks).
@@ -1072,6 +1123,8 @@ struct Folders {
     archive_shown: usize,
     /// The archive row last sent.
     archive_sent: Option<Option<ArchiveInfo>>,
+    /// The communities the window shows.
+    communities: Vec<PeerKey>,
 }
 
 impl Folders {
@@ -1084,6 +1137,7 @@ impl Folders {
             archive_open: false,
             archive_shown: DIALOGS,
             archive_sent: None,
+            communities: Vec::new(),
         }
     }
 
@@ -1618,6 +1672,8 @@ pub struct MessageItem {
     pub badge: Option<Badge>,
     /// A voice or round video message not played yet (`isUnreadMedia`).
     pub media_unread: bool,
+    /// The chat was added to a community: a card instead of the text.
+    pub community: Option<Arc<community::CommunityCard>>,
     /// A call (`HistoryView::Call`): drawn as its own media.
     pub call: Option<CallLine>,
     /// Pinned in its chat (the menu's "Pin" / "Unpin").
@@ -1977,6 +2033,8 @@ pub struct TopicItem {
     pub muted: bool,
     pub pinned: bool,
     pub closed: bool,
+    /// Not closed, or closed but ours to reopen.
+    pub can_write: bool,
 }
 
 /// The replied message over a message's text (`HistoryView::Reply`).
@@ -2107,6 +2165,8 @@ pub struct PinnedItem {
 
 /// Asks for the chat's own background (and its file) and sends it.
 async fn load_wallpaper(sync: &mut Sync, peer: PeerKey, tx: &mpsc::UnboundedSender<Update>) {
+    let menu = |sync: &Sync| describe::bot_menu(&sync.store().peer_full(peer).ok().flatten());
+    let was = (peer.kind == PeerKind::User).then(|| menu(sync));
     let wallpaper = match sync.chat_wallpaper(peer).await {
         Ok(w) => w.map(chat_wallpaper),
         Err(e) => {
@@ -2115,6 +2175,11 @@ async fn load_wallpaper(sync: &mut Sync, peer: PeerKey, tx: &mpsc::UnboundedSend
         }
     };
     let _ = tx.send(Update::Wallpaper { peer, wallpaper });
+    // The bot's menu button came or changed.
+    if was.is_some_and(|was| was != menu(sync)) {
+        let menu = menu(sync);
+        let _ = tx.send(Update::BotMenu { peer, menu });
+    }
 }
 
 fn chat_wallpaper(
@@ -2535,6 +2600,9 @@ fn message_content(
                 Pinned::Deleted => format!("{from} pinned a deleted message"),
             };
         }
+        if let Some((text, _)) = community::service(store, m, s, is_channel) {
+            return text;
+        }
         present::service_text(s, &from, from_id, m.out, is_channel, |id| {
             peer_name(store, PeerKey::user(id))
         })
@@ -2753,6 +2821,7 @@ pub fn local_echo(
         via: None,
         badge: None,
         media_unread: false,
+        community: None,
         call: None,
         pinned: false,
         markup: None,
@@ -3132,6 +3201,62 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
         } else {
             full.as_ref().map(|f| f.reactions.clone())
         },
+        extra: row_extra(store, d, &info, is_saved || is_replies, ctx),
+    }
+}
+
+/// `Forum::reorderLastTopics`' `kShowTopicNamesCount`.
+const SHOW_TOPICS: usize = 8;
+
+fn row_extra(
+    store: &Storage,
+    d: &DialogView,
+    info: &describe::PeerInfo,
+    own: bool,
+    ctx: &Context,
+) -> RowExtra {
+    let peer = d.dialog.peer;
+    let topics = info.forum.then(|| {
+        let mut known = known_topics(store, ctx, peer);
+        known.retain(|t| !t.hidden || t.id == 1);
+        // The newest message has the highest id.
+        known.sort_by_key(|t| -t.top_message);
+        known.truncate(SHOW_TOPICS);
+        known
+    });
+    let front = topics.as_ref().zip(d.top.as_ref()).and_then(|(topics, m)| {
+        let root = describe::message_info(m)
+            .reply
+            .filter(|r| r.forum_topic)
+            .and_then(|r| r.top_id.or(r.msg_id))
+            .unwrap_or(1);
+        topics
+            .iter()
+            .position(|t| t.id == root || t.top_message == m.id)
+    });
+    let mut topics = topics;
+    if let (Some(at), Some(topics)) = (front, &mut topics) {
+        topics[..=at].rotate_right(1);
+    }
+    RowExtra {
+        main_app: info.main_app && !own,
+        bot_menu: (info.kind == ChatKind::Bot && !own)
+            .then(|| store.peer_full(peer).ok().flatten())
+            .flatten()
+            .and_then(|raw| describe::bot_menu(&Some(raw))),
+        jump: front.is_some()
+            && topics
+                .as_ref()
+                .and_then(|t| t.first())
+                .is_some_and(|t| t.unread > 0),
+        topics: topics.map(|topics| {
+            topics
+                .iter()
+                .map(|t| topic_item(t, info.manage_topics, LastLine::default(), String::new()))
+                .collect()
+        }),
+        linked: info.linked_community.map(PeerKey::channel),
+        community: None,
     }
 }
 
@@ -3187,6 +3312,9 @@ pub(crate) fn message_items(
         .rev()
         .map(|m| {
             let (media, service, info) = message_content(store, m, is_channel);
+            let community = (info.service.as_ref())
+                .and_then(|s| community::service(store, m, s, is_channel))
+                .and_then(|(_, card)| card);
             let fwd = info.forward.as_ref();
             let me = PeerKey::user(ctx.self_id);
             // `Message::hasOutLayout`: in Saved Messages everything is drawn as
@@ -3410,6 +3538,7 @@ pub(crate) fn message_items(
                 original: fwd.and_then(|f| f.original),
                 invert_media: info.invert_media,
                 media_unread: info.media_unread,
+                community,
                 call: call_item,
                 pinned: info.pinned,
                 markup: info.markup.clone().map(Arc::new),
@@ -4810,6 +4939,15 @@ fn in_chat_list(d: &DialogView) -> bool {
     })
 }
 
+/// A community's own entry, not a chat.
+fn is_community(d: &DialogView) -> bool {
+    d.dialog.peer.kind == PeerKind::Channel
+        && d.top.is_none()
+        && d.peer
+            .as_ref()
+            .is_some_and(|p| describe::peer_info(p).community.is_some())
+}
+
 fn send_dialogs(
     store: &Storage,
     shown: usize,
@@ -4822,7 +4960,7 @@ fn send_dialogs(
     let everything: Vec<DialogView> = if folders.any() {
         let mut all = store.dialogs(0, ALL_DIALOGS)?;
         all.extend(store.dialogs(1, ALL_DIALOGS)?);
-        all.retain(listed);
+        all.retain(|d| listed(d) && !is_community(d));
         all
     } else {
         Vec::new()
@@ -4831,12 +4969,7 @@ fn send_dialogs(
         .map(|d| chat_traits(store, d, &ctx))
         .collect();
     let items: Vec<DialogItem> = match folders.filter(folders.active) {
-        None => store
-            .dialogs(0, shown)?
-            .iter()
-            .filter(|d| listed(d))
-            .map(|d| dialog_item(store, d, &ctx))
-            .collect(),
+        None => community::grouped(store, &ctx, shown)?,
         Some(filter) => {
             // The folder's pinned chats first, in its order, then by time
             // (`Dialogs::MainList` of the filter).
@@ -4890,6 +5023,7 @@ fn send_dialogs(
         folders.sent = Some(column.clone());
         let _ = tx.send(Update::Folders(column));
     }
+    community::send(store, &folders.communities, tx)?;
     let archive = archive_info(store)?;
     if folders.archive_sent.as_ref() != Some(&archive) {
         folders.archive_sent = Some(archive.clone());
@@ -5212,6 +5346,14 @@ fn forum_unread(
     ForumUnread::of(&known.topics, muted)
 }
 
+/// The forum's topics as last seen (`forum_unread` asked for them).
+fn known_topics(store: &Storage, ctx: &Context, peer: PeerKey) -> Vec<tdr_data::Topic> {
+    match FORUMS_SEEN.lock().unwrap().get(&(ctx.self_id, peer)) {
+        Some(seen) => seen.topics.clone(),
+        None => tdr_data::cached_topics(store, peer).unwrap_or_default(),
+    }
+}
+
 /// `None`: they could not be loaded, not asked again until something changes.
 fn remember_forum(store: &Storage, peer: PeerKey, topics: Option<&[tdr_data::Topic]>) {
     let dialog_unread = store.read_marks(peer).ok().flatten().map_or(0, |m| m.0);
@@ -5278,6 +5420,11 @@ fn topic_items(
     ctx: &Context,
 ) -> Vec<TopicItem> {
     let now = Local::now();
+    let manage = store
+        .peer(peer)
+        .ok()
+        .flatten()
+        .is_some_and(|p| describe::peer_info(&p).manage_topics);
     topics
         .iter()
         .filter(|t| !t.hidden || t.id == 1)
@@ -5298,24 +5445,31 @@ fn topic_items(
                     .flatten();
                 line
             });
-            TopicItem {
-                id: t.id,
-                title: t.title.clone(),
-                icon_color: t.icon_color,
-                icon_emoji: t.icon_emoji,
-                general: t.id == 1,
-                last,
-                time: top
-                    .as_ref()
-                    .map(|m| present::dialogs_date(m.date, now))
-                    .unwrap_or_default(),
-                unread: t.unread,
-                muted: t.muted,
-                pinned: t.pinned,
-                closed: t.closed,
-            }
+            let time = top
+                .as_ref()
+                .map(|m| present::dialogs_date(m.date, now))
+                .unwrap_or_default();
+            topic_item(t, manage, last, time)
         })
         .collect()
+}
+
+fn topic_item(t: &tdr_data::Topic, manage: bool, last: LastLine, time: String) -> TopicItem {
+    TopicItem {
+        id: t.id,
+        title: t.title.clone(),
+        icon_color: t.icon_color,
+        icon_emoji: t.icon_emoji,
+        general: t.id == 1,
+        last,
+        time,
+        unread: t.unread,
+        muted: t.muted,
+        pinned: t.pinned,
+        closed: t.closed,
+        // `ForumTopic::canToggleClosed`.
+        can_write: !t.closed || manage || t.my,
+    }
 }
 
 fn send_history(
@@ -5393,6 +5547,7 @@ fn send_history(
                         via: None,
                         badge: None,
                         media_unread: false,
+                        community: None,
                         call: None,
                         pinned: false,
                         markup: None,
@@ -5538,6 +5693,17 @@ async fn after_applied(
     if let Some(peer) = open {
         absorb_into_thread(shown, peer, &applied.new_messages);
         forget_in_thread(shown, &applied.deleted_channel_messages);
+        let ids: Vec<i32> = if peer.kind == PeerKind::Channel {
+            (applied.deleted_channel_messages.iter())
+                .filter(|(p, _)| *p == peer)
+                .map(|&(_, id)| id)
+                .collect()
+        } else {
+            applied.deleted_common_messages.clone()
+        };
+        if !ids.is_empty() {
+            let _ = tx.send(Update::Deleted { peer, ids });
+        }
         let touched = applied.new_messages.iter().any(|m| m.peer == peer)
             || applied.edited + applied.deleted > 0
             || applied.marks_changed;
@@ -5727,6 +5893,9 @@ async fn run(
     // place in tdesktop): `ReopenChat` shows it again.
     let mut remembered: HashMap<PeerKey, Shown> = HashMap::new();
     let mut search_state = search::State::default();
+    let _ = self_tx.send(Command::Search(search::Request::LoadChats));
+    // The prices are there before anything offers Premium.
+    let _ = self_tx.send(Command::LoadPremium);
     let mut logging_out = false;
     let mut online = Online::new();
     // The open channel's next short poll (`Updates::addActiveChat`).
@@ -5798,6 +5967,7 @@ async fn run(
                         // The new window knows nothing of the archive.
                         folders.archive_sent = None;
                         folders.archive_open = false;
+                        folders.communities.clear();
                         send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
                         send_me(sync.store(), &tx);
                         stories::send(&sync, &tx);
@@ -5826,6 +5996,27 @@ async fn run(
                         }
                     }
                     Command::CloseArchive => folders.archive_open = false,
+                    Command::WatchCommunity { peer, on } => {
+                        folders.communities.retain(|p| *p != peer);
+                        if on {
+                            folders.communities.push(peer);
+                            community::send(sync.store(), &[peer], &tx)?;
+                            if let Err(e) = community::load(&mut sync, peer).await {
+                                error!("community: {e}");
+                            }
+                            send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
+                        }
+                    }
+                    Command::CollapseCommunity { peer, on } => {
+                        match sync.toggle_community_collapsed(peer, on).await {
+                            Ok(applied) => send_draft_changes(&applied, &tx),
+                            Err(e) => {
+                                error!("community: {e}");
+                                let _ = tx.send(Update::Toast(e.to_string()));
+                            }
+                        }
+                        send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
+                    }
                     Command::Nothing => {}
                     Command::PreloadArchive => match sync.load_more_archive().await {
                         Ok(n) => {
@@ -6088,6 +6279,10 @@ async fn run(
                         forget_in_thread(&mut shown, &gone);
                         let at_once = |sync: &Sync, _: &Applied| {
                             if open == Some(peer) {
+                                let _ = tx.send(Update::Deleted {
+                                    peer,
+                                    ids: ids.clone(),
+                                });
                                 let _ = send_history(sync.store(), peer, &shown, None, &tx);
                             }
                         };
@@ -7185,11 +7380,15 @@ async fn run(
                         let client = client.clone();
                         let tx = tx.clone();
                         tokio::spawn(async move {
-                            match tdr_data::premium::options(&client).await {
-                                Ok(options) => {
-                                    let _ = tx.send(Update::PremiumOptions(options));
+                            for wait in [1, 5, 20] {
+                                match tdr_data::premium::options(&client).await {
+                                    Ok(options) => {
+                                        let _ = tx.send(Update::PremiumOptions(options));
+                                        return;
+                                    }
+                                    Err(e) => tracing::debug!("premium options: {e}"),
                                 }
-                                Err(e) => tracing::debug!("premium options: {e}"),
+                                tokio::time::sleep(Duration::from_secs(wait)).await;
                             }
                         });
                     }
@@ -8637,6 +8836,7 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
                 via: None,
                 badge: None,
                 media_unread: false,
+                community: None,
                 call: None,
                 pinned: false,
                 markup: None,
@@ -8688,6 +8888,7 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
                     via: None,
                     badge: None,
                     media_unread: false,
+                    community: None,
                     call: call_line(&service, out, date),
                     pinned: false,
                     markup: None,
@@ -8711,6 +8912,9 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
         .collect()
 }
 
+/// The demo's community.
+const DEMO_COMMUNITY: i64 = 700;
+
 /// The topics of the demo's forum.
 fn demo_topics() -> Vec<TopicItem> {
     let now = Local::now().timestamp() as i32;
@@ -8730,6 +8934,7 @@ fn demo_topics() -> Vec<TopicItem> {
         muted: false,
         pinned: id == 2,
         closed: id == 11,
+        can_write: id != 11,
     };
     vec![
         topic(2, "Chat rules", 0xFB6F5F, "Be nice to each other", 0),
@@ -8803,6 +9008,7 @@ fn demo_bot_messages(date: i32, id: i32) -> Vec<MessageItem> {
         via: None,
         badge: None,
         media_unread: false,
+        community: None,
         call: None,
         pinned: false,
         markup: Some(Arc::new(markup)),
@@ -9170,6 +9376,19 @@ pub fn start_demo(
                 } else {
                     describe::AllowedReactions::all()
                 }),
+                extra: RowExtra {
+                    main_app: *kind == ChatKind::Bot,
+                    bot_menu: (*kind == ChatKind::Bot)
+                        .then(|| ("Open".into(), "https://telegram.org".into())),
+                    topics: (*name == "Design Team").then(|| {
+                        let mut topics = demo_topics();
+                        topics.sort_by_key(|t| t.id != 7);
+                        topics
+                    }),
+                    jump: *name == "Design Team",
+                    linked: (*name == "Telegram Tips").then_some(PeerKey::channel(DEMO_COMMUNITY)),
+                    ..Default::default()
+                },
                 status: match kind {
                     ChatKind::Group => "906 members".into(),
                     ChatKind::Channel => "8 subscribers".into(),
@@ -9213,6 +9432,7 @@ pub fn start_demo(
             mute_until: None,
             rights: ChatRights::default(),
             reactions: Some(describe::AllowedReactions::all()),
+            extra: Default::default(),
         });
     }
     let _ = up_tx.send(Update::Dialogs {
@@ -9268,6 +9488,7 @@ pub fn start_demo(
             mute_until: Some(i32::MAX),
             rights: ChatRights::default(),
             reactions: Some(describe::AllowedReactions::all()),
+            extra: Default::default(),
         }
     })
     .collect();
@@ -9279,6 +9500,14 @@ pub fn start_demo(
     let demo_stories = Arc::new(stories::demo(&dialogs, &archived));
     let _ = up_tx.send(Update::Stories(demo_stories.clone()));
     let mut demo_folder = 0;
+    // `--community`: the demo's community is one row of the list.
+    let mut demo_collapsed = std::env::args().any(|a| a == "--community");
+    if demo_collapsed {
+        let _ = up_tx.send(Update::Dialogs {
+            folder: 0,
+            list: community::demo_list(&dialogs, true),
+        });
+    }
     // `--folders`: the folder column with a few folders.
     let demo_folders = std::env::args().any(|a| a == "--folders");
     let folder_of = |id: i32, d: &DialogItem| match id {
@@ -9457,6 +9686,7 @@ pub fn start_demo(
                     via: None,
                     badge: None,
                     media_unread: false,
+                    community: None,
                     call: None,
                     pinned: false,
                     markup: None,
@@ -9496,6 +9726,7 @@ pub fn start_demo(
                 via: None,
                 badge: None,
                 media_unread: false,
+                community: None,
                 call: None,
                 pinned: false,
                 markup: None,
@@ -9545,7 +9776,7 @@ pub fn start_demo(
                     ))));
                     let _ = up_tx.send(Update::Dialogs {
                         folder: 0,
-                        list: dialogs.clone(),
+                        list: community::demo_list(&dialogs, demo_collapsed),
                     });
                     if demo_folders {
                         let _ = up_tx.send(Update::Folders(folder_items(&dialogs)));
@@ -9620,6 +9851,23 @@ pub fn start_demo(
                     continue;
                 }
                 Command::CloseArchive | Command::PreloadArchive | Command::Nothing => continue,
+                Command::WatchCommunity { on, .. } => {
+                    if on {
+                        let view = community::demo(&dialogs, demo_collapsed);
+                        let _ = up_tx.send(Update::Community(Box::new(view)));
+                    }
+                    continue;
+                }
+                Command::CollapseCommunity { on, .. } => {
+                    demo_collapsed = on;
+                    let view = community::demo(&dialogs, demo_collapsed);
+                    let _ = up_tx.send(Update::Community(Box::new(view)));
+                    let _ = up_tx.send(Update::Dialogs {
+                        folder: demo_folder,
+                        list: community::demo_list(&dialogs, demo_collapsed),
+                    });
+                    continue;
+                }
                 Command::Join(_) => continue,
                 Command::SaveSendAs { .. } | Command::Pin { .. } => continue,
                 Command::BotCallback { peer, msg_id, .. } => {
@@ -9710,6 +9958,7 @@ pub fn start_demo(
                             via: None,
                             badge: None,
                             media_unread: false,
+                            community: None,
                             call: None,
                             pinned: false,
                             markup: None,
@@ -10320,6 +10569,7 @@ pub fn start_demo(
                                 via: None,
                                 badge: None,
                                 media_unread: false,
+                                community: None,
                                 call: None,
                                 pinned: false,
                                 markup: None,
@@ -10360,6 +10610,10 @@ pub fn start_demo(
                 }
                 Command::DeleteDays { .. } => {}
                 Command::Delete { peer, ids, .. } => {
+                    let _ = up_tx.send(Update::Deleted {
+                        peer,
+                        ids: ids.clone(),
+                    });
                     demo_deleted.extend(ids.into_iter().map(|id| (peer, id)));
                 }
                 Command::Edit {
@@ -10827,6 +11081,12 @@ pub fn start_demo(
                 );
                 messages.sort_by_key(|m| m.id);
                 messages.retain(|m| !demo_deleted.contains(&(peer, m.id)));
+                let group = (dialogs.get(i as usize)).is_some_and(|d| d.kind == ChatKind::Group);
+                if let Some(m) = (messages.iter_mut()).find(|m| group && m.service.is_some()) {
+                    let card = community::demo_card(&dialogs, "Bob");
+                    m.service = Some(card.text.iter().map(|(t, _)| t.as_str()).collect());
+                    m.community = Some(card);
+                }
                 for m in &mut messages {
                     if let Some((text, entities)) = demo_edited.get(&(peer, m.id)) {
                         m.text = text.clone();

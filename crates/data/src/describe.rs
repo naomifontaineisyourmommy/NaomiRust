@@ -62,6 +62,14 @@ pub enum Service {
     },
     JoinedByLink,
     JoinedByRequest,
+    /// `messageActionChangeCommunity`: added to a community, or (`None`)
+    /// removed from it.
+    ChangeCommunity {
+        community: Option<i64>,
+    },
+    JoinedViaCommunity {
+        community: i64,
+    },
     Migrated,
     PinMessage,
     HistoryClear,
@@ -915,6 +923,12 @@ fn service(action: &enums::MessageAction) -> Service {
         A::ChatDeleteUser(a) => Service::DeleteUser { user: a.user_id },
         A::ChatJoinedByLink(_) => Service::JoinedByLink,
         A::ChatJoinedByRequest => Service::JoinedByRequest,
+        A::ChangeCommunity(a) => Service::ChangeCommunity {
+            community: a.community_id,
+        },
+        A::ChatJoinedViaCommunity(a) => Service::JoinedViaCommunity {
+            community: a.community_id,
+        },
         A::ChatMigrateTo(_) | A::ChannelMigrateFrom(_) => Service::Migrated,
         A::PinMessage => Service::PinMessage,
         A::HistoryClear => Service::HistoryClear,
@@ -1047,6 +1061,13 @@ pub struct PeerInfo {
     /// It had a story when this object came (`stories_max_id`).
     pub recent_story: bool,
     pub send: SendBans,
+    /// The community it belongs to (`linked_community_id`).
+    pub linked_community: Option<i64>,
+    /// It is a community itself: whether its chats are one item in the chat
+    /// list (`collapsed_in_dialogs`).
+    pub community: Option<bool>,
+    /// `canManageTopics`: the creator, or an admin with `manage_topics`.
+    pub manage_topics: bool,
 }
 
 /// What can be sent to a chat (`ChatRestriction::Send...`).
@@ -1199,6 +1220,9 @@ pub fn peer_info(row: &PeerRow) -> PeerInfo {
                 stories_hidden: u.stories_hidden,
                 recent_story: u.stories_max_id.is_some(),
                 send: SendBans::default(),
+                linked_community: u.linked_community_id,
+                community: None,
+                manage_topics: false,
             },
             _ => PeerInfo::default(),
         },
@@ -1296,6 +1320,27 @@ pub fn peer_info(row: &PeerRow) -> PeerInfo {
                 bot_verification: c.bot_verification_icon,
                 stories_hidden: c.stories_hidden,
                 recent_story: c.stories_max_id.is_some(),
+                linked_community: c.linked_community_id,
+                manage_topics: c.creator
+                    || c.admin_rights.as_ref().is_some_and(|r| {
+                        let enums::ChatAdminRights::ChatAdminRights(r) = r;
+                        r.manage_topics
+                    }),
+                ..Default::default()
+            },
+            Some(enums::Chat::Community(c)) => PeerInfo {
+                kind: PeerKind::Group,
+                left: c.left,
+                photo: chat_photo(&c.photo),
+                creator: c.creator,
+                admin: c.creator || c.admin_rights.is_some(),
+                community: Some(c.collapsed_in_dialogs),
+                ..Default::default()
+            },
+            Some(enums::Chat::CommunityForbidden(_)) => PeerInfo {
+                kind: PeerKind::Group,
+                left: true,
+                community: Some(false),
                 ..Default::default()
             },
             // `chatForbidden`, `channelForbidden`: not ours any more.
@@ -1441,6 +1486,54 @@ pub fn full_wallpaper(raw: &Option<(i32, Vec<u8>)>) -> Option<Wallpaper> {
 }
 
 /// The cached full info (`Storage::peer_full`).
+/// The menu button of a bot that opens its mini app (`userFull.bot_info`'s
+/// `botMenuButton`): its text and address.
+pub fn bot_menu(raw: &Option<(i32, Vec<u8>)>) -> Option<(String, String)> {
+    let enums::UserFull::UserFull(full) = parse::<enums::UserFull>(raw)?;
+    let enums::BotInfo::BotInfo(info) = full.bot_info.as_ref()?;
+    match info.menu_button.as_ref()? {
+        enums::BotMenuButton::BotMenuButton(b) => Some((b.text.clone(), b.url.clone())),
+        _ => None,
+    }
+}
+
+/// A chat of a community (`communityPeer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommunityPeer {
+    pub peer: tdr_storage::PeerKey,
+    /// Hidden from who isn't in it (`visible` is false).
+    pub hidden: bool,
+    /// Its messages can be read without joining (`can_view_history`).
+    pub viewable: bool,
+}
+
+/// What `communityFull` tells: the community's chats and the requests to add more.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommunityInfo {
+    pub about: String,
+    pub peers: Vec<CommunityPeer>,
+    pub requests: i32,
+}
+
+pub fn community_info(raw: &Option<(i32, Vec<u8>)>) -> Option<CommunityInfo> {
+    let enums::ChatFull::CommunityFull(c) = parse::<enums::ChatFull>(raw)? else {
+        return None;
+    };
+    Some(CommunityInfo {
+        about: c.about.clone(),
+        peers: c
+            .linked_peers
+            .iter()
+            .map(|enums::CommunityPeer::CommunityPeer(p)| CommunityPeer {
+                peer: crate::convert::peer_key(&p.peer),
+                hidden: p.visible == Some(false),
+                viewable: p.can_view_history,
+            })
+            .collect(),
+        requests: c.peer_link_requests_pending.unwrap_or(0),
+    })
+}
+
 pub fn full_info(raw: &Option<(i32, Vec<u8>)>) -> Option<FullInfo> {
     match parse::<enums::ChatFull>(raw)? {
         enums::ChatFull::ChannelFull(c) => Some(FullInfo {

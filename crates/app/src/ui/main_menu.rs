@@ -560,32 +560,47 @@ impl MainView {
                 for (id, name, unread, muted, pic, status) in &ordered {
                     let (id, unread, muted) = (*id, *unread, *muted);
                     let active = id == active_id;
-                    let full = ACCOUNT_SIZE + 2. * (2. * ACCOUNT_LINE + 1.);
-                    let left = ACCOUNT_ICON_LEFT + (ADD_ICON - full) / 2.;
+                    // Whole device pixels, as the original counts.
+                    let line = scale::lg(ACCOUNT_LINE);
+                    let edge = 1. / window.scale_factor();
+                    let around = 2. * line + scale::lg(1.).max(edge);
+                    let full = scale::lg(ACCOUNT_SIZE) + 2. * around;
+                    let snap = |v: f32| (v / edge).floor() * edge;
+                    let left =
+                        scale::lg(ACCOUNT_ICON_LEFT) + snap((scale::lg(ADD_ICON) - full) / 2.);
                     let ring_color = p.window_bg_active;
                     let userpic = div()
                         .absolute()
-                        .left(px(left))
-                        .top(px((ROW_HEIGHT - full) / 2.))
-                        .size(px(full))
+                        .left(gpui::px(left))
+                        .top(gpui::px(snap((scale::lg(ROW_HEIGHT) - full) / 2.)))
+                        .size(gpui::px(full))
                         .child(
                             div()
                                 .absolute()
-                                .left(px(2. * ACCOUNT_LINE + 1.))
-                                .top(px(2. * ACCOUNT_LINE + 1.))
+                                .left(gpui::px(around))
+                                .top(gpui::px(around))
                                 .child(self.account_userpic(pic, ACCOUNT_SIZE)),
                         )
                         .when(active, |d| {
                             // The ring around the shown account.
+                            let shift = scale::lg(1.).max(edge) + line / 2.;
                             d.child(
-                                div()
-                                    .absolute()
-                                    .left(px(1.))
-                                    .top(px(1.))
-                                    .size(px(full - 2.))
-                                    .rounded_full()
-                                    .border(px(ACCOUNT_LINE))
-                                    .border_color(c(ring_color)),
+                                canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, window, _| {
+                                        let ring = crate::vector::Segments {
+                                            from: 0,
+                                            till: 1,
+                                            width: line,
+                                            colors: [c(ring_color); 2],
+                                        };
+                                        crate::vector::paint_ring(bounds, 1, &[ring], 1., window);
+                                    },
+                                )
+                                .absolute()
+                                .left(gpui::px(shift))
+                                .top(gpui::px(shift))
+                                .size(gpui::px(full - 2. * shift)),
                             )
                         })
                         .into_any_element();

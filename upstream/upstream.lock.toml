@@ -4757,3 +4757,13 @@ sha256 = "8d3fe3e8488b6cf26f9c3a149a9ca35e646edc1c1d5fc0ceb713f67481d4f38d"
 path = "assets/tdesktop-art/premium__star_texture.svg"
 upstream = "Telegram/Resources/art/premium/star_texture.svg"
 sha256 = "a87f566075f3b5ca8ed034cbbe94b2b82bca576adc09dab37ee58919111db9a9"
+
+[[vendored]]
+path = "assets/tdesktop-icons/menu__community.svg"
+upstream = "Telegram/Resources/icons/menu/community.svg"
+sha256 = "5ce5471be02fd900493686a2c0bdfb4bf27700562f7aca537dd13d0b37e3c51e"
+
+[[vendored]]
+path = "assets/tdesktop-icons/profile__add_story.svg"
+upstream = "Telegram/Resources/icons/profile/add_story.svg"
+sha256 = "4ca3457e4c007ab4b7d7338fe3bea3835c33c839f2d41668a59d76f0132b4ffa"

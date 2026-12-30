@@ -130,6 +130,10 @@ pub enum Icon {
     /// `dialogsSearchFrom`), the cross of "Search messages in"
     /// (`dialogsCancelSearchInPeer`), `menuIconChats`.
     DialogsCalendar,
+    /// `dialogsAddStory`.
+    DialogsAddStory,
+    /// `menuIconCommunity`.
+    MenuCommunity,
     DialogsSearchFrom,
     DialogsCancelSearch,
     MenuChats,
@@ -654,6 +658,8 @@ impl Icon {
             Icon::TranscribeHide => Source::Png(icon_bytes!("chat__voice_to_text_collapse")),
             Icon::MiniLock => Source::Png(icon_bytes!("chat__mini_lock")),
             Icon::HistoryUnreadReaction => Source::Png(icon_bytes!("history_unread_reaction")),
+            Icon::DialogsAddStory => svg_bytes!("profile__add_story", 18, 18),
+            Icon::MenuCommunity => svg_bytes!("menu__community", 24, 24),
             Icon::DialogsUnreadReaction => svg_bytes!("dialogs__dialogs_chatlist_reaction", 18, 18),
             Icon::StarLarge => Source::Png(icon_bytes!("settings__premium__star")),
             Icon::YoutubePlayBg => Source::Png(icon_bytes!("media_youtube_play_bg")),
@@ -1171,7 +1177,14 @@ pub fn topic_icon(
         .then(|| title.chars().find(|c| c.is_alphanumeric()))
         .flatten()
         .map(|c| c.to_uppercase().to_string());
-    let font = crate::scale::font(11.);
+    // `normal-`, `default-`, `large-`, `infoForumTopicIcon`.
+    let (font, top) = match size {
+        ..20. => (10., 2.),
+        20. ..24. => (11., 2.),
+        24. ..30. => (13., 3.),
+        _ => (15., 4.),
+    };
+    let font = crate::scale::font(font);
     div()
         .flex_none()
         .relative()
@@ -1188,7 +1201,7 @@ pub fn topic_icon(
                 .absolute()
                 .left_0()
                 .right_0()
-                .top(px(crate::scale::lg(2.)))
+                .top(px(crate::scale::lg(top)))
                 .flex()
                 .justify_center()
                 .text_size(font.size)

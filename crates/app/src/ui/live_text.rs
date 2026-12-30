@@ -1094,6 +1094,40 @@ impl MainView {
         self.send_plain_text(peer, text, cx);
     }
 
+    /// `ApiWrap::sendMessage` of a bot's command or keyboard button: in the
+    /// history at once (the clock), the field and its reply stay as they are.
+    pub(super) fn send_command_text(&mut self, peer: PeerKey, text: String, reply: Option<i32>) {
+        let root = self.thread.as_ref().and_then(|t| t.root);
+        if self.newer_available {
+            self.jump_to_latest();
+        } else if self.thread.is_none() && self.selected == Some(peer) {
+            let draft = reply.and_then(|id| {
+                let m = self.messages.iter().find(|m| m.id == id)?;
+                Some(super::ReplyDraft {
+                    msg_id: id,
+                    name: (m.sender.as_ref()).map_or_else(String::new, |s| s.0.clone()),
+                    text: super::FieldLine::plain(crate::bridge::without_objects(&m.text)),
+                    quote: None,
+                })
+            });
+            self.stick_to_bottom = true;
+            self.unread_bar = None;
+            self.echo_sent(peer, &text, &[], draft);
+        }
+        self.stick_to_bottom = true;
+        let _ = self.commands.send(Command::Send {
+            peer,
+            text,
+            entities: Vec::new(),
+            reply_to: reply.or(root).map(|msg_id| tdr_data::OutReply {
+                msg_id,
+                top_id: root,
+                quote: None,
+            }),
+            typed: false,
+        });
+    }
+
     /// A text message from here (not the field): echoed, then sent.
     pub(super) fn send_plain_text(&mut self, peer: PeerKey, text: String, cx: &mut Context<Self>) {
         self.send_text_with(peer, text, Vec::new(), cx);

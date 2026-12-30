@@ -786,6 +786,7 @@ mod tests {
             via: None,
             badge: None,
             media_unread: false,
+            community: None,
             call: None,
             pinned: false,
             markup: None,

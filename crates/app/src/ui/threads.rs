@@ -131,6 +131,7 @@ impl MainView {
                 compose: Compose::Field,
                 rights: Default::default(),
                 reactions: None,
+                extra: Default::default(),
                 ..channel
             };
             self.extra_chats.insert(group, placeholder);
@@ -314,20 +315,42 @@ impl MainView {
             .items_center()
             .justify_center()
             .bg(c(p.dialogs_bg))
-            .child(self.icon_button(
-                "forum-strip-search",
-                Icon::TopBarSearch,
-                (super::chrome::TOP_BAR_BUTTON, super::TOP_BAR_HEIGHT),
-                None,
-                (
-                    (0., super::chrome::TOP_BAR_RIPPLE_TOP),
-                    super::chrome::TOP_BAR_BUTTON,
-                ),
-                (p.menu_icon_fg, p.menu_icon_fg_over),
-                window,
-                cx,
-                |_, _, _| {},
-            ))
+            // Beside a topic's search: back to all chats.
+            .when(self.searching_topic(), |d| {
+                d.child(self.icon_button(
+                    "forum-strip-back",
+                    Icon::Back,
+                    (super::chrome::TOP_BAR_BUTTON, super::TOP_BAR_HEIGHT),
+                    None,
+                    (
+                        (0., super::chrome::TOP_BAR_RIPPLE_TOP),
+                        super::chrome::TOP_BAR_BUTTON,
+                    ),
+                    (p.menu_icon_fg, p.menu_icon_fg_over),
+                    window,
+                    cx,
+                    |this, window, cx| {
+                        this.leave_search(window, cx);
+                        this.close_forum(cx);
+                    },
+                ))
+            })
+            .when(!self.searching_topic(), |d| {
+                d.child(self.icon_button(
+                    "forum-strip-search",
+                    Icon::TopBarSearch,
+                    (super::chrome::TOP_BAR_BUTTON, super::TOP_BAR_HEIGHT),
+                    None,
+                    (
+                        (0., super::chrome::TOP_BAR_RIPPLE_TOP),
+                        super::chrome::TOP_BAR_BUTTON,
+                    ),
+                    (p.menu_icon_fg, p.menu_icon_fg_over),
+                    window,
+                    cx,
+                    |_, _, _| {},
+                ))
+            })
     }
 
     /// The forum's column: its top bar (back, title, members) and its topics,

@@ -456,6 +456,22 @@ impl Plan {
         )
     }
 
+    /// `Media::allowsFastShare`: a bot's message with it has the "share" button.
+    pub(super) fn allows_fast_share(&self) -> bool {
+        match self {
+            Plan::Photo(_)
+            | Plan::Video(_)
+            | Plan::Album(..)
+            | Plan::Round(_)
+            | Plan::File(_)
+            | Plan::Files(..)
+            | Plan::WebPage(..) => true,
+            // A game.
+            Plan::Card { boxed, photo, .. } => *boxed && photo.is_some(),
+            _ => false,
+        }
+    }
+
     /// `Content::alwaysShowOutTimestamp`: on the right side the time stays.
     pub(super) fn always_out_timestamp(&self) -> bool {
         match self {
@@ -1756,11 +1772,11 @@ impl MainView {
                 page_box_padding((top, bottom)).1 + box_h + page_box_padding((top, bottom)).3
             }
             Plan::Card {
+                title,
                 lines,
                 photo,
                 boxed,
                 status,
-                ..
             } => {
                 let (inner, mut h) = if *boxed {
                     (
@@ -1768,7 +1784,8 @@ impl MainView {
                         lg(PAGE_PADDING[1]) + line_h + lg(PAGE_PADDING[3]),
                     )
                 } else {
-                    (w - pads, line_h)
+                    let titles = wrap(window, title, FONT, FontWeight::SEMIBOLD, w - pads, 2);
+                    (w - pads, line_h * titles.len().max(1) as f32)
                 };
                 let mut last_w = None;
                 for l in lines {
@@ -1897,6 +1914,7 @@ impl MainView {
                 boxed,
                 status,
             } => self.render_card(
+                key,
                 (title, lines, status.as_ref()),
                 photo.as_ref(),
                 *boxed,
@@ -3923,6 +3941,7 @@ impl MainView {
     #[allow(clippy::too_many_arguments)]
     fn render_card(
         &self,
+        key: (PeerKey, i32),
         (title, lines, status): (&str, &[String], Option<&(String, String)>),
         photo: Option<&PhotoRef>,
         card: bool,
@@ -3972,17 +3991,34 @@ impl MainView {
                     .size_full(),
                 )
             })
-            .child(text_line(
-                title.to_string(),
-                (left, y),
-                inner,
-                title_fg,
-                FontWeight::SEMIBOLD,
-            ));
-        y += line_h;
-        for l in lines {
-            let max = if card { 6 } else { 4096 };
-            for line in wrap(window, l, FONT, FontWeight::NORMAL, inner, max) {
+            .when(card, |d| {
+                d.child(text_line(
+                    title.to_string(),
+                    (left, y),
+                    inner,
+                    title_fg,
+                    FontWeight::SEMIBOLD,
+                ))
+            });
+        if !card {
+            // `Invoice::selectedText`: the title and the description are one text
+            // to select.
+            let (text, height) =
+                self.render_invoice_text(key, title, lines, (out, title_fg), inner, window);
+            boxed = boxed.child(
+                div()
+                    .absolute()
+                    .left(gpui::px(left))
+                    .top(gpui::px(y))
+                    .w(gpui::px(inner))
+                    .child(text),
+            );
+            y += height;
+        } else {
+            y += line_h;
+        }
+        for l in lines.iter().filter(|_| card) {
+            for line in wrap(window, l, FONT, FontWeight::NORMAL, inner, 6) {
                 boxed = boxed.child(text_line(
                     line,
                     (left, y),
@@ -4054,6 +4090,56 @@ impl MainView {
             .h(gpui::px(h))
             .child(boxed)
             .into_any_element()
+    }
+}
+
+impl MainView {
+    /// An invoice's title and description, selected as a message's text; its
+    /// height.
+    fn render_invoice_text(
+        &self,
+        key: (PeerKey, i32),
+        title: &str,
+        lines: &[String],
+        (out, title_fg): (bool, Color),
+        width: f32,
+        window: &Window,
+    ) -> (AnyElement, f32) {
+        let mut text = title.to_string();
+        for l in lines.iter().filter(|l| !l.is_empty()) {
+            text.push('\n');
+            text.push_str(l);
+        }
+        let entities = [crate::rich_text::TextEntity {
+            range: 0..title.len(),
+            kind: crate::rich_text::Kind::Bold,
+        }];
+        let measured = self.rich_measured(key, &text, &entities, window);
+        let layout = self.rich_layout_flush(key, &measured, width, (0., 0.), true);
+        let height = layout.height;
+        let author = (self.messages.iter().find(|m| m.id == key.1)).map_or(0, |m| m.author.color);
+        let colors = self.text_colors_of(out, author, false);
+        let (mut state, dragging) = self.text_state(key);
+        state.tints = Some(std::rc::Rc::new(vec![(0..title.len(), c(title_fg).into())]));
+        let (view, handler_layout) = (self.me.clone(), layout.clone());
+        let element = crate::rich_text::view(
+            gpui::SharedString::from(format!("invoice-text-{}-{}", key.0.id, key.1)),
+            layout,
+            colors,
+            state,
+            dragging,
+            move |event, window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.on_text_event(key, &handler_layout, event, window, cx);
+                });
+            },
+        );
+        let element = div()
+            .relative()
+            .child(element)
+            .child(self.select.track(key.1, super::selection::Part::Text(key)))
+            .into_any_element();
+        (element, height)
     }
 }
 

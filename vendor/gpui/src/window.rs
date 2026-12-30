@@ -2802,6 +2802,30 @@ impl Window {
         result
     }
 
+    /// tdr patch: how much was painted into the next frame so far. What is
+    /// painted between two such positions can be captured once the frame is
+    /// shown.
+    pub fn paint_position(&self) -> usize {
+        self.next_frame.scene.len()
+    }
+
+    /// tdr patch: the shown frame's primitives painted at the positions
+    /// `range`, alone and over nothing: the device pixels of `bounds` (its size
+    /// and BGRA, premultiplied). Only where the platform can (Windows).
+    pub fn capture_rendered(
+        &mut self,
+        range: std::ops::Range<usize>,
+        bounds: Bounds<DevicePixels>,
+    ) -> Option<Vec<u8>> {
+        if range.start >= range.end || range.end > self.rendered_frame.scene.len() {
+            return None;
+        }
+        let mut scene = crate::Scene::default();
+        scene.replay(range, &self.rendered_frame.scene);
+        scene.finish();
+        self.platform_window.capture(&scene, bounds)
+    }
+
     /// Paint one or more drop shadows into the scene for the next frame at the current z-index.
     ///
     /// This method should only be called as part of the paint phase of element drawing.

@@ -285,6 +285,93 @@ impl DirectXRenderer {
 
     pub(crate) fn draw(&mut self, scene: &Scene) -> Result<()> {
         self.pre_draw()?;
+        self.draw_batches(scene)?;
+        self.present()
+    }
+
+    /// tdr patch: draws a scene over nothing into a texture and reads the
+    /// pixels of `bounds` back (BGRA, premultiplied). Paths are left out.
+    pub(crate) fn capture(
+        &mut self,
+        scene: &Scene,
+        bounds: Bounds<DevicePixels>,
+    ) -> Result<Vec<u8>> {
+        let left = bounds.left().0.max(0) as u32;
+        let top = bounds.top().0.max(0) as u32;
+        let width = bounds.size.width.0.max(0) as u32;
+        let height = bounds.size.height.0.max(0) as u32;
+        anyhow::ensure!(
+            width > 0
+                && height > 0
+                && bounds.left().0 >= 0
+                && bounds.top().0 >= 0
+                && left + width <= self.resources.width
+                && top + height <= self.resources.height,
+            "captured bounds outside of the window"
+        );
+        let mut desc = D3D11_TEXTURE2D_DESC {
+            Width: self.resources.width,
+            Height: self.resources.height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: RENDER_TARGET_FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let device = self.devices.device.clone();
+        let context = self.devices.device_context.clone();
+        let mut target = None;
+        let mut target_view = None;
+        let mut staging = None;
+        unsafe {
+            device.CreateTexture2D(&desc, None, Some(&mut target))?;
+            let target = target.as_ref().context("no texture")?;
+            device.CreateRenderTargetView(target, None, Some(&mut target_view))?;
+            desc.Width = width;
+            desc.Height = height;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+        }
+        let (target, staging) = (target.unwrap(), staging.context("no staging texture")?);
+        let window_view =
+            std::mem::replace(&mut self.resources.render_target_view, [target_view]);
+        let drawn = self.pre_draw().and_then(|_| self.draw_batches(scene));
+        self.resources.render_target_view = window_view;
+        unsafe {
+            context.OMSetRenderTargets(Some(&self.resources.render_target_view), None);
+        }
+        drawn?;
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        unsafe {
+            let area = D3D11_BOX {
+                left,
+                top,
+                front: 0,
+                right: left + width,
+                bottom: top + height,
+                back: 1,
+            };
+            context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &target, 0, Some(&area));
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            for y in 0..height {
+                let row = (mapped.pData as *const u8).add((y * mapped.RowPitch) as usize);
+                pixels.extend_from_slice(std::slice::from_raw_parts(row, (width * 4) as usize));
+            }
+            context.Unmap(&staging, 0);
+        }
+        Ok(pixels)
+    }
+
+    fn draw_batches(&mut self, scene: &Scene) -> Result<()> {
         for batch in scene.batches() {
             match batch {
                 PrimitiveBatch::Shadows(shadows) => self.draw_shadows(shadows),
@@ -312,7 +399,7 @@ impl DirectXRenderer {
                     scene.polychrome_sprites.len(),
                     scene.surfaces.len(),))?;
         }
-        self.present()
+        Ok(())
     }
 
     pub(crate) fn resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {

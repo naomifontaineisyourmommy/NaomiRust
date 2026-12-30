@@ -108,6 +108,8 @@ pub(super) enum Place {
     Chat,
     Mine,
     Archive,
+    /// The chats of a community.
+    Community,
 }
 
 /// The topic searched in: how its row looks.
@@ -134,14 +136,16 @@ impl InTopic {
 
 /// `SearchState::inChat`.
 pub(super) struct InChat {
-    /// `None`: the archive.
+    /// `None`: the archive or a community.
     pub(super) peer: Option<PeerKey>,
+    pub(super) community: Option<PeerKey>,
     pub(super) topic: Option<InTopic>,
     pub(super) place: Place,
     pub(super) from: Option<DialogItem>,
     /// Saved Messages: the tags chosen over the results.
     pub(super) tags: Vec<ReactionKey>,
-    /// The topics list was open: it comes back with the search's end.
+    /// The topics list (or the community's) was open: it comes back with the
+    /// search's end.
     forum: bool,
     menu: Option<PlaceMenu>,
 }
@@ -153,6 +157,9 @@ struct PlaceMenu {
 
 impl InChat {
     fn places(&self) -> Vec<Place> {
+        if self.community.is_some() {
+            return vec![Place::Community, Place::Mine];
+        }
         if self.peer.is_none() {
             return vec![Place::Archive, Place::Mine];
         }
@@ -521,10 +528,13 @@ impl MainView {
                 self.extra_chats.insert(peer, item);
             }
             let forum = self.forum.as_ref().is_some_and(|f| f.peer == peer);
-            if self.forum.is_some() {
+            // A topic is searched beside the narrow chat list, in the place of the
+            // topics (`_childList` with its own search).
+            if self.forum.is_some() && !(forum && topic.is_some()) {
                 self.close_forum(cx);
             }
             self.close_archive(cx);
+            self.leave_community_list();
             let place = topic.as_ref().map_or(Place::Chat, InTopic::place);
             if self.chat_item(peer).is_some_and(|d| d.is_saved) {
                 // Their counts may have changed.
@@ -532,6 +542,7 @@ impl MainView {
             }
             self.start_search_in(InChat {
                 peer: Some(peer),
+                community: None,
                 topic,
                 place,
                 from: None,
@@ -548,6 +559,97 @@ impl MainView {
         cx.notify();
     }
 
+    /// "Search" of a community's box (`searchInCommunity`).
+    pub(super) fn search_in_community(
+        &mut self,
+        community: PeerKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.forum.is_some() {
+            self.close_forum(cx);
+        }
+        self.close_archive(cx);
+        let open = self.community_open == Some(community);
+        self.leave_community_list();
+        self.archive_slide = None;
+        self.start_search_in(InChat {
+            peer: None,
+            community: Some(community),
+            topic: None,
+            place: Place::Community,
+            from: None,
+            tags: Vec::new(),
+            forum: open,
+            menu: None,
+        });
+        self.ask_search(false, cx);
+        if self.one_column() && self.selected.is_some() {
+            self.start_column_back();
+        }
+        window.focus(&self.search.focus_handle(cx));
+        cx.notify();
+    }
+
+    /// A forum's topic is searched: the narrow chat list stays, the search is where
+    /// the topics were.
+    pub(super) fn searching_topic(&self) -> bool {
+        let inside = self.search_ui.in_chat.as_ref();
+        self.search_ui.open
+            && (self.forum.as_ref()).is_some_and(|f| inside.is_some_and(|i| i.peer == Some(f.peer)))
+    }
+
+    /// Its column: the back arrow (to the topics) and the field over the results.
+    pub(super) fn render_topic_search(
+        &mut self,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette();
+        let field = self.render_search(window, cx);
+        let bar = div()
+            .flex_none()
+            .relative()
+            .h(px(super::TOP_BAR_HEIGHT))
+            .w_full()
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .id("topic-search-back")
+                    .flex_none()
+                    .w(px(super::BACK_WIDTH))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .pl(px(super::BACK_ICON_LEFT))
+                    .cursor_pointer()
+                    .child(icon(Icon::Back, p.box_title_close_fg, window))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_click(cx.listener(|this, _, window, cx| this.leave_search(window, cx))),
+            )
+            .child(div().flex_1().min_w(px(0.)).pr(px(11.)).child(field));
+        div()
+            .relative()
+            .w(gpui::px(width))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(c(p.dialogs_bg))
+            .child(bar)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .children(self.render_search_panel(width, window, cx)),
+            )
+            .children(self.render_place_menu(lg(super::TOP_BAR_HEIGHT), window, cx))
+            .into_any_element()
+    }
+
     /// "Search" in the open archive's menu.
     pub(super) fn search_in_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_archive(cx);
@@ -555,6 +657,7 @@ impl MainView {
         self.archive_slide = None;
         self.start_search_in(InChat {
             peer: None,
+            community: None,
             topic: None,
             place: Place::Archive,
             from: None,
@@ -794,6 +897,12 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(community) = was.community {
+            if was.forum && self.community_open.is_none() {
+                self.toggle_community_list(community, cx);
+            }
+            return;
+        }
         let Some(peer) = was.peer else {
             // The archive was searched: back to its list.
             self.open_archive(cx);
@@ -856,6 +965,7 @@ impl MainView {
             Place::Comments => "These Comments",
             Place::Mine => "My Messages",
             Place::Archive => "Archive",
+            Place::Community => "This Community",
             Place::Chat => match inside.peer.and_then(|p| self.chat_item(p)).map(|d| d.kind) {
                 Some(ChatKind::Channel) => "This Channel",
                 Some(ChatKind::Group) => "This Group",
@@ -908,6 +1018,13 @@ impl MainView {
                     .justify_center()
                     .child(icon(glyph, p.menu_icon_fg, window))
                     .into_any_element()
+            }
+            (Place::Community, _) => {
+                let known = inside.community.and_then(|p| self.communities.get(&p));
+                match known {
+                    Some(view) => self.chat_userpic(PHOTO, &view.item),
+                    None => div().size(px(PHOTO)).into_any_element(),
+                }
             }
             _ => match inside.peer.and_then(|p| self.chat_item(p)) {
                 // `MakeUserpicThumbnail`: our own photo for Saved Messages.
@@ -1180,7 +1297,8 @@ impl MainView {
         let p = self.palette();
         let colors = (p.dialogs_menu_icon_fg, p.dialogs_menu_icon_fg_over);
         let mut out = Vec::new();
-        if !has_text {
+        // Beside the narrow list the cross stands in the calendar's place.
+        if !has_text && !self.searching_topic() {
             let button = self.icon_button(
                 "search-date",
                 Icon::DialogsCalendar,

@@ -90,7 +90,8 @@ pub enum Request {
     DisableTop,
     /// A joined channel's row is shown and its subscribers aren't known.
     Count(PeerKey),
-    /// Loads the next part of the chat list (the loop's own).
+    /// Loads the next part of the chat list (the loop's own): all of it after
+    /// the start, as tdesktop does.
     LoadChats,
     /// A task's answer (the loop's own).
     Got(Arc<Got>),
@@ -98,6 +99,12 @@ pub enum Request {
 
 #[derive(Debug)]
 pub enum Got {
+    /// A page of the chat list (`None`: the request failed).
+    Chats {
+        folder: i32,
+        request: Box<tdr_data::tdr_tl::functions::messages::GetDialogs>,
+        page: Option<tdr_data::tdr_tl::enums::messages::Dialogs>,
+    },
     /// The frequent contacts or used apps (`None`: turned off).
     Top {
         apps: bool,
@@ -186,6 +193,8 @@ pub struct Suggest {
 
 #[derive(Debug, Clone)]
 pub enum Answer {
+    /// The recent chats are gone: lists sent before still had them.
+    RecentCleared,
     Suggest(Box<Suggest>),
     /// How many subscribers a joined channel has.
     Count {
@@ -263,7 +272,21 @@ pub struct State {
     /// How many messages a supergroup's search found, before the search went
     /// on to the group it was made from.
     before_old: HashMap<(String, Scope), i32>,
+    /// The first pages of the media tabs without a query: asked for when the
+    /// search opens, so that a tab has its list at once.
+    first: HashMap<Scope, First>,
 }
+
+/// A media tab's first page.
+#[derive(Default)]
+struct First {
+    asked: Option<Instant>,
+    answer: Option<(Vec<FoundItem>, i32)>,
+    next: Option<Cursor>,
+}
+
+/// The first pages are asked for again when the search opens after this.
+const FIRST_AGAIN: Duration = Duration::from_secs(20);
 
 fn write_keys(keys: &[PeerKey]) -> String {
     let one = |k: &PeerKey| {
@@ -805,13 +828,8 @@ pub async fn handle(
             state.index = None;
             state.send_suggest(sync, tx)?;
             ask_suggestions(sync, state, commands);
-            // Everything is searched by name: the whole list is needed
-            // (tdesktop loads it all after the start).
-            let complete = sync.dialogs_complete() && sync.archive_complete();
-            if !complete && !state.loading_chats {
-                state.loading_chats = true;
-                let _ = commands.send(Command::Search(Request::LoadChats));
-            }
+            ask_first_pages(&client, state, commands);
+            let _ = commands.send(Command::Search(Request::LoadChats));
         }
         Request::Count(peer) => {
             state.counts.push_back(peer);
@@ -820,22 +838,20 @@ pub async fn handle(
             }
         }
         Request::LoadChats => {
-            let loaded = if sync.dialogs_complete() {
-                sync.load_more_archive().await
-            } else {
-                sync.load_more_dialogs().await
-            };
-            let complete = sync.dialogs_complete() && sync.archive_complete();
-            match loaded {
-                Ok(_) if !complete => {
-                    let _ = commands.send(Command::Search(Request::LoadChats));
-                }
-                result => {
-                    or_log("chats", result);
-                    state.loading_chats = false;
-                    state.index = None;
-                    state.send_suggest(sync, tx)?;
-                }
+            // In a task: a long list must not hold up the loop.
+            if state.loading_chats {
+                return Ok(());
+            }
+            if let Some((folder, request)) = sync.next_page_request() {
+                state.loading_chats = true;
+                spawn(commands, async move {
+                    let page = client.invoke(&request).await.map_err(Into::into);
+                    Some(Got::Chats {
+                        folder,
+                        request: Box::new(request),
+                        page: or_log("chats", page),
+                    })
+                });
             }
         }
         Request::Peers {
@@ -877,6 +893,28 @@ pub async fn handle(
         }
         Request::Messages { query, scope, more } => {
             let key = (query.clone(), scope.clone());
+            // The list asked for when the search opened.
+            if !more
+                && query.is_empty()
+                && let Some(first) = state.first.get(&scope)
+            {
+                if let Some((items, total)) = &first.answer {
+                    let _ = tx.send(Update::Search(Answer::Messages {
+                        query,
+                        scope,
+                        more,
+                        items: items.clone(),
+                        total: *total,
+                        next: first.next.is_some(),
+                    }));
+                    state.cursors.insert(key, first.next.clone());
+                    return Ok(());
+                }
+                if state.asking.contains(&key) {
+                    // On its way.
+                    return Ok(());
+                }
+            }
             let after = if more {
                 match state.cursors.get(&key) {
                     Some(Some(c)) => Some(c.clone()),
@@ -945,8 +983,13 @@ pub async fn handle(
                 });
                 return Ok(());
             }
+            let community = match scope {
+                Scope::Community(peer) => sync.input_community(peer),
+                _ => None,
+            };
             spawn(commands, async move {
-                let found = search::messages(&client, &query, scope.clone(), after).await;
+                let found =
+                    search::messages(&client, &query, scope.clone(), community, after).await;
                 Some(Got::Messages {
                     query,
                     scope,
@@ -1014,6 +1057,7 @@ pub async fn handle(
         }
         Request::ClearRecent => {
             sync.set_meta(RECENT_KEY, b"")?;
+            let _ = tx.send(Update::Search(Answer::RecentCleared));
             state.send_suggest(sync, tx)?;
         }
         Request::RemoveTop { peer, app } => {
@@ -1054,6 +1098,38 @@ fn migrated_from(sync: &Sync, peer: PeerKey) -> Option<PeerKey> {
 async fn ask_popular(client: Client, offset: String) -> Option<Got> {
     let (rows, next) = or_log("apps", search::popular_apps(&client, offset).await)?;
     Some(Got::Popular(rows, next))
+}
+
+/// The first pages of the media tabs, all at once.
+fn ask_first_pages(client: &Client, state: &mut State, commands: &mpsc::UnboundedSender<Command>) {
+    use search::MediaFilter as F;
+    for filter in [
+        F::Photo,
+        F::Video,
+        F::Link,
+        F::File,
+        F::Music,
+        F::RoundVoice,
+    ] {
+        let scope = Scope::Media(filter);
+        let first = state.first.entry(scope.clone()).or_default();
+        if first.asked.is_some_and(|t| t.elapsed() < FIRST_AGAIN)
+            || !state.asking.insert((String::new(), scope.clone()))
+        {
+            continue;
+        }
+        first.asked = Some(Instant::now());
+        let client = client.clone();
+        spawn(commands, async move {
+            let found = search::messages(&client, "", scope.clone(), None, None).await;
+            Some(Got::Messages {
+                query: String::new(),
+                scope,
+                more: false,
+                found: or_log("messages", found),
+            })
+        });
+    }
 }
 
 /// The server's lists of the empty search.
@@ -1130,6 +1206,23 @@ fn received(
 ) -> anyhow::Result<()> {
     let keys = |rows: &[PeerRow]| rows.iter().map(|p| p.key).collect::<Vec<_>>();
     match got {
+        Got::Chats {
+            folder,
+            request,
+            page,
+        } => {
+            state.loading_chats = false;
+            let failed = page.is_none();
+            if let Some(page) = page {
+                sync.apply_page(folder, &request, page)?;
+            }
+            if !failed && sync.next_page_request().is_some() {
+                let _ = commands.send(Command::Search(Request::LoadChats));
+            } else {
+                state.index = None;
+                state.send_suggest(sync, tx)?;
+            }
+        }
         Got::Top { apps, list } => {
             let (keys, rows) = list.unwrap_or_default();
             sync.store_peers(&rows)?;
@@ -1277,6 +1370,14 @@ fn received(
             crate::downloads::remember_messages(&found.rows);
             let in_chat = matches!(scope, Scope::InChat { .. });
             let items = state.found_items(sync, &found.rows, &key.0, in_chat)?;
+            if !more
+                && !failed
+                && key.0.is_empty()
+                && let Some(first) = state.first.get_mut(&scope)
+            {
+                first.answer = Some((items.clone(), found.total));
+                first.next = state.cursors.get(&key).cloned().flatten();
+            }
             let _ = tx.send(Update::Search(Answer::Messages {
                 query,
                 scope,
@@ -1346,6 +1447,7 @@ pub fn demo(
             suggest(recent, true);
         }
         Request::ClearRecent => {
+            let _ = tx.send(Update::Search(Answer::RecentCleared));
             recent.clear();
             suggest(recent, true);
         }
@@ -1512,6 +1614,7 @@ fn demo_fits(scope: &Scope, query: &str, chat: &DialogItem, m: &MessageItem) -> 
     };
     match *scope {
         Scope::Archive => text && !m.text.is_empty(),
+        Scope::Community(peer) => text && !m.text.is_empty() && chat.extra.linked == Some(peer),
         Scope::Messages { filter, .. } => {
             text && !m.text.is_empty()
                 && match filter {

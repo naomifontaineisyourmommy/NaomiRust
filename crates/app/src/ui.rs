@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, Focusable, FontWeight, ListAlignment, ListOffset,
-    ListState, MouseButton, Pixels, RenderImage, Rgba, SharedString, TextRun,
-    UniformListScrollHandle, WeakEntity, Window, WindowControlArea, canvas, div, font, img,
-    linear_color_stop, linear_gradient, list, point, prelude::*, rgba, uniform_list,
+    ListState, MouseButton, Pixels, RenderImage, Rgba, SharedString, TextRun, WeakEntity, Window,
+    WindowControlArea, canvas, div, font, img, linear_color_stop, linear_gradient, list, point,
+    prelude::*, rgba,
 };
 use tdr_data::describe::PeerKind as ChatKind;
 use tdr_data::tdr_storage::PeerKey;
@@ -37,14 +37,17 @@ pub(crate) mod article;
 mod autoscroll;
 mod bot_keyboard;
 mod calls_settings;
+mod chat_rows;
 mod chat_switch;
 mod chrome;
+mod community;
 mod corner_reaction;
 mod country_box;
 mod dates;
 mod devices;
 mod dictation;
 mod dictation_header;
+mod dissolve;
 mod downloads;
 mod emoji_panel;
 mod emoji_preview;
@@ -225,6 +228,7 @@ pub(crate) fn text_width(window: &Window, text: &str, size: f32, weight: FontWei
 /// A chat's icon before its name and the icon's offset (`ChatTypeIcon`).
 fn chat_type_icon(item: &DialogItem) -> Option<(Icon, f32)> {
     match item.kind {
+        _ if item.extra.community.is_some() => Some((Icon::ChatForum, 1.)),
         ChatKind::Group if item.rights.forum => Some((Icon::ChatForum, 1.)),
         ChatKind::Group => Some((Icon::ChatGroup, 1.)),
         ChatKind::Channel => Some((Icon::ChatChannel, 3.)),
@@ -971,6 +975,10 @@ enum RowUse<'a> {
     Filtered(&'a crate::bridge::search::SearchPeer),
     /// The search: a found message.
     Found(&'a crate::bridge::search::FoundItem),
+    /// The open list of a community: a chat we are not in.
+    Community,
+    /// A row of the community's box.
+    Boxed,
 }
 
 impl Area {
@@ -988,7 +996,7 @@ impl Area {
 pub struct MainView {
     dark: bool,
     dialogs: Vec<DialogItem>,
-    dialogs_scroll: UniformListScrollHandle,
+    dialogs_scroll: gpui::ScrollHandle,
     selected: Option<PeerKey>,
     messages: Vec<MessageItem>,
     messages_state: ListState,
@@ -1012,6 +1020,7 @@ pub struct MainView {
     trials_over: Option<i64>,
     /// Natural heights of the messages coming in (measured in their slots).
     reveal_heights: std::rc::Rc<std::cell::RefCell<HashMap<i32, f32>>>,
+    dissolve: dissolve::Dissolve,
     /// Our messages shown before the server has them (local ids below 0)
     /// and when they were sent.
     pending_sends: Vec<(PeerKey, MessageItem, Instant)>,
@@ -1084,6 +1093,12 @@ pub struct MainView {
     /// Who is typing, by chat and thread (0 outside of threads).
     send_actions: HashMap<(PeerKey, i32), send_action::SendActions>,
     archive_open: bool,
+    /// The community whose chats the list shows, and its item.
+    community_open: Option<PeerKey>,
+    community_title: Option<DialogItem>,
+    communities: HashMap<PeerKey, crate::bridge::community::CommunityView>,
+    /// "Do you want to join ...?" is about it.
+    community_join: Option<DialogItem>,
     archive_slide: Option<archive::ArchiveSlide>,
     archive_row_slide: Option<archive::RowSlide>,
     /// Where the open chat's messages stand this frame (`ui/dates.rs`).
@@ -1251,6 +1266,8 @@ pub struct MainView {
     /// "Speakers and Camera"'s devices (`ui/devices.rs`).
     devices: devices::DevicesUi,
     button_ripples: Vec<chrome::ButtonRipple>,
+    /// The button the mouse went down on last.
+    pressed_button: Option<SharedString>,
     /// Inline bot buttons waiting for the bot's answer (chat, message, row,
     /// column), since when (`ReplyKeyboard`'s `requestId`).
     bot_loading: HashMap<(PeerKey, i32, usize, usize), Instant>,
@@ -1478,7 +1495,7 @@ impl MainView {
         Self {
             dark,
             dialogs: Vec::new(),
-            dialogs_scroll: UniformListScrollHandle::new(),
+            dialogs_scroll: gpui::ScrollHandle::new(),
             selected: None,
             messages: Vec::new(),
             messages_state,
@@ -1490,6 +1507,7 @@ impl MainView {
             transcripts: HashMap::new(),
             trials_over: None,
             reveal_heights: Default::default(),
+            dissolve: Default::default(),
             pending_sends: Vec::new(),
             next_local_id: -1,
             list_appear: None,
@@ -1536,6 +1554,10 @@ impl MainView {
             userpic_slots: Default::default(),
             send_actions: HashMap::new(),
             archive_open: false,
+            community_open: None,
+            community_title: None,
+            communities: HashMap::new(),
+            community_join: None,
             archive_slide: None,
             archive_row_slide: None,
             date_slots: Default::default(),
@@ -1627,6 +1649,7 @@ impl MainView {
             button_hovered: None,
             devices: Default::default(),
             button_ripples: Vec::new(),
+            pressed_button: None,
             bot_loading: HashMap::new(),
             bot_button_bounds: Default::default(),
             send_switch: (false, Instant::now() - Duration::from_secs(1)),
@@ -1706,20 +1729,21 @@ impl MainView {
     /// `InnerWidget::scrollToEntry`: the chat list scrolls just enough to show the
     /// open chat's row.
     fn reveal_in_list(&mut self, peer: PeerKey) {
-        let Some(ix) = self.dialogs.iter().position(|d| d.peer == peer) else {
+        let narrow = self.forum.is_some();
+        let Some((top, height)) = self.chat_row_place(peer, narrow) else {
             self.reveal_pending = Some(peer);
             return;
         };
-        let ix = ix + self.list_skip();
         self.reveal_pending = None;
-        let (_, _, offset) = self.scroll_metrics(Area::Dialogs);
-        let first_visible = (offset / lg(DIALOG_ROW_HEIGHT)).floor() as usize;
-        let strategy = if ix < first_visible {
-            gpui::ScrollStrategy::Top
-        } else {
-            gpui::ScrollStrategy::Bottom
-        };
-        self.dialogs_scroll.scroll_to_item(ix, strategy);
+        let (viewport, _, offset) = self.scroll_metrics(Area::Dialogs);
+        if viewport <= 0. {
+            return;
+        }
+        if top < offset {
+            self.set_scroll(Area::Dialogs, top);
+        } else if top + height > offset + viewport {
+            self.set_scroll(Area::Dialogs, top + height - viewport);
+        }
     }
 
     /// The open chat, set aside with its list (a fresh list takes its place).
@@ -2044,34 +2068,14 @@ impl MainView {
         } else {
             (width * (1. - out), -width * inn)
         };
-        let row = lg(DIALOG_ROW_HEIGHT);
-        let height = f32::from(window.viewport_size().height);
-        let first = (slide.old_offset / row).floor().max(0.) as usize;
-        let mut rows = Vec::new();
-        let mut i = first;
-        loop {
-            let top = i as f32 * row - slide.old_offset;
-            if top >= height {
-                break;
-            }
-            let element = if i < slide.old_skip {
-                self.render_archive_row(window, cx)
-            } else if let Some(item) = slide.old.get(i - slide.old_skip) {
-                self.render_dialog(item, false, window, cx)
-            } else {
-                break;
-            };
-            rows.push(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(gpui::px(top))
-                    .w_full()
-                    .h(px(DIALOG_ROW_HEIGHT))
-                    .child(element),
-            );
-            i += 1;
-        }
+        let rows = self.render_old_rows(
+            &slide.old,
+            slide.old_skip > 0,
+            slide.old_offset,
+            false,
+            window,
+            cx,
+        );
         self.folder_slide = Some(slide);
         div()
             .relative()
@@ -2256,7 +2260,10 @@ impl MainView {
     /// `checkReorderPinnedStart`: a pressed pinned chat moved far enough vertically.
     fn row_press_moved(&mut self, y: Pixels, cx: &mut Context<Self>) {
         let Some(press) = &self.row_press else { return };
-        if self.pin_drag.is_some() || f32::from(y - press.start_y).abs() < REORDER_THRESHOLD {
+        if self.pin_drag.is_some()
+            || self.community_open.is_some()
+            || f32::from(y - press.start_y).abs() < REORDER_THRESHOLD
+        {
             return;
         }
         let (peer, start_y) = (press.peer, f32::from(press.start_y));
@@ -2305,26 +2312,35 @@ impl MainView {
         else {
             return;
         };
-        let height = lg(DIALOG_ROW_HEIGHT);
-        let threshold = (height / 2.).max(height - height / 2.);
+        // The dragged row's own height, and the one it jumps over (forums are higher).
+        let narrow = self.forum.is_some();
+        let height = chat_rows::row_height(&self.dialogs[index], narrow);
         let now = Instant::now();
         let shown_was = drag.shown_yadd();
         let start_was = drag.start_y;
-        while index > 0 && drag.start_y - y >= threshold {
+        while index > 0 {
+            let over = chat_rows::row_height(&self.dialogs[index - 1], narrow);
+            if drag.start_y - y < over / 2. {
+                break;
+            }
             self.dialogs.swap(index, index - 1);
             let displaced = self.dialogs[index].peer;
             let from = self.row_shift(displaced) - height;
             self.row_shifts.insert(displaced, (from, now));
             index -= 1;
-            drag.start_y -= height;
+            drag.start_y -= over;
         }
-        while index + 1 < pinned && y - drag.start_y >= threshold {
+        while index + 1 < pinned {
+            let over = chat_rows::row_height(&self.dialogs[index + 1], narrow);
+            if y - drag.start_y < over / 2. {
+                break;
+            }
             self.dialogs.swap(index, index + 1);
             let displaced = self.dialogs[index].peer;
             let from = self.row_shift(displaced) + height;
             self.row_shifts.insert(displaced, (from, now));
             index += 1;
-            drag.start_y += height;
+            drag.start_y += over;
         }
         drag.yadd = y - drag.start_y;
         // `yadd = anim::value(yaddWas - shiftHeight, ...)`: a running slide goes on
@@ -2677,6 +2693,19 @@ impl MainView {
             }
             Update::Search(answer) => {
                 self.search_answered(answer);
+                cx.notify();
+            }
+            Update::Community(view) => {
+                self.community_came(*view, cx);
+                cx.notify();
+            }
+            Update::BotMenu { peer, menu } => {
+                let known = (self.dialogs.iter_mut())
+                    .chain(self.extra_chats.values_mut())
+                    .chain(self.folder_lists.values_mut().flatten());
+                for d in known.filter(|d| d.peer == peer) {
+                    d.extra.bot_menu = menu.clone();
+                }
                 cx.notify();
             }
             Update::CustomEmoji { doc, bytes } => {
@@ -3038,6 +3067,11 @@ impl MainView {
                 }
                 self.folders = list;
             }
+            Update::Deleted { peer, ids } => {
+                if self.selected == Some(peer) {
+                    self.dissolve.deleted(ids);
+                }
+            }
             Update::Toast(text) => self.show_toast(&text, None),
             Update::AiComposed { serial, result } => self.ai_composed(serial, result, cx),
             Update::AiTones(tones) => self.ai_tones_updated(tones, cx),
@@ -3099,7 +3133,9 @@ impl MainView {
             && !crate::profile::off("reveal");
         if revealing {
             // Our message just sent flies from the field.
-            let last = self.messages.last().filter(|m| m.out);
+            // Only a text in its bubble: large emoji and media just appear.
+            let last = (self.messages.last())
+                .filter(|m| m.out && !m.text.is_empty() && self.media_plan(m, &[m]).is_none());
             let flight = match (&mut self.send_flight, last) {
                 (Some(f), Some(m)) if f.matches(&m.text) || (f.msg_id.is_none() && !f.late()) => {
                     f.arrived(m.id);
@@ -3276,11 +3312,15 @@ impl MainView {
         if let Some(peer) = self.selected {
             self.diff_reactions(peer, &old, &new);
         }
+        self.dissolve_removed(&old, &new);
         // Scrolled up, the message at the top stays where it is, whatever comes
         // or goes around it (re-measuring it would put its top at the top, a
         // window of history dropping its oldest message would shift the rest).
         let top = self.messages_state.logical_scroll_top();
-        let anchor = old.get(top.item_ix).map(|m| (m.id, top.offset_in_item));
+        // Deleted itself, its space is now over the next message.
+        let anchor = (old.get(top.item_ix..).unwrap_or_default().iter())
+            .find(|m| new.iter().any(|n| n.id == m.id))
+            .map(|m| (m.id, top.offset_in_item));
         self.splice_list(old, new);
         if let Some((id, offset_in_item)) = anchor
             && let Some(ix) = self.messages.iter().position(|m| m.id == id)
@@ -3294,6 +3334,25 @@ impl MainView {
     }
 
     fn splice_list(&mut self, mut old: Vec<MessageItem>, new: Vec<MessageItem>) {
+        // Messages deleted from what is shown: the others keep their heights.
+        if let (Some(first), Some(last)) = (new.first(), new.last()) {
+            let kept: std::collections::HashSet<i32> = new.iter().map(|m| m.id).collect();
+            let inside = first.id..=last.id.max(old.last().map_or(0, |m| m.id));
+            for i in (0..old.len()).rev() {
+                let id = old[i].id;
+                if kept.contains(&id) || !inside.contains(&id) || !self.dissolve.was_deleted(id) {
+                    continue;
+                }
+                self.messages_state.splice(i..i + 1, 0);
+                old.remove(i);
+                // Its neighbours' groups and dates change.
+                for at in [i.checked_sub(1), Some(i)].into_iter().flatten() {
+                    if at < old.len() {
+                        self.messages_state.splice(at..at + 1, 1);
+                    }
+                }
+            }
+        }
         // The newest messages shown, a new one came: the oldest went away.
         if let Some(dropped) = new
             .first()
@@ -3653,6 +3712,8 @@ impl MainView {
         } else if self.archive_open {
             // `Widget::escape` with an open folder: `closeFolder`.
             self.close_archive(cx);
+        } else if self.community_open.is_some() {
+            self.close_community(cx);
         } else {
             return;
         }
@@ -3703,6 +3764,11 @@ impl MainView {
         // A forum shows its topics instead (`Widget::openForum`).
         if self.chat_item(peer).is_some_and(|c| c.rights.forum) {
             self.open_forum(peer, cx);
+            return;
+        }
+        // So does a community with its chats.
+        if (self.chat_item(peer)).is_some_and(|c| c.extra.community.is_some()) {
+            self.toggle_community_list(peer, cx);
             return;
         }
         // From the chat list: the back stack is cleared (`Way::ClearStack`); its chats
@@ -3836,7 +3902,7 @@ impl MainView {
                 -f32::from(self.messages_state.scroll_px_offset_for_scrollbar().y),
             ),
             Area::Dialogs => {
-                let base = self.dialogs_scroll.0.borrow().base_handle.clone();
+                let base = &self.dialogs_scroll;
                 (
                     f32::from(base.bounds().size.height),
                     f32::from(base.max_offset().height),
@@ -3852,10 +3918,11 @@ impl MainView {
                 )
             }
             Area::Share => {
-                let Some(b) = &self.share_box else {
-                    return (0., 0., 0.);
+                // Of the community's box, when it is open.
+                let s = match &self.share_box {
+                    Some(b) => b.scroll.0.borrow().base_handle.clone(),
+                    None => self.layers.community_scroll.clone(),
                 };
-                let s = b.scroll.0.borrow().base_handle.clone();
                 (
                     f32::from(s.bounds().size.height),
                     f32::from(s.max_offset().height),
@@ -3889,8 +3956,7 @@ impl MainView {
                     .set_offset_from_scrollbar(point(px(0.), px(-target)));
             }
             Area::Dialogs => {
-                let base = self.dialogs_scroll.0.borrow().base_handle.clone();
-                base.set_offset(point(px(0.), px(-target)));
+                self.dialogs_scroll.set_offset(point(px(0.), px(-target)));
             }
             Area::Search => {
                 self.search_scroll().set_offset(point(px(0.), px(-target)));
@@ -3899,6 +3965,9 @@ impl MainView {
                 if let Some(b) = &self.share_box {
                     let base = b.scroll.0.borrow().base_handle.clone();
                     base.set_offset(point(px(0.), px(-target)));
+                } else {
+                    let scroll = &self.layers.community_scroll;
+                    scroll.set_offset(point(px(0.), px(-target)));
                 }
             }
             Area::Emoji => {
@@ -3931,7 +4000,8 @@ impl MainView {
     /// A chat's userpic: a forum's is a square with round corners
     /// (`ForumUserpicRadiusMultiplier`).
     pub(super) fn chat_userpic(&self, size: f32, item: &DialogItem) -> AnyElement {
-        let radius = size * if item.rights.forum { 0.3 } else { 0.5 };
+        let square = item.rights.forum || item.extra.community.is_some();
+        let radius = size * if square { 0.3 } else { 0.5 };
         self.userpic_rounded(
             size,
             radius,
@@ -4272,8 +4342,23 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let listed = matches!(place, RowUse::List);
+        let boxed = matches!(place, RowUse::Boxed);
+        // A topic's search is a column of its own beside the narrow list.
+        let searched = matches!(place, RowUse::Filtered(_) | RowUse::Found(_));
+        let narrow = !boxed && !(searched && self.searching_topic()) && self.narrow(window);
+        // A found message's row is an ordinary one, whatever its chat is.
+        let topics =
+            (item.extra.topics.as_ref()).filter(|_| !matches!(place, RowUse::Found(_)) && !narrow);
+        let (row_height, text_top) = if topics.is_some() {
+            (
+                chat_rows::row_height(item, narrow),
+                chat_rows::FORUM_TEXT_TOP,
+            )
+        } else {
+            (lg(DIALOG_ROW_HEIGHT), DIALOG_TEXT_TOP)
+        };
         if listed && !floating && self.pin_drag.as_ref().is_some_and(|d| d.peer == item.peer) {
-            return div().h(px(DIALOG_ROW_HEIGHT)).w_full().into_any_element();
+            return div().h(gpui::px(row_height)).w_full().into_any_element();
         }
         let p = self.palette();
         // A found message's row may show its sender: it is told by its chat.
@@ -4286,7 +4371,8 @@ impl MainView {
                 && match place {
                     RowUse::List => true,
                     RowUse::Filtered(_) => self.search_opened().is_none(),
-                    RowUse::Found(_) => false,
+                    RowUse::Found(_) | RowUse::Boxed => false,
+                    RowUse::Community => true,
                 };
         let (bg, name_fg, text_fg, date_fg, draft_fg, service_fg, icon_fg, sent_fg) = if active {
             (
@@ -4317,7 +4403,6 @@ impl MainView {
             bg
         };
         let peer = item.peer;
-        let narrow = self.narrow(window);
         let shift = if listed { self.row_shift(peer) } else { 0. };
         let found = match place {
             RowUse::Found(f) => Some(f.message.id),
@@ -4369,15 +4454,15 @@ impl MainView {
         });
         let row = div()
             .id(SharedString::from(format!(
-                "dialog-{:?}-{}-{listed}-{found:?}",
+                "dialog-{:?}-{}-{listed}-{boxed}-{found:?}",
                 peer.kind, peer.id
             )))
-            .h(px(DIALOG_ROW_HEIGHT))
+            .h(gpui::px(row_height))
             .w_full()
             .relative()
             .top(gpui::px(shift))
-            .bg(c(bg))
-            .when(!active && self.pin_drag.is_none(), |d| {
+            .when(!boxed, |d| d.bg(c(bg)))
+            .when(!boxed && !active && self.pin_drag.is_none(), |d| {
                 d.hover(|s| s.bg(c(p.dialogs_bg_over)))
             })
             .cursor_pointer()
@@ -4393,7 +4478,10 @@ impl MainView {
                                 .of(peer)
                                 .filter(|_| listed && !item.is_saved),
                             active,
-                            |size| self.chat_userpic(size, item),
+                            |size| match &item.extra.community {
+                                Some(_) => self.community_userpic(size, item),
+                                None => self.chat_userpic(size, item),
+                            },
                         ),
                     ),
             );
@@ -4440,6 +4528,35 @@ impl MainView {
                     .justify_center()
                     .child(div().size(dpx(size - stroke)).rounded_full().bg(c(dot_fg))),
             )
+        } else if let Some(community) = item.extra.linked.filter(|key| {
+            matches!(place, RowUse::List | RowUse::Filtered(_))
+                && self.community_open != Some(*key)
+                && !counter_on_userpic
+        }) {
+            let ring = if active {
+                p.dialogs_bg_active
+            } else if floating {
+                p.dialogs_bg_over
+            } else {
+                p.dialogs_bg
+            };
+            row.child(self.render_community_badge(ring, lg(DIALOG_PADDING_X)))
+                // The userpic with the badge opens the community.
+                .child(
+                    div()
+                        .id(SharedString::from(format!("linked-{}", peer.id)))
+                        .absolute()
+                        .left(px(DIALOG_PADDING_X))
+                        .top(px(DIALOG_PADDING_Y))
+                        .size(px(DIALOG_PHOTO))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if !std::mem::take(&mut this.suppress_open) {
+                                this.show_community(community);
+                                cx.notify();
+                            }
+                        })),
+                )
         } else {
             row
         };
@@ -4510,9 +4627,15 @@ impl MainView {
                 .top(gpui::px(lg(DIALOG_NAME_TOP) + lg(4.)))
                 .child(icon(kind, icon_fg, window))
         });
+        // "Open" of a bot with a mini app, in place of the pin (`MaybeBotWithApp`).
+        let app = (item.extra.main_app && item.unread == 0 && found.is_none()).then(|| {
+            self.render_open_app(active, format!("open-app-{}-{listed}", peer.id), window, cx)
+        });
         // The text line ends before the badge or the pin.
-        let pinned = item.unread == 0 && item.pinned;
-        let first_w = if badge.is_some() {
+        let pinned = item.unread == 0 && item.pinned && app.is_none();
+        let first_w = if let Some((_, w)) = &app {
+            w + lg(UNREAD_PADDING)
+        } else if badge.is_some() {
             badge_width + lg(UNREAD_PADDING)
         } else if pinned {
             icon_width(Icon::DialogsPinned, window) + lg(UNREAD_PADDING)
@@ -4532,7 +4655,7 @@ impl MainView {
             div()
                 .absolute()
                 .right(gpui::px(lg(DIALOG_PADDING_X) + first_w))
-                .top(badge_top(DIALOG_TEXT_TOP))
+                .top(badge_top(text_top))
                 .child(icon(Icon::DialogsUnreadReaction, color, window))
         });
         let text_right = lg(DIALOG_PADDING_X)
@@ -4542,7 +4665,11 @@ impl MainView {
             } else {
                 0.
             };
-        let action = self.render_row_action(item, service_fg, window);
+        // A forum's row has no "typing...".
+        let action = (topics.is_none())
+            .then(|| self.render_row_action(item, service_fg, window))
+            .flatten();
+        let plain = draft.is_none();
         let last_line = match draft {
             _ if action.is_some() => div().children(action),
             Some(d) => div()
@@ -4555,7 +4682,34 @@ impl MainView {
                         .text_color(c(text_fg))
                         .child(one_line(d)),
                 ),
+            None if item.extra.community.is_some() => {
+                let (text, marked) = archive::community_text(item.extra.community.as_ref());
+                let mark = if active {
+                    p.dialogs_text_fg_active
+                } else {
+                    p.dialogs_archive_fg
+                };
+                div()
+                    .text_color(c(text_fg))
+                    .child(one_line(text).marked(marked, mark))
+            }
+            // In a forum the sender's name has the names' color
+            // (`dialogsTextPaletteInTopic`).
+            None if topics.is_some() => self.render_last_line(&item.last, text_fg, name_fg, window),
             None => self.render_last_line(&item.last, text_fg, service_fg, window),
+        };
+        let line_room = self.row_room(boxed, window) - lg(DIALOG_NAME_LEFT) - text_right;
+        let last_line = match topics {
+            Some(topics) => self.render_forum_lines(
+                item,
+                topics,
+                (last_line, plain && !boxed),
+                active,
+                line_room,
+                window,
+                cx,
+            ),
+            None => last_line,
         };
         let pin_fg = if active {
             p.dialogs_unread_bg_muted_active
@@ -4590,16 +4744,23 @@ impl MainView {
                     .absolute()
                     .left(px(DIALOG_NAME_LEFT))
                     .right(gpui::px(text_right))
-                    .top(px(DIALOG_TEXT_TOP))
-                    .h(text_font.line_height())
+                    .top(px(text_top))
+                    .when(topics.is_none(), |d| d.h(text_font.line_height()))
+                    .when(topics.is_some(), |d| d.bottom_0())
                     .child(last_line),
             )
             .children(badge.map(|b| {
                 div()
                     .absolute()
                     .right(px(DIALOG_PADDING_X))
-                    .top(badge_top(DIALOG_TEXT_TOP))
+                    .top(badge_top(text_top))
                     .child(b)
+            }))
+            .children(app.map(|(button, _)| {
+                button
+                    .absolute()
+                    .right(px(DIALOG_PADDING_X))
+                    .top(px(Self::OPEN_APP_TOP))
             }))
             .children(heart)
             .when(pinned, |d| {
@@ -4607,11 +4768,23 @@ impl MainView {
                     div()
                         .absolute()
                         .right(px(DIALOG_PADDING_X))
-                        .top(px(DIALOG_TEXT_TOP))
+                        .top(px(text_top))
                         .child(icon(Icon::DialogsPinned, pin_fg, window)),
                 )
             })
             .into_any_element()
+    }
+
+    /// The width of a chat's row.
+    fn row_room(&self, boxed: bool, window: &Window) -> f32 {
+        if boxed {
+            let size = window.viewport_size();
+            let (_, _, width, _) =
+                Self::settings_geometry(f32::from(size.width), f32::from(size.height));
+            width - lg(12.) - lg(8.)
+        } else {
+            self.dialogs_width(window)
+        }
     }
 
     /// What the mouse does to a chat's row.
@@ -4623,6 +4796,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         match place {
+            RowUse::Community | RowUse::Boxed => row,
             RowUse::List => row
                 .on_mouse_down(
                     MouseButton::Left,
@@ -4699,6 +4873,7 @@ impl MainView {
             thread_root: self.thread.as_ref().and_then(|t| t.root),
         };
         let element = self.render_message_in(pane, i, window, view);
+        let element = self.with_gaps(i, element);
         let Some(id) = self.messages.get(i).map(|m| m.id) else {
             return element;
         };
@@ -4823,7 +4998,10 @@ impl MainView {
                     .justify_center()
                     .pt(px(SERVICE_MARGIN_TOP))
                     .pb(px(SERVICE_MARGIN_BOTTOM))
-                    .child(service_pill(p, text.clone(), w))
+                    .child(match &item.community {
+                        Some(card) => self.render_community_card(item.id, card, window, view),
+                        None => service_pill(p, text.clone(), w),
+                    })
                     .when(pane.live, |d| {
                         d.child(self.select.track(item.id, selection::Part::Row))
                     })
@@ -4835,6 +5013,11 @@ impl MainView {
                     self.render_bubble(pane, i, item, chat_width, window, view)
                 })
             }
+        };
+        let body = if pane.live && item.service.is_none() {
+            self.note_painted(item.id, body)
+        } else {
+            body
         };
         div()
             .relative()
@@ -5081,7 +5264,13 @@ impl MainView {
         } else {
             &text_item.entities
         };
-        let measured = self.rich_measured(text_key, &text, entities, window);
+        // Texts inside media (`Plan::Card`) keep their layout under the message's key.
+        let measure_key = if text.is_empty() {
+            (text_key.0, 0)
+        } else {
+            text_key
+        };
+        let measured = self.rich_measured(measure_key, &text, entities, window);
         // `refreshInfoSkipBlock`: with reactions the text has no skip block,
         // the reactions take it.
         // Pills going away stay until they are gone.
@@ -5313,7 +5502,8 @@ impl MainView {
             .map_or(0., |s| s.added);
         let inner = bubbleless_size.map_or(inner, |(w, _)| w);
         let flush_top = !name_line && forwarded.is_none() && reply.is_none();
-        let text_layout = self.rich_layout_flush(text_key, &measured, inner, text_skip, flush_top);
+        let text_layout =
+            self.rich_layout_flush(measure_key, &measured, inner, text_skip, flush_top);
         // `Message::resizeContentGetHeight`: a wrapped text without media
         // shrinks its bubble to its widest line, not under what else is in
         // the bubble (`_nonTextMaxWidth`).
@@ -6273,8 +6463,25 @@ impl MainView {
                     }
                 })
         });
+        // `Message::displayFastShare`.
+        use tdr_data::describe::PeerKind;
+        let fast_share = !item.perms.noforwards
+            && item.id > 0
+            && match chat.map(|d| (d.kind, d.is_saved || d.is_replies)) {
+                _ if post.is_some() => true,
+                Some((PeerKind::User | PeerKind::Bot, false)) if item.out => false,
+                Some((kind @ (PeerKind::User | PeerKind::Bot), false)) => match &item.forwarded {
+                    // Forwarded from a channel.
+                    Some(f) => f.link.is_some(),
+                    None => {
+                        kind == PeerKind::Bot
+                            && plan.as_ref().is_some_and(media::Plan::allows_fast_share)
+                    }
+                },
+                _ => false,
+            };
         let share =
-            (original.is_none() && post.is_some() && right_comments_button.is_none()).then(|| {
+            (original.is_none() && fast_share && right_comments_button.is_none()).then(|| {
                 let size = lg(FAST_SHARE_SIZE);
                 let skip = ((bubble_h - size) / 2.).clamp(0., lg(FAST_SHARE_BOTTOM));
                 let side = gpui::px(-(size + lg(FAST_SHARE_LEFT)));
@@ -7354,15 +7561,13 @@ impl MainView {
     fn area_top(&self, area: Area) -> f32 {
         match area {
             Area::History => f32::from(self.messages_state.viewport_bounds().origin.y),
-            Area::Dialogs => {
-                let base = self.dialogs_scroll.0.borrow().base_handle.clone();
-                f32::from(base.bounds().origin.y)
-            }
+            Area::Dialogs => f32::from(self.dialogs_scroll.bounds().origin.y),
             Area::Settings => f32::from(self.layers.settings_scroll.bounds().origin.y),
             Area::Emoji => f32::from(self.emoji_panel.scroll.bounds().origin.y),
             Area::Search => f32::from(self.search_scroll().bounds().origin.y),
-            Area::Share => self.share_box.as_ref().map_or(0., |b| {
-                f32::from(b.scroll.0.borrow().base_handle.bounds().origin.y)
+            Area::Share => f32::from(match &self.share_box {
+                Some(b) => b.scroll.0.borrow().base_handle.bounds().origin.y,
+                None => self.layers.community_scroll.bounds().origin.y,
             }),
         }
     }
@@ -7577,6 +7782,7 @@ impl Render for MainView {
         self.step_chat_switch(window, cx);
         self.step_search(window, cx);
         self.step_stories(window);
+        self.step_dissolve(window);
         self.ask_reactions();
         self.reactions_ui.premium = self
             .accounts
@@ -7743,7 +7949,6 @@ impl MainView {
 
         let top_bar = self.render_dialogs_header(dialogs_width, narrow, window, cx);
 
-        let skip = self.list_skip();
         let appear = skeleton::appear_opacity(self.list_appear);
         if appear < 1. {
             window.request_animation_frame();
@@ -7767,33 +7972,14 @@ impl MainView {
                 window,
             )
         });
-        let dialogs = uniform_list(
-            "dialogs",
-            self.dialogs.len() + skip,
-            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
-                range
-                    .filter_map(|i| {
-                        if i < skip {
-                            Some(this.render_archive_row(window, cx))
-                        } else {
-                            let item = this.dialogs.get(i - skip).cloned()?;
-                            Some(this.render_dialog(&item, false, window, cx))
-                        }
-                    })
-                    // Each item is laid out on its own, where a root's `top` offset
-                    // is ignored: the row slides inside a fixed slot.
-                    .map(|row| {
-                        div()
-                            .w_full()
-                            .h(px(DIALOG_ROW_HEIGHT))
-                            .opacity(appear)
-                            .child(row)
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(self.dialogs_scroll.clone())
-        .size_full();
+        let dialogs = div()
+            .id("dialogs")
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .track_scroll(&self.dialogs_scroll)
+            .child(self.render_list_rows(appear, window, cx));
 
         // "Scroll to top" (`Dialogs::Widget::_scrollToTop`): once the list is scrolled
         // down by half of `historyToDownShownAfter`, and not at its very end; never in
@@ -7801,6 +7987,7 @@ impl MainView {
         let (dialogs_viewport, dialogs_max, dialogs_offset) = self.scroll_metrics(Area::Dialogs);
         // More chats when the end of the list is near (tdesktop preloads a few screens).
         if !self.dialogs.is_empty()
+            && self.community_open.is_none()
             && dialogs_max - dialogs_offset < 2. * dialogs_viewport
             && self.more_dialogs_requested != self.dialogs.len()
         {
@@ -7811,8 +7998,8 @@ impl MainView {
         let floating_row = self.pin_drag.as_ref().and_then(|drag| {
             let index = self.dialogs.iter().position(|d| d.peer == drag.peer)?;
             let item = self.dialogs[index].clone();
-            let top =
-                (index + skip) as f32 * lg(DIALOG_ROW_HEIGHT) + drag.shown_yadd() - dialogs_offset;
+            let (top, _) = self.chat_row_place(item.peer, narrow)?;
+            let top = top + drag.shown_yadd() - dialogs_offset;
             Some(
                 div()
                     .absolute()
@@ -7900,7 +8087,8 @@ impl MainView {
             .children(self.render_connecting(window, cx));
 
         let one_column = self.one_column();
-        let tabs = if self.archive_open {
+        let sub_list = self.archive_open || self.community_open.is_some();
+        let tabs = if sub_list {
             None
         } else {
             self.render_folder_tabs(window, cx)
@@ -7917,17 +8105,19 @@ impl MainView {
             self.render_forum_strip_header(window, cx)
         } else if self.archive_open {
             self.render_archive_bar(window, cx)
+        } else if let Some(peer) = self.community_open {
+            self.render_community_bar(peer, window, cx)
         } else {
             top_bar
         };
         let strip = lg(threads::FORUM_STRIP_WIDTH).min(dialogs_width);
-        let search_panel = if forum_open || self.archive_open {
+        let search_panel = if forum_open || sub_list {
             None
         } else {
             self.render_search_panel(dialogs_width, window, cx)
         };
         let plain = !forum_open && !narrow && self.forum.is_none();
-        let stories = (plain && forum_view.is_none())
+        let stories = (plain && forum_view.is_none() && self.community_open.is_none())
             .then(|| self.render_stories(self.archive_open, dialogs_width, window, cx))
             .flatten();
         // The stories open over the list, that goes down; under the opening
@@ -7970,11 +8160,19 @@ impl MainView {
                     .children(search_panel),
             )
             .children(stories)
-            .children(self.render_place_menu(lg(TOP_BAR_HEIGHT), window, cx));
+            .children(
+                (!forum_open)
+                    .then(|| self.render_place_menu(lg(TOP_BAR_HEIGHT), window, cx))
+                    .flatten(),
+            );
         let topics_width = (dialogs_width - strip).max(0.);
         let live_list = match forum_view {
             Some(forum) if forum_open => {
-                let topics = self.render_topics_column(&forum, 1., topics_width, window, cx);
+                let topics = if self.searching_topic() {
+                    self.render_topic_search(topics_width, window, cx)
+                } else {
+                    self.render_topics_column(&forum, 1., topics_width, window, cx)
+                };
                 div().size_full().flex().child(live_list).child(topics)
             }
             Some(forum) => {
@@ -8105,7 +8303,7 @@ impl MainView {
                 // Over the whole window: it starts over the field.
                 flight_el = {
                     let weak = cx.entity().downgrade();
-                    self.render_send_flight(window, &weak)
+                    self.render_send_flight(Default::default(), window, &weak)
                 };
                 let feed = self
                     .with_chat_background(div(), day)
@@ -8171,6 +8369,7 @@ impl MainView {
                                 .bg(border),
                         )
                     })
+                    .children(self.render_bot_menu_button(&chat, window, cx))
                     .child(self.render_attach(window, cx))
                     .children(self.render_send_as_button(cx))
                     .child(
@@ -8255,12 +8454,20 @@ impl MainView {
                     )
                     .child(feed)
                     .child(
-                        self.thread
-                            .is_none()
-                            .then(|| {
-                                self.render_compose_bar(&chat, self.chat_width(window), window, cx)
+                        self.render_topic_closed()
+                            .or_else(|| {
+                                self.thread
+                                    .is_none()
+                                    .then(|| {
+                                        self.render_compose_bar(
+                                            &chat,
+                                            self.chat_width(window),
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                    .flatten()
                             })
-                            .flatten()
                             .unwrap_or_else(|| {
                                 div()
                                     .flex_none()
@@ -8477,6 +8684,7 @@ impl MainView {
             .child(body)
             .children(self.render_chat_switch(window, cx))
             .children(flight_el)
+            .children(self.render_dissolve())
             .children(layers)
             // Over everything painted before (images included).
             .children(

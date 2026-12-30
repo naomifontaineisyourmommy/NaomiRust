@@ -503,12 +503,19 @@ impl MainView {
 
     pub(super) fn press_button(&mut self, id: SharedString, center: (f32, f32)) {
         self.button_ripples.retain(|r| r.id != id);
+        self.pressed_button = Some(id.clone());
         self.button_ripples.push(ButtonRipple {
             id,
             center,
             start: Instant::now(),
             released: None,
         });
+    }
+
+    /// The mouse goes up over button `id`: whether it went down on it. (Not by
+    /// the ripples: other buttons' `on_mouse_up_out` release them first.)
+    fn take_pressed(&mut self, id: &str) -> bool {
+        (self.pressed_button.take()).is_some_and(|pressed| pressed.as_ref() == id)
     }
 
     pub(super) fn release_buttons(&mut self) {
@@ -684,8 +691,12 @@ impl MainView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
+                    // Pressed here, not on what was in this place before.
+                    let pressed = this.take_pressed(id);
                     this.release_buttons();
-                    on_click(this, window, cx);
+                    if pressed {
+                        on_click(this, window, cx);
+                    }
                     cx.notify();
                 }),
             )
@@ -1383,6 +1394,7 @@ impl MainView {
                 )
         });
         let ripple_id = id.clone();
+        let pressed_id = id.clone();
         let ripple = self.ripple_layer(&id, lg(FILTERS_WIDTH), height, p.side_bar_bg_ripple, false);
         div()
             .id(id)
@@ -1412,8 +1424,12 @@ impl MainView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
+                    // Pressed here, not on what was in this place before.
+                    let pressed = this.take_pressed(&pressed_id);
                     this.release_buttons();
-                    on_click(this, window, cx);
+                    if pressed {
+                        on_click(this, window, cx);
+                    }
                     cx.notify();
                 }),
             )
@@ -1577,12 +1593,18 @@ impl MainView {
     }
 
     /// `dialogsFilter`: a rounded field with "Search" (`ui/search.rs`).
-    fn render_search(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    pub(super) fn render_search(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
         use gpui::Focusable;
         let p = self.palette();
         let focused = self.search.focus_handle(cx).is_focused(window);
         let typed = !self.search.read(cx).is_empty();
-        let has_text = typed || (self.search_ui.open && self.search_ui.in_chat.is_none());
+        let has_text = typed
+            || (self.search_ui.open && self.search_ui.in_chat.is_none())
+            || self.searching_topic();
         let cancel = has_text.then(|| {
             let over = self
                 .button_hovered
@@ -1632,13 +1654,7 @@ impl MainView {
                     .h_full()
                     .flex()
                     .items_center()
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, _, window, _| paint_story_add(bounds, color, window),
-                        )
-                        .size(px(STORIES_ADD_SIZE)),
-                    )
+                    .child(icon(Icon::DialogsAddStory, color, window))
             });
         div()
             .id("search-field")
@@ -1859,7 +1875,19 @@ impl MainView {
                 != tdr_data::tdr_storage::PeerKey::user(tdr_data::SERVICE_NOTIFICATIONS_ID);
         let one_column = f32::from(window.viewport_size().width) < ONE_COLUMN_BELOW;
         let mut row = div().flex_none().h_full().flex();
-        row = row.child(self.icon_button(
+        // Its circle stays while the chat is searched (`setForceRippled`).
+        let searching = self.search_ui.open
+            && (self.search_ui.in_chat.as_ref()).is_some_and(|i| i.peer == Some(chat.peer));
+        let circle = searching.then(|| {
+            div()
+                .absolute()
+                .left_0()
+                .top(px(TOP_BAR_RIPPLE_TOP))
+                .size(px(TOP_BAR_BUTTON))
+                .rounded_full()
+                .bg(c(p.window_bg_over))
+        });
+        row = row.child(div().relative().children(circle).child(self.icon_button(
             "top-search",
             Icon::TopBarSearch,
             size,
@@ -1869,7 +1897,7 @@ impl MainView {
             window,
             cx,
             |this, window, cx| this.search_in_open_chat(window, cx),
-        ));
+        )));
         row = row.child(div().w(px(TOP_BAR_CALL_SKIP)));
         if calls {
             row = row.child(self.icon_button(
@@ -2297,45 +2325,7 @@ impl MainView {
 }
 
 /// The collapsed stories' "add a story": a dashed ring with a plus.
-const STORIES_ADD_SIZE: f32 = 18.;
 const STORIES_ADD_RIGHT: f32 = 8.;
-
-fn paint_story_add(bounds: gpui::Bounds<Pixels>, color: Color, window: &mut Window) {
-    let size = f32::from(bounds.size.width);
-    let (cx, cy) = (
-        f32::from(bounds.left()) + size / 2.,
-        f32::from(bounds.top()) + size / 2.,
-    );
-    let width = scale::lg(1.5);
-    let r = size / 2. - width;
-    // Eight dashes, each followed by a gap a third of its length.
-    let dashes = 8;
-    let step = std::f32::consts::TAU / dashes as f32;
-    let arcs: Vec<Vec<(f32, f32)>> = (0..dashes)
-        .map(|k| {
-            let from = k as f32 * step - std::f32::consts::FRAC_PI_2;
-            let to = from + step * 0.72;
-            (0..=6)
-                .map(|i| {
-                    let a = from + (to - from) * i as f32 / 6.;
-                    (cx + r * a.cos(), cy + r * a.sin())
-                })
-                .collect()
-        })
-        .collect();
-    let half = r * 0.5;
-    let plus_h = vec![(cx - half, cy), (cx + half, cy)];
-    let plus_v = vec![(cx, cy - half), (cx, cy + half)];
-    let mut lines: Vec<&[(f32, f32)]> = arcs.iter().map(|a| a.as_slice()).collect();
-    lines.push(&plus_h);
-    lines.push(&plus_v);
-    crate::vector::paint_strokes(
-        &lines,
-        crate::vector::Stroke::new(width).cap(crate::vector::Cap::Round),
-        c(color),
-        window,
-    );
-}
 
 /// `CrossAnimation` at rest: an X in a `CANCEL_SIZE` square, 1.5 px strokes.
 pub(super) fn paint_cross(bounds: gpui::Bounds<Pixels>, color: Color, window: &mut Window) {

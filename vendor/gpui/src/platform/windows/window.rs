@@ -845,6 +845,13 @@ impl PlatformWindow for WindowsWindow {
         self.0.state.borrow_mut().renderer.draw(scene).log_err();
     }
 
+    // tdr patch: see `Window::capture_rendered`.
+    fn capture(&self, scene: &Scene, bounds: Bounds<DevicePixels>) -> Option<Vec<u8>> {
+        (self.0.state.borrow_mut().renderer)
+            .capture(scene, bounds)
+            .log_err()
+    }
+
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.0.state.borrow().renderer.sprite_atlas()
     }

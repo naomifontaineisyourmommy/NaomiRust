@@ -56,5 +56,10 @@ a `tdr patch` comment.
    what is drawn in a character's place (formulas). Wrapped lines of GPUI's own text
    elements keep the old order.
 
+11. `Window::paint_position` and `Window::capture_rendered` (`src/window.rs`,
+   `src/platform.rs`, `src/platform/windows/window.rs`, `directx_renderer.rs`):
+   what an element painted in the shown frame, drawn alone into a texture and
+   read back: the picture of a deleted message that falls apart.
+
 To update GPUI: copy the new release here, drop its examples the same way and
 apply the patches again.

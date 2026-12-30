@@ -199,6 +199,7 @@ impl MainView {
                         muted: false,
                         pinned: false,
                         closed: false,
+                        can_write: true,
                     }))
                 }
                 // Comments are no chat of their own.

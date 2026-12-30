@@ -111,10 +111,24 @@ pub fn chat_row(chat: &enums::Chat) -> Option<PeerRow> {
             None,
             c.megagroup,
         ),
-        // Communities (layer 233) are not shown yet.
-        enums::Chat::Empty(_) | enums::Chat::Community(_) | enums::Chat::CommunityForbidden(_) => {
-            return None;
-        }
+        // A community (layer 233) is a channel to the requests (`inputChannel`).
+        enums::Chat::Community(c) => row(
+            PeerKey::channel(c.id),
+            c.access_hash,
+            c.min,
+            &c.title,
+            None,
+            false,
+        ),
+        enums::Chat::CommunityForbidden(c) => row(
+            PeerKey::channel(c.id),
+            c.access_hash,
+            false,
+            &c.title,
+            None,
+            false,
+        ),
+        enums::Chat::Empty(_) => return None,
     })
 }
 

@@ -587,18 +587,8 @@ impl MainView {
                             if action == BotAction::Text {
                                 // `HistoryWidget::sendBotCommand`: in groups
                                 // it replies to the keyboard's message.
-                                let _ = this.commands.send(Command::Send {
-                                    peer,
-                                    text: text.clone(),
-                                    entities: Vec::new(),
-                                    reply_to: (!is_user).then_some(tdr_data::OutReply {
-                                        msg_id,
-                                        top_id: None,
-                                        quote: None,
-                                    }),
-                                    typed: false,
-                                });
-                                this.stick_to_bottom = true;
+                                let reply_to = (!is_user).then_some(msg_id);
+                                this.send_command_text(peer, text.clone(), reply_to);
                                 if single_use {
                                     this.bot_keyboard_hidden.insert(peer, msg_id);
                                 }

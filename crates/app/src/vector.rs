@@ -112,7 +112,29 @@ pub fn begin_frame(window: &mut Window) {
 /// Paints an animation's new frame at `origin` (device pixels); the frame it
 /// had before leaves the atlas.
 pub fn paint_animated(key: &'static str, origin: (f32, f32), pixmap: &Pixmap, window: &mut Window) {
-    let image = to_image(pixmap);
+    let size = (pixmap.width(), pixmap.height());
+    paint_animated_render(key, origin, size, to_image(pixmap), window);
+}
+
+/// `paint_animated` for pixels already in GPUI's order (BGRA, straight).
+pub fn paint_animated_image(
+    key: &'static str,
+    origin: (f32, f32),
+    image: image::RgbaImage,
+    window: &mut Window,
+) {
+    let size = image.dimensions();
+    let image = RenderImage::new(smallvec::smallvec![image::Frame::new(image)]);
+    paint_animated_render(key, origin, size, Arc::new(image), window);
+}
+
+fn paint_animated_render(
+    key: &'static str,
+    origin: (f32, f32),
+    (width, height): (u32, u32),
+    image: Arc<RenderImage>,
+    window: &mut Window,
+) {
     {
         let mut s = STATE.lock().unwrap();
         let painted = s.counter;
@@ -127,10 +149,7 @@ pub fn paint_animated(key: &'static str, origin: (f32, f32), pixmap: &Pixmap, wi
     let scale = window.scale_factor();
     let bounds = Bounds::new(
         point(px(origin.0 / scale), px(origin.1 / scale)),
-        size(
-            px(pixmap.width() as f32 / scale),
-            px(pixmap.height() as f32 / scale),
-        ),
+        size(px(width as f32 / scale), px(height as f32 / scale)),
     );
     let _ = window.paint_image(bounds, Corners::default(), image, 0, false);
 }

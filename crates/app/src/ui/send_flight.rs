@@ -11,8 +11,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, IntoElement, ParentElement, Pixels, Point, Styled, WeakEntity, Window, anchored,
-    canvas, deferred, div, point,
+    AnyElement, Bounds, IntoElement, ParentElement, Pixels, Point, Styled, WeakEntity, Window,
+    canvas, deferred, div,
 };
 
 use tdr_data::tdr_storage::PeerKey;
@@ -47,7 +47,7 @@ pub(super) struct SendFlight {
     residual: Option<(f32, f32)>,
     /// Where the flying copy's text and row were painted last.
     text_at: Rc<Cell<Option<Point<Pixels>>>>,
-    row_at: Rc<Cell<Option<Point<Pixels>>>>,
+    row_at: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 /// `RiseProgress`: `CubicBezier(0.25, 0.1, 0.25, 1)`.
@@ -402,7 +402,11 @@ impl MainView {
         let Some(flight) = &mut self.send_flight else {
             return;
         };
-        if flight.done() || (flight.msg_id.is_none() && flight.late()) {
+        // Its text can't be drawn (large emoji, another chat opened meanwhile):
+        // the message just appears (`MessageSendingTextFlight::Refused`).
+        let refused = flight.start.is_none()
+            && (flight.arrived).is_some_and(|a| a.elapsed() > Duration::from_millis(300));
+        if flight.done() || refused || (flight.msg_id.is_none() && flight.late()) {
             self.send_flight = None;
             return;
         }
@@ -412,6 +416,8 @@ impl MainView {
     /// The flying copy over the chat: the field's text, then the message.
     pub(super) fn render_send_flight(
         &mut self,
+        // Where the element holding this one stands in the window.
+        origin: Point<Pixels>,
         window: &Window,
         view: &WeakEntity<Self>,
     ) -> Option<AnyElement> {
@@ -431,8 +437,13 @@ impl MainView {
         let Some(id) = flight.msg_id else {
             // Not here yet: the text stays where it was typed.
             return Some(
-                deferred(anchored().position(from).snap_to_window().child(source(1.)))
-                    .into_any_element(),
+                deferred(
+                    source(1.)
+                        .absolute()
+                        .left(from.x - origin.x)
+                        .top(from.y - origin.y),
+                )
+                .into_any_element(),
             );
         };
         let ix = self.messages.iter().position(|m| m.id == id)?;
@@ -441,7 +452,9 @@ impl MainView {
         // Its place (`clampedTarget`): the list stays at its end while it
         // makes room, so the message ends `historyPaddingBottom` over the
         // list's bottom, its whole height up (measured in its slot).
-        let natural = self.reveal_heights.borrow().get(&id).copied();
+        let natural = (self.reveal_heights.borrow().get(&id).copied())
+            .or_else(|| flight.row_at.get().map(|b| f32::from(b.size.height)))
+            .filter(|h| *h > 0.);
         let height = natural.unwrap_or(0.);
         let target = (
             f32::from(viewport.left()),
@@ -450,33 +463,27 @@ impl MainView {
         );
         let flight = self.send_flight.as_mut()?;
         let offset = match (flight.text_at.get(), flight.row_at.get()) {
-            (Some(t), Some(r)) => Some((f32::from(t.x - r.x), f32::from(t.y - r.y))),
+            (Some(t), Some(r)) => Some((f32::from(t.x - r.origin.x), f32::from(t.y - r.origin.y))),
             _ => None,
         };
-        if flight.residual.is_none() {
-            if let (Some((dx, dy)), Some(_)) = (offset, natural) {
-                flight.residual = Some((
-                    f32::from(from.x) - dx - target.0,
-                    f32::from(from.y) - dy - target.1,
-                ));
-                flight.start = Some(Instant::now());
-            } else if flight
-                .arrived
-                .is_some_and(|a| a.elapsed() > Duration::from_millis(80))
-            {
-                // Its text was never drawn: it just rises.
-                flight.residual = Some((0., 0.));
-                flight.start = Some(Instant::now());
-            }
+        if flight.residual.is_none()
+            && let (Some((dx, dy)), Some(_)) = (offset, natural)
+        {
+            flight.residual = Some((
+                f32::from(from.x) - dx - target.0,
+                f32::from(from.y) - dy - target.1,
+            ));
+            flight.start = Some(Instant::now());
         }
         let elapsed = flight.elapsed_ms();
         let (rx, ry) = flight.residual.unwrap_or((0., 0.));
         let slide = 1. - crate::anim::ease_out_quint((elapsed / SLIDE).min(1.));
         let up = 1. - rise((elapsed / DURATION.as_millis() as f32).min(1.));
-        let at = point(
-            gpui::px(target.0 + rx * slide),
-            gpui::px(target.1 + ry * up),
-        );
+        // Never `anchored`: it moves what doesn't fit into the window, and the row
+        // starts partly under its bottom edge or left of it.
+        let left = gpui::px(target.0 + rx * slide) - origin.x;
+        let top = gpui::px(target.1 + ry * up) - origin.y;
+        let ready = flight.residual.is_some();
         let mix = if flight.residual.is_some() {
             (elapsed / FADE).min(1.)
         } else {
@@ -498,28 +505,41 @@ impl MainView {
         let width = f32::from(viewport.size.width);
         Some(
             deferred(
-                anchored().position(at).snap_to_window().child(
-                    div()
-                        .relative()
-                        .w(gpui::px(width))
-                        .child(
-                            canvas(
-                                move |bounds, _, _| row_at.set(Some(bounds.origin)),
-                                |_, _, _, _| {},
-                            )
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    // Until the row is measured the text stays where it was typed.
+                    .children((!ready).then(|| {
+                        source(1.)
                             .absolute()
-                            .size_full(),
-                        )
-                        // Not measured yet: drawn unseen for its text's place.
-                        .child(div().opacity(mix.max(0.001)).child(message))
-                        .children((mix < 1.).then(|| {
-                            div()
+                            .left(from.x - origin.x)
+                            .top(from.y - origin.y)
+                    }))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(left)
+                            .top(top)
+                            .w(gpui::px(width))
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| row_at.set(Some(bounds)),
+                                    |_, _, _, _| {},
+                                )
                                 .absolute()
-                                .left(gpui::px(text_offset.0))
-                                .top(gpui::px(text_offset.1))
-                                .child(source(1. - mix))
-                        })),
-                ),
+                                .size_full(),
+                            )
+                            // Not measured yet: drawn unseen for its text's place.
+                            .child(div().opacity(mix.max(0.001)).child(message))
+                            .children((ready && mix < 1.).then(|| {
+                                div()
+                                    .absolute()
+                                    .left(gpui::px(text_offset.0))
+                                    .top(gpui::px(text_offset.1))
+                                    .child(source(1. - mix))
+                            })),
+                    ),
             )
             .into_any_element(),
         )

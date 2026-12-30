@@ -555,3 +555,15 @@
   `FileLoc::Web`. `tdr probe invoices` loads the cached ones (sizes only).
 - An image drawn larger than its size shows an edge (GPUI samples its atlas neighbours): put
   it into a pixmap first (`icons::tinted_pixmap`).
+- The chat list is our own virtual list with rows of several heights (`ui/chat_rows.rs`:
+  `ListRow`, `list_rows`, `chat_row_place`): never multiply by one row height. A forum's row has
+  the recent topics and a "jump" panel (`DialogItem.extra`: `RowExtra`), a bot's with a mini app
+  the "Open" button (`open_mini_app` is a stub).
+- Communities: `tdr_data::community`, `bridge/community.rs` (`grouped` makes one row of a
+  collapsed one, `CommunityView`), `ui/community.rs` (its list in place of the chats, its box, the
+  service card). Demo: `--community` (one row), "Telegram Tips" belongs to it.
+- Search inside a topic is a column of its own beside the narrow list (`render_topic_search`,
+  `searching_topic`).
+- Deleted messages fall apart (`ui/dissolve.rs`): `Update::Deleted` names them before the list
+  without them comes; rows are captured with GPUI patch 11, so what a row paints must stay inside
+  `note_painted`. Texts sent by bot keyboards get a local echo like typed ones.

@@ -416,13 +416,22 @@ impl MainView {
     /// `TextPalette` of a message (`inTextPalette` / `outTextPalette`) and its quote
     /// color: the outgoing bar color, or the (original) sender's name color.
     pub(super) fn text_colors(&self, item: &MessageItem, caption_only: bool) -> TextColors {
-        let p = self.palette();
         let content_color = item
             .forwarded
             .as_ref()
             .and_then(|f| f.author.as_ref().map(|a| a.color))
             .unwrap_or(item.author.color);
-        let article = ArticleColors::of(item.out, p);
+        self.text_colors_of(item.out, content_color, caption_only)
+    }
+
+    pub(super) fn text_colors_of(
+        &self,
+        out: bool,
+        content_color: u8,
+        caption_only: bool,
+    ) -> TextColors {
+        let p = self.palette();
+        let article = ArticleColors::of(out, p);
         // `SyntaxHighlightColors`.
         let syntax = [
             p.statistics_chart_line_lightblue,
@@ -434,7 +443,7 @@ impl MainView {
             p.statistics_chart_line_purple,
             p.statistics_chart_line_green,
         ];
-        if item.out {
+        if out {
             TextColors {
                 fg: if caption_only {
                     p.msg_out_date_fg
@@ -883,13 +892,7 @@ impl MainView {
                 self.go_to_original(PeerKey::user(user), None, window, cx);
             }
             Link::BotCommand(command) => {
-                let _ = self.commands.send(Command::Send {
-                    peer: key.0,
-                    text: command,
-                    entities: Vec::new(),
-                    reply_to: None,
-                    typed: false,
-                });
+                self.send_command_text(key.0, command, None);
             }
             Link::Date(date) => self.open_date_menu(date, at),
             Link::Button { button, .. } => {

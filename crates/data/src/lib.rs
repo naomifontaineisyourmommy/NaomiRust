@@ -9,6 +9,7 @@
 pub mod ai_compose;
 pub mod auto_download;
 pub mod chat_actions;
+pub mod community;
 pub mod convert;
 pub mod countries;
 mod countries_fallback;
@@ -175,6 +176,8 @@ pub struct Applied {
     /// (`updateDeleteChannelMessages`): an open thread drops them, while a
     /// row missing from the cache after a reset stays.
     pub deleted_channel_messages: Vec<(PeerKey, i32)>,
+    /// Messages of private chats and basic groups deleted by the server.
+    pub deleted_common_messages: Vec<i32>,
     /// The chat list was reloaded from scratch.
     pub reloaded: bool,
     /// Read marks or mute settings changed (check marks, badges).
@@ -219,6 +222,8 @@ impl Applied {
         self.deleted += other.deleted;
         self.deleted_channel_messages
             .extend(other.deleted_channel_messages);
+        self.deleted_common_messages
+            .extend(other.deleted_common_messages);
         self.reloaded |= other.reloaded;
         self.marks_changed |= other.marks_changed;
         self.pinned_changed |= other.pinned_changed;
@@ -256,6 +261,8 @@ pub struct Topic {
     pub muted: bool,
     /// Muted or not by its own setting; else as its forum is.
     pub own_mute: bool,
+    /// We created it.
+    pub my: bool,
 }
 
 /// What a sent message replies to (`FullReplyTo`): the message and, in a thread
@@ -735,16 +742,21 @@ impl Sync {
     /// The chat's entry from the server (`messages.getPeerDialogs`), stored;
     /// false when there is no such chat any more.
     pub async fn load_dialog_entry(&mut self, peer: PeerKey) -> Result<bool> {
-        let Some(input) = self.input_peer(peer) else {
+        self.load_dialog_entries(&[peer]).await
+    }
+
+    /// The same for several chats at once; false when none came.
+    pub async fn load_dialog_entries(&mut self, peers: &[PeerKey]) -> Result<bool> {
+        let input: Vec<enums::InputDialogPeer> = peers
+            .iter()
+            .filter_map(|p| self.input_dialog_peer(*p))
+            .collect();
+        if input.is_empty() {
             return Ok(false);
-        };
+        }
         let enums::messages::PeerDialogs::PeerDialogs(answer) = self
             .client
-            .invoke(&functions::messages::GetPeerDialogs {
-                peers: vec![enums::InputDialogPeer::InputDialogPeer(Box::new(
-                    types::InputDialogPeer { peer: input },
-                ))],
-            })
+            .invoke(&functions::messages::GetPeerDialogs { peers: input })
             .await?;
         let message_rows: Vec<MessageRow> = answer
             .messages
@@ -788,7 +800,9 @@ impl Sync {
             .collect();
         if rows.is_empty() {
             // No such chat any more.
-            self.store.write(|w| w.delete_dialog(peer))?;
+            if let [peer] = peers {
+                self.store.write(|w| w.delete_dialog(*peer))?;
+            }
             return Ok(false);
         }
         // A group or channel we are not in is stored too (its history is read
@@ -1006,10 +1020,7 @@ impl Sync {
         self.store.write(|w| w.set_pinned_order(0, &order))?;
         let mut input: Vec<enums::InputDialogPeer> = order
             .iter()
-            .filter_map(|&peer| self.input_peer(peer))
-            .map(|peer| {
-                enums::InputDialogPeer::InputDialogPeer(Box::new(types::InputDialogPeer { peer }))
-            })
+            .filter_map(|&peer| self.input_dialog_peer(peer))
             .collect();
         // `force` unpins whatever the order leaves out: only send it when nothing is
         // missing.
@@ -1025,6 +1036,30 @@ impl Sync {
             })
             .await?;
         Ok(())
+    }
+
+    /// A chat list entry for the requests: a community has its own kind.
+    fn input_dialog_peer(&self, peer: PeerKey) -> Option<enums::InputDialogPeer> {
+        let input = self.input_peer(peer)?;
+        let community = self
+            .store
+            .peer(peer)
+            .ok()
+            .flatten()
+            .is_some_and(|p| describe::peer_info(&p).community.is_some());
+        Some(match input {
+            enums::InputPeer::Channel(c) if community => {
+                enums::InputDialogPeer::Community(Box::new(types::InputDialogPeerCommunity {
+                    community: enums::InputChannel::InputChannel(types::InputChannel {
+                        channel_id: c.channel_id,
+                        access_hash: c.access_hash,
+                    }),
+                }))
+            }
+            peer => {
+                enums::InputDialogPeer::InputDialogPeer(Box::new(types::InputDialogPeer { peer }))
+            }
+        })
     }
 
     pub fn store(&self) -> &Storage {
@@ -1144,6 +1179,66 @@ impl Sync {
     /// replaces the cached chats in the range of dates it covers, so the part of the
     /// list loaded in this session is exact.
     async fn load_dialogs_page(&mut self, folder: i32) -> Result<usize> {
+        let request = self.dialogs_page_request(folder);
+        let page = self.client.invoke(&request).await?;
+        self.apply_dialogs_page(folder, page)
+    }
+
+    /// The next page of the whole list, the archive after the chats: a task
+    /// asks for it, [`Self::apply_page`] takes the answer.
+    pub fn next_page_request(&self) -> Option<(i32, functions::messages::GetDialogs)> {
+        let folder = match (self.dialogs_complete, self.archive_complete) {
+            (false, _) => 0,
+            (true, false) => ARCHIVE_FOLDER,
+            (true, true) => return None,
+        };
+        Some((folder, self.dialogs_page_request(folder)))
+    }
+
+    /// The answer to [`Self::next_page_request`]; dropped when the list went
+    /// on without it.
+    pub fn apply_page(
+        &mut self,
+        folder: i32,
+        request: &functions::messages::GetDialogs,
+        page: enums::messages::Dialogs,
+    ) -> Result<()> {
+        let now = self.dialogs_page_request(folder);
+        let complete = if folder == ARCHIVE_FOLDER {
+            self.archive_complete
+        } else {
+            self.dialogs_complete
+        };
+        let same = (now.offset_date, now.offset_id) == (request.offset_date, request.offset_id);
+        if same && !complete {
+            self.apply_dialogs_page(folder, page)?;
+        }
+        Ok(())
+    }
+
+    fn dialogs_page_request(&self, folder: i32) -> functions::messages::GetDialogs {
+        let archive = folder == ARCHIVE_FOLDER;
+        let cursor = if archive {
+            &self.archive_cursor
+        } else {
+            &self.dialogs_cursor
+        };
+        let (offset_date, offset_id, offset_peer) = match cursor {
+            Some(c) => (c.date, c.id, c.peer.clone()),
+            None => (0, 0, enums::InputPeer::Empty),
+        };
+        functions::messages::GetDialogs {
+            exclude_pinned: false,
+            folder_id: archive.then_some(folder),
+            offset_date,
+            offset_id,
+            offset_peer,
+            limit: DIALOGS_PAGE,
+            hash: 0,
+        }
+    }
+
+    fn apply_dialogs_page(&mut self, folder: i32, page: enums::messages::Dialogs) -> Result<usize> {
         let archive = folder == ARCHIVE_FOLDER;
         let cursor = if archive {
             &self.archive_cursor
@@ -1151,22 +1246,7 @@ impl Sync {
             &self.dialogs_cursor
         };
         let first = cursor.is_none();
-        let (offset_date, offset_id, offset_peer) = match cursor {
-            Some(c) => (c.date, c.id, c.peer.clone()),
-            None => (0, 0, enums::InputPeer::Empty),
-        };
-        let page = self
-            .client
-            .invoke(&functions::messages::GetDialogs {
-                exclude_pinned: false,
-                folder_id: archive.then_some(folder),
-                offset_date,
-                offset_id,
-                offset_peer,
-                limit: DIALOGS_PAGE,
-                hash: 0,
-            })
-            .await?;
+        let offset_date = cursor.as_ref().map_or(0, |c| c.date);
         let (dialogs, messages, chats, users, slice, total) = match page {
             enums::messages::Dialogs::Dialogs(d) => {
                 let total = d.dialogs.len() as i64;
@@ -1199,6 +1279,7 @@ impl Sync {
                 .and_then(|p| p.access_hash)
         };
         let mut rows = Vec::new();
+        let mut communities: Vec<DialogRow> = Vec::new();
         // The first page starts with every pinned entry, in order.
         let mut pinned_order = Vec::new();
         let mut pinned_extra = Vec::new();
@@ -1218,23 +1299,27 @@ impl Sync {
                     continue;
                 }
                 enums::Dialog::Community(c) => {
-                    if c.pinned
-                        && let Some(access_hash) = hash_of(PeerKey::channel(c.community_id))
-                    {
-                        pinned_extra.push((
-                            pinned_order.len() + pinned_extra.len(),
-                            enums::InputDialogPeer::Community(Box::new(
-                                types::InputDialogPeerCommunity {
-                                    community: enums::InputChannel::InputChannel(
-                                        types::InputChannel {
-                                            channel_id: c.community_id,
-                                            access_hash,
-                                        },
-                                    ),
-                                },
-                            )),
-                        ));
+                    // Its place comes from its chats (`Data::CommunityInfo`), the
+                    // server knows whether it is pinned or muted.
+                    let peer = PeerKey::channel(c.community_id);
+                    if c.pinned {
+                        pinned_order.push(peer);
                     }
+                    communities.push(DialogRow {
+                        peer,
+                        top_message: 0,
+                        top_date: 0,
+                        pinned: c.pinned,
+                        folder_id: 0,
+                        unread_count: 0,
+                        pts: None,
+                        read_inbox_max_id: 0,
+                        read_outbox_max_id: 0,
+                        mute_until: convert::mute_until(&c.notify_settings),
+                        unread_mentions: 0,
+                        unread_mark: false,
+                        unread_reactions: 0,
+                    });
                     continue;
                 }
             };
@@ -1277,7 +1362,7 @@ impl Sync {
         let after = if complete { None } else { oldest };
         let before = (!first).then_some(offset_date);
         let prune = complete || oldest.is_some();
-        let keep: Vec<PeerKey> = rows.iter().map(|r| r.peer).collect();
+        let keep: Vec<PeerKey> = rows.iter().chain(&communities).map(|r| r.peer).collect();
         self.listed.extend(keep.iter().copied());
         let dirty = self.engine.take_dirty_channels();
         let removed = self.store.write(|w| {
@@ -1287,7 +1372,7 @@ impl Sync {
             for m in &message_rows {
                 w.put_message(m)?;
             }
-            for d in &rows {
+            for d in rows.iter().chain(&communities) {
                 w.put_dialog(d)?;
                 // Listed after all: an ordinary chat again.
                 w.set_kept(d.peer, false)?;
@@ -2758,6 +2843,7 @@ fn apply_update(
             let tops = w.common_tops(&x.messages)?;
             w.delete_common_messages(&x.messages)?;
             applied.deleted += x.messages.len();
+            (applied.deleted_common_messages).extend(&x.messages);
             for peer in tops {
                 if !w.fix_deleted_top(peer)? {
                     applied.lost_tops.push(peer);
@@ -2870,21 +2956,15 @@ fn apply_update(
             applied.pinned_changed = true;
         }
         U::DialogPinned(x) if x.folder_id.unwrap_or(0) == 0 => {
-            if let enums::DialogPeer::DialogPeer(d) = &x.peer {
-                w.set_pinned(convert::peer_key(&d.peer), x.pinned)?;
+            if let Some(peer) = dialog_peer_key(&x.peer) {
+                w.set_pinned(peer, x.pinned)?;
                 applied.pinned_changed = true;
             }
         }
         U::PinnedDialogs(x) if x.folder_id.unwrap_or(0) == 0 => {
             // Without the order the next chat list refresh brings it.
             if let Some(order) = &x.order {
-                let peers: Vec<PeerKey> = order
-                    .iter()
-                    .filter_map(|p| match p {
-                        enums::DialogPeer::DialogPeer(d) => Some(convert::peer_key(&d.peer)),
-                        _ => None,
-                    })
-                    .collect();
+                let peers: Vec<PeerKey> = order.iter().filter_map(dialog_peer_key).collect();
                 w.set_pinned_order(0, &peers)?;
                 applied.pinned_changed = true;
             }
@@ -2982,6 +3062,15 @@ pub fn cached_transcript(store: &Storage, peer: PeerKey, id: i32, variant: &str)
     String::from_utf8(raw).ok()
 }
 
+/// The chat list entry an update names (not a folder).
+fn dialog_peer_key(peer: &enums::DialogPeer) -> Option<PeerKey> {
+    match peer {
+        enums::DialogPeer::DialogPeer(d) => Some(convert::peer_key(&d.peer)),
+        enums::DialogPeer::Community(c) => Some(PeerKey::channel(c.community_id)),
+        enums::DialogPeer::Folder(_) => None,
+    }
+}
+
 fn topics_key(peer: PeerKey) -> String {
     format!("topics:{}:{}", peer.kind as i64, peer.id)
 }
@@ -3002,6 +3091,7 @@ fn topic_of(topic: &enums::ForumTopic, now: i32) -> Option<Topic> {
         hidden: f.hidden,
         muted: convert::mute_until(&f.notify_settings).is_some_and(|u| u > now),
         own_mute: convert::mute_until(&f.notify_settings).is_some(),
+        my: f.my,
     })
 }
 
@@ -3263,6 +3353,10 @@ impl Sync {
                         }),
                     })
                     .await?;
+                // Kept: a bot's menu button (`describe::bot_menu`).
+                let raw = tdr_tl::Serializable::to_bytes(&full.full_user);
+                self.store
+                    .write(|w| w.put_peer_full(peer, &(tdr_tl::LAYER, raw)))?;
                 let enums::UserFull::UserFull(user) = &full.full_user;
                 user.wallpaper.clone()
             }

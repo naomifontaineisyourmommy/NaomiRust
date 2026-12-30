@@ -178,11 +178,14 @@ fn windows_to_chrono(picture: &str) -> String {
 
 /// `Ui::FormatDialogsDate`: the time for anything from today or the last 20 hours, the
 /// weekday within a week, the date otherwise (short formats of the system locale).
+/// The 20 hours are counted at midnight: tdesktop makes a row's text once a day
+/// (`ResolveDateText`), so last night's messages keep their time until the day ends.
 pub fn dialogs_date(date: i32, now: DateTime<Local>) -> String {
     let Some(t) = local(date) else {
         return String::new();
     };
-    let recent = (now - t).num_seconds().abs() < 20 * 3600;
+    let midnight = now.date_naive().and_time(chrono::NaiveTime::MIN);
+    let recent = (midnight - t.naive_local()).num_seconds().abs() < 20 * 3600;
     if t.date_naive() == now.date_naive() || recent {
         t.format(&FORMATS.time).to_string()
     } else if (now.date_naive() - t.date_naive()).num_days().abs() < 7 {
@@ -406,6 +409,18 @@ fn join_names(names: &[String]) -> String {
     }
 }
 
+/// `prepareChangeCommunity`: the names stand between `*`, bold in the card.
+/// `from`: who did it, `None` for the chat itself.
+pub fn community_changed(from: Option<&str>, community: Option<&str>, channel: bool) -> String {
+    let chat = if channel { "channel" } else { "chat" };
+    match (from, community) {
+        (Some(from), Some(name)) => format!("*{from}* added this group to the *{name}* community."),
+        (None, Some(name)) => format!("This {chat} was added to the *{name}* community."),
+        (Some(from), None) => format!("*{from}* removed this group from the community."),
+        (None, None) => format!("This {chat} was removed from the community."),
+    }
+}
+
 /// `lng_action_*`: the text of a service message. `name(id)` resolves user names.
 pub fn service_text(
     service: &Service,
@@ -437,6 +452,15 @@ pub fn service_text(
         Service::DeleteUser { user } => format!("{from} removed {}", name(*user)),
         Service::JoinedByLink => format!("{from} joined the group via invite link"),
         Service::JoinedByRequest => format!("{from} was accepted to the group"),
+        Service::JoinedViaCommunity { .. } => {
+            format!("{from} joined the group via a community")
+        }
+        Service::ChangeCommunity { community: Some(_) } => {
+            format!("{from} added this group to a community.")
+        }
+        Service::ChangeCommunity { community: None } => {
+            format!("{from} removed this group from the community.")
+        }
         Service::Migrated => "The group was upgraded to a supergroup".into(),
         Service::PinMessage => format!("{from} pinned a message"),
         Service::HistoryClear => "History was cleared".into(),
@@ -728,9 +752,17 @@ mod tests {
             dialogs_date(at(2026, 11, 14, 23, 27).timestamp() as i32, now),
             at(2026, 11, 14, 23, 27).format(&FORMATS.time).to_string()
         );
-        // 21 hours ago, yesterday: the weekday.
+        // The same in the evening: the day has not changed since.
         assert_eq!(
-            dialogs_date(at(2026, 11, 14, 5, 0).timestamp() as i32, now),
+            dialogs_date(
+                at(2026, 11, 14, 23, 27).timestamp() as i32,
+                at(2026, 11, 15, 23, 50)
+            ),
+            at(2026, 11, 14, 23, 27).format(&FORMATS.time).to_string()
+        );
+        // 21 hours before midnight: the weekday.
+        assert_eq!(
+            dialogs_date(at(2026, 11, 14, 3, 0).timestamp() as i32, now),
             "Sat"
         );
         assert_eq!(

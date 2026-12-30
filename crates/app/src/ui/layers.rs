@@ -94,6 +94,10 @@ pub(super) enum LayerBox {
     Transcription,
     /// `ChooseMediaDeviceBox` of a kind (`ui/devices.rs`).
     ChooseDevice(tdr_devices::Kind),
+    /// A community's box (`ui/community.rs`).
+    Community(tdr_data::tdr_storage::PeerKey),
+    /// "Do you want to join ...?" (`ShowCommunityChatJoinConfirm`), over the box.
+    CommunityJoin,
     /// "Private by Design" (`DictationInfoBox`), over the Transcription box.
     DictationInfo,
     /// "Delete the downloaded speech models?", over the Transcription box.
@@ -190,6 +194,7 @@ pub(super) struct Layers {
     /// The link under the mouse in a label: (label, link index).
     pub link_hover: Option<(&'static str, usize)>,
     pub settings_scroll: gpui::ScrollHandle,
+    pub community_scroll: gpui::ScrollHandle,
     /// The pages Settings went through (`Info::WrapWidget`'s stack; the last
     /// is shown, back goes to the one before), the slide between two pages
     /// (start, the page left, forward), and the pages' heights at their last
@@ -374,6 +379,14 @@ impl Layers {
     /// The box goes, and the one it stands on.
     pub(super) fn hide_with_parent(&mut self) {
         self.start(Action::HideLayer);
+    }
+
+    /// The community whose box is shown.
+    pub fn community(&self) -> Option<tdr_data::tdr_storage::PeerKey> {
+        match self.layer {
+            Some(LayerBox::Community(peer)) => Some(peer),
+            _ => None,
+        }
     }
 
     /// The box shown (or showing).
@@ -1333,6 +1346,8 @@ impl MainView {
             let content = match b {
                 LayerBox::About => self.render_about(window, cx),
                 LayerBox::OpenLink => self.render_open_link(window, cx),
+                LayerBox::Community(peer) => self.render_community_box(peer, window, cx),
+                LayerBox::CommunityJoin => self.render_community_join(window, cx),
                 LayerBox::LogOut(id) => self.render_logout(id, window, cx),
                 LayerBox::Leave(peer) => self.render_leave(peer, window, cx),
                 LayerBox::ResetRecentEmoji => self.render_reset_recent_emoji(window, cx),

@@ -47,7 +47,7 @@ impl Sync {
                 self.client()
                     .invoke(&functions::messages::ToggleDialogPin {
                         pinned,
-                        peer: dialog(input),
+                        peer: self.input_dialog_peer(peer).unwrap_or(dialog(input)),
                     })
                     .await?;
                 self.store.write(|w| w.set_pinned(peer, pinned))?;

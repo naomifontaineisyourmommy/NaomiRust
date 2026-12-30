@@ -73,6 +73,9 @@ const LIST_SKIP: f32 = 4.;
 /// `recentPeersEmpty*`.
 const EMPTY_SIZE: f32 = 100.;
 const EMPTY_SKIP: f32 = 10.;
+const EMPTY_MARGIN: f32 = 10.;
+/// `boxTextStyle`'s lines.
+const EMPTY_LINE: f32 = 22.;
 const EMPTY_MIN: f32 = 220.;
 const FONT: f32 = 13.;
 
@@ -174,7 +177,7 @@ pub(crate) enum SearchAct {
 
 /// What a section's link at the right does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Link {
+pub(super) enum Link {
     Strip,
     ClearRecent,
     Expand(Section),
@@ -182,7 +185,7 @@ enum Link {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Section {
+pub(super) enum Section {
     Mine,
     Global,
 }
@@ -245,6 +248,8 @@ pub(super) struct SearchUi {
     /// The last typing; an older timer does nothing.
     typed: u64,
     suggest: Suggest,
+    /// "Clear" of the recent chats on its way: lists still come with them.
+    clearing: usize,
     peers: Peers,
     found: Option<Messages>,
     filter: ChatFilter,
@@ -353,6 +358,12 @@ impl SearchUi {
         }
         if (self.in_chat.as_ref()).is_some_and(|i| i.place == Place::Archive) {
             return some.then_some(Scope::Archive);
+        }
+        if let Some(community) = (self.in_chat.as_ref())
+            .filter(|i| i.place == Place::Community)
+            .and_then(|i| i.community)
+        {
+            return some.then_some(Scope::Community(community));
         }
         Some(match self.tab {
             Tab::Chats if some => Scope::Messages {
@@ -1010,7 +1021,13 @@ impl MainView {
     pub(super) fn search_answered(&mut self, answer: Answer) {
         let ui = &mut self.search_ui;
         match answer {
-            Answer::Suggest(lists) => ui.suggest = *lists,
+            Answer::Suggest(mut lists) => {
+                if ui.clearing > 0 {
+                    lists.recent.clear();
+                }
+                ui.suggest = *lists;
+            }
+            Answer::RecentCleared => ui.clearing = ui.clearing.saturating_sub(1),
             Answer::Count { peer, status } => {
                 let rows = ui.suggest.channels.iter_mut().chain(&mut ui.peers.mine);
                 for row in rows.filter(|r| r.item.peer == peer) {
@@ -1059,7 +1076,10 @@ impl MainView {
                 m.total = total.max(m.items.len() as i32);
                 let counted = matches!(
                     scope,
-                    Scope::Messages { .. } | Scope::InChat { .. } | Scope::Archive
+                    Scope::Messages { .. }
+                        | Scope::InChat { .. }
+                        | Scope::Archive
+                        | Scope::Community(_)
                 );
                 if !next && !counted {
                     // Loaded to the end (`searchListReceived`).
@@ -1580,25 +1600,17 @@ impl MainView {
                 .child("Which apps are included here?")
                 .into_any_element(),
             Row::Empty(text) => {
-                // `SearchEmptyIcon::Search` without its animation.
-                let lines = text.split('\n').map(|l| div().child(l.to_string()));
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .pt(gpui::px((height / 3.).floor()))
-                    .text_size(font.size)
-                    .line_height(font.line_height())
-                    .text_color(c(p.window_sub_text_fg))
-                    .children(lines)
-                    .into_any_element()
+                if self.search_ui.tab == Tab::Chats {
+                    self.render_waiting(text, height)
+                } else {
+                    self.render_empty(&NO_RESULTS, text, height)
+                }
             }
             Row::Tags => self.render_search_tags(width, window, cx),
             Row::SearchIn => self.render_search_header("Search messages in", None, window, cx),
             Row::Place => self.render_search_in_row(false, width, window, cx),
             Row::From => self.render_search_in_row(true, width, window, cx),
-            Row::Waiting => self.render_waiting(height),
+            Row::Waiting => self.render_waiting("Search for messages", height),
             Row::NoResults => self.render_no_results(height, window, cx),
             Row::PostsIntro => self.render_posts_intro(width, height, window, cx),
         }
@@ -1619,7 +1631,7 @@ impl MainView {
     }
 
     /// `searchedBar`: a section's title with its link.
-    fn render_search_header(
+    pub(super) fn render_search_header(
         &self,
         text: &str,
         link: Option<(String, Link)>,
@@ -1933,7 +1945,14 @@ impl MainView {
         // Only `RecentRow` has one, the channels' rows are plain `PeerListRow`s.
         let badge = (d.unread > 0 && kind == Kind::Recent)
             .then(|| self.count_badge(&d.unread.to_string(), d.muted, window));
-        let right = if badge.is_some() {
+        // `RecentRow`: "Open" of a bot with a mini app where a counter would be.
+        let app = (kind == Kind::Recent && badge.is_none() && d.extra.main_app).then(|| {
+            let id = format!("open-recent-{}", d.peer.id);
+            self.render_open_app(false, id, window, cx)
+        });
+        let right = if let Some((_, width)) = &app {
+            width + lg(16. + 10.)
+        } else if badge.is_some() {
             text_width(
                 window,
                 &d.unread.to_string(),
@@ -2000,6 +2019,16 @@ impl MainView {
                     .child(one_line(status)),
             )
             .children(badge.map(|b| div().absolute().right(px(16.)).top(px(19.)).child(b)))
+            .children(app.map(|(button, _)| {
+                div()
+                    .absolute()
+                    .right(px(16.))
+                    .top_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .child(button)
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
@@ -2152,7 +2181,24 @@ impl MainView {
 
     /// `MakeSearchEmpty`: the animation once, "No Results" and what to try.
     /// `SearchEmptyIcon::Search`: the lens looking for tracks.
-    fn render_waiting(&self, height: f32) -> AnyElement {
+    fn render_waiting(&self, text: &str, height: f32) -> AnyElement {
+        self.render_empty(&LENS, text, height)
+    }
+
+    /// Where the picture starts. One chat's search is `InnerWidget`'s: the
+    /// least height, under the place of its bar (`searchedOffset`).
+    fn empty_top(&self, height: f32) -> f32 {
+        let (skip, height) = if self.search_ui.in_chat.is_some() {
+            (lg(HEADER_HEIGHT), lg(EMPTY_MIN))
+        } else {
+            (0., height)
+        };
+        let picture = lg(EMPTY_SIZE) + 2. * lg(EMPTY_MARGIN);
+        skip + ((height - picture) / 3.).max(0.).floor() + lg(EMPTY_MARGIN)
+    }
+
+    /// `SearchEmpty`: a picture that plays once and the text under it.
+    fn render_empty(&self, picture: &'static Picture, text: &str, height: f32) -> AnyElement {
         let p = self.palette();
         let ui = &self.search_ui;
         let font = scale::font(FONT);
@@ -2161,7 +2207,7 @@ impl MainView {
             ui.waiting_since.set(Some(now));
             now
         });
-        let top = ((height - lg(EMPTY_SIZE)) / 3.).max(0.).floor();
+        let top = self.empty_top(height);
         div()
             .size_full()
             .flex()
@@ -2169,10 +2215,11 @@ impl MainView {
             .items_center()
             .pt(gpui::px(top))
             .text_size(font.size)
-            .line_height(font.line_height())
+            .line_height(px(EMPTY_LINE))
             .text_color(c(p.window_sub_text_fg))
-            .child(empty_picture(&LENS, since, ui.waiting_image.clone()))
-            .child(div().mt(px(EMPTY_SKIP)).child("Search for messages"))
+            .child(empty_picture(picture, since, ui.waiting_image.clone()))
+            .child(div().h(px(EMPTY_SKIP + EMPTY_MARGIN)))
+            .children(text.split('\n').map(|l| div().child(l.to_string())))
             .into_any_element()
     }
 
@@ -2206,7 +2253,7 @@ impl MainView {
             )
         };
         let _ = window;
-        let top = ((height - lg(EMPTY_SIZE)) / 3.).max(0.).floor();
+        let top = self.empty_top(height);
         div()
             .size_full()
             .flex()
@@ -2848,13 +2895,15 @@ impl MainView {
         } else {
             (
                 "Do you want to clear your search history?",
-                ("recent-clear", "Clear", true),
+                ("recent-clear", "OK", false),
             )
         };
         self.question_box(text.into(), button, window, cx, move |this, _, cx| {
             let request = if top {
                 Request::DisableTop
             } else {
+                this.search_ui.clearing += 1;
+                this.search_ui.suggest.recent.clear();
                 Request::ClearRecent
             };
             let _ = this.commands.send(Command::Search(request));

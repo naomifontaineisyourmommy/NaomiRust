@@ -466,6 +466,8 @@ pub enum Scope {
     MediaMessages(MediaFilter),
     /// Only the archive's chats (`ChatSearchTab::Archive`).
     Archive,
+    /// Only a community's chats (`ChatSearchTab::ThisCommunity`).
+    Community(PeerKey),
     /// Posts of all public channels (`PostsSearch`): [`posts`].
     Posts,
     /// One chat (`ChatSearchTab::ThisPeer`), its topic (`ThisTopic`), only
@@ -578,6 +580,7 @@ pub async fn messages(
     client: &Client,
     query: &str,
     scope: Scope,
+    community: Option<enums::InputChannel>,
     after: Option<Cursor>,
 ) -> Result<FoundMessages> {
     let (broadcasts, groups, users) = match scope {
@@ -591,7 +594,7 @@ pub async fn messages(
     };
     let folder_id = match scope {
         Scope::Messages { from_archive, .. } => (!from_archive).then_some(0),
-        Scope::ChannelPosts => None,
+        Scope::ChannelPosts | Scope::Community(_) => None,
         Scope::Archive => Some(crate::ARCHIVE_FOLDER),
         Scope::Media(_) | Scope::MediaMessages(_) | Scope::Posts | Scope::InChat { .. } => Some(0),
     };
@@ -614,7 +617,7 @@ pub async fn messages(
             groups_only: groups,
             users_only: users,
             folder_id,
-            community: None,
+            community,
             q: query.to_string(),
             filter,
             min_date: 0,
@@ -636,7 +639,10 @@ pub async fn messages(
     Ok(found(
         answer,
         after,
-        !matches!(scope, Scope::Messages { .. } | Scope::Archive),
+        !matches!(
+            scope,
+            Scope::Messages { .. } | Scope::Archive | Scope::Community(_)
+        ),
     ))
 }
 
