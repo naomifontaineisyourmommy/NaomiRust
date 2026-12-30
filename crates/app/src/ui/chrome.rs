@@ -623,6 +623,34 @@ impl MainView {
         )
     }
 
+    /// A button that went away under the mouse never hears that it left: shown again
+    /// it would stay lit.
+    fn hover_check(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let view = cx.entity().downgrade();
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                if bounds.contains(&window.mouse_position()) {
+                    return;
+                }
+                cx.defer(move |cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if this
+                            .button_hovered
+                            .as_ref()
+                            .is_some_and(|h| h.as_ref() == id)
+                        {
+                            this.button_hovered = None;
+                            cx.notify();
+                        }
+                    });
+                });
+            },
+        )
+        .absolute()
+        .size_full()
+    }
+
     /// [`Self::icon_button`] with a ripple of its own color.
     #[allow(clippy::too_many_arguments)]
     fn icon_button_rippled(
@@ -667,6 +695,7 @@ impl MainView {
             .cursor_pointer()
             .child(ripple)
             .child(placed)
+            .children(over.then(|| self.hover_check(id, cx)))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if *hovered {
                     this.button_hovered = Some(id.into());
@@ -1673,7 +1702,9 @@ impl MainView {
             .pr(px(if self.search_from_available() {
                 SEARCH_MARGIN_RIGHT
                     + if self.topic_field_shown() {
-                        2. * super::search_in::BAR_BUTTON
+                        // The calendar's place too, while it is there.
+                        let calendar = self.bar_calendar(typed, window);
+                        super::search_in::BAR_BUTTON * (1. + calendar)
                     } else {
                         super::search_in::FIELD_FROM
                     }

@@ -76,6 +76,24 @@ impl Definition {
     pub fn key(&self) -> (Category, &str) {
         (self.category, &self.name)
     }
+
+    /// Bytes written with this (older) definition read as `newer` gives the same
+    /// object: `newer` is the same constructor with nothing but conditional
+    /// parameters added, their flags unset in the older bytes.
+    pub fn readable_as(&self, newer: &Definition) -> bool {
+        let mut old = self.params.iter().peekable();
+        let kept = newer.params.iter().all(|p| {
+            if old.peek() == Some(&p) {
+                old.next();
+                return true;
+            }
+            p.flag().is_some_and(|(field, bit)| {
+                self.params.iter().any(|o| o.name == field && o.ty == "#")
+                    && !self.params.iter().any(|o| o.flag() == Some((field, bit)))
+            })
+        });
+        self.key() == newer.key() && self.result == newer.result && kept && old.next().is_none()
+    }
 }
 
 impl fmt::Display for Definition {

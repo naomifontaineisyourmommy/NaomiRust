@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tdr_tl_parser::Schema;
+use tdr_tl_parser::{Category, Change, Schema, diff};
 
 use crate::github::{GitHub, Release};
 use crate::report::{self, Limits, ReportData, SubmoduleChange};
@@ -26,6 +26,8 @@ pub const REPORTS_DIR: &str = "upstream/reports";
 const LANG_PATH: &str = "Telegram/Resources/langs/lang.strings";
 const CHANGELOG_PATH: &str = "changelog.txt";
 const API_TL_LOCAL: &str = "schema/api.tl";
+/// Constructors as they were before they changed (the cache keeps old bytes).
+const OLDER_TL_LOCAL: &str = "schema/older.tl";
 const API_TL_UPSTREAM: &str = "Telegram/SourceFiles/mtproto/scheme/api.tl";
 /// GitHub rejects PR/issue bodies longer than 65536 characters.
 const PR_BODY_MAX: usize = 60_000;
@@ -311,6 +313,32 @@ fn collect(gh: &GitHub, lock: &Lock, releases: Vec<Release>) -> Result<ReportDat
     })
 }
 
+/// Adds the constructors that got another id to `schema/older.tl`.
+fn keep_older(old: &str, new: &str) -> Result<()> {
+    let path = root().join(OLDER_TL_LOCAL);
+    let mut kept = fs::read_to_string(&path)?;
+    let (old, new) = (Schema::parse(old)?, Schema::parse(new)?);
+    let lines: Vec<String> = diff(&old, &new)
+        .changes
+        .iter()
+        .filter_map(|c| match c {
+            Change::Changed { old, new, .. }
+                if old.category == Category::Type && old.id != new.id =>
+            {
+                Some(format!("{old};\n"))
+            }
+            _ => None,
+        })
+        .filter(|line| !kept.contains(line.as_str()))
+        .collect();
+    if !lines.is_empty() {
+        kept += &format!("\n// Until layer {}\n", new.layer.unwrap_or_default());
+        kept += &lines.concat();
+        fs::write(&path, kept)?;
+    }
+    Ok(())
+}
+
 pub fn sync(args: &[&str]) -> Result<()> {
     let opts = parse_options(args)?;
     let mut lock = read_lock()?;
@@ -359,6 +387,7 @@ pub fn sync(args: &[&str]) -> Result<()> {
     }
     let commit = gh.commit_sha(&lock.repo, &tag)?;
 
+    let old_api = fs::read_to_string(root().join(API_TL_LOCAL))?;
     for (v, data) in lock.vendored.iter_mut().zip(downloads) {
         let sha = sha256_hex(&data);
         let status = if sha == v.sha256 {
@@ -373,6 +402,7 @@ pub fn sync(args: &[&str]) -> Result<()> {
 
     let api = fs::read_to_string(root().join(API_TL_LOCAL))?;
     lock.layer = Schema::parse(&api)?.layer;
+    keep_older(&old_api, &api)?;
     lock.commit = commit;
     lock.tag = tag;
     lock.published_at = published_at;

@@ -5300,7 +5300,7 @@ fn absorb_into_thread(shown: &mut Shown, peer: PeerKey, new: &[MessageRow]) {
     for m in new.iter().filter(|m| m.peer == peer) {
         let in_thread = describe::message_info(m)
             .reply
-            .is_some_and(|r| r.top_id == Some(*root) || r.msg_id == Some(*root));
+            .is_some_and(|r| r.in_thread(*root));
         if in_thread && !rows.iter().any(|r| r.id == m.id) {
             rows.insert(0, m.clone());
         }

@@ -7714,28 +7714,11 @@ impl MainView {
         let unread = self
             .one_column()
             .then(|| self.others_unread_badge(chat, cx))
-            .flatten()
-            .map(|(count, muted)| {
-                div()
-                    .absolute()
-                    .right_0()
-                    .top(px(BACK_UNREAD_TOP))
-                    .child(self.count_badge(&archive::badge_count(count), muted, window))
-            });
+            .flatten();
         let back_button = back.then(|| {
-            div()
-                .id("chat-back")
-                .relative()
-                .flex_none()
-                .w(px(BACK_WIDTH))
-                .h_full()
-                .flex()
-                .items_center()
-                .pl(px(BACK_ICON_LEFT))
-                .cursor_pointer()
-                .child(icon(Icon::Back, p.box_title_close_fg, window))
-                .children(unread)
-                .on_click(cx.listener(|this, _, window, cx| this.header_back(window, cx)))
+            self.bar_back("chat-back", unread, window, cx, |this, window, cx| {
+                this.header_back(window, cx);
+            })
         });
         // The selection's buttons come from above and push the rest down
         // (`TopBarWidget::toggleSelectedControls`).

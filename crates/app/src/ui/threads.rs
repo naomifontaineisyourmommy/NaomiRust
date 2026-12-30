@@ -499,22 +499,12 @@ impl MainView {
             .flex()
             .bg(c(p.window_bg))
             .child(
-                div()
-                    .id("forum-back")
-                    .flex_none()
-                    .w(px(super::BACK_WIDTH))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .pl(px(super::BACK_ICON_LEFT))
-                    .cursor_pointer()
-                    .child(icon(Icon::Back, p.box_title_close_fg, window))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.searching_topic() {
-                            this.leave_search(window, cx);
-                        }
-                        this.close_forum(cx);
-                    })),
+                self.bar_back("forum-back", None, window, cx, |this, window, cx| {
+                    if this.searching_topic() {
+                        this.leave_search(window, cx);
+                    }
+                    this.close_forum(cx);
+                }),
             )
             .child(
                 div()

@@ -3,15 +3,15 @@
 
 repo = "telegramdesktop/tdesktop"
 channel = "stable"
-tag = "v7.5.4"
-commit = "be80088b699f1e9e3f1a1c1f9cc7302d97978441"
-published_at = "2026-12-22T10:12:34Z"
-layer = 237
+tag = "v7.6.0"
+commit = "9c7a5c6e2981217889822d18931b10a25316fadd"
+published_at = "2026-12-29T20:12:04Z"
+layer = 239
 
 [[vendored]]
 path = "schema/api.tl"
 upstream = "Telegram/SourceFiles/mtproto/scheme/api.tl"
-sha256 = "8d4e3e6ff6ab3c1ff76673d61b8c8d7070d99b62400c0d72a3954a742cdcdf63"
+sha256 = "24ad167a2325c28be730f940c345028585f7a1728d6a94be7a07eed2dbc1cc76"
 
 [[vendored]]
 path = "schema/mtproto.tl"

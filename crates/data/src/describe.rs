@@ -794,6 +794,13 @@ fn message_info_of(m: &tdr_tl::types::Message) -> MessageInfo {
     }
 }
 
+impl ReplyTo {
+    /// A message with this reply belongs to the thread (or topic) of `root`.
+    pub fn in_thread(&self, root: i32) -> bool {
+        self.top_id == Some(root) || self.msg_id == Some(root)
+    }
+}
+
 fn reply_to(h: &enums::MessageReplyHeader) -> Option<ReplyTo> {
     match h {
         enums::MessageReplyHeader::MessageReplyHeader(h) => Some(ReplyTo {

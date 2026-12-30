@@ -34,6 +34,9 @@ pub struct Config<'a> {
     /// Map TL `string` to `Bytes`. Needed for `mtproto.tl`, where binary data such as
     /// `pq` or `dh_prime` is declared as `string`.
     pub string_as_bytes: bool,
+    /// Definitions of earlier layers: a constructor is read by their ids too where
+    /// its bytes stayed readable ([`Definition::readable_as`]).
+    pub older: &'a [Definition],
 }
 
 pub fn generate(schema: &Schema, cfg: &Config<'_>) -> String {
@@ -476,9 +479,15 @@ impl {rt}::Deserializable for {name} {{\n\
                 ser,
                 "            Self::{v}(x) => {rt}::Serializable::serialize({arg}, out),"
             );
+            let mut read_ids = format!("{id:#010x}");
+            for old in self.cfg.older {
+                if old.id != id && old.readable_as(c) {
+                    let _ = write!(read_ids, " | {:#010x}", old.id);
+                }
+            }
             let _ = writeln!(
                 de,
-                "            {id:#010x} => {{ let x = <{path} as {rt}::Bare>::deserialize_bare(r)?; Self::{v}({wrap}) }}"
+                "            {read_ids} => {{ let x = <{path} as {rt}::Bare>::deserialize_bare(r)?; Self::{v}({wrap}) }}"
             );
             let _ = writeln!(ids, "            Self::{v}(_) => {id:#010x},");
             let _ = writeln!(
@@ -570,6 +579,7 @@ mod tests {
                 module_path: "crate",
                 runtime_path: "crate",
                 string_as_bytes: false,
+                older: &[],
             },
         );
         assert!(code.contains("pub struct SendMessage"));

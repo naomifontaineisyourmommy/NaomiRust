@@ -10,6 +10,9 @@ rust-version.workspace = true
 [dependencies]
 bytes = "1.12.1"
 
+[dev-dependencies]
+tdr-tl-parser.workspace = true
+
 [build-dependencies]
 tdr-tl-parser.workspace = true
 tdr-tl-gen.workspace = true

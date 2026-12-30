@@ -1335,7 +1335,7 @@ impl MainView {
 
     /// How much of the calendar's button is in a bar's field: with a query it goes,
     /// in a narrow field it isn't (`searchJumpToDateFits`).
-    fn bar_calendar(&self, has_text: bool, window: &Window) -> f32 {
+    pub(super) fn bar_calendar(&self, has_text: bool, window: &Window) -> f32 {
         let column = self.dialogs_width(window) - lg(super::threads::FORUM_STRIP_WIDTH);
         let field = column - lg(super::BACK_WIDTH) - lg(super::threads::SEARCH_RIGHT);
         let text = super::text_width(window, "Search", FONT, FontWeight::NORMAL).ceil();

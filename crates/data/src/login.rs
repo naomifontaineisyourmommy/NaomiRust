@@ -212,6 +212,7 @@ pub async fn run(
                         let Some(p) = &phone else { continue };
                         let result = client
                             .invoke(&functions::auth::SignIn {
+                                auto_code_entry: false,
                                 phone_number: p.number.clone(),
                                 phone_code_hash: p.hash.clone(),
                                 phone_code: Some(code),
@@ -372,6 +373,7 @@ async fn send_code(client: &Client, number: &str) -> Result<Sent, Error> {
                 logout_tokens: None,
                 token: None,
                 app_sandbox: None,
+                sim_status: None,
             }
             .into(),
         })

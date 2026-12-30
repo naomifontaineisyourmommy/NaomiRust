@@ -128,6 +128,7 @@ pub fn message_channel(m: &enums::Message) -> Option<i64> {
 pub const SEQUENCED_UPDATES: &[&str] = &[
     "updateNewMessage",
     "updateDeleteMessages",
+    "updateDeleteMessagesUpTo",
     "updateReadHistoryInbox",
     "updateReadHistoryOutbox",
     "updateWebPage",
@@ -174,6 +175,10 @@ pub fn classify(u: &enums::Update) -> Sequence {
     match u {
         U::NewMessage(x) => common(x.pts, x.pts_count),
         U::DeleteMessages(x) => common(x.pts, x.pts_count),
+        U::DeleteMessagesUpTo(x) => match peer_channel(Some(&x.peer)) {
+            Some(id) => channel(id, x.pts, x.pts_count),
+            None => common(x.pts, x.pts_count),
+        },
         U::ReadHistoryInbox(x) => common(x.pts, x.pts_count),
         U::ReadHistoryOutbox(x) => common(x.pts, x.pts_count),
         U::WebPage(x) => common(x.pts, x.pts_count),

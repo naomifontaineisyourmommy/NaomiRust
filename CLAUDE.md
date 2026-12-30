@@ -22,7 +22,8 @@
   updates never break the cache. Read blobs only through `tdr_tl::from_stored`
   (older layers are read with the current schema when every byte is understood):
   never compare the tag with `tdr_tl::LAYER`, or a layer update hides every cached
-  message's media. `tdr probe cache-layers` counts blobs per layer and how many read. Don't print cached message texts or chat names in
+  message's media. Changed constructors are kept in `schema/older.tl` (`xtask upstream sync`
+  adds them) and read by their old ids when only optional fields were added. `tdr probe cache-layers` counts blobs per layer and how many read. Don't print cached message texts or chat names in
   tool output: they are the user's private data.
 - Run clippy as `cargo clippy --workspace --all-targets -- -D warnings`: setting
   `RUSTFLAGS=-D warnings` locally changes every dependency's fingerprint and rebuilds
@@ -581,3 +582,5 @@
 - The archive or a community over the list is `MainView::sub_list`; its bar's arrow is `bar_back`.
   A search in a bar (forum, topic, community) is `bar_searched`, the field slides by
   `topic_search_shown`. The demo's archive has "Archived Forum".
+- A bar's back arrow is `bar_back` (hover color, ripple, counter): use it for every bar.
+  Single-line fields (`set_single_line`) never wrap: they scroll sideways (`scroll_x`).

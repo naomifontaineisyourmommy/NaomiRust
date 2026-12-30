@@ -2178,6 +2178,7 @@ impl Sync {
                     preload_prefix_size: None,
                     video_start_ts: None,
                     video_codec: None,
+                    display_metadata: None,
                 }
                 .into(),
                 view_once,
@@ -2200,6 +2201,8 @@ impl Sync {
         let updates = self
             .client
             .invoke(&functions::messages::SendMedia {
+                transcribed: false,
+                transcription_timestamps: None,
                 silent: false,
                 background: false,
                 clear_draft: false,
@@ -2866,6 +2869,35 @@ fn apply_update(
             applied
                 .deleted_channel_messages
                 .extend(x.messages.iter().map(|&id| (peer, id)));
+            if !w.fix_deleted_top(peer)? {
+                applied.lost_tops.push(peer);
+            }
+        }
+        // Everything up to a message, of a chat or of one of its topics.
+        U::DeleteMessagesUpTo(x) => {
+            let peer = convert::peer_key(&x.peer);
+            let mut ids = w.messages_up_to(peer, x.max_id)?;
+            if let Some(top) = x.top_msg_id {
+                let mut of_topic = Vec::new();
+                for id in ids {
+                    let reply = w
+                        .message(peer, id)?
+                        .and_then(|m| describe::message_info(&m).reply);
+                    if id == top || reply.is_some_and(|r| r.in_thread(top)) {
+                        of_topic.push(id);
+                    }
+                }
+                ids = of_topic;
+            }
+            w.delete_messages(peer, &ids)?;
+            applied.deleted += ids.len();
+            if peer.kind == PeerKind::Channel {
+                applied
+                    .deleted_channel_messages
+                    .extend(ids.iter().map(|&id| (peer, id)));
+            } else {
+                applied.deleted_common_messages.extend(&ids);
+            }
             if !w.fix_deleted_top(peer)? {
                 applied.lost_tops.push(peer);
             }

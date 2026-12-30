@@ -20,7 +20,9 @@ pub const LAYER: i32 = include!(concat!(env!("OUT_DIR"), "/layer.rs"));
 /// older one, read with this layer's schema when every byte of it is
 /// understood. A constructor keeps its id only while its layout stays readable
 /// (a later layer that adds `flags.N?true` fields keeps the id; any other change
-/// gives a new one), so an unknown id or bytes left over reject the blob. Blobs
+/// gives a new one). Changed constructors are kept in `schema/older.tl`, and those that
+/// only got new optional fields are read by their old ids too; any other unknown id, or
+/// bytes left over, reject the blob. Blobs
 /// of a newer layer (an older build reading a newer cache) are never read.
 pub fn from_stored<T: Deserializable>(layer: i32, bytes: &[u8]) -> Option<T> {
     if layer > LAYER {

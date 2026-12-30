@@ -216,6 +216,8 @@ impl Sync {
         let updates = self
             .client
             .invoke(&functions::messages::EditMessage {
+                transcribed: false,
+                transcription_timestamps: None,
                 no_webpage: false,
                 invert_media,
                 peer: input,

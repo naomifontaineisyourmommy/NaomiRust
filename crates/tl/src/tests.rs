@@ -129,3 +129,41 @@ fn mtproto_types_exist() {
     assert_eq!(&b[..4], &0xbe7e8ef1u32.to_le_bytes());
     assert_eq!(b.len(), 20);
 }
+
+/// Layer 239 gave `message` a new id for two optional fields: the messages cached
+/// before it must stay readable (their media would be lost otherwise).
+#[test]
+fn reads_constructors_of_older_layers() {
+    let older = tdr_tl_parser::Schema::parse(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../schema/older.tl"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let old_id = |name: &str| {
+        let d = older.definitions.iter().find(|d| d.name == name);
+        d.unwrap_or_else(|| panic!("{name} is not in older.tl")).id
+    };
+    let video: enums::DocumentAttribute = types::DocumentAttributeVideo {
+        round_message: true,
+        supports_streaming: false,
+        nosound: false,
+        duration: 2.5,
+        w: 400,
+        h: 400,
+        preload_prefix_size: Some(7),
+        video_start_ts: None,
+        video_codec: Some("h264".into()),
+        display_metadata: None,
+    }
+    .into();
+    let mut bytes = video.to_bytes();
+    bytes[..4].copy_from_slice(&old_id("documentAttributeVideo").to_le_bytes());
+    assert_eq!(from_stored(237, &bytes), Some(video));
+
+    let ids = include_str!(concat!(env!("OUT_DIR"), "/api.rs"));
+    let read = format!(" | {:#010x} =>", old_id("message"));
+    assert!(ids.contains(&read), "old messages are not read");
+}

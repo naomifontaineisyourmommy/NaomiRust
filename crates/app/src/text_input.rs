@@ -262,6 +262,8 @@ pub struct TextInput {
     measured: MeasureCache,
     /// Scrolled-out height when the text is taller than the maximum.
     scroll_y: Pixels,
+    /// The same to the left, for a single line: it never wraps.
+    scroll_x: Pixels,
     is_selecting: bool,
     /// The caret blinks from this moment (reset by typing, moving and focusing, as
     /// Qt's text controls do), and what it was reset for.
@@ -547,6 +549,7 @@ impl TextInput {
             bounds: None,
             measured: Rc::default(),
             scroll_y: px(0.),
+            scroll_x: px(0.),
             is_selecting: false,
             blink_since: std::time::Instant::now(),
             blink_state: (SharedString::default(), 0..0, false),
@@ -687,7 +690,7 @@ impl TextInput {
         let at = self.point_for_index(offset.min(self.content.len()))?;
         Some(Bounds::new(
             point(
-                bounds.left() + px(at.x),
+                bounds.left() + px(at.x) - self.scroll_x,
                 bounds.top() + px(at.y) - self.scroll_y,
             ),
             size(px(1.), line_height()),
@@ -945,7 +948,7 @@ impl TextInput {
     pub fn text_frame(&self) -> Option<(Point<Pixels>, f32)> {
         let bounds = self.bounds?;
         Some((
-            point(bounds.left(), bounds.top() - self.scroll_y),
+            point(bounds.left() - self.scroll_x, bounds.top() - self.scroll_y),
             f32::from(bounds.size.width),
         ))
     }
@@ -1031,6 +1034,7 @@ impl TextInput {
         self.selection_reversed = false;
         self.marked_range = None;
         self.scroll_y = px(0.);
+        self.scroll_x = px(0.);
         self.undo.clear();
         self.redo.clear();
         self.last_edit = None;
@@ -1863,7 +1867,7 @@ impl TextInput {
             return 0;
         };
         let local = point(
-            f32::from(position.x - bounds.left()),
+            f32::from(position.x - bounds.left() + self.scroll_x),
             f32::from(position.y - bounds.top() + self.scroll_y),
         );
         self.index_for_point(local).min(self.content.len())
@@ -2027,6 +2031,15 @@ fn measured(
     m
 }
 
+/// The width the text is laid out for: a single line gets all it needs (with a place
+/// for the caret after it) and scrolls (`InputField::Mode::SingleLine`).
+fn layout_width(m: &Rc<Measured>, width: f32, single_line: bool) -> f32 {
+    if !single_line {
+        return width;
+    }
+    width.max(m.layout(100_000., (0., 0.)).real_width.ceil() + 1.)
+}
+
 impl EntityInputHandler for TextInput {
     fn text_for_range(
         &mut self,
@@ -2159,7 +2172,7 @@ impl EntityInputHandler for TextInput {
         let range = self.range_from_utf16(&range_utf16);
         let start = self.point_for_index(range.start)?;
         let origin = point(
-            bounds.left() + px(start.x),
+            bounds.left() + px(start.x) - self.scroll_x,
             bounds.top() + px(start.y) - self.scroll_y,
         );
         Some(Bounds::new(origin, size(px(2.), line_height())))
@@ -2213,6 +2226,7 @@ impl Element for TextElement {
         let marked = input.marked_range.clone();
         let cache = input.measured.clone();
         let max_height = input.max_height;
+        let single_line = input.single_line;
         let mut layout_style = Style::default();
         layout_style.size.width = relative(1.).into();
         let id =
@@ -2230,7 +2244,7 @@ impl Element for TextElement {
                     placeholder,
                     window,
                 );
-                let layout = m.layout(f32::from(width), (0., 0.));
+                let layout = m.layout(layout_width(&m, f32::from(width), single_line), (0., 0.));
                 Size {
                     width,
                     height: px(layout.height)
@@ -2270,7 +2284,8 @@ impl Element for TextElement {
             placeholder,
             window,
         );
-        let layout = Rc::new(m.layout(f32::from(bounds.size.width), (0., 0.)));
+        let width = layout_width(&m, f32::from(bounds.size.width), input.single_line);
+        let layout = Rc::new(m.layout(width, (0., 0.)));
         let lh = line_height();
         let cursor = if input.content.is_empty() {
             point(0., 0.)
@@ -2288,9 +2303,16 @@ impl Element for TextElement {
         }
         let total = px(layout.height).max(lh);
         scroll_y = scroll_y.min((total - visible).max(px(0.))).max(px(0.));
+        // One line follows its caret.
+        let scroll_x = {
+            let (room, cx) = (f32::from(bounds.size.width), cursor.x);
+            let kept = f32::from(input.scroll_x).clamp((cx + 1. - room).max(0.), cx.max(0.));
+            px(kept.min((width - room).max(0.)))
+        };
         let layout_for_input = layout.clone();
         self.input.update(cx, |input, _| {
             input.scroll_y = scroll_y;
+            input.scroll_x = scroll_x;
             input.layout = Some(layout_for_input);
             input.bounds = Some(bounds);
         });
@@ -2328,7 +2350,7 @@ impl Element for TextElement {
             });
         }
         let focus_handle = input.focus_handle.clone();
-        let scroll_y = input.scroll_y;
+        let (scroll_x, scroll_y) = (input.scroll_x, input.scroll_y);
         let placeholder = input.content.is_empty();
         let colors = input.colors(placeholder, focus_handle.is_focused(window));
         let selected = input.selected_range.clone();
@@ -2348,8 +2370,9 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        let origin = point(bounds.left(), bounds.top() - scroll_y);
-        let text_bounds = Bounds::new(origin, size(bounds.size.width, px(layout.height)));
+        let origin = point(bounds.left() - scroll_x, bounds.top() - scroll_y);
+        let text_width = bounds.size.width.max(px(layout.real_width) + scroll_x);
+        let text_bounds = Bounds::new(origin, size(text_width, px(layout.height)));
         let lh = line_height();
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let state = TextState {

@@ -24,7 +24,7 @@
 
 ## Синхронизировано с
 
-tdesktop **v7.5.4**, TL-слой **237** — актуальное значение в
+tdesktop **v7.6.0**, TL-слой **239** — актуальное значение в
 [`upstream/upstream.lock.toml`](upstream/upstream.lock.toml).
 
 ## Сборка

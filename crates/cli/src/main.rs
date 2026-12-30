@@ -333,6 +333,7 @@ async fn login_phone(client: &Client) -> Result<enums::auth::Authorization> {
                 logout_tokens: None,
                 token: None,
                 app_sandbox: None,
+                sim_status: None,
             }
             .into(),
         })
@@ -357,6 +358,7 @@ async fn login_phone(client: &Client) -> Result<enums::auth::Authorization> {
         let code = prompt(&format!("Code (sent {where_}): "))?;
         let result = client
             .invoke(&functions::auth::SignIn {
+                auto_code_entry: false,
                 phone_number: phone.clone(),
                 phone_code_hash: hash.clone(),
                 phone_code: Some(code),

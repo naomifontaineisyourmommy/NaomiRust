@@ -309,7 +309,8 @@ impl MainView {
         (count > 0).then_some((count, state.unmuted == 0))
     }
 
-    /// The back arrow of a list's bar, with the counter on it.
+    /// The back arrow of a bar (`historyTopBarBack`: lighter under the mouse, with a
+    /// ripple) and the counter on it.
     pub(super) fn bar_back(
         &self,
         id: &'static str,
@@ -318,25 +319,27 @@ impl MainView {
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> gpui::Stateful<Div> {
-        div()
-            .id(id)
-            .flex_none()
-            .w(px(super::BACK_WIDTH))
-            .h_full()
-            .flex()
-            .items_center()
-            .relative()
-            .pl(px(super::BACK_ICON_LEFT))
-            .cursor_pointer()
-            .child(icon(Icon::Back, self.palette().box_title_close_fg, window))
-            .children(badge.map(|(count, muted)| {
-                div()
-                    .absolute()
-                    .right_0()
-                    .top(px(super::BACK_UNREAD_TOP))
-                    .child(self.count_badge(&badge_count(count), muted, window))
-            }))
-            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+        let p = self.palette();
+        // Centered in the bar's height.
+        let y = ((super::TOP_BAR_HEIGHT - crate::icons::style_size(Icon::Back).1) / 2.).floor();
+        self.icon_button(
+            id,
+            Icon::Back,
+            (super::BACK_WIDTH, super::TOP_BAR_HEIGHT),
+            Some((super::BACK_ICON_LEFT, y)),
+            ((6., 6.), 42.),
+            (p.box_title_close_fg, p.box_title_close_fg_over),
+            window,
+            cx,
+            on_click,
+        )
+        .children(badge.map(|(count, muted)| {
+            div()
+                .absolute()
+                .right_0()
+                .top(px(super::BACK_UNREAD_TOP))
+                .child(self.count_badge(&badge_count(count), muted, window))
+        }))
     }
 
     /// The back arrow over the userpics beside a forum: out of the archive (or the

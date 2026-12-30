@@ -959,6 +959,16 @@ impl Writer<'_> {
         rows.collect()
     }
 
+    /// The cached messages of a chat up to `max_id` (included), without the ones
+    /// made up here (negative ids).
+    pub fn messages_up_to(&self, peer: PeerKey, max_id: i32) -> Result<Vec<i32>> {
+        let mut stmt = self.tx.prepare_cached(
+            "SELECT id FROM messages WHERE kind = ?1 AND peer_id = ?2 AND id > 0 AND id <= ?3",
+        )?;
+        let rows = stmt.query_map(params![peer.kind as i64, peer.id, max_id], |r| r.get(0))?;
+        rows.collect()
+    }
+
     pub fn delete_messages(&self, peer: PeerKey, ids: &[i32]) -> Result<()> {
         let mut stmt = self
             .tx

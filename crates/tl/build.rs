@@ -14,6 +14,9 @@ fn main() {
     println!("cargo:rerun-if-changed={}", mtproto_path.display());
 
     let api = Schema::parse(&fs::read_to_string(&api_path).unwrap()).unwrap();
+    let older_path = schema_dir.join("older.tl");
+    println!("cargo:rerun-if-changed={}", older_path.display());
+    let older = Schema::parse(&fs::read_to_string(&older_path).unwrap()).unwrap();
     let layer = api.layer.expect("api.tl has no `// LAYER N` line");
     fs::write(out.join("layer.rs"), layer.to_string()).unwrap();
     fs::write(
@@ -24,6 +27,7 @@ fn main() {
                 module_path: "crate",
                 runtime_path: "crate",
                 string_as_bytes: false,
+                older: &older.definitions,
             },
         ),
     )
@@ -38,6 +42,7 @@ fn main() {
                 module_path: "crate::mtproto",
                 runtime_path: "crate",
                 string_as_bytes: true,
+                older: &[],
             },
         ),
     )
