@@ -683,6 +683,8 @@ impl PlatformTextSystem for NoopTextSystem {
                     position: point(position, px(0.)),
                     index: ix,
                     is_emoji: glyph.0 == 2,
+                    advance: em_width,
+                    level: 0,
                 });
                 if glyph.0 == 2 {
                     position += em_width * 2.0;

@@ -48,6 +48,10 @@ const POST_PADDING: f32 = 8.;
 const POST_AVATAR: f32 = 40.;
 const POST_HEADER_GAP: f32 = 10.;
 
+/// The scrolls of formulas (by their paragraphs) among those of tables (by
+/// their frames).
+pub(crate) const FORMULA_SCROLL: u16 = 1 << 15;
+
 /// What color a line has.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Tone {
@@ -208,6 +212,13 @@ pub(super) fn indent(depth: u8, marker_width: f32) -> f32 {
 }
 
 impl Measured {
+    /// What a list's marker leaves for the text: it stands at the left, or at
+    /// the right of an article read from right to left.
+    fn beside_marker(&self, x: f32, width: f32, indent: f32) -> (f32, f32) {
+        let x = if self.rtl { x } else { x + indent };
+        (x, (width - indent).max(1.))
+    }
+
     fn is_new_block(&self, node: &Node) -> bool {
         match node {
             Node::Text(k) => (self.rich.paragraphs[*k].block.as_ref()).is_none_or(|b| b.1),
@@ -304,8 +315,10 @@ impl Measured {
             }
             _ => false,
         };
-        let inline =
-            last_text && (flow.lines.last()).is_some_and(|l| l.x + l.width + skip_w <= width);
+        let rtl = self.paragraphs.last().is_some_and(|p| p.rtl);
+        let inline = last_text
+            && !rtl
+            && (flow.lines.last()).is_some_and(|l| l.x + l.width + skip_w <= width);
         if !inline {
             flow.y += skip_h;
         }
@@ -409,7 +422,7 @@ impl Flow<'_> {
         self.y += t;
         for node in nodes {
             let Node::Text(k) = node else { continue };
-            let (x, width) = (x + self.m.indents[*k], width - self.m.indents[*k]);
+            let (x, width) = self.m.beside_marker(x, width, self.m.indents[*k]);
             self.text_lines(
                 *k,
                 x + l,
@@ -424,9 +437,10 @@ impl Flow<'_> {
             Node::Text(k) => self.m.indents[*k],
             Node::Frame(..) => 0.,
         });
+        let (x, width) = self.m.beside_marker(x, width, indent);
         self.extra.codes.push(super::QuoteBox {
             quote: q,
-            bounds: rect(x + indent, top, width - indent, self.y - top),
+            bounds: rect(x, top, width, self.y - top),
             fold: None,
         });
     }
@@ -435,7 +449,8 @@ impl Flow<'_> {
         let m = self.m;
         let p = &m.rich.paragraphs[k];
         let (font_size, style_line) = p.font(m.size);
-        let height = scale::font(font_size).height;
+        let font = scale::font(font_size);
+        let height = font.height;
         let extra = (scale::lg(style_line.max(line)) - height).max(0.);
         let text = &m.rich.text[p.range.clone()];
         let shaped = &m.paragraphs[k];
@@ -455,17 +470,22 @@ impl Flow<'_> {
             }
             let line_width = shaped.x(range.end) - shaped.x(range.start);
             let shift = match align {
-                Align::Start => 0.,
+                Align::Start if !shaped.rtl => 0.,
                 Align::Center => (width - line_width) / 2.,
-                Align::End => width - line_width,
+                Align::Start | Align::End => width - line_width,
             };
+            let usual = (font.ascent, height - font.ascent);
+            let (over, under) = shaped.formula_room(&range, usual);
+            let height = height + over + under;
             self.push_line(Line {
                 paragraph: k,
+                rise: over,
                 range: p.range.start + range.start..p.range.start + range.end,
                 x: x + shift.max(0.),
                 y: self.y + extra / 2.,
                 width: line_width,
                 avail: width - shift.max(0.),
+                lead: shift.max(0.),
                 quote: p.quote,
                 height,
                 tone,
@@ -479,7 +499,7 @@ impl Flow<'_> {
         let m = self.m;
         let p = &m.rich.paragraphs[k];
         let indent = m.indents[k];
-        let (x, width) = (x + indent, (width - indent).max(1.));
+        let (x, width) = m.beside_marker(x, width, indent);
         if let Some(object) = p.object() {
             if self.fold_barrier() {
                 return;
@@ -531,6 +551,10 @@ impl Flow<'_> {
                 scale::lg(MEDIA_IN_BUBBLE_SKIP)
             };
         }
+        if let Object::Formula(tex) = object {
+            self.formula(k, tex, x, w);
+            return;
+        }
         let height = match self.m.cards.get(&k) {
             Some(card) => {
                 let card = card.layout(w);
@@ -547,12 +571,80 @@ impl Flow<'_> {
             y: self.y,
             width: w,
             avail: w,
+            lead: 0.,
+            rise: 0.,
             quote: None,
             height,
             tone: Tone::Text,
             clip: None,
         });
         self.y += height;
+    }
+
+    /// `LayoutDisplayMathBlockGeometry`: in the middle, or moved sideways when
+    /// it is wider than its place.
+    fn formula(&mut self, k: usize, tex: &str, x: f32, width: f32) {
+        use crate::ui::article;
+        let (full, height) = article::formula_size(tex);
+        let (pad_x, pad_y) = article::formula_padding();
+        let (x, shown) = (x + pad_x, (width - 2. * pad_x).max(1.));
+        let max = (full - shown).max(0.);
+        self.y += pad_y;
+        let top = self.y;
+        self.push_line(Line {
+            paragraph: k,
+            range: self.m.rich.paragraphs[k].range.clone(),
+            x,
+            y: top,
+            width: shown,
+            avail: shown,
+            lead: 0.,
+            rise: 0.,
+            quote: None,
+            height,
+            tone: Tone::Text,
+            clip: None,
+        });
+        self.y += height;
+        if max >= 0.5 {
+            // Frames count from the other end.
+            self.scroller(FORMULA_SCROLL | k as u16, (x, top), (shown, height), full);
+        }
+        self.y += pad_y;
+    }
+
+    /// The marks at the sides of what is wider than it is shown, and its
+    /// scrollbar.
+    fn scroller(&mut self, id: u16, (x, top): (f32, f32), (shown, height): (f32, f32), full: f32) {
+        let max = full - shown;
+        let at = self.scrolled(id, max);
+        let edge = scale::lg(TABLE_OVERFLOW);
+        if at > 0. {
+            self.decorate(Decor::Overflow(rect(x, top, edge, height)));
+        }
+        if at < max {
+            self.decorate(Decor::Overflow(rect(x + shown - edge, top, edge, height)));
+        }
+        self.y += scale::lg(SCROLLBAR_SKIP);
+        let track = rect(x, self.y, shown, scale::lg(SCROLLBAR_HEIGHT));
+        let thumb_w = (shown * shown / full).max(scale::lg(SCROLLBAR_MIN_THUMB));
+        let thumb_x = x + (shown - thumb_w) * at / max;
+        let thumb = rect(thumb_x, self.y, thumb_w, scale::lg(SCROLLBAR_HEIGHT));
+        self.y += scale::lg(SCROLLBAR_HEIGHT);
+        self.decorate(Decor::Scrollbar(track, thumb));
+        self.extra.scrollers.push(Scroller {
+            id,
+            viewport: rect(x, top, shown, height),
+            track,
+            thumb,
+            at,
+            max,
+        });
+    }
+
+    fn scrolled(&self, id: u16, max: f32) -> f32 {
+        let saved = (self.view.scroll.iter()).find(|(k, _)| *k == id);
+        saved.map_or(0., |(_, at)| at.clamp(0., max))
     }
 
     fn frame(&mut self, f: usize, inner: &[Node], x: f32, width: f32, context: Context) {
@@ -565,7 +657,7 @@ impl Flow<'_> {
         let fold = self.fold.take();
         self.y += scale::lg(f32::from(frame.skip));
         let indent = m.frame_indents[f];
-        let (x, width) = (x + indent, (width - indent).max(1.));
+        let (x, width) = m.beside_marker(x, width, indent);
         let first_line = self.lines.len();
         let inside = Context {
             top: false,
@@ -589,6 +681,7 @@ impl Flow<'_> {
         if let Some(marker) = &frame.marker
             && self.lines.len() > first_line
         {
+            let x = if m.rtl { x + width } else { x };
             self.extra.marks.push((first_line, marker.clone(), x));
         }
         self.fold = fold;
@@ -670,13 +763,16 @@ impl Flow<'_> {
         let top = self.y;
         self.y += scale::lg(DETAILS_PADDING_Y);
         let icon = scale::lg(DETAILS_ICON);
-        let text_x = x + icon + scale::lg(DETAILS_ICON_SKIP);
+        let rtl = self.m.rtl;
+        let before = icon + scale::lg(DETAILS_ICON_SKIP);
+        let text_x = if rtl { x } else { x + before };
+        let icon_x = if rtl { x + width - icon } else { x };
         let text_top = self.y;
         let first = self.lines.len();
         self.nodes(
             &inner[..title_till],
             text_x,
-            (x + width - text_x).max(1.),
+            (width - before).max(1.),
             context,
         );
         let text_h = self.y - text_top;
@@ -689,7 +785,7 @@ impl Flow<'_> {
         self.y += scale::lg(DETAILS_PADDING_Y);
         let header = rect(outer_x, top, outer_w, self.y - top);
         self.decorate(Decor::Arrow {
-            bounds: rect(x, top + (self.y - top - icon) / 2., icon, icon),
+            bounds: rect(icon_x, top + (self.y - top - icon) / 2., icon, icon),
             open,
         });
         self.extra.toggles.push((header, id));
@@ -777,8 +873,7 @@ impl Flow<'_> {
         let max = (full - width).max(0.);
         let max = if max < 0.5 { 0. } else { max };
         let shown = full.min(width);
-        let saved = (self.view.scroll.iter()).find(|(k, _)| *k == id);
-        let at = saved.map_or(0., |(_, at)| at.clamp(0., max));
+        let at = self.scrolled(id, max);
         let origin = x - at;
         let top = self.y;
         let clip_before = self.clip;
@@ -879,28 +974,7 @@ impl Flow<'_> {
         if max <= 0. {
             return;
         }
-        let edge = scale::lg(TABLE_OVERFLOW);
-        if at > 0. {
-            self.decorate(Decor::Overflow(rect(x, top, edge, height)));
-        }
-        if at < max {
-            self.decorate(Decor::Overflow(rect(x + shown - edge, top, edge, height)));
-        }
-        self.y += scale::lg(SCROLLBAR_SKIP);
-        let track = rect(x, self.y, shown, scale::lg(SCROLLBAR_HEIGHT));
-        let thumb_w = (shown * shown / full).max(scale::lg(SCROLLBAR_MIN_THUMB));
-        let thumb_x = x + (shown - thumb_w) * at / max;
-        let thumb = rect(thumb_x, self.y, thumb_w, scale::lg(SCROLLBAR_HEIGHT));
-        self.y += scale::lg(SCROLLBAR_HEIGHT);
-        self.decorate(Decor::Scrollbar(track, thumb));
-        self.extra.scrollers.push(Scroller {
-            id,
-            viewport,
-            track,
-            thumb,
-            at,
-            max,
-        });
+        self.scroller(id, (x, top), (shown, height), full);
     }
 }
 
@@ -1090,21 +1164,25 @@ impl Card {
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             let size = scale::font(sizes.next().unwrap_or(13.)).size;
             let font = super::run_font(flags.next().unwrap_or(0), &super::FONT_FAMILY.into());
-            let shaped = (!text.is_empty()).then(|| ShapedParagraph {
-                layout: window.text_system().layout_line(
+            let shaped = (!text.is_empty()).then(|| {
+                let run = gpui::TextRun {
+                    len: text.len(),
+                    font,
+                    color: gpui::black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let mut run = [run];
+                ShapedParagraph::new(
                     &text,
+                    text.clone(),
                     size,
-                    &[gpui::TextRun {
-                        len: text.len(),
-                        font,
-                        color: gpui::black(),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    }],
-                    None,
-                ),
-                breaks: super::break_points(&text),
+                    &mut run,
+                    false,
+                    Vec::new(),
+                    window,
+                )
             });
             (text, shaped)
         });

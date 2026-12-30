@@ -18,6 +18,7 @@ tdr-theme.workspace = true
 tdr-prism.workspace = true
 tdr-emoji.workspace = true
 tdr-lottie.workspace = true
+tdr-math.workspace = true
 tdr-webm.workspace = true
 tdr-speech.workspace = true
 tdr-devices.workspace = true

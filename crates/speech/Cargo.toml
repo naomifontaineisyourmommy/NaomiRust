@@ -15,6 +15,7 @@ tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "e034289132667fa8
 tinylid = { git = "https://github.com/dkaraush/tinylid", rev = "dc720ee2289ff0cbf5959a888294be1b928ac072" }
 opus-rs = "0.1.42"
 flate2 = "1.1"
+num_cpus = "1"
 tracing = "0.1.44"
 
 [lints]

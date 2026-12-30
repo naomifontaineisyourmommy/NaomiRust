@@ -17,6 +17,7 @@ members = [
     "crates/prism",
     "crates/emoji",
     "crates/lottie",
+    "crates/math",
     "crates/webm",
     "crates/speech",
     "crates/devices",
@@ -48,6 +49,7 @@ tdr-theme = { path = "crates/theme" }
 tdr-prism = { path = "crates/prism" }
 tdr-emoji = { path = "crates/emoji" }
 tdr-lottie = { path = "crates/lottie" }
+tdr-math = { path = "crates/math" }
 tdr-webm = { path = "crates/webm" }
 tdr-devices = { path = "crates/devices" }
 tdr-voice = { path = "crates/voice" }

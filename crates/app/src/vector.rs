@@ -406,6 +406,16 @@ pub fn paint_ring(
     let _ = window.paint_image(bounds, Corners::default(), image, 0, false);
 }
 
+/// An image drawn once, for as long as it is painted; `key` says what it is.
+pub fn cached_drawing(
+    key: &(impl Hash + std::any::Any),
+    draw: impl FnOnce() -> Option<Pixmap>,
+) -> Option<Arc<RenderImage>> {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (std::any::Any::type_id(key), key).hash(&mut hasher);
+    cached(hasher.finish(), || Some(to_image(&draw()?)))
+}
+
 /// The drawing of `key`, made on its first use.
 fn cached(key: u64, draw: impl FnOnce() -> Option<Arc<RenderImage>>) -> Option<Arc<RenderImage>> {
     {

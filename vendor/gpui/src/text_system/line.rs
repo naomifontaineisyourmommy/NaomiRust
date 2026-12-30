@@ -38,6 +38,14 @@ pub struct ShapedLine {
 }
 
 impl ShapedLine {
+    /// tdr patch 10: see [`LineLayout::set_advances`].
+    pub fn with_advances(mut self, advances: &[(usize, Pixels)]) -> Self {
+        let mut layout = LineLayout::clone(&self.layout);
+        layout.set_advances(advances);
+        self.layout = Arc::new(layout);
+        self
+    }
+
     /// The length of the line in utf-8 bytes.
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
@@ -185,6 +193,47 @@ impl WrappedLine {
     }
 }
 
+/// tdr patch 10: underlines and strikethroughs of a line whose parts are read
+/// in different directions.
+fn paint_bidi_lines(
+    baseline: Point<Pixels>,
+    layout: &LineLayout,
+    decoration_runs: &[DecorationRun],
+    window: &mut Window,
+) {
+    let mut till = 0;
+    let parts = layout.parts(0..layout.len);
+    for run in decoration_runs {
+        let from = till;
+        till += run.len as usize;
+        if run.underline.is_none() && run.strikethrough.is_none() {
+            continue;
+        }
+        for part in &parts {
+            if part.range.start < from || part.range.start >= till {
+                continue;
+            }
+            let x = baseline.x + part.x;
+            if let Some(style) = &run.underline {
+                let style = UnderlineStyle {
+                    color: Some(style.color.unwrap_or(run.color)),
+                    ..*style
+                };
+                let y = baseline.y + layout.font_size * 0.075;
+                window.paint_underline(point(x, y), part.width, &style);
+            }
+            if let Some(style) = &run.strikethrough {
+                let style = StrikethroughStyle {
+                    color: Some(style.color.unwrap_or(run.color)),
+                    ..*style
+                };
+                let y = baseline.y - layout.ascent * 0.25;
+                window.paint_strikethrough(point(x, y), part.width, &style);
+            }
+        }
+    }
+}
+
 fn paint_line(
     origin: Point<Pixels>,
     layout: &LineLayout,
@@ -206,6 +255,11 @@ fn paint_line(
     window.paint_layer(line_bounds, |window| {
         let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
         let baseline_offset = point(px(0.), padding_top + layout.ascent);
+        // tdr patch 10: the lines of a bidirectional text, part by part.
+        let bidi = wrap_boundaries.is_empty() && layout.is_bidi();
+        if bidi {
+            paint_bidi_lines(origin + baseline_offset, layout, decoration_runs, window);
+        }
         let mut decoration_runs = decoration_runs.iter();
         let mut wraps = wrap_boundaries.iter().peekable();
         let mut run_end = 0;
@@ -297,7 +351,7 @@ fn paint_line(
                         {
                             finished_underline = current_underline.take();
                         }
-                        if let Some(run_underline) = style_run.underline.as_ref() {
+                        if let Some(run_underline) = style_run.underline.as_ref().filter(|_| !bidi) {
                             current_underline.get_or_insert((
                                 point(
                                     glyph_origin.x,
@@ -319,7 +373,9 @@ fn paint_line(
                         {
                             finished_strikethrough = current_strikethrough.take();
                         }
-                        if let Some(run_strikethrough) = style_run.strikethrough.as_ref() {
+                        if let Some(run_strikethrough) =
+                            style_run.strikethrough.as_ref().filter(|_| !bidi)
+                        {
                             current_strikethrough.get_or_insert((
                                 point(
                                     glyph_origin.x,

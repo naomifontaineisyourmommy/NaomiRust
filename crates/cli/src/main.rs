@@ -139,6 +139,7 @@ async fn main() -> Result<()> {
         ["probe", "saved-emoji", dir] => probe_saved_emoji(dir).await,
         ["probe", "login"] => probe_login().await,
         ["probe", "media"] => probe_media().await,
+        ["probe", "invoices"] => probe_invoices().await,
         ["probe", "download-speed"] => probe_download_speed().await,
         ["probe", "cache-layers"] => probe_cache_layers(),
         ["probe", "premium"] => probe_premium().await,
@@ -1195,6 +1196,37 @@ async fn probe_media() -> Result<()> {
         done += 1;
         if done >= 25 {
             break;
+        }
+    }
+    Ok(())
+}
+
+/// The invoices in the cached chats: whether their pictures (on
+/// the bot's own servers, through `upload.getWebFile`) load. Sizes only.
+async fn probe_invoices() -> Result<()> {
+    use tdr_data::media::{MediaView as V, of_message};
+    let client = logged_in()?;
+    let store = open_cache()?;
+    let mut messages = Vec::new();
+    // The main list and the archive.
+    for folder in [0, 1] {
+        for d in store.dialogs(folder, 100_000)? {
+            messages.extend(store.history(d.dialog.peer, 200)?.messages);
+        }
+    }
+    println!("{} messages", messages.len());
+    for m in &messages {
+        let Some(V::Invoice { photo, .. }) = of_message(&m.raw) else {
+            continue;
+        };
+        let Some(photo) = photo else {
+            println!("#{}: no picture", m.id);
+            continue;
+        };
+        let loc = photo.large().map(|s| photo.file(s)).context("a size")?;
+        match tdr_data::media::download(&client, &loc).await {
+            Ok(bytes) => println!("#{}: {:?}, {} bytes", m.id, photo.dimensions(), bytes.len()),
+            Err(e) => println!("#{}: error {e}", m.id),
         }
     }
     Ok(())

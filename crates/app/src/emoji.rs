@@ -318,6 +318,8 @@ pub enum Glyph {
     Emoji(u16),
     /// A custom emoji (its document) drawn over its fallback text.
     Custom(i64),
+    /// A formula (`formula::id`): its width is set after the shaping.
+    Formula(u32),
 }
 
 /// The emoji of a text: byte ranges and emoji.
@@ -389,6 +391,8 @@ pub fn paint_glyph(
             let at = point(x + px(left), at.y + px(skip));
             crate::custom_emoji::paint(id, at, side, color, window);
         }
+        // On the text's baseline: `RichText::paint_line`.
+        Glyph::Formula(_) => {}
     }
 }
 

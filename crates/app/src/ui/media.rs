@@ -441,6 +441,9 @@ pub(super) enum Plan {
         /// (`HistoryView::Invoice`: the title and the description in the
         /// bubble's padding).
         boxed: bool,
+        /// An invoice's amount and what it is: the last line, or a pill over
+        /// its picture.
+        status: Option<(String, String)>,
     },
 }
 
@@ -1341,6 +1344,7 @@ impl MainView {
                     lines: Vec::new(),
                     photo: None,
                     boxed: true,
+                    status: None,
                 },
             },
             MediaView::Game {
@@ -1352,6 +1356,7 @@ impl MainView {
                 lines: vec![description.clone()],
                 photo: photo.clone(),
                 boxed: true,
+                status: None,
             },
             MediaView::Invoice {
                 title,
@@ -1361,29 +1366,26 @@ impl MainView {
                 receipt,
                 test,
                 paid_media,
+                photo,
             } => {
                 // `IsOrdinaryUnpaidCreditsInvoice` shows no status line;
                 // others end with "AMOUNT INVOICE" / "RECEIPT" (TEST ...).
                 let ordinary = currency == "XTR" && receipt.is_none() && !test && !paid_media;
-                let mut lines = vec![description.clone()];
-                if !ordinary {
+                let status = (!ordinary).then(|| {
                     let label = match (receipt.is_some(), *test) {
                         (true, true) => "Test receipt",
                         (true, false) => "Receipt",
                         (false, true) => "Test invoice",
                         (false, false) => "Invoice",
                     };
-                    lines.push(format!(
-                        "{} {}",
-                        format_amount(*amount, currency),
-                        label.to_uppercase()
-                    ));
-                }
+                    (format_amount(*amount, currency), label.to_uppercase())
+                });
                 Plan::Card {
                     title: title.clone(),
-                    lines,
-                    photo: None,
+                    lines: vec![description.clone()],
+                    photo: photo.clone(),
                     boxed: false,
+                    status,
                 }
             }
             MediaView::Giveaway {
@@ -1400,12 +1402,14 @@ impl MainView {
                 }],
                 photo: None,
                 boxed: true,
+                status: None,
             },
             MediaView::Story => Plan::Card {
                 title: "Story".into(),
                 lines: vec!["This story is not shown here yet.".into()],
                 photo: None,
                 boxed: true,
+                status: None,
             },
             MediaView::Todo(todo) => Plan::Card {
                 title: todo.title.clone(),
@@ -1416,6 +1420,7 @@ impl MainView {
                     .collect(),
                 photo: None,
                 boxed: true,
+                status: None,
             },
             // `lng_message_unsupported`: plain text in the bubble.
             MediaView::Unsupported => return None,
@@ -1547,13 +1552,26 @@ impl MainView {
                 title,
                 lines,
                 boxed,
-                ..
+                photo,
+                status,
             } => {
                 let mut w = text_width(window, title, FONT, FontWeight::SEMIBOLD);
                 for l in lines {
                     w = w.max(text_width(window, l, FONT, FontWeight::NORMAL));
                 }
                 let _ = item;
+                if !*boxed {
+                    match (photo, status) {
+                        // The time may stand beside the picture.
+                        (Some(photo), _) => {
+                            let photo = Plan::Photo(photo.clone());
+                            let full = self.bubbleless_size(&photo, lg(MAX_MEDIA_SIZE));
+                            w = w.max(full.0 + info_skip);
+                        }
+                        (None, Some(status)) => w = w.max(status_width(status, window)),
+                        _ => {}
+                    }
+                }
                 let inside = if *boxed {
                     lg(PAGE_PADDING[0]) + lg(PAGE_PADDING[2])
                 } else {
@@ -1741,6 +1759,7 @@ impl MainView {
                 lines,
                 photo,
                 boxed,
+                status,
                 ..
             } => {
                 let (inner, mut h) = if *boxed {
@@ -1752,11 +1771,7 @@ impl MainView {
                     (w - pads, line_h)
                 };
                 let mut last_w = None;
-                for (i, l) in lines.iter().enumerate() {
-                    if !*boxed && i > 0 {
-                        // The status line (`mediaInBubbleSkip` above it).
-                        h += lg(MEDIA_IN_BUBBLE_SKIP);
-                    }
+                for l in lines {
                     let max = if *boxed { 6 } else { 4096 };
                     let wrapped = wrap(window, l, FONT, FontWeight::NORMAL, inner, max);
                     last_w = wrapped
@@ -1764,15 +1779,26 @@ impl MainView {
                         .map(|t| text_width(window, t, FONT, FontWeight::NORMAL));
                     h += wrapped.len() as f32 * line_h;
                 }
+                if !*boxed {
+                    if let Some(photo) = photo {
+                        let (pw, ph) = self.bubbleless_size(&Plan::Photo(photo.clone()), inner);
+                        h += lg(MEDIA_IN_BUBBLE_SKIP) + ph;
+                        last_w = Some(pw);
+                    } else if let Some(status) = status {
+                        // `mediaInBubbleSkip` above it.
+                        h += lg(MEDIA_IN_BUBBLE_SKIP) + line_h;
+                        last_w = Some(status_width(status, window));
+                    }
+                }
                 // `assignBottomInfoSkipBlock`: the time on the text's last
-                // line when it fits there.
+                // line when it fits there, or beside the picture.
                 if !*boxed
                     && bottom
                     && last_w.is_some_and(|w| w + self.media_ui.skip_w.get() <= inner)
                 {
                     h -= scale::font(DATE_FONT).height;
                 }
-                if let Some(p) = photo {
+                if let Some(p) = photo.as_ref().filter(|_| *boxed) {
                     h += lg(MEDIA_IN_BUBBLE_SKIP) + photo_height(p.dimensions(), inner, inner, 0.);
                 }
                 page_box_padding((top, bottom)).1 + h + page_box_padding((top, bottom)).3
@@ -1869,9 +1895,9 @@ impl MainView {
                 lines,
                 photo,
                 boxed,
+                status,
             } => self.render_card(
-                title,
-                lines,
+                (title, lines, status.as_ref()),
                 photo.as_ref(),
                 *boxed,
                 (w, h),
@@ -3897,8 +3923,7 @@ impl MainView {
     #[allow(clippy::too_many_arguments)]
     fn render_card(
         &self,
-        title: &str,
-        lines: &[String],
+        (title, lines, status): (&str, &[String], Option<&(String, String)>),
         photo: Option<&PhotoRef>,
         card: bool,
         (w, h): (f32, f32),
@@ -3955,10 +3980,7 @@ impl MainView {
                 FontWeight::SEMIBOLD,
             ));
         y += line_h;
-        for (i, l) in lines.iter().enumerate() {
-            if !card && i > 0 {
-                y += lg(MEDIA_IN_BUBBLE_SKIP);
-            }
+        for l in lines {
             let max = if card { 6 } else { 4096 };
             for line in wrap(window, l, FONT, FontWeight::NORMAL, inner, max) {
                 boxed = boxed.child(text_line(
@@ -3971,8 +3993,23 @@ impl MainView {
                 y += line_h;
             }
         }
+        let status = status.map(|(amount, label)| {
+            div()
+                .flex()
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(amount.clone()),
+                )
+                .child(format!("\u{a0}{label}"))
+        });
         if let Some(photo) = photo {
-            let (pw, ph) = (inner, photo_height(photo.dimensions(), inner, inner, 0.));
+            let (pw, ph) = if card {
+                (inner, photo_height(photo.dimensions(), inner, inner, 0.))
+            } else {
+                self.bubbleless_size(&Plan::Photo(photo.clone()), inner)
+            };
             boxed = boxed.child(
                 div()
                     .absolute()
@@ -3983,7 +4020,32 @@ impl MainView {
                         (pw, ph),
                         Corners::all(gpui::px(lg(THUMB_RADIUS))),
                         window,
-                    )),
+                    ))
+                    // Its texts are the message's size in the time's pill.
+                    .children(status.map(|status| {
+                        let at = lg(DATE_IMG_DELTA);
+                        let pad = (lg(DATE_IMG_PADDING.0), lg(DATE_IMG_PADDING.1));
+                        div()
+                            .absolute()
+                            .left(gpui::px(at))
+                            .top(gpui::px(at))
+                            .px(gpui::px(pad.0))
+                            .h(gpui::px(scale::font(DATE_FONT).height + 2. * pad.1))
+                            .rounded(gpui::px(lg(6.)))
+                            .bg(c(p.msg_date_img_bg))
+                            .text_color(c(p.msg_date_img_fg))
+                            .line_height(scale::font(FONT).line_height())
+                            .child(status.pt(gpui::px(pad.1)))
+                    })),
+            );
+        } else if let Some(status) = status {
+            boxed = boxed.child(
+                status
+                    .absolute()
+                    .left(gpui::px(left))
+                    .top(gpui::px(y + lg(MEDIA_IN_BUBBLE_SKIP)))
+                    .line_height(scale::font(FONT).line_height())
+                    .text_color(c(text_fg)),
             );
         }
         div()
@@ -3993,6 +4055,13 @@ impl MainView {
             .child(boxed)
             .into_any_element()
     }
+}
+
+/// How wide an invoice's status is.
+fn status_width((amount, label): &(String, String), window: &Window) -> f32 {
+    let label = format!("\u{a0}{label}");
+    text_width(window, amount, FONT, FontWeight::SEMIBOLD)
+        + text_width(window, &label, FONT, FontWeight::NORMAL)
 }
 
 /// The time over media (`Message::drawInfo`): views, the time, the checks on

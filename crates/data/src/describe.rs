@@ -533,6 +533,9 @@ pub enum EntityKind {
     Frame(crate::rich::Frame),
     /// Highlighted text of an article (`textMarked`).
     Marked,
+    /// A formula in a line of an article: its TeX, over one
+    /// [`crate::rich::OBJECT`].
+    Math(String),
     /// A button inside of an article's text; `link`: looks like a link.
     Button {
         button: Box<BotButton>,

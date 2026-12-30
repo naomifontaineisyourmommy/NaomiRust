@@ -188,6 +188,124 @@ fn channel(id: i64, title: &str) -> Option<enums::Chat> {
     enums::Chat::from_bytes(&bytes.into()).ok()
 }
 
+fn math(source: &str) -> T {
+    T::TextMath(Box::new(types::TextMath {
+        source: source.into(),
+    }))
+}
+
+fn formula(source: &str) -> B {
+    B::Math(Box::new(types::PageBlockMath {
+        source: source.into(),
+    }))
+}
+
+fn subheader(text: &str) -> B {
+    B::Subheader(Box::new(types::PageBlockSubheader { text: plain(text) }))
+}
+
+fn of_blocks(rtl: bool, blocks: Vec<B>) -> Flat {
+    article(
+        &types::RichMessage {
+            rtl,
+            part: false,
+            blocks,
+            photos: Vec::new(),
+            documents: Vec::new(),
+        }
+        .into(),
+    )
+}
+
+/// `--article=math`: formulas in the text and on their own.
+pub fn formulas() -> Flat {
+    of_blocks(
+        false,
+        vec![
+            subheader("How far is the island"),
+            paragraph(concat(vec![
+                plain("The mast is "),
+                math("h"),
+                plain(" high and is seen under the angle "),
+                math(r"\alpha"),
+                plain(", so the way is "),
+                math(r"d = \frac{h}{\tan \alpha}"),
+                plain(", or, for a small angle, "),
+                math(r"\sqrt{x^2 + y^2} \approx h / \alpha"),
+                plain(". A broken one: "),
+                math(r"\frac{a}{"),
+                plain("."),
+            ])),
+            formula(r"\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}"),
+            list(vec![item("And what a list looks like", None)]),
+            quote(
+                false,
+                vec![formula(
+                    r"A = \begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}, \quad
+                      f(x) = \begin{cases} x & \text{when } x > 0 \\ 0 & \text{else} \end{cases}",
+                )],
+                "",
+            ),
+            formula(
+                r"(a + b)^6 = a^6 + 6 a^5 b + 15 a^4 b^2 + 20 a^3 b^3 + 15 a^2 b^4 + 6 a b^5 + b^6
+                  = \sum_{k=0}^{6} \binom{6}{k} a^{6-k} b^k",
+            ),
+            formula(r"\frac{a}{"),
+            line("That is all of it."),
+        ],
+    )
+}
+
+/// `--article=rtl`: a page read from right to left.
+pub fn rtl() -> Flat {
+    let long = "הרוח באה מצפון והסירה הקטנה נשארה מאחורי האיים. חיכינו, בישלנו וקראנו \
+                את הספר Three Men in a Boat בקול, 3 פעמים.";
+    of_blocks(
+        true,
+        vec![
+            B::Header(Box::new(types::PageBlockHeader {
+                text: plain("מסע אל האגמים"),
+            })),
+            line("שלושה ימים, 2 סירות ומפה אחת רטובה (map)."),
+            paragraph(concat(vec![
+                plain("כל זה "),
+                T::TextMarked(Box::new(types::TextMarked {
+                    text: plain("קצר מאוד"),
+                })),
+                plain(" ואורך הדרך "),
+                math(r"\sqrt{x^2 + y^2}"),
+                plain(" ק״מ, "),
+                T::TextUnderline(Box::new(types::TextUnderline {
+                    text: plain("הכול כאן"),
+                })),
+                plain("."),
+            ])),
+            list(vec![
+                item("אוהל ושקי שינה", None),
+                nested(vec![
+                    line("אוכל לארבעה ימים"),
+                    list(vec![item("מלח", None)]),
+                ]),
+                item("מפות", Some(true)),
+                item("עוד מפה", Some(false)),
+            ]),
+            numbered(&["החוף הצפוני", "האיים"]),
+            quote(
+                false,
+                vec![line("האגמים סולחים על הכול חוץ ממהירות.")],
+                "המדריך",
+            ),
+            B::Details(Box::new(types::PageBlockDetails {
+                open: true,
+                blocks: vec![line(long)],
+                title: plain("היום השני"),
+            })),
+            table("מרחקים", false, &[&["חלק", "km"], &["החוף הצפוני", "12"]]),
+            line("חזרנו ביום ראשון."),
+        ],
+    )
+}
+
 pub fn flat() -> Flat {
     let long = "The wind came from the north and the smaller boat had to stay behind the \
                 islands. We waited, cooked, read the only book we had aloud and learned how \
@@ -398,5 +516,6 @@ mod tests {
         let flat = flat();
         assert!(flat.text.contains("Take a dry map."));
         assert_eq!(tdr_data::rich::media(&flat).len(), 6);
+        assert!(!rtl().text.is_empty() && !formulas().text.is_empty());
     }
 }

@@ -109,6 +109,8 @@ pub enum Object {
     Media(Vec<MediaView>),
     /// Pictures shown one at a time.
     Slideshow(Vec<MediaView>),
+    /// A formula on its own lines (`pageBlockMath`): its TeX.
+    Formula(String),
     /// An empty paragraph: a line of the text's height.
     Blank,
     Map {
@@ -176,6 +178,8 @@ pub struct Block {
     /// How many lists it is in.
     pub depth: u8,
     pub marker: Option<Marker>,
+    /// The page is read from right to left (`RichPage::rtl`).
+    pub rtl: bool,
 }
 
 /// A rich message as a text: the text, its entities (UTF-16 offsets, as the
@@ -194,6 +198,7 @@ struct Builder<'a> {
     units: i32,
     photos: &'a [enums::Photo],
     documents: &'a [enums::Document],
+    rtl: bool,
     /// With blocks and objects ([`article`]), or a plain text for previews.
     article: bool,
     /// The gap of the outermost block that starts at the next paragraph.
@@ -269,6 +274,7 @@ impl Builder<'_> {
                 skip: self.skip,
                 depth: self.depth,
                 marker: self.marker.take(),
+                rtl: self.rtl,
             };
             self.mark(from, EntityKind::Block(block));
             self.fresh = false;
@@ -386,6 +392,10 @@ impl Builder<'_> {
             R::TextCustomEmoji(t) => {
                 self.push(&t.alt);
                 self.mark(from, EntityKind::CustomEmoji(t.document_id));
+            }
+            R::TextMath(t) if self.article && !t.source.trim().is_empty() => {
+                self.push(OBJECT.encode_utf8(&mut [0; 4]));
+                self.mark(from, EntityKind::Math(t.source.trim().to_string()));
             }
             R::TextMath(t) => {
                 self.push(&t.source);
@@ -746,6 +756,9 @@ impl Builder<'_> {
                 BlockStyle::Body,
                 SKIP_BLOCK,
             ),
+            B::Math(b) if self.article => {
+                self.object(Object::Formula(b.source.trim().to_string()));
+            }
             B::Math(b) => {
                 self.begin(SKIP_BLOCK);
                 self.paragraph();
@@ -1096,6 +1109,7 @@ impl<'a> Builder<'a> {
             photos,
             documents,
             article,
+            rtl: false,
             skip: 0,
             fresh: true,
             depth: 0,
@@ -1173,6 +1187,7 @@ fn channel_card(chat: &enums::Chat) -> Option<ChannelCard> {
 fn build(rich: &enums::RichMessage, article: bool) -> Flat {
     let enums::RichMessage::RichMessage(rich) = rich;
     let mut builder = Builder::new(&rich.photos, &rich.documents, article);
+    builder.rtl = rich.rtl;
     builder.blocks(&rich.blocks);
     builder.flat
 }

@@ -605,6 +605,12 @@ impl DirectWriteState {
                 layout
             };
 
+            // tdr patch 10: a mark at the start says which way the text goes.
+            if text.starts_with('\u{200f}') {
+                text_layout.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+                text_layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+            }
+
             let mut first_run = true;
             let mut ascent = Pixels::default();
             let mut descent = Pixels::default();
@@ -657,14 +663,16 @@ impl DirectWriteState {
             )?;
             let width = px(renderer_context.width);
 
-            Ok(LineLayout {
+            let mut layout = LineLayout {
                 font_size,
                 width,
                 ascent,
                 descent,
                 runs,
                 len: text.len(),
-            })
+            };
+            layout.place_bidi();
+            Ok(layout)
         }
     }
 
@@ -1496,6 +1504,10 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         let mut glyph_idx = 0;
         let mut glyphs = Vec::with_capacity(glyph_count);
         for (cluster_utf16_len, cluster_glyph_count) in cluster_analyzer {
+            // tdr patch 10: runs may come in another order than the text's.
+            if context.index_converter.utf16_ix > utf16_idx {
+                context.index_converter = StringIndexConverter::new(context.index_converter.text);
+            }
             context.index_converter.advance_to_utf16_ix(utf16_idx);
             utf16_idx += cluster_utf16_len;
             for (cluster_glyph_idx, glyph_id) in glyph_ids
@@ -1515,6 +1527,8 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     ),
                     index: context.index_converter.utf8_ix,
                     is_emoji,
+                    advance: px(glyph_advances[this_glyph_idx]),
+                    level: glyphrun.bidiLevel as u8,
                 });
                 context.width += glyph_advances[this_glyph_idx];
             }

@@ -18,8 +18,14 @@ pub fn library_version() -> i32 {
 
 /// `Beam`: 2 on machines with fewer than 4 physical cores, else 4.
 pub fn beam() -> usize {
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    if cores < 4 { 2 } else { 4 }
+    let cores = physical_cores();
+    if cores > 0 && cores < 4 { 2 } else { 4 }
+}
+
+/// `Platform::CountCores().physical`, 0 when unknown.
+fn physical_cores() -> usize {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORES.get_or_init(num_cpus::get_physical)
 }
 
 /// `Threads`: the cores for the bigger steps, at most 4.

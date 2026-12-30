@@ -46,5 +46,15 @@ a `tdr patch` comment.
 9. `src/platform/windows/events.rs`, `override_cursor` (exported): the app's own
    `HCURSOR` instead of the elements' cursor styles (the autoscroll's arrows).
 
+10. Text read from right to left (`src/text_system/line_layout.rs`, `line.rs`,
+   `src/platform/windows/direct_write.rs`): DirectWrite hands over such runs in
+   the order of the text and GPUI put their glyphs from left to right, so words
+   were mirrored. Glyphs know their `advance` and bidirectional `level`,
+   `LineLayout::place_bidi` puts them to their places, positions and hit tests
+   follow (`parts`, `width_before`, `is_bidi`). A text that starts with U+200F
+   is laid out as a right to left paragraph. `set_advances` makes room for
+   what is drawn in a character's place (formulas). Wrapped lines of GPUI's own text
+   elements keep the old order.
+
 To update GPUI: copy the new release here, drop its examples the same way and
 apply the patches again.

@@ -926,6 +926,20 @@ pub fn tinted_image(
     ))
 }
 
+/// The tinted icon for drawing into another image, at `scale_factor`.
+pub fn tinted_pixmap(icon: Icon, color: Color, scale_factor: f32) -> resvg::tiny_skia::Pixmap {
+    use resvg::tiny_skia::{ColorU8, Pixmap};
+    let t = tinted(icon, color, scale_factor);
+    let size = t.image.size(0);
+    let (w, h) = (size.width.0 as u32, size.height.0 as u32);
+    let mut out = Pixmap::new(w.max(1), h.max(1)).expect("an icon's size");
+    let bytes = t.image.as_bytes(0).unwrap_or_default();
+    for (to, px) in out.pixels_mut().iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *to = ColorU8::from_rgba(px[2], px[1], px[0], px[3]).premultiply();
+    }
+    out
+}
+
 /// The icon tinted with `color`, at tdesktop's size for the current scale: a box
 /// exactly the icon's size, the image's transparent border hanging outside it.
 pub fn icon(icon: Icon, color: Color, window: &Window) -> Div {

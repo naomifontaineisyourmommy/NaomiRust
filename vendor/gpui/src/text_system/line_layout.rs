@@ -12,7 +12,7 @@ use std::{
 use super::LineWrapper;
 
 /// A laid out and styled line of text
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct LineLayout {
     /// The font size for this line
     pub font_size: Pixels,
@@ -51,13 +51,172 @@ pub struct ShapedGlyph {
 
     /// Whether this glyph is an emoji
     pub is_emoji: bool,
+
+    /// tdr patch 10: how far the glyph moves the pen (zero where the platform
+    /// doesn't tell).
+    pub advance: Pixels,
+
+    /// tdr patch 10: the bidirectional embedding level, odd is right to left.
+    /// The glyphs stand in the order of the text, their positions are visual.
+    pub level: u8,
+}
+
+/// tdr patch 10: a character (a cluster) of a bidirectional line and its place.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinePart {
+    /// Its bytes in the text.
+    pub range: std::ops::Range<usize>,
+    /// Its left edge.
+    pub x: Pixels,
+    /// Its width.
+    pub width: Pixels,
+    /// It is read from right to left.
+    pub rtl: bool,
+}
+
+/// tdr patch 10: the order on screen (rule L2 of the Unicode algorithm).
+fn visual_order(levels: &[u8]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..levels.len()).collect();
+    let highest = levels.iter().copied().max().unwrap_or(0);
+    for level in (1..=highest).rev() {
+        let mut at = 0;
+        while at < order.len() {
+            let mut till = at;
+            while till < order.len() && levels[order[till]] >= level {
+                till += 1;
+            }
+            order[at..till].reverse();
+            at = till + 1;
+        }
+    }
+    order
 }
 
 impl LineLayout {
+    fn glyphs(&self) -> impl Iterator<Item = &ShapedGlyph> {
+        self.runs.iter().flat_map(|run| &run.glyphs)
+    }
+
+    /// tdr patch 10: whether some of the line is read from right to left.
+    pub fn is_bidi(&self) -> bool {
+        self.glyphs().any(|glyph| glyph.level > 0)
+    }
+
+    /// tdr patch 10: how wide the text before `index` is, wherever it stands.
+    pub fn width_before(&self, index: usize) -> Pixels {
+        self.glyphs()
+            .filter(|glyph| glyph.index < index)
+            .fold(px(0.), |sum, glyph| sum + glyph.advance)
+    }
+
+    /// tdr patch 10: the characters of a part of the text as a line of its own,
+    /// from left to right.
+    pub fn parts(&self, range: std::ops::Range<usize>) -> Vec<LinePart> {
+        let mut parts: Vec<LinePart> = Vec::new();
+        let mut levels = Vec::new();
+        for glyph in self.glyphs().filter(|glyph| range.contains(&glyph.index)) {
+            match parts.last_mut() {
+                Some(last) if last.range.start == glyph.index => last.width += glyph.advance,
+                last => {
+                    if let Some(last) = last {
+                        last.range.end = glyph.index;
+                    }
+                    parts.push(LinePart {
+                        range: glyph.index..range.end,
+                        x: px(0.),
+                        width: glyph.advance,
+                        rtl: glyph.level % 2 == 1,
+                    });
+                    levels.push(glyph.level);
+                }
+            }
+        }
+        let mut x = px(0.);
+        (visual_order(&levels).into_iter())
+            .map(|at| {
+                let mut part = parts[at].clone();
+                part.x = x;
+                x += part.width;
+                part
+            })
+            .collect()
+    }
+
+    /// tdr patch 10: puts the glyphs, positioned in the order of the text, to
+    /// their places on screen.
+    pub(crate) fn place_bidi(&mut self) {
+        if !self.is_bidi() {
+            return;
+        }
+        let mut glyphs: Vec<&mut ShapedGlyph> =
+            self.runs.iter_mut().flat_map(|run| &mut run.glyphs).collect();
+        let levels: Vec<u8> = glyphs.iter().map(|glyph| glyph.level).collect();
+        let mut pen = px(0.);
+        let offsets: Vec<Pixels> = glyphs
+            .iter()
+            .map(|glyph| {
+                let offset = glyph.position.x - pen;
+                pen += glyph.advance;
+                offset
+            })
+            .collect();
+        let mut x = px(0.);
+        for at in visual_order(&levels) {
+            let offset = if levels[at] % 2 == 1 { -offsets[at] } else { offsets[at] };
+            glyphs[at].position.x = x + offset;
+            x += glyphs[at].advance;
+        }
+    }
+
+    /// tdr patch 10: gives the characters at these places other widths (what
+    /// is drawn there instead of them is wider).
+    pub fn set_advances(&mut self, advances: &[(usize, Pixels)]) {
+        let bidi = self.is_bidi();
+        let mut glyphs: Vec<&mut ShapedGlyph> =
+            self.runs.iter_mut().flat_map(|run| &mut run.glyphs).collect();
+        if bidi {
+            let mut x = px(0.);
+            for glyph in &mut glyphs {
+                glyph.position.x = x;
+                x += glyph.advance;
+            }
+        }
+        let mut shift = px(0.);
+        for at in 0..glyphs.len() {
+            let next = glyphs.get(at + 1).map_or(self.width, |glyph| glyph.position.x);
+            let old = next - glyphs[at].position.x;
+            let index = glyphs[at].index;
+            glyphs[at].position.x += shift;
+            if let Some((_, width)) = advances.iter().find(|(place, _)| *place == index) {
+                glyphs[at].advance = *width;
+                shift += *width - old;
+            }
+        }
+        self.width += shift;
+        self.place_bidi();
+    }
+
+    /// tdr patch 10: the glyphs one after another as the text goes, for the
+    /// wrapping, which knows no other order.
+    fn in_text_order(&self) -> Self {
+        let mut line = LineLayout::clone(self);
+        let mut x = px(0.);
+        for glyph in line.runs.iter_mut().flat_map(|run| &mut run.glyphs) {
+            glyph.position.x = x;
+            glyph.level = 0;
+            x += glyph.advance;
+        }
+        line
+    }
+
     /// The index for the character at the given x coordinate
     pub fn index_for_x(&self, x: Pixels) -> Option<usize> {
         if x >= self.width {
             None
+        } else if self.is_bidi() {
+            (self.parts(0..self.len).iter())
+                .rfind(|part| part.x <= x)
+                .map_or(Some(0), |part| Some(part.range.start))
         } else {
             for run in self.runs.iter().rev() {
                 for glyph in run.glyphs.iter().rev() {
@@ -73,6 +232,17 @@ impl LineLayout {
     /// closest_index_for_x returns the character boundary closest to the given x coordinate
     /// (e.g. to handle aligning up/down arrow keys)
     pub fn closest_index_for_x(&self, x: Pixels) -> usize {
+        if self.is_bidi() {
+            let parts = self.parts(0..self.len);
+            let part = parts.iter().rfind(|part| part.x <= x).or(parts.first());
+            return part.map_or(0, |part| {
+                if (x < part.x + part.width / 2.) != part.rtl {
+                    part.range.start
+                } else {
+                    part.range.end
+                }
+            });
+        }
         let mut prev_index = 0;
         let mut prev_x = px(0.);
 
@@ -103,6 +273,20 @@ impl LineLayout {
 
     /// The x position of the character at the given index
     pub fn x_for_index(&self, index: usize) -> Pixels {
+        if self.is_bidi() {
+            let parts = self.parts(0..self.len);
+            // The edge it is read from, or the end of what is before it.
+            let next = (parts.iter().filter(|part| part.range.start >= index))
+                .min_by_key(|part| part.range.start);
+            let last = parts.iter().max_by_key(|part| part.range.start);
+            return match (next, last) {
+                (Some(part), _) if part.rtl => part.x + part.width,
+                (Some(part), _) => part.x,
+                (None, Some(part)) if part.rtl => part.x,
+                (None, Some(part)) => part.x + part.width,
+                (None, None) => px(0.),
+            };
+        }
         for run in &self.runs {
             for glyph in &run.glyphs {
                 if glyph.index >= index {
@@ -501,7 +685,14 @@ impl LineLayoutCache {
         } else {
             drop(current_frame);
             let text = SharedString::from(text);
-            let unwrapped_layout = self.layout_line::<&SharedString>(&text, font_size, runs, None);
+            let mut unwrapped_layout =
+                self.layout_line::<&SharedString>(&text, font_size, runs, None);
+            // tdr patch 10.
+            if wrap_width.is_some_and(|width| unwrapped_layout.width > width)
+                && unwrapped_layout.is_bidi()
+            {
+                unwrapped_layout = Arc::new(unwrapped_layout.in_text_order());
+            }
             let wrap_boundaries = if let Some(wrap_width) = wrap_width {
                 unwrapped_layout.compute_wrap_boundaries(text.as_ref(), wrap_width, max_lines)
             } else {
@@ -668,5 +859,51 @@ impl<'a> Borrow<dyn AsCacheKeyRef + 'a> for Arc<CacheKey> {
 impl AsCacheKeyRef for CacheKeyRef<'_> {
     fn as_cache_key_ref(&self) -> CacheKeyRef<'_> {
         *self
+    }
+}
+
+#[cfg(test)]
+mod bidi_tests {
+    use super::*;
+
+    /// One glyph of ten pixels for each level.
+    fn line(levels: &[u8]) -> LineLayout {
+        let glyphs = (levels.iter().enumerate())
+            .map(|(index, level)| ShapedGlyph {
+                id: GlyphId(0),
+                position: point(px(index as f32 * 10.), px(0.)),
+                index,
+                is_emoji: false,
+                advance: px(10.),
+                level: *level,
+            })
+            .collect();
+        let mut line = LineLayout {
+            width: px(levels.len() as f32 * 10.),
+            runs: vec![ShapedRun { font_id: FontId(0), glyphs }],
+            len: levels.len(),
+            ..Default::default()
+        };
+        line.place_bidi();
+        line
+    }
+
+    #[test]
+    fn right_to_left_glyphs_are_placed_and_found() {
+        // Two Latin letters, three Hebrew ones.
+        let mixed = line(&[0, 0, 1, 1, 1]);
+        let xs: Vec<f32> = mixed.glyphs().map(|g| g.position.x.0).collect();
+        assert_eq!(xs, [0., 10., 40., 30., 20.]);
+        assert_eq!(mixed.x_for_index(1), px(10.));
+        assert_eq!(mixed.x_for_index(2), px(50.));
+        assert_eq!(mixed.x_for_index(5), px(20.));
+        assert_eq!(mixed.index_for_x(px(45.)), Some(2));
+        assert_eq!(mixed.closest_index_for_x(px(48.)), 2);
+        assert_eq!(mixed.closest_index_for_x(px(42.)), 3);
+        assert_eq!(mixed.width_before(3), px(30.));
+        // A number inside of a right to left line keeps its order.
+        let number = line(&[1, 2, 2, 1]);
+        let order: Vec<usize> = (number.parts(0..4).iter()).map(|p| p.range.start).collect();
+        assert_eq!(order, [3, 1, 2, 0]);
     }
 }

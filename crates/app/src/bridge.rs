@@ -2852,6 +2852,7 @@ fn message_text(text: &str, entities: &[describe::Entity]) -> (String, Vec<TextE
                 E::Block(block) => TextKind::Block(block.clone()),
                 E::Frame(frame) => TextKind::Frame(frame.clone()),
                 E::Marked => TextKind::Marked,
+                E::Math(tex) => TextKind::Math(tex.clone()),
                 E::Button { button, link } => TextKind::Button {
                     button: button.clone(),
                     link: *link,
@@ -3041,7 +3042,11 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
         "service notifications".into()
     } else {
         match kind {
-            ChatKind::Bot => "bot".into(),
+            // `lng_bot_status_users`.
+            ChatKind::Bot => match info.active_users {
+                Some(n) if n > 0 => present::count_text(n, "monthly user", "monthly users"),
+                _ => "bot".into(),
+            },
             ChatKind::User => info
                 .lastseen
                 .map(|l| present::lastseen_text(l, now))
@@ -8178,6 +8183,7 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
         dc_id: 0,
         sizes: vec![size("x", w, h)],
         stripped: None,
+        web: None,
     };
     let doc = |id: i64, kind: DocKind| DocRef {
         id,
@@ -8564,6 +8570,28 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
             }),
             Some(80),
         );
+    }
+    // A bot's invoices: with a picture, and one that is only a text.
+    for (k, title) in ["A year of maps", "A month of maps"]
+        .into_iter()
+        .enumerate()
+    {
+        entries.push((
+            false,
+            String::new(),
+            Some(V::Invoice {
+                title: title.into(),
+                description: "Fresh maps of all the lakes, every week, dry when they arrive."
+                    .into(),
+                amount: 129_900,
+                currency: "RUB".into(),
+                receipt: None,
+                test: false,
+                paid_media: false,
+                photo: (k == 0).then(|| photo(650, 640, 360)),
+            }),
+            None,
+        ));
     }
     let count = entries.len() as i32;
     entries
@@ -10761,9 +10789,33 @@ pub fn start_demo(
                         m.reply = None;
                     }
                     if let Some(m) = article {
-                        let flat = crate::demo_article::flat();
+                        let has = |a: &str| std::env::args().any(|own| own == a);
+                        let rtl = has("--article=rtl");
+                        let flat = if rtl {
+                            crate::demo_article::rtl()
+                        } else if has("--article=math") {
+                            crate::demo_article::formulas()
+                        } else {
+                            crate::demo_article::flat()
+                        };
+                        m.out = rtl;
+                        let article_id = m.id;
+                        if rtl {
+                            m.post = None;
+                        }
                         (m.text, m.entities) = message_text(&flat.text, &flat.entities);
                         (m.media, m.media_view) = (None, None);
+                        if rtl {
+                            for m in messages
+                                .iter_mut()
+                                .filter(|m| m.id % 2 == 0 && m.id != article_id)
+                            {
+                                m.text = "שלום, Alice! נפגש ב־18:30 ליד התחנה, ואז נלך אל \
+                                          הנמל ונראה את הסירות.\nOne line in English."
+                                    .into();
+                                m.entities = Vec::new();
+                            }
+                        }
                     }
                 }
                 let peer = PeerKey::user(i + 1);

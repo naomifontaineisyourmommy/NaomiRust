@@ -23,6 +23,7 @@ mod emoji;
 mod emoji_font;
 mod emoji_suggest;
 mod file_cache;
+mod formula;
 mod icons;
 #[cfg(windows)]
 mod instance;

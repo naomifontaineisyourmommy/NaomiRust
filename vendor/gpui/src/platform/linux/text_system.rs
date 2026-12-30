@@ -431,6 +431,8 @@ impl CosmicTextSystemState {
                 position: point(glyph.x.into(), glyph.y.into()),
                 index: glyph.start,
                 is_emoji,
+                advance: glyph.w.into(),
+                level: 0,
             };
 
             if let Some(last_run) = runs

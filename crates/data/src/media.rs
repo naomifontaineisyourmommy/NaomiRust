@@ -29,6 +29,9 @@ pub struct PhotoRef {
     pub dc_id: i32,
     pub sizes: Vec<SizeRef>,
     pub stripped: Option<Vec<u8>>,
+    /// A picture from the web, through Telegram's servers (`webDocument`: its
+    /// address and access hash).
+    pub web: Option<(String, i64)>,
 }
 
 impl PhotoRef {
@@ -61,6 +64,12 @@ impl PhotoRef {
     }
 
     pub fn file(&self, size: &SizeRef) -> FileLoc {
+        if let Some((url, access_hash)) = &self.web {
+            return FileLoc::Web {
+                url: url.clone(),
+                access_hash: *access_hash,
+            };
+        }
         if self.dc_id == 0 {
             return FileLoc::Demo {
                 id: self.id,
@@ -317,6 +326,7 @@ pub enum MediaView {
         test: bool,
         /// Paid media (`extended_media`).
         paid_media: bool,
+        photo: Option<PhotoRef>,
     },
     Story,
     Giveaway {
@@ -399,6 +409,38 @@ pub fn photo_ref(photo: &enums::Photo) -> Option<PhotoRef> {
         dc_id: p.dc_id,
         sizes,
         stripped,
+        web: None,
+    })
+}
+
+/// `Session::photoFromWeb`: a bot's picture on its own server.
+fn web_photo(document: &enums::WebDocument) -> Option<PhotoRef> {
+    // The ones without a proxy would be asked from their own servers.
+    let enums::WebDocument::WebDocument(d) = document else {
+        return None;
+    };
+    // `GetSizeForDocument`.
+    let (w, h) = d.attributes.iter().find_map(|a| match a {
+        enums::DocumentAttribute::ImageSize(s) => Some((s.w, s.h)),
+        _ => None,
+    })?;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some(PhotoRef {
+        id: d.access_hash,
+        access_hash: d.access_hash,
+        file_reference: Vec::new(),
+        dc_id: 0,
+        // The size told is not reliable, it isn't used.
+        sizes: vec![SizeRef {
+            kind: "x".into(),
+            w,
+            h,
+            size: 0,
+        }],
+        stripped: None,
+        web: Some((d.url.clone(), d.access_hash)),
     })
 }
 
@@ -677,6 +719,7 @@ pub fn media_view(media: &enums::MessageMedia) -> Option<MediaView> {
             receipt: i.receipt_msg_id.filter(|&id| id != 0),
             test: i.test,
             paid_media: i.extended_media.is_some(),
+            photo: i.photo.as_ref().and_then(web_photo),
         },
         M::Story(_) => MediaView::Story,
         M::Giveaway(g) => MediaView::Giveaway {
@@ -746,6 +789,8 @@ pub enum FileLoc {
         zoom: i32,
         scale: i32,
     },
+    /// `inputWebFileLocation`.
+    Web { url: String, access_hash: i64 },
     /// The demo's pictures, drawn locally (files of DC 0).
     Demo { id: i64, w: i32, h: i32 },
 }
@@ -760,6 +805,7 @@ impl FileLoc {
             FileLoc::Map {
                 lat, long, w, h, ..
             } => format!("map:{lat:x}:{long:x}:{w}x{h}"),
+            FileLoc::Web { url, .. } => format!("web:{url}"),
             FileLoc::Demo { id, w, h } => format!("demo:{id}:{w}x{h}"),
         }
     }
@@ -793,7 +839,9 @@ pub fn locations(view: &MediaView) -> Vec<FileLoc> {
             out.extend(w.document.as_ref().map(doc).unwrap_or_default());
             out
         }
-        MediaView::Game { photo: Some(p), .. } => photo(p),
+        MediaView::Game { photo: Some(p), .. } | MediaView::Invoice { photo: Some(p), .. } => {
+            photo(p)
+        }
         MediaView::Geo(g) => vec![g.map()],
         _ => Vec::new(),
     }
@@ -914,6 +962,29 @@ pub async fn download_with_progress(
     Ok(data)
 }
 
+/// `upload.getWebFile`, part by part.
+async fn download_web(
+    client: &Client,
+    location: enums::InputWebFileLocation,
+    sink: &mut (dyn FnMut(&[u8]) -> bool + Send),
+) -> Result<()> {
+    let dc = webfile_dc(client).await?;
+    let mut received = 0;
+    loop {
+        let request = functions::upload::GetWebFile {
+            location: location.clone(),
+            offset: received as i32,
+            limit: DOWNLOAD_PART as i32,
+        };
+        let enums::upload::WebFile::WebFile(part) = client.invoke_in(dc, &request).await?;
+        let done = part.bytes.len() < DOWNLOAD_PART;
+        received += part.bytes.len();
+        if !sink(&part.bytes) || done {
+            return Ok(());
+        }
+    }
+}
+
 /// Downloads a whole file into `sink`, its parts in order (a file of
 /// gigabytes is never whole in memory); `sink` returning false stops it.
 pub async fn download_into(
@@ -979,7 +1050,6 @@ pub async fn download_into(
             zoom,
             scale,
         } => {
-            let dc = webfile_dc(client).await?;
             let location: enums::InputWebFileLocation = types::InputWebFileGeoPointLocation {
                 geo_point: types::InputGeoPoint {
                     lat: f64::from_bits(*lat),
@@ -994,20 +1064,15 @@ pub async fn download_into(
                 scale: *scale,
             }
             .into();
-            let mut received = 0;
-            loop {
-                let request = functions::upload::GetWebFile {
-                    location: location.clone(),
-                    offset: received as i32,
-                    limit: PART,
-                };
-                let enums::upload::WebFile::WebFile(part) = client.invoke_in(dc, &request).await?;
-                let done = part.bytes.len() < PART as usize;
-                received += part.bytes.len();
-                if !sink(&part.bytes) || done {
-                    return Ok(());
-                }
+            return download_web(client, location, sink).await;
+        }
+        FileLoc::Web { url, access_hash } => {
+            let location = types::InputWebFileLocation {
+                url: url.clone(),
+                access_hash: *access_hash,
             }
+            .into();
+            return download_web(client, location, sink).await;
         }
         FileLoc::Demo { .. } => return Err(Error::Unsupported("demo file")),
     };

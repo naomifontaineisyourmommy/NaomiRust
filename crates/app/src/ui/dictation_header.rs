@@ -10,7 +10,8 @@ use std::time::Instant;
 
 use gpui::{Bounds, Pixels, Window};
 use resvg::tiny_skia::{
-    FillRule, LineCap, LineJoin, PathBuilder, Pixmap, PremultipliedColorU8, Stroke, Transform,
+    FillRule, FilterQuality, LineCap, LineJoin, PathBuilder, Pixmap, PixmapPaint,
+    PremultipliedColorU8, Stroke, Transform,
 };
 
 use super::premium_fx::{four_point_star, mix_rgb, paint_of};
@@ -468,6 +469,23 @@ impl Canvas {
     }
 }
 
+impl Canvas {
+    /// The microphone, a part of the frame's image: grown on its own it would
+    /// show the edge of its picture (GPUI samples past it).
+    fn mic(&mut self, color: tdr_theme::Color, grown: f32) {
+        let mask = crate::icons::tinted_pixmap(Icon::RecordFilled, color, self.unit);
+        let half = (mask.width() as f32 / 2., mask.height() as f32 / 2.);
+        let paint = PixmapPaint {
+            quality: FilterQuality::Bicubic,
+            ..PixmapPaint::default()
+        };
+        let at = Transform::from_translate(self.center.0, self.center.1)
+            .pre_scale(grown, grown)
+            .pre_translate(-half.0, -half.1);
+        self.out.draw_pixmap(0, 0, mask.as_ref(), &paint, at, None);
+    }
+}
+
 /// `Header::paintEvent`; `started` is when the box was opened.
 pub(super) fn paint_header(
     bounds: Bounds<Pixels>,
@@ -498,7 +516,7 @@ pub(super) fn paint_header(
         unit: device,
     };
     let art = crate::icons::style_size(Icon::RecordFilled);
-    let (time, breath) = MOTION.with(|m| {
+    let time = MOTION.with(|m| {
         let mut m = m.borrow_mut();
         if m.as_ref().is_none_or(|m| m.started != started) {
             *m = Some(Motion {
@@ -512,7 +530,7 @@ pub(super) fn paint_header(
             });
         }
         let Some(m) = m.as_mut() else {
-            return (0., 1.);
+            return 0.;
         };
         let now = Instant::now();
         let passed = now.duration_since(m.last).as_secs_f32();
@@ -534,7 +552,8 @@ pub(super) fn paint_header(
         m.blob_target = (counts.arriving as f32 / GRAINS_PER_LEVEL).min(BLOB_LEVEL_LIMIT);
         m.gulp_target = (counts.swallowing as f32 / GULP_GRAINS).min(1.);
         canvas.sparks(m.time, m.blob_target, colors.accent);
-        (m.time, breath)
+        canvas.mic(colors.art, MIC_SCALE * breath);
+        m.time
     });
     crate::repaint::after_ms(33);
 
@@ -602,23 +621,5 @@ pub(super) fn paint_header(
             colors.bg,
         );
         crate::vector::paint_animated("dictation-header", origin, &canvas.out, window);
-        let mic = MIC_SCALE * breath;
-        if let Some((image, iw, ih, pad)) =
-            crate::icons::tinted_image(Icon::RecordFilled, colors.art, device)
-        {
-            let (iw, ih, pad) = (iw * mic, ih * mic, pad * mic);
-            let _ = window.paint_image(
-                rect(
-                    cx0 - iw / 2. - pad,
-                    cy0 - ih / 2. - pad,
-                    iw + 2. * pad,
-                    ih + 2. * pad,
-                ),
-                gpui::Corners::default(),
-                image,
-                0,
-                false,
-            );
-        }
     });
 }

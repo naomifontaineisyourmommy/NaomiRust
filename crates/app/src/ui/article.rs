@@ -33,6 +33,13 @@ const TINT_BG_OPACITY: f32 = 0.12;
 const TINT_RIPPLE_OPACITY: f32 = 0.22;
 const DISABLED_OPACITY: f32 = 0.33;
 
+// messageMarkdown: displayMath.
+const FORMULA_TEXT: f32 = 16.;
+const FORMULA_ERROR: &str = "Invalid formula";
+const FORMULA_ERROR_LINE: f32 = 20.;
+/// Enough for the text in italic.
+const FORMULA_ERROR_WIDTH: f32 = 100.;
+
 // messageMarkdownGroupedMedia.
 const SLIDES_MIN_HEIGHT: f32 = 160.;
 const NAV_SIZE: f32 = 28.;
@@ -106,6 +113,23 @@ fn button_icon(action: &BotAction) -> Option<Icon> {
     }
 }
 
+/// messageMarkdown's `displayMath`: the padding around a formula.
+pub(crate) fn formula_padding() -> (f32, f32) {
+    (lg(8.), lg(10.))
+}
+
+fn formula_text() -> f32 {
+    f32::from(scale::font(FORMULA_TEXT).size)
+}
+
+/// A formula on its own lines; one with an error is a short text.
+pub(crate) fn formula_size(tex: &str) -> (f32, f32) {
+    crate::formula::display_size(tex, formula_text()).unwrap_or_else(|| {
+        let text = lg(FORMULA_ERROR_WIDTH) + 2. * lg(8.);
+        (text, lg(FORMULA_ERROR_LINE) + 2. * lg(10.))
+    })
+}
+
 /// `NaturalButtonWidth`.
 fn button_width(button: &BotButton, window: &Window) -> f32 {
     let extra = button_icon(&button.action).map_or(0., |_| lg(BUTTON_ICON_EXTRA));
@@ -129,6 +153,7 @@ pub(crate) fn natural_width(object: &Object, window: &Window) -> f32 {
         | Object::Embed { .. }
         | Object::Channel(_)
         | Object::Related(_) => lg(super::MSG_MAX_WIDTH) - 2. * bubble_padding().0,
+        Object::Formula(tex) => formula_size(tex).0 + 2. * formula_padding().0,
         Object::Rule | Object::Blank => 0.,
     }
 }
@@ -138,6 +163,7 @@ pub(crate) fn height(object: &Object, width: f32) -> f32 {
     match object {
         Object::Media(views) => media::article_media_size(views, width).1,
         Object::Buttons { .. } => lg(BUTTON_HEIGHT),
+        Object::Formula(tex) => formula_size(tex).1 + 2. * formula_padding().1,
         Object::Rule => lg(1.),
         Object::Blank => scale::font(13.).height,
         Object::Slideshow(views) => {
@@ -241,6 +267,56 @@ fn clickable(
 }
 
 impl MainView {
+    /// `PaintDisplayMathBlock`; `scrolled`: how far a wide one is moved.
+    fn render_formula(
+        &self,
+        tex: &str,
+        w: f32,
+        h: f32,
+        scrolled: Option<f32>,
+        out: bool,
+    ) -> AnyElement {
+        let p = self.palette();
+        let color = if out {
+            p.history_text_out_fg
+        } else {
+            p.history_text_in_fg
+        };
+        if crate::formula::display_size(tex, formula_text()).is_none() {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(scale::font(13.).size)
+                .italic()
+                .text_color(c(color))
+                .child(FORMULA_ERROR)
+                .into_any_element();
+        }
+        let tex = tex.to_string();
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let (full, _) = formula_size(&tex);
+                let x = scrolled.map_or((w - full) / 2., |at| -at);
+                let at = bounds.origin + gpui::point(gpui::px(x), gpui::px(0.));
+                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                    crate::formula::paint_display(
+                        &tex,
+                        formula_text(),
+                        at,
+                        c(color).into(),
+                        window,
+                    );
+                });
+            },
+        )
+        .w(gpui::px(w))
+        .h(gpui::px(h))
+        .into_any_element()
+    }
+
     /// The objects over the text, each at its place. `top` are the bubble's
     /// corners, for a picture that starts it.
     #[allow(clippy::too_many_arguments)]
@@ -259,6 +335,11 @@ impl MainView {
             let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
             let element = match object.as_ref() {
                 Object::Rule | Object::Blank => continue,
+                Object::Formula(tex) => {
+                    let id = crate::rich_text::FORMULA_SCROLL | index as u16;
+                    let at = (layout.scrollers().iter()).find(|s| s.id == id);
+                    self.render_formula(tex, w, h, at.map(|s| s.at), out)
+                }
                 Object::Media(views) => {
                     let Some(plan) = self.article_plan(views, key.1) else {
                         continue;

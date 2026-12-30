@@ -113,6 +113,16 @@ impl OneLine {
     }
 }
 
+/// The left edge of a character.
+pub fn left_of(line: &ShapedLine, range: &std::ops::Range<usize>) -> Pixels {
+    if !line.is_bidi() {
+        return line.x_for_index(range.start);
+    }
+    (line.parts(0..line.len).iter())
+        .find(|p| p.range.start >= range.start)
+        .map_or(px(0.), |p| p.x)
+}
+
 impl IntoElement for OneLine {
     type Element = Self;
 
@@ -321,7 +331,7 @@ impl Element for OneLine {
                         .iter()
                         .any(|s| s.start <= r.start && r.end <= s.end)
                 })
-                .map(|(r, i)| (line.x_for_index(r.start), *i))
+                .map(|(r, i)| (left_of(&line, r), *i))
                 .collect::<Vec<_>>();
             (line, images)
         };
@@ -329,7 +339,16 @@ impl Element for OneLine {
             spoilers
                 .iter()
                 .filter(|r| r.start < len)
-                .map(|r| (line.x_for_index(r.start), line.x_for_index(r.end.min(len))))
+                .flat_map(|r| {
+                    if !line.is_bidi() {
+                        let till = line.x_for_index(r.end.min(len));
+                        return vec![(line.x_for_index(r.start), till)];
+                    }
+                    (line.parts(0..line.len).into_iter())
+                        .filter(|p| p.range.start >= r.start && p.range.start < r.end.min(len))
+                        .map(|p| (p.x, p.x + p.width))
+                        .collect()
+                })
                 .collect()
         };
         let (full, emoji) = shape(window, text.clone(), text.len());
@@ -376,10 +395,23 @@ impl Element for OneLine {
         }
         let ellipsis_width = shape(window, ELLIPSIS.into(), 0).0.width;
         let room = (width - ellipsis_width).max(px(0.));
-        let mut cut = full.closest_index_for_x(room).min(text.len());
+        // How much is before a character, whichever way the text is read.
+        let bidi = full.is_bidi();
+        let before = |cut: usize| {
+            if bidi {
+                full.width_before(cut)
+            } else {
+                full.x_for_index(cut)
+            }
+        };
+        let mut cut = if bidi {
+            text.len()
+        } else {
+            full.closest_index_for_x(room).min(text.len())
+        };
         let all_emoji = crate::emoji::with_custom(crate::emoji::find_all(&text), &custom);
         cut = crate::emoji::snap_down(&all_emoji, cut);
-        while cut > 0 && (!text.is_char_boundary(cut) || full.x_for_index(cut) > room) {
+        while cut > 0 && (!text.is_char_boundary(cut) || before(cut) > room) {
             cut -= 1;
             cut = crate::emoji::snap_down(&all_emoji, cut);
         }

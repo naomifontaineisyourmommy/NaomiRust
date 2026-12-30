@@ -543,3 +543,15 @@
 - "Share to" (`ui/share_box.rs`) opens only from the round button beside a channel post.
 - Downloaded files are shared by the accounts (`file_cache.rs`, `app_settings::share_files`,
   on by default).
+- Right to left text: GPUI patch 10 places such glyphs (`LineLayout::parts`, `width_before`);
+  a paragraph's direction is `ShapedParagraph::rtl` (its first letter, or the article's `rtl`),
+  positions on its lines come from `rich_text/bidi.rs` (`spans`, `caret`): never subtract two
+  `x_for_index` of a line that may be bidirectional. Demo: `--open=4 --article=rtl`.
+- Formulas: `tdr-math` (tdesktop's `tmath`, TeX fonts in `assets/math`), `formula.rs` (laid out
+  once per size, a number per TeX source). In a line it is an `OBJECT` with
+  `EntityKind::Math`, widened by `set_advances`, on its own `Object::Formula`. Demo:
+  `--open=4 --article=math`; pictures: the ignored test `sample_png` (`FORMULA_PNG=<dir>`).
+- Invoices: `Plan::Card.status` (a pill over the picture); pictures of bots' servers are
+  `FileLoc::Web`. `tdr probe invoices` loads the cached ones (sizes only).
+- An image drawn larger than its size shows an edge (GPUI samples its atlas neighbours): put
+  it into a pixmap first (`icons::tinted_pixmap`).

@@ -139,7 +139,7 @@ impl MainView {
         if step == 0. {
             return true;
         }
-        let (_, max, offset) = self.scroll_metrics(Area::History);
+        let (viewport, max, offset) = self.scroll_metrics(Area::History);
         let to = (offset + step).clamp(0., max.max(0.));
         if to == offset {
             return true;
@@ -150,7 +150,12 @@ impl MainView {
                 offset_in_item: px(0.),
             });
         } else {
-            self.messages_state.scroll_by(px(to - offset));
+            // A list at its end says it stands past its last item, a whole
+            // viewport further than what is on screen.
+            let past = self.messages_state.logical_scroll_top().item_ix
+                >= self.messages_state.item_count();
+            let from = if past { max + viewport } else { offset };
+            self.messages_state.scroll_by(px(to - from));
         }
         self.stick_to_bottom = to >= max && !self.newer_available;
         let top = self.messages_state.logical_scroll_top().item_ix;

@@ -20,9 +20,12 @@ use tdr_data::describe::BotButton;
 use tdr_data::rich::{Block, BlockStyle, Frame, Marker, Object};
 use tdr_theme::Color;
 
+use crate::formula::Metrics;
 use crate::scale;
 
 mod article;
+pub mod bidi;
+pub(crate) use article::FORMULA_SCROLL;
 pub use article::{ArticleColors, CARD_SEPARATOR, CARD_THUMB, CardLayout, Scroller};
 use article::{Extra, Node, Tone};
 
@@ -129,6 +132,8 @@ pub enum Kind {
     Frame(Frame),
     /// `textMarked`.
     Marked,
+    /// A formula over its [`tdr_data::rich::OBJECT`].
+    Math(String),
     /// A button in an article's text; `link`: drawn as a link.
     Button {
         button: Box<BotButton>,
@@ -281,6 +286,8 @@ pub fn prepare(text: &str, entities: &[TextEntity]) -> Rich {
     let mut links_in: Vec<(&TextEntity, Link)> = Vec::new();
     let mut styles: Vec<(&TextEntity, u8)> = Vec::new();
     let mut colors: Vec<(&TextEntity, u8)> = Vec::new();
+    // Where formulas start, and their TeX.
+    let mut math_in: Vec<(usize, &String)> = Vec::new();
     let mut blocks_in: Vec<(Range<usize>, Rc<Block>)> = Vec::new();
     let mut frames_in: Vec<(Range<usize>, Frame)> = Vec::new();
     let custom_in: Vec<(Range<usize>, i64)> = valid
@@ -295,6 +302,10 @@ pub fn prepare(text: &str, entities: &[TextEntity]) -> Rich {
     for e in valid {
         if let Kind::Syntax(c) = e.kind {
             colors.push((e, c));
+            continue;
+        }
+        if let Kind::Math(tex) = &e.kind {
+            math_in.push((e.range.start, tex));
             continue;
         }
         if let Kind::Block(block) = &e.kind {
@@ -389,6 +400,7 @@ pub fn prepare(text: &str, entities: &[TextEntity]) -> Rich {
         }
     };
 
+    let mut formulas: Vec<(Range<usize>, crate::emoji::Glyph)> = Vec::new();
     let mut chars = text.char_indices().peekable();
     loop {
         let i = chars.peek().map_or(text.len(), |(i, _)| *i);
@@ -458,7 +470,25 @@ pub fn prepare(text: &str, entities: &[TextEntity]) -> Rich {
                 .iter()
                 .find(|(e, _)| e.range.start <= i && i < e.range.end)
                 .map_or(0, |(_, c)| *c);
-            push(&mut out, &mut spans, ch, (flags, link, color));
+            let start = out.len();
+            let formula = math_in.iter().find(|(at, _)| *at == i);
+            match formula {
+                // One with an error shows its source.
+                Some((_, tex))
+                    if crate::formula::inline(crate::formula::id(tex), 13.).is_none() =>
+                {
+                    for ch in tex.chars().map(|c| if c == '\n' { ' ' } else { c }) {
+                        push(&mut out, &mut spans, ch, (flags, link, color));
+                    }
+                }
+                _ => push(&mut out, &mut spans, ch, (flags, link, color)),
+            }
+            if let Some((_, tex)) = formula
+                && out[start..].starts_with(tdr_data::rich::OBJECT)
+            {
+                let glyph = crate::emoji::Glyph::Formula(crate::formula::id(tex));
+                formulas.push((start..out.len(), glyph));
+            }
         }
     }
 
@@ -500,7 +530,11 @@ pub fn prepare(text: &str, entities: &[TextEntity]) -> Rich {
             r.start < r.end && out.is_char_boundary(r.start) && out.is_char_boundary(r.end)
         })
         .collect();
-    let emoji = crate::emoji::with_custom(crate::emoji::find_all(&out), &custom);
+    let mut emoji = crate::emoji::with_custom(crate::emoji::find_all(&out), &custom);
+    if !formulas.is_empty() {
+        emoji.extend(formulas);
+        emoji.sort_by_key(|(r, _)| r.start);
+    }
     Rich {
         text: out,
         spans,
@@ -523,11 +557,25 @@ impl Rich {
     fn copied(&self, start: usize, end: usize, tags: &mut [(Range<usize>, String)]) -> String {
         // (where in the part, how many bytes go away, what comes instead)
         let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let formulas = |edits: &mut Vec<(usize, usize, String)>, part: Range<usize>| {
+            for (r, glyph) in &self.emoji {
+                if let crate::emoji::Glyph::Formula(id) = glyph
+                    && r.start >= part.start.max(start)
+                    && r.end <= part.end.min(end)
+                {
+                    let source = crate::formula::source(*id).to_string();
+                    edits.push((r.start - start, r.len(), source));
+                }
+            }
+        };
         for p in &self.paragraphs {
             if p.range.start < start || p.range.start >= end {
+                formulas(&mut edits, p.range.clone());
                 continue;
             }
-            if p.object().is_some_and(|o| **o == Object::Blank) {
+            if let Some(Object::Formula(tex)) = p.object().map(|o| o.as_ref()) {
+                edits.push((p.range.start - start, p.range.len(), tex.clone()));
+            } else if p.object().is_some_and(|o| **o == Object::Blank) {
                 edits.push((
                     p.range.start - start,
                     p.range.end - p.range.start,
@@ -544,6 +592,9 @@ impl Rich {
                     Marker::Task(false) => "☐ ".to_string(),
                 };
                 edits.push((p.range.start - start, 0, marker));
+            }
+            if p.object().is_none() {
+                formulas(&mut edits, p.range.clone());
             }
         }
         let part = &self.text[start..end];
@@ -830,9 +881,78 @@ struct ShapedParagraph {
     layout: Arc<LineLayout>,
     /// Allowed line starts (byte offsets in the paragraph), ascending, with its end.
     breaks: Vec<usize>,
+    /// Some of it is read from right to left.
+    bidi: bool,
+    /// All of it is: its lines start at the right.
+    rtl: bool,
+    /// Bytes before the text in `layout` ([`bidi::MARK`]).
+    lead: usize,
+    /// Where formulas stand, and their sizes.
+    formulas: Vec<(usize, Metrics)>,
 }
 
 impl ShapedParagraph {
+    /// How much a line with this part of the text needs over and under the
+    /// usual one (`font`'s ascent and descent) for its formulas.
+    fn formula_room(&self, part: &Range<usize>, (ascent, descent): (f32, f32)) -> (f32, f32) {
+        (self.formulas.iter())
+            .filter(|(at, _)| part.contains(at))
+            .fold((0., 0.), |(over, under), (_, m)| {
+                (
+                    (m.ascent - ascent).ceil().max(over),
+                    (m.descent - descent).ceil().max(under),
+                )
+            })
+    }
+
+    /// Shapes `display`, what is drawn for `text`. `rtl`: the page is read
+    /// from right to left, else the text's first letter decides.
+    fn new(
+        text: &str,
+        mut display: String,
+        size: Pixels,
+        runs: &mut [TextRun],
+        rtl: bool,
+        formulas: Vec<(usize, Metrics)>,
+        window: &Window,
+    ) -> Self {
+        let rtl = rtl || bidi::is_rtl(text);
+        let mut lead = 0;
+        if rtl && let Some(first) = runs.first_mut() {
+            lead = bidi::MARK.len();
+            first.len += lead;
+            display.insert_str(0, bidi::MARK);
+        }
+        let mut layout = (window.text_system()).layout_line(&display, size, runs, None);
+        if !formulas.is_empty() {
+            let wide: Vec<(usize, Pixels)> = (formulas.iter())
+                .map(|(at, m)| (at + lead, px(m.width)))
+                .collect();
+            let mut wider = LineLayout::clone(&layout);
+            wider.set_advances(&wide);
+            layout = Arc::new(wider);
+        }
+        let mut breaks = break_points(text);
+        if !formulas.is_empty() {
+            // A formula stays with the punctuation beside it.
+            let object = tdr_data::rich::OBJECT;
+            breaks.retain(|&b| {
+                let before = text[..b].chars().next_back();
+                b == text.len()
+                    || before.is_some_and(char::is_whitespace)
+                    || !(before == Some(object) || text[b..].starts_with(object))
+            });
+        }
+        Self {
+            layout,
+            breaks,
+            formulas,
+            bidi: rtl || bidi::has_rtl(text),
+            rtl,
+            lead,
+        }
+    }
+
     /// The longest part that doesn't break.
     fn widest_word(&self) -> f32 {
         let mut start = 0;
@@ -845,6 +965,9 @@ impl ShapedParagraph {
     }
 
     fn x(&self, index: usize) -> f32 {
+        if self.bidi {
+            return f32::from(self.layout.width_before(index + self.lead));
+        }
         f32::from(self.layout.x_for_index(index))
     }
 }
@@ -873,6 +996,8 @@ pub struct Measured {
     quote_max: Vec<f32>,
     quote_min: Vec<f32>,
     article: bool,
+    /// An article read from right to left: its lists and details are mirrored.
+    rtl: bool,
     /// Where each paragraph's text starts (its lists' markers).
     indents: Vec<f32>,
     frame_indents: Vec<f32>,
@@ -954,6 +1079,20 @@ fn break_points(text: &str) -> Vec<usize> {
         .collect()
 }
 
+/// The formulas of a paragraph at a text's size (logical pixels).
+fn formulas_in(rich: &Rich, range: &Range<usize>, size: f32) -> Vec<(usize, Metrics)> {
+    (rich.emoji.iter())
+        .filter(|(r, _)| range.contains(&r.start))
+        .filter_map(|(r, glyph)| match glyph {
+            crate::emoji::Glyph::Formula(id) => {
+                let metrics = crate::formula::inline(*id, size).unwrap_or_default();
+                Some((r.start - range.start, metrics))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 impl Measured {
     pub fn new(rich: Rc<Rich>, window: &Window) -> Self {
         Self::with_size(rich, FONT_SIZE, window)
@@ -973,19 +1112,20 @@ impl Measured {
             }
             _ => 0.,
         };
+        let rtl = (rich.paragraphs.iter()).any(|p| p.block.as_ref().is_some_and(|(b, _)| b.rtl));
         for p in &rich.paragraphs {
             let text = &rich.text[p.range.clone()];
             let size = scale::font(p.font(font_size).0).size;
             let depth = p.block.as_ref().map_or(0, |(b, _)| b.depth);
             indents.push(article::indent(depth, marker_width(p.marker())));
             let runs = runs_for(&rich, p.range.clone(), &mono);
-            let (display, runs) =
+            let (display, mut runs) =
                 crate::emoji::shape_text(text, p.range.start, &rich.emoji, runs, size);
-            let layout = text_system.layout_line(&display, size, &runs, None);
-            let shaped = ShapedParagraph {
-                layout,
-                breaks: break_points(text),
-            };
+            // Code goes from left to right in any page.
+            let rtl = rtl && p.quote.is_none();
+            let formulas = formulas_in(&rich, &p.range, f32::from(size));
+            let shaped =
+                ShapedParagraph::new(text, display, size, &mut runs, rtl, formulas, window);
             let own = match p.object() {
                 Some(object) => crate::ui::article::natural_width(object, window),
                 None => shaped.x(trim_end(text, 0, text.len())),
@@ -1061,6 +1201,7 @@ impl Measured {
             .collect();
         Self {
             article,
+            rtl,
             cards,
             indents,
             frame_indents,
@@ -1091,7 +1232,7 @@ impl Measured {
         let last = self.rich.paragraphs.len().saturating_sub(1);
         for (k, (p, w)) in self.rich.paragraphs.iter().zip(&self.natural).enumerate() {
             let mut width = w + self.indents[k] + p.quote.map_or(0., |q| self.quote_min[q]);
-            if k == last && p.quote.is_none() {
+            if k == last && p.quote.is_none() && !self.paragraphs[k].rtl {
                 width += skip_width;
             }
             max = max.max(width);
@@ -1177,13 +1318,20 @@ impl Measured {
                     continue;
                 }
                 let line_width = shaped.x(range.end) - shaped.x(range.start);
+                let lead = if shaped.rtl {
+                    (avail - line_width).max(0.)
+                } else {
+                    0.
+                };
                 lines.push(Line {
                     paragraph: k,
                     range: p.range.start + range.start..p.range.start + range.end,
-                    x: x0,
+                    x: x0 + lead,
                     y: y + self.extra / 2.,
                     width: line_width,
-                    avail,
+                    avail: avail - lead,
+                    lead,
+                    rise: 0.,
                     quote: p.quote,
                     height,
                     tone: Tone::Text,
@@ -1197,6 +1345,7 @@ impl Measured {
         }
         let (skip_w, skip_h) = skip;
         let skip_inline = !self.ends_with_quote()
+            && !self.paragraphs.last().is_some_and(|p| p.rtl)
             && lines
                 .last()
                 .is_some_and(|l| l.quote.is_none() && l.x + l.width + skip_w <= width);
@@ -1212,7 +1361,7 @@ impl Measured {
                     .iter()
                     .map(|b| f32::from(b.bounds.size.width))
                     .fold(0., f32::max),
-                None => l.x + l.width,
+                None => l.x - l.lead + l.width,
             });
         }
         if let Some(last) = lines.last() {
@@ -1259,7 +1408,7 @@ fn shape_marker(text: &str, size: Pixels, color: Hsla, window: &Window) -> gpui:
 /// the numbers at the marker's right edge).
 fn paint_marker(
     marker: &Marker,
-    at: Point<Pixels>,
+    (at, mirrored): (Point<Pixels>, bool),
     height: Pixels,
     (size, baseline): (Pixels, Pixels),
     (color, colors): (Hsla, &TextColors),
@@ -1271,7 +1420,10 @@ fn paint_marker(
         Marker::Bullet => {
             // `bulletLeft`: under the middle of "8.".
             let digit = f32::from(shape_marker("8.", size, color, window).width);
-            let center = point(right - px((digit.ceil() + 1.) / 2.), at.y + height / 2.);
+            let mut center = point(right - px((digit.ceil() + 1.) / 2.), at.y + height / 2.);
+            if mirrored {
+                center.x = at.x + (at.x - center.x);
+            }
             let r = px(scale::lg(BULLET_RADIUS));
             let dot = Bounds::from_corners(
                 point(center.x - r, center.y - r),
@@ -1283,12 +1435,21 @@ fn paint_marker(
             // On the baseline of the text's line (`paint_lines`).
             let line = shape_marker(n, size, color, window);
             let y = baseline - (height + line.ascent - line.descent) / 2.;
-            let _ = line.paint(point(right - line.width, y), height, window, cx);
+            let x = if mirrored {
+                at.x + px(scale::lg(MARKER_SKIP))
+            } else {
+                right - line.width
+            };
+            let _ = line.paint(point(x, y), height, window, cx);
         }
         Marker::Task(done) => {
             // `RoundCheckbox` with `defaultCheck`: at the item's left and top.
             let side = px(scale::lg(TASK_SIZE));
-            let left = right - px(scale::lg(MARKER_WIDTH));
+            let left = if mirrored {
+                at.x + px(scale::lg(MARKER_SKIP) + scale::lg(MARKER_WIDTH)) - side
+            } else {
+                right - px(scale::lg(MARKER_WIDTH))
+            };
             let area = Bounds::new(point(left, at.y), gpui::size(side, side));
             let round = Corners::all(side / 2.);
             if !*done {
@@ -1368,6 +1529,10 @@ pub struct Line {
     pub width: f32,
     /// The width the line may take (a selection to its end fills it).
     pub avail: f32,
+    /// What is free at its left (the text stands at the right or in the middle).
+    lead: f32,
+    /// Added over the text for a tall formula.
+    rise: f32,
     quote: Option<usize>,
     pub height: f32,
     tone: Tone,
@@ -1426,9 +1591,15 @@ impl Layout {
             lines: self
                 .lines
                 .iter()
-                .map(|l| Line {
-                    avail: width,
-                    ..l.clone()
+                .map(|l| {
+                    let rtl = self.measured.paragraphs[l.paragraph].rtl;
+                    let lead = if rtl { width - l.width } else { 0. };
+                    Line {
+                        x: lead,
+                        avail: width - lead,
+                        lead,
+                        ..l.clone()
+                    }
                 })
                 .collect(),
             boxes: Vec::new(),
@@ -1482,19 +1653,21 @@ impl Layout {
                     continue;
                 }
                 let selected = selection.is_some_and(|s| s.start <= a && b <= s.end);
-                let rect = Bounds::from_corners(
-                    point(px(line.x + self.line_x(line, a)), px(line.y)),
-                    point(px(line.x + self.line_x(line, b)), px(line.y + line.height)),
-                );
-                match out.last_mut() {
-                    Some((last, sel))
-                        if *sel == selected
-                            && last.origin.y == rect.origin.y
-                            && (last.right() - rect.origin.x).abs() < px(0.5) =>
-                    {
-                        last.size.width = rect.right() - last.origin.x;
+                for (from, till) in self.spans(line, a, b) {
+                    let rect = Bounds::from_corners(
+                        point(px(line.x + from), px(line.y)),
+                        point(px(line.x + till), px(line.y + line.height)),
+                    );
+                    match out.last_mut() {
+                        Some((last, sel))
+                            if *sel == selected
+                                && last.origin.y == rect.origin.y
+                                && (last.right() - rect.origin.x).abs() < px(0.5) =>
+                        {
+                            last.size.width = rect.right() - last.origin.x;
+                        }
+                        _ => out.push((rect, selected)),
                     }
-                    _ => out.push((rect, selected)),
                 }
             }
         }
@@ -1540,13 +1713,12 @@ impl Layout {
                 }
             }
             if let Some(a) = from {
-                out.push(Bounds::from_corners(
-                    point(px(line.x + self.line_x(line, a) - pad), px(line.y)),
-                    point(
-                        px(line.x + self.line_x(line, till) + pad),
-                        px(line.y + line.height),
-                    ),
-                ));
+                for (from, till) in self.spans(line, a, till) {
+                    out.push(Bounds::from_corners(
+                        point(px(line.x + from - pad), px(line.y)),
+                        point(px(line.x + till + pad), px(line.y + line.height)),
+                    ));
+                }
             }
         }
         out
@@ -1555,16 +1727,13 @@ impl Layout {
     /// Where a part of the text is on its lines.
     pub fn range_rects(&self, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
         (self.lines.iter())
-            .filter_map(|line| {
+            .flat_map(|line| {
                 let from = range.start.max(line.range.start);
                 let till = range.end.min(line.range.end);
-                (from < till).then(|| {
+                (self.spans(line, from, till).into_iter()).map(|(from, till)| {
                     Bounds::from_corners(
-                        point(px(line.x + self.line_x(line, from)), px(line.y)),
-                        point(
-                            px(line.x + self.line_x(line, till)),
-                            px(line.y + line.height),
-                        ),
+                        point(px(line.x + from), px(line.y)),
+                        point(px(line.x + till), px(line.y + line.height)),
                     )
                 })
             })
@@ -1594,14 +1763,8 @@ impl Layout {
         }
         match found {
             Some(line) => {
-                let pstart = rich.paragraphs[line.paragraph].range.start;
                 let pend = rich.paragraphs[line.paragraph].range.end;
-                let shaped = &self.measured.paragraphs[line.paragraph];
-                let i = index.min(pend);
-                point(
-                    line.x + shaped.x(i - pstart) - shaped.x(line.range.start - pstart),
-                    line.y,
-                )
+                point(line.x + self.caret(line, index.min(pend)), line.y)
             }
             None => point(0., 0.),
         }
@@ -1627,7 +1790,7 @@ impl Layout {
             .map(|k| {
                 let l = &self.lines[k];
                 let dy = away(l.y, l.y + l.height, y);
-                (k, (dy, away(l.x, l.x + l.avail, x)))
+                (k, (dy, away(l.x - l.lead, l.x + l.avail, x)))
             })
             .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
             .map_or(0, |(k, _)| k)
@@ -1687,27 +1850,40 @@ impl Layout {
         let shaped = &self.measured.paragraphs[line.paragraph];
         let pstart = rich.paragraphs[line.paragraph].range.start;
         let base = shaped.x(line.range.start - pstart);
-        if local <= 0. {
-            hit.index = line.range.start;
-        } else if local >= line.width {
-            hit.index = line.range.end;
+        if local <= 0. || local >= line.width {
+            hit.index = if (local <= 0.) != shaped.rtl {
+                line.range.start
+            } else {
+                line.range.end
+            };
         } else {
-            let ix = shaped.layout.closest_index_for_x(px(base + local)) + pstart;
+            let (under, ix) = if shaped.bidi {
+                self.character_at(line, local)
+                    .unwrap_or((line.range.start, line.range.start))
+            } else {
+                let at = px(base + local);
+                let under = shaped.layout.index_for_x(at).unwrap_or(0);
+                (
+                    under + pstart,
+                    shaped.layout.closest_index_for_x(at) + pstart,
+                )
+            };
             hit.index = crate::emoji::snap(&rich.emoji, ix.clamp(line.range.start, line.range.end));
-            if inside_y
-                && let Some(under) = shaped.layout.index_for_x(px(base + local))
-                && let Some(span) = rich.span_at(under + pstart)
-            {
+            if inside_y && let Some(span) = rich.span_at(under) {
                 hit.over_text = true;
                 hit.link = span.link;
                 hit.spoiler = span.flags & SPOILER != 0;
                 if let Some(Link::Code(_)) = span.link.and_then(|l| rich.link(l)) {
                     let a = span.range.start.max(line.range.start);
                     let b = span.range.end.min(line.range.end);
-                    hit.code = Some(Bounds::from_corners(
-                        point(px(line.x + self.line_x(line, a)), px(line.y)),
-                        point(px(line.x + self.line_x(line, b)), px(line.y + line.height)),
-                    ));
+                    hit.code = (self.spans(line, a, b).iter())
+                        .find(|(from, till)| (*from..*till).contains(&local))
+                        .map(|(from, till)| {
+                            Bounds::from_corners(
+                                point(px(line.x + from), px(line.y)),
+                                point(px(line.x + till), px(line.y + line.height)),
+                            )
+                        });
                 }
             }
         }
@@ -2414,13 +2590,23 @@ impl RichText {
             Tone::Text => (colors.fg, colors.select_fg),
         };
         let first = line.range.start == paragraph.range.start;
-        let own = (paragraph.marker().filter(|_| first)).map(|m| (m, line.x));
+        let mirrored = self.layout.measured.rtl;
+        // Beside the text's start: its left, or its right.
+        let beside = if mirrored {
+            line.x + line.avail
+        } else {
+            line.x
+        };
+        let own = (paragraph.marker().filter(|_| first)).map(|m| (m, beside));
+        let whole = (top, lh);
+        let rise = px(line.rise);
         let marks = (self.layout.extra.marks.iter())
             .filter(|(at, ..)| *at == index)
             .map(|(_, m, x)| (m, *x));
         for (marker, x) in own.into_iter().chain(marks) {
             let usual = scale::font(self.layout.measured.size);
             let height = lh.min(px(usual.height));
+            let top = top + rise;
             let at = point(bounds.origin.x + px(x), top);
             let ascent = if paragraph.object().is_some() {
                 usual.ascent
@@ -2430,7 +2616,7 @@ impl RichText {
             let font = (usual.size, top + px(ascent));
             paint_marker(
                 marker,
-                at,
+                (at, mirrored),
                 height,
                 font,
                 (hsla(colors.fg), &colors),
@@ -2535,33 +2721,63 @@ impl RichText {
             });
         }
         separate_fonts(&mut runs);
-        let (display, runs) = crate::emoji::shape_text(
+        let (mut display, mut runs) = crate::emoji::shape_text(
             &rich.text[range.clone()],
             range.start,
             &rich.emoji,
             runs,
             f.size,
         );
+        let shaped_paragraph = &self.layout.measured.paragraphs[line.paragraph];
+        if shaped_paragraph.rtl
+            && let Some(first) = runs.first_mut()
+        {
+            first.len += bidi::MARK.len();
+            display.insert_str(0, bidi::MARK);
+        }
         let text: SharedString = display.into();
         let shaped = if text.is_empty() {
             None
         } else {
-            Some(window.text_system().shape_line(text, f.size, &runs, None))
+            let shaped = window.text_system().shape_line(text, f.size, &runs, None);
+            let lead = shaped_paragraph.lead;
+            let wide: Vec<(usize, Pixels)> = (shaped_paragraph.formulas.iter())
+                .map(|(at, m)| (at + paragraph.range.start, m))
+                .filter(|(at, _)| range.contains(at))
+                .map(|(at, m)| (at - range.start + lead, px(m.width)))
+                .collect();
+            Some(if wide.is_empty() {
+                shaped
+            } else {
+                shaped.with_advances(&wide)
+            })
         };
+        let mixed = shaped_paragraph.bidi;
         let x_of = |i: usize| -> Pixels {
+            if mixed {
+                return px(self.layout.caret(line, i));
+            }
             shaped
                 .as_ref()
                 .map_or(px(0.), |s| s.x_for_index(i - range.start))
+        };
+        // Where a part of the line stands: one piece unless directions mix.
+        let spans = |a: usize, b: usize| -> Vec<(Pixels, Pixels)> {
+            if mixed {
+                let spans = self.layout.spans(line, a, b);
+                return spans.iter().map(|(a, b)| (px(*a), px(*b))).collect();
+            }
+            vec![(x_of(a), x_of(b))]
         };
         // Highlighted text and buttons, under the letters.
         for s in &rich.spans {
             let (a, b) = (s.range.start.max(range.start), s.range.end.min(range.end));
             if a < b && s.flags & MARK != 0 {
-                let area = Bounds::from_corners(
-                    point(left + x_of(a), top),
-                    point(left + x_of(b), top + lh),
-                );
-                window.paint_quad(gpui::fill(area, colors.article.mark));
+                for (from, till) in spans(a, b) {
+                    let area =
+                        Bounds::from_corners(point(left + from, top), point(left + till, top + lh));
+                    window.paint_quad(gpui::fill(area, colors.article.mark));
+                }
             }
         }
         // Selection: under the selected characters, to the line's end when it goes
@@ -2570,7 +2786,29 @@ impl RichText {
             let from = s.start.max(range.start);
             let till = s.end.min(range.end);
             let till_end = s.end > range.end && range.end < text_len && s.start <= range.end;
-            let span = if till_end && colors.full_width_selection {
+            if mixed {
+                let mut parts = spans(from, till.max(from));
+                // On to the line's end, where the text is read to.
+                let space = f.size * (532. / 2048.);
+                let full = colors.full_width_selection;
+                if till_end && shaped_paragraph.rtl {
+                    let from = if full { px(-line.lead) } else { -space };
+                    parts.push((from, px(0.)));
+                } else if till_end {
+                    let width = px(line.width);
+                    let till = if full { px(line.avail) } else { width + space };
+                    parts.push((width, till));
+                }
+                for (a, b) in parts {
+                    window.paint_quad(gpui::fill(
+                        Bounds::from_corners(point(left + a, top), point(left + b, top + lh)),
+                        hsla(colors.select_bg),
+                    ));
+                }
+            }
+            let span = if mixed {
+                None
+            } else if till_end && colors.full_width_selection {
                 Some((x_of(from.min(range.end)), px(line.avail)))
             } else if till_end {
                 let end = shaped.as_ref().map_or(px(0.), |s| s.width);
@@ -2594,7 +2832,7 @@ impl RichText {
         if let Some(shaped) = &shaped {
             let ascent = shaped.ascent;
             let descent = shaped.descent;
-            let baseline = top + px(f.ascent);
+            let baseline = top + rise + px(f.ascent);
             let origin_y = baseline - (lh + ascent - descent) / 2.;
             if !crate::profile::off("text") {
                 let _ = shaped.paint(point(left, origin_y), lh, window, cx);
@@ -2616,14 +2854,24 @@ impl RichText {
                 if hidden {
                     continue;
                 }
-                crate::emoji::paint_glyph(
-                    *glyph,
-                    left + x_of(r.start),
-                    top,
-                    lh,
-                    hsla(colors.fg),
-                    window,
-                );
+                let x = left + spans(r.start, r.end).first().map_or(px(0.), |s| s.0);
+                if let crate::emoji::Glyph::Formula(id) = glyph {
+                    let color = match line.tone {
+                        _ if link.is_some() => colors.link,
+                        Tone::Supplementary => colors.spoiler,
+                        Tone::Quote => colors.quote,
+                        Tone::Text => colors.fg,
+                    };
+                    let at = (x, baseline);
+                    crate::formula::paint_inline(*id, f32::from(f.size), at, hsla(color), window);
+                    continue;
+                }
+                let (top, lh) = if line.rise > 0. {
+                    (top + rise, px(f.height))
+                } else {
+                    whole
+                };
+                crate::emoji::paint_glyph(*glyph, x, top, lh, hsla(colors.fg), window);
             }
         }
         let mut painted: Option<u16> = None;
@@ -2638,10 +2886,10 @@ impl RichText {
                     .filter(|s| s.link == Some(link))
                     .map(|s| s.range.end.min(range.end))
                     .max();
-                let area = Bounds::from_corners(
-                    point(left + x_of(a), top),
-                    point(left + x_of(end.unwrap_or(b)), top + lh),
-                );
+                let (x, till) = (spans(a, end.unwrap_or(b)).into_iter())
+                    .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+                    .unwrap_or_default();
+                let area = Bounds::from_corners(point(left + x, top), point(left + till, top + lh));
                 paint_pill(button, area, &colors.article, window, cx);
             }
         }
@@ -2697,7 +2945,14 @@ fn paint_pill(
     window.with_content_mask(Some(mask), |window| {
         let _ = line.paint(point(x, y), lh, window, cx);
         for (r, glyph) in &emoji {
-            crate::emoji::paint_glyph(*glyph, x + line.x_for_index(r.start), y, lh, fg, window);
+            crate::emoji::paint_glyph(
+                *glyph,
+                x + crate::one_line::left_of(&line, r),
+                y,
+                lh,
+                fg,
+                window,
+            );
         }
     });
 }
