@@ -188,7 +188,7 @@ impl MainView {
             .relative()
             .h(px(DIALOG_ROW_HEIGHT))
             .w_full()
-            .bg(c(p.dialogs_bg))
+            .bg(c(self.list_bg()))
             .hover(|s| s.bg(c(p.dialogs_bg_over)))
             .cursor_pointer()
             .child(userpic)

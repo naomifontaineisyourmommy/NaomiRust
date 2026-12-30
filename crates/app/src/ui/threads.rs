@@ -24,7 +24,13 @@ use crate::scale::{self, lg, px};
 
 /// `forumTopicRow`: height, padding, the icon's size and place, the name and the
 /// text.
-const TOPIC_ROW_HEIGHT: f32 = 54.;
+/// The rows are as high as the chats' (`Row::recountHeight`: a topic has no
+/// history).
+pub(super) const TOPIC_ROW_HEIGHT: f32 = 62.;
+/// `forumTopicRow.unreadMarkDiameter`.
+const TOPIC_DOT: f32 = 8.;
+/// `dialogsFilterSkip` and `dialogsFilterPadding`: the search field's right.
+const SEARCH_RIGHT: f32 = 11.;
 const TOPIC_PADDING_RIGHT: f32 = 10.;
 const TOPIC_ICON: f32 = 21.;
 const TOPIC_ICON_POSITION: (f32, f32) = (10., 7.);
@@ -300,12 +306,33 @@ impl MainView {
         0.
     }
 
-    /// The narrowed chat list's top: the back arrow closing the forum, with the
-    /// unread count of the other chats.
+    /// [`Self::forum_shown`] as it is now.
+    pub(super) fn forum_shown_now(&self) -> f32 {
+        if let Some(forum) = &self.forum {
+            return forum_open_progress(forum);
+        }
+        self.forum_hiding.as_ref().map_or(0., |(_, start, shown)| {
+            let t = start.elapsed().as_secs_f32() / super::SLIDE_DURATION.as_secs_f32();
+            if t < 1. {
+                (1. - ease_out_circ(t)) * shown
+            } else {
+                0.
+            }
+        })
+    }
+
+    /// The forum whose topics are shown (or slide out).
+    pub(super) fn forum_peer_shown(&self) -> Option<PeerKey> {
+        (self.forum.as_ref())
+            .or(self.forum_hiding.as_ref().map(|h| &h.0))
+            .map(|f| f.peer)
+    }
+
+    /// The narrowed chat list's top: the search, that closes the forum; beside a
+    /// search in it the back arrow.
     pub(super) fn render_forum_strip_header(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
-        // `_searchForNarrowLayout`: the narrowed list's search (its search
-        // mode is not here yet); the topics' bar has the back button.
+        // `_searchForNarrowLayout`.
         div()
             .flex_none()
             .relative()
@@ -348,7 +375,11 @@ impl MainView {
                     (p.menu_icon_fg, p.menu_icon_fg_over),
                     window,
                     cx,
-                    |_, _, _| {},
+                    |this, window, cx| {
+                        use gpui::Focusable;
+                        this.close_forum(cx);
+                        window.focus(&this.search.focus_handle(cx));
+                    },
                 ))
             })
     }
@@ -381,11 +412,27 @@ impl MainView {
             .or_else(|| chat.as_ref().map(|c| c.status.clone()))
             .unwrap_or_default();
         let active = forum.active.filter(|_| self.selected == Some(peer));
+        // The search in the forum or its topic (`TopBarWidget::toggleSearch`): the
+        // field comes from above, the bar's title goes down; the topics stay until
+        // something is asked for.
+        let field_shown = self.topic_search_shown(peer);
+        if self.topic_search_animating() {
+            window.request_animation_frame();
+        }
+        let results = self.topic_search_results(peer);
+        let field = (field_shown > 0.).then(|| self.render_search(window, cx).into_any_element());
+        let found = results
+            .then(|| self.render_search_panel(width, window, cx))
+            .flatten();
+        let place_menu = results
+            .then(|| self.render_place_menu(lg(super::TOP_BAR_HEIGHT), window, cx))
+            .flatten();
         let appear = super::skeleton::appear_opacity(forum.appear);
         if appear < 1. {
             window.request_animation_frame();
         }
         let rows: Vec<AnyElement> = match &forum.topics {
+            _ if found.is_some() => Vec::new(),
             Some(topics) => topics
                 .iter()
                 .map(|t| {
@@ -416,11 +463,14 @@ impl MainView {
                 window,
             )],
         };
+        // Under the coming field the rest of the bar goes down, out of it.
+        let down = lg(super::TOP_BAR_HEIGHT) * field_shown;
         let bar = div()
             .flex_none()
             .relative()
             .h(px(super::TOP_BAR_HEIGHT))
             .w_full()
+            .overflow_hidden()
             .flex()
             .bg(c(p.window_bg))
             .child(
@@ -434,10 +484,17 @@ impl MainView {
                     .pl(px(super::BACK_ICON_LEFT))
                     .cursor_pointer()
                     .child(icon(Icon::Back, p.box_title_close_fg, window))
-                    .on_click(cx.listener(|this, _, _, cx| this.close_forum(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.searching_topic() {
+                            this.leave_search(window, cx);
+                        }
+                        this.close_forum(cx);
+                    })),
             )
             .child(
                 div()
+                    .relative()
+                    .top(gpui::px(down))
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
@@ -459,7 +516,7 @@ impl MainView {
                         )
                     }),
             )
-            .child(self.icon_button(
+            .child(div().relative().top(gpui::px(down)).child(self.icon_button(
                 "forum-menu",
                 Icon::MenuDots,
                 (super::chrome::TOP_BAR_MENU, super::TOP_BAR_HEIGHT),
@@ -475,7 +532,19 @@ impl MainView {
                     let at = window.mouse_position();
                     this.open_chat_menu(at, peer);
                 },
-            ))
+            )))
+            .children(field.map(|field| {
+                div()
+                    .absolute()
+                    .left(px(super::BACK_WIDTH))
+                    .right(px(SEARCH_RIGHT))
+                    .top(gpui::px(down - lg(super::TOP_BAR_HEIGHT)))
+                    .h(px(super::TOP_BAR_HEIGHT))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .child(field)
+            }))
             .child(
                 div()
                     .absolute()
@@ -534,14 +603,23 @@ impl MainView {
                     .border_l_1()
                     .border_color(c(p.shadow_fg))
                     .child(bar)
-                    .child(
-                        div()
+                    .child(match found {
+                        Some(found) => div()
+                            .relative()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_hidden()
+                            .child(found)
+                            .into_any_element(),
+                        None => div()
                             .id("forum-topics")
                             .flex_1()
                             .min_h(px(0.))
                             .overflow_y_scroll()
-                            .children(rows),
-                    ),
+                            .children(rows)
+                            .into_any_element(),
+                    })
+                    .children(place_menu),
             )
             .into_any_element()
     }
@@ -581,7 +659,7 @@ impl MainView {
         }
     }
 
-    fn render_topic_row(
+    pub(super) fn render_topic_row(
         &self,
         peer: PeerKey,
         topic: &TopicItem,
@@ -621,7 +699,26 @@ impl MainView {
             + 2. * lg(UNREAD_PADDING))
         .max(lg(UNREAD_HEIGHT))
         .round();
-        let badge = (topic.unread > 0).then(|| self.count_badge(&badge_text, topic.muted, window));
+        let badge = if topic.unread > 0 {
+            Some(self.count_badge(&badge_text, topic.muted, window))
+        } else {
+            // Never opened, with new messages: a dot in the counter's place.
+            topic.dot.then(|| {
+                div()
+                    .size(px(UNREAD_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(px(TOPIC_DOT)).rounded_full().bg(c(
+                        match (active, topic.muted) {
+                            (true, true) => p.dialogs_unread_bg_muted_active,
+                            (true, false) => p.dialogs_unread_bg_active,
+                            (false, true) => p.dialogs_unread_bg_muted,
+                            (false, false) => p.dialogs_unread_bg,
+                        },
+                    )))
+            })
+        };
         let text_right = lg(TOPIC_PADDING_RIGHT)
             + if badge.is_some() {
                 badge_w + lg(UNREAD_PADDING)
@@ -651,6 +748,7 @@ impl MainView {
         } else {
             0.
         };
+        let lock_right = lg(TOPIC_PADDING_RIGHT) + date_w + lg(DIALOG_DATE_SKIP);
         let lock_fg = if active {
             p.dialogs_unread_bg_muted_active
         } else {
@@ -661,7 +759,7 @@ impl MainView {
                 .absolute()
                 .top(px(TOPIC_NAME_TOP))
                 .right(gpui::px(
-                    lg(TOPIC_PADDING_RIGHT) + date_w + lg(super::DIALOG_SEND_STATE_SKIP)
+                    lock_right + lg(super::DIALOG_SEND_STATE_SKIP)
                         - lg(4.)
                         - crate::icons::icon_width(Icon::PremiumLock, window),
                 ))
@@ -723,7 +821,7 @@ impl MainView {
                     .top(px(TOPIC_TEXT_TOP))
                     .child(b)
             }))
-            .when(topic.pinned && topic.unread == 0, |d| {
+            .when(topic.pinned && topic.unread == 0 && !topic.dot, |d| {
                 d.child(
                     div()
                         .absolute()

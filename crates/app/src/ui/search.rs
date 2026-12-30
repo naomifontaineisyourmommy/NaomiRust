@@ -25,8 +25,8 @@ use super::menus::MenuTag;
 use super::search_in::{self, CalendarBox, FromBox, InChat, Place};
 use super::{Area, MainView, RowUse, c, px, skeleton, text_width};
 use crate::anim::{Simple, ease_in_circ, ease_out_circ, ease_out_quint, linear, mix, value};
-use crate::bridge::Command;
 use crate::bridge::search::{Answer, FoundItem, Request, SearchPeer, Suggest};
+use crate::bridge::{Command, DialogItem, TopicItem};
 use crate::icons::{Icon, icon};
 use crate::one_line::one_line;
 use crate::popup_menu::{Entry, MenuAction, PopupMenu};
@@ -206,6 +206,7 @@ enum Row<'a> {
     Strip,
     Header(String, Option<(String, Link)>),
     Chat(&'a SearchPeer),
+    Topic(&'a TopicItem),
     Global(&'a SearchPeer),
     Found(&'a FoundItem),
     Recent(&'a SearchPeer, Kind),
@@ -241,6 +242,10 @@ pub(super) struct SearchUi {
     pub(super) in_chat: Option<InChat>,
     pub(super) from_box: Option<FromBox>,
     pub(super) calendar: Option<CalendarBox>,
+    /// The field sliding into a forum's bar (`true`) or out of it.
+    pub(super) field: Option<(PeerKey, bool, Simple)>,
+    /// A whole forum is searched: its topics with such names.
+    pub(super) topics: Option<Vec<TopicItem>>,
     /// The day's message came (`Answer::Date`): it opens with the next frame.
     jump: Option<(PeerKey, Option<i32>, Option<i32>)>,
     tab: Tab,
@@ -340,7 +345,7 @@ impl SearchUi {
         self.opened = None;
     }
 
-    fn scope(&self) -> Option<Scope> {
+    pub(super) fn scope(&self) -> Option<Scope> {
         let some = !self.query.is_empty();
         if let Some(inside) = self.inside() {
             let from = inside.from.as_ref().map(|d| d.peer);
@@ -431,6 +436,10 @@ impl SearchUi {
         }
     }
 
+    pub(super) fn query(&self) -> &str {
+        &self.query
+    }
+
     fn rows(&self) -> Vec<Row<'_>> {
         let mut rows = Vec::new();
         let some = !self.query.is_empty();
@@ -443,9 +452,13 @@ impl SearchUi {
             if open { count } else { count.min(COLLAPSED) }
         };
         if let Some(inside) = &self.in_chat {
-            rows.push(Row::Tags);
-            rows.push(Row::SearchIn);
-            rows.push(Row::Place);
+            if let Some(topics) = &self.topics {
+                rows.extend(topics.iter().map(Row::Topic));
+            } else {
+                rows.push(Row::Tags);
+                rows.push(Row::SearchIn);
+                rows.push(Row::Place);
+            }
             if inside.from.is_some() {
                 rows.push(Row::From);
             }
@@ -837,7 +850,16 @@ impl MainView {
         ui.opened = None;
         ui.tab = Tab::Chats;
         ui.waiting_since.set(None);
-        ui.in_chat = Some(inside);
+        let was = match inside.peer {
+            Some(peer) if !self.searching_topic() => self.topic_search_shown(peer),
+            _ => 1.,
+        };
+        let peer = inside.peer;
+        self.search_ui.topics = None;
+        self.search_ui.in_chat = Some(inside);
+        if let Some(peer) = peer.filter(|_| was < 1. && self.searching_topic()) {
+            self.slide_topic_search(peer, was, true);
+        }
     }
 
     fn close_search(&mut self, cx: &mut Context<Self>) {
@@ -882,6 +904,11 @@ impl MainView {
     /// The search closed, the focus back in the chat.
     pub(super) fn leave_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_ui.focused = false;
+        // Out of a forum's bar the field slides.
+        let sliding = (self.forum.as_ref())
+            .map(|f| f.peer)
+            .filter(|_| self.searching_topic())
+            .map(|peer| (peer, self.topic_search_shown(peer)));
         let inside = self.search_ui.in_chat.take();
         if inside.is_some() {
             // Without the slide of the suggestions.
@@ -897,6 +924,9 @@ impl MainView {
             self.search_ui.shown = None;
             self.search_ui.forget();
             self.search_in_left(inside, window, cx);
+        }
+        if let Some((peer, shown)) = sliding {
+            self.slide_topic_search(peer, shown, false);
         }
     }
 
@@ -1507,6 +1537,7 @@ impl MainView {
             Row::Header(..) | Row::SearchIn => lg(HEADER_HEIGHT),
             Row::Place | Row::From => lg(search_in::ROW_HEIGHT) + lg(search_in::LINE),
             Row::Chat(_) | Row::Global(_) | Row::Found(_) => lg(super::DIALOG_ROW_HEIGHT),
+            Row::Topic(_) => lg(super::threads::TOPIC_ROW_HEIGHT),
             Row::Recent(..) => lg(RECENT_HEIGHT),
             Row::Skip => lg(LIST_SKIP),
             Row::Loading => 2. * lg(super::DIALOG_ROW_HEIGHT),
@@ -1565,6 +1596,13 @@ impl MainView {
                 };
                 self.render_search_header(text, link, window, cx)
             }
+            Row::Topic(topic) => match self.forum.as_ref() {
+                Some(forum) => {
+                    let open = forum.active == Some(topic.id) && self.selected == Some(forum.peer);
+                    self.render_topic_row(forum.peer, topic, open, width, window, cx)
+                }
+                None => div().into_any_element(),
+            },
             Row::Chat(peer) => {
                 self.render_dialog_row(&peer.item, false, RowUse::Filtered(peer), window, cx)
             }
@@ -2689,24 +2727,51 @@ impl MainView {
         self.open_menu(e, at, MenuTag::Other);
     }
 
+    /// The right button on a row of the chat list; not `listed`: a chat of an open
+    /// community we are not in.
+    pub(super) fn open_row_menu(&mut self, item: &DialogItem, listed: bool, at: Point<Pixels>) {
+        let peer = SearchPeer {
+            username: None,
+            active_users: None,
+            listed,
+            archived: item.extra.archived,
+            unread: item.unread > 0 || item.extra.marked,
+            contact: item.extra.contact,
+            item: item.clone(),
+        };
+        self.open_list_menu(&peer, false, at);
+    }
+
     /// `Filler::fillContextMenuActions` (a chat's row), or
     /// `fillSearchResultMenuActions` (a found message's).
     pub(super) fn open_list_menu(&mut self, peer: &SearchPeer, message: bool, at: Point<Pixels>) {
         self.remember_found(peer);
         let d = &peer.item;
         let (key, r) = (d.peer, d.rights);
+        // Inside of a community shown as one chat: no archive, pin and folders
+        // (`InsideCollapsedCommunity`).
+        let grouped = d.extra.grouped;
+        let community = d.extra.community.as_ref();
         let stub = |label: &str, icon| Entry::action(label, icon, MenuAction::ChatStub);
         let act = |act| MenuAction::Search(SearchAct::Chat(key, act));
         let channel = key.kind == PeerKind::Channel;
         let group = d.kind == ChatKind::Group;
         let mut e = vec![stub("Open in new window", Icon::MenuNewWindow)];
-        if channel && r.left && !peer.listed {
+        if channel && r.left && !peer.listed && community.is_none() {
             self.open_menu(e, at, MenuTag::Other);
             return;
         }
         e.push(Entry::WideSeparator);
         let service = key == PeerKey::user(tdr_data::SERVICE_NOTIFICATIONS_ID);
-        if peer.archived {
+        if community.is_some() {
+            e.push(Entry::action(
+                "Ungroup",
+                Icon::MenuExpand,
+                MenuAction::Ungroup(key),
+            ));
+        } else if grouped {
+            // Neither archived nor unarchived.
+        } else if peer.archived {
             e.push(Entry::action(
                 "Unarchive",
                 Icon::MenuUnarchive,
@@ -2720,20 +2785,22 @@ impl MainView {
                 act(ChatAction::Archive(true)),
             ));
         }
-        if !message && peer.listed {
+        if !message && peer.listed && !grouped {
             let (label, icon) = if d.pinned {
                 ("Unpin", Icon::MenuUnpin)
             } else {
                 ("Pin", Icon::MenuPin)
             };
-            if peer.archived {
+            // Pinning in the archive and in folders comes later.
+            if peer.archived || self.active_folder != 0 {
                 e.push(stub(label, icon));
             } else {
                 e.push(Entry::action(label, icon, act(ChatAction::Pin(!d.pinned))));
             }
         }
-        if !d.is_saved {
-            e.push(if d.muted {
+        // `addToggleMuteSubmenu`: a forum's topics have their own.
+        if !d.is_saved && !r.forum {
+            e.push(if community.map_or(d.muted, |c| c.muted) {
                 Entry::action("Unmute", Icon::MenuUnmute, MenuAction::ChatMute(key, false))
             } else {
                 Entry::action_submenu(
@@ -2752,7 +2819,7 @@ impl MainView {
                 )
             });
         }
-        if !message && peer.listed && (peer.unread || !r.forum) {
+        if !message && peer.listed && (peer.unread || !r.forum && community.is_none()) {
             e.push(if peer.unread {
                 Entry::action(
                     "Mark as read",
@@ -2767,10 +2834,10 @@ impl MainView {
                 )
             });
         }
-        if peer.listed && self.folders.len() > 1 {
+        if peer.listed && self.folders.len() > 1 && !grouped {
             e.push(stub("Add to folder", Icon::MenuAddToFolder));
         }
-        if message {
+        if message || community.is_some() {
             self.open_menu(e, at, MenuTag::Other);
             return;
         }

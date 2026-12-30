@@ -19,6 +19,7 @@ use crate::bridge::community::{CommunityCard, CommunityView, Requestable};
 use crate::bridge::{Command, DialogItem};
 use crate::icons::{Icon, icon};
 use crate::one_line::one_line;
+use crate::popup_menu::{Entry, MenuAction, PopupMenu};
 use crate::scale::{self, lg, px};
 
 /// `infoProfileTopBarHeightMax`: the photo, the name, the status, the button.
@@ -39,6 +40,7 @@ const ROW_INSET: (f32, f32) = (12., 8.);
 const SKIP: f32 = 6.;
 /// `topBarCommunityInfoButton`.
 const INFO_BUTTON: (f32, f32) = (44., 34.);
+const INFO_PHOTO_LEFT: f32 = 2.;
 
 impl MainView {
     /// The community's data is needed (its box or its list is shown), or no more.
@@ -156,7 +158,25 @@ impl MainView {
         self.communities.insert(peer, view);
     }
 
-    /// The top bar of the open community: the back arrow, the name, its userpic.
+    /// The open community's "⋮" (`Filler::fillCommunityActions`).
+    fn open_community_menu(&mut self, at: gpui::Point<gpui::Pixels>, peer: PeerKey) {
+        let entries = vec![
+            Entry::action(
+                "View community info",
+                Icon::MenuInfo,
+                MenuAction::CommunityInfo(peer),
+            ),
+            Entry::action(
+                "Search",
+                Icon::MenuSearch,
+                MenuAction::CommunitySearch(peer),
+            ),
+        ];
+        self.open_popup(PopupMenu::new(entries, true, at).top_right_origin());
+    }
+
+    /// The top bar of the open community: the back arrow, its userpic, the name,
+    /// "⋮".
     pub(super) fn render_community_bar(
         &self,
         peer: PeerKey,
@@ -192,6 +212,22 @@ impl MainView {
         };
         bar.child(
             div()
+                .id("community-info")
+                .flex_none()
+                .w(px(INFO_BUTTON.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .pl(px(INFO_PHOTO_LEFT))
+                .cursor_pointer()
+                .child(self.chat_userpic(INFO_BUTTON.1, item))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.show_community(peer);
+                    cx.notify();
+                })),
+        )
+        .child(
+            div()
                 .flex_1()
                 .min_w(px(0.))
                 .h_full()
@@ -203,22 +239,23 @@ impl MainView {
                 .text_color(c(p.dialogs_name_fg))
                 .child(one_line(item.name.clone())),
         )
-        .child(
-            div()
-                .id("community-info")
-                .flex_none()
-                .w(px(INFO_BUTTON.0 + 8.))
-                .h_full()
-                .flex()
-                .items_center()
-                .pl(px(6.))
-                .cursor_pointer()
-                .child(self.chat_userpic(INFO_BUTTON.1, item))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.show_community(peer);
-                    cx.notify();
-                })),
-        )
+        .child(self.icon_button(
+            "community-menu",
+            Icon::MenuDots,
+            (super::chrome::TOP_BAR_MENU, super::TOP_BAR_HEIGHT),
+            Some(super::chrome::TOP_BAR_MENU_ICON),
+            (
+                (0., super::chrome::TOP_BAR_RIPPLE_TOP),
+                super::chrome::TOP_BAR_BUTTON,
+            ),
+            (p.menu_icon_fg, p.menu_icon_fg_over),
+            window,
+            cx,
+            move |this, window, _| {
+                let at = window.mouse_position();
+                this.open_community_menu(at, peer);
+            },
+        ))
     }
 
     /// A chat of the community that can be read without being in it.

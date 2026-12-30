@@ -632,7 +632,7 @@ pub enum Update {
     /// A bot's menu button.
     BotMenu {
         peer: PeerKey,
-        menu: Option<(String, String)>,
+        menu: Option<describe::BotMenu>,
     },
     Community(Box<community::CommunityView>),
     /// The chat list of a folder (0: all chats); the window shows the open one's.
@@ -801,8 +801,8 @@ pub struct DialogItem {
 pub struct RowExtra {
     /// A bot with a main mini app: "Open" in its row.
     pub main_app: bool,
-    /// A bot's menu button by the message field: its text and the app's address.
-    pub bot_menu: Option<(String, String)>,
+    /// A bot's menu button by the message field.
+    pub bot_menu: Option<describe::BotMenu>,
     /// A forum's recent topics, the last message's one first (`TopicsView`).
     pub topics: Option<Vec<TopicItem>>,
     /// The first of them is unread and has the last message: a click on the two
@@ -812,6 +812,14 @@ pub struct RowExtra {
     pub linked: Option<PeerKey>,
     /// The row of a whole community.
     pub community: Option<CommunityRow>,
+    /// Its community is one row of the list: the chat is inside
+    /// (`InsideCollapsedCommunity`).
+    pub grouped: bool,
+    pub archived: bool,
+    /// A person in the contacts.
+    pub contact: bool,
+    /// Marked as unread by hand.
+    pub marked: bool,
 }
 
 /// The second line of a community's row (`ComposeCommunityListEntryText`).
@@ -821,6 +829,8 @@ pub struct CommunityRow {
     pub names: Vec<(String, bool)>,
     /// How many chats we are not in.
     pub more: i32,
+    /// Its own notifications are off (`muted` of the row is about its badge).
+    pub muted: bool,
 }
 
 /// Our place in a chat, for its menu (`Window::Filler`'s checks).
@@ -1005,7 +1015,14 @@ fn account_state(store: &Storage, ctx: &Context) -> AccountState {
             PeerKind::Channel if row.broadcast => ctx.mute_broadcasts,
             _ => ctx.mute_chats,
         };
-        let muted = row.mute_until.map_or(default_mute, i64::from) > ctx.now;
+        // A community's say, and its place in the main list (`chatsListFor`).
+        let linked = (unread > 0 || row.mark)
+            .then(|| store.peer(row.peer).ok().flatten())
+            .flatten()
+            .and_then(|p| describe::peer_info(&p).linked_community);
+        let archived = archived && !linked.is_some_and(|id| community::is_collapsed(store, id));
+        let mute = row.mute_until.or_else(|| community_mute(store, linked));
+        let muted = mute.map_or(default_mute, i64::from) > ctx.now;
         let mut muted_part = if muted { unread } else { 0 };
         let megagroup = row.peer.kind == PeerKind::Channel && !row.broadcast;
         if unread > 0
@@ -1169,7 +1186,7 @@ fn chat_traits(store: &Storage, d: &DialogView, ctx: &Context) -> ChatTraits {
         PeerKind::Chat => ChatKind::Group,
         _ => info.kind,
     };
-    let muted = muted(d, kind, ctx);
+    let muted = muted(store, d, &info, kind, ctx);
     let (unread, unread_muted) = if info.forum {
         let topics = forum_unread(store, ctx, d.dialog.peer, d.dialog.unread_count, muted);
         (topics.topics > 0, topics.unmuted == 0)
@@ -1188,14 +1205,30 @@ fn chat_traits(store: &Storage, d: &DialogView, ctx: &Context) -> ChatTraits {
     }
 }
 
-/// Notifications of the chat are off (its own setting, else the default of its kind).
-fn muted(d: &DialogView, kind: ChatKind, ctx: &Context) -> bool {
+/// Notifications of the chat are off (its own setting, else its community's, else
+/// the default of its kind: `NotifySettings::isMuted`).
+fn muted(
+    store: &Storage,
+    d: &DialogView,
+    info: &describe::PeerInfo,
+    kind: ChatKind,
+    ctx: &Context,
+) -> bool {
     let default_mute = match kind {
         ChatKind::User | ChatKind::Bot => ctx.mute_users,
         ChatKind::Group => ctx.mute_chats,
         ChatKind::Channel => ctx.mute_broadcasts,
     };
-    d.dialog.mute_until.map_or(default_mute, i64::from) > ctx.now
+    d.dialog
+        .mute_until
+        .or_else(|| community_mute(store, info.linked_community))
+        .map_or(default_mute, i64::from)
+        > ctx.now
+}
+
+/// `CommunityFallback`: what the chat's community says about notifications.
+fn community_mute(store: &Storage, community: Option<i64>) -> Option<i32> {
+    store.own_mute(PeerKey::channel(community?)).ok().flatten()
 }
 
 /// The time a chat is sorted by (`adjustedChatListTimeId`: a draft lifts it).
@@ -2030,6 +2063,10 @@ pub struct TopicItem {
     pub last: LastLine,
     pub time: String,
     pub unread: i32,
+    /// Never opened, with messages newer than what was read in the forum: a dot in
+    /// place of the counter (`ForumTopic::chatListBadgesState`).
+    pub dot: bool,
+    /// By its own setting, else as its forum is.
     pub muted: bool,
     pub pinned: bool,
     pub closed: bool,
@@ -3050,7 +3087,8 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
     let is_channel = kind == ChatKind::Channel;
     // A forum counts its unread topics, nothing until they came.
     let forum_unread = info.forum.then(|| {
-        forum_unread(store, ctx, peer, d.dialog.unread_count, muted(d, kind, ctx)).badge()
+        let muted = muted(store, d, &info, kind, ctx);
+        forum_unread(store, ctx, peer, d.dialog.unread_count, muted).badge()
     });
     let last = d.top.as_ref().map(|m| {
         let info = describe::message_info(m);
@@ -3092,7 +3130,7 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
         .as_ref()
         .filter(|m| m.out && !is_saved && !is_channel)
         .map(|m| m.id <= d.dialog.read_outbox_max_id);
-    let muted = muted(d, kind, ctx);
+    let muted = muted(store, d, &info, kind, ctx);
     // The full info of a group or channel, when loaded (gifts, discussion,
     // reactions).
     let full = matches!(peer.kind, PeerKind::Channel | PeerKind::Chat)
@@ -3201,7 +3239,7 @@ fn dialog_item(store: &Storage, d: &DialogView, ctx: &Context) -> DialogItem {
         } else {
             full.as_ref().map(|f| f.reactions.clone())
         },
-        extra: row_extra(store, d, &info, is_saved || is_replies, ctx),
+        extra: row_extra(store, d, &info, is_saved || is_replies, muted, ctx),
     }
 }
 
@@ -3213,6 +3251,7 @@ fn row_extra(
     d: &DialogView,
     info: &describe::PeerInfo,
     own: bool,
+    muted: bool,
     ctx: &Context,
 ) -> RowExtra {
     let peer = d.dialog.peer;
@@ -3238,6 +3277,12 @@ fn row_extra(
     if let (Some(at), Some(topics)) = (front, &mut topics) {
         topics[..=at].rotate_right(1);
     }
+    let forum = ForumState {
+        manage: info.manage_topics,
+        muted,
+        member: !info.left,
+        read_inbox: d.dialog.read_inbox_max_id,
+    };
     RowExtra {
         main_app: info.main_app && !own,
         bot_menu: (info.kind == ChatKind::Bot && !own)
@@ -3252,11 +3297,15 @@ fn row_extra(
         topics: topics.map(|topics| {
             topics
                 .iter()
-                .map(|t| topic_item(t, info.manage_topics, LastLine::default(), String::new()))
+                .map(|t| topic_item(t, forum, LastLine::default(), String::new()))
                 .collect()
         }),
         linked: info.linked_community.map(PeerKey::channel),
         community: None,
+        grouped: (info.linked_community).is_some_and(|id| community::is_collapsed(store, id)),
+        archived: d.dialog.folder_id == tdr_data::ARCHIVE_FOLDER,
+        contact: info.contact,
+        marked: d.dialog.unread_mark,
     }
 }
 
@@ -4939,15 +4988,6 @@ fn in_chat_list(d: &DialogView) -> bool {
     })
 }
 
-/// A community's own entry, not a chat.
-fn is_community(d: &DialogView) -> bool {
-    d.dialog.peer.kind == PeerKind::Channel
-        && d.top.is_none()
-        && d.peer
-            .as_ref()
-            .is_some_and(|p| describe::peer_info(p).community.is_some())
-}
-
 fn send_dialogs(
     store: &Storage,
     shown: usize,
@@ -4955,39 +4995,50 @@ fn send_dialogs(
     tx: &mpsc::UnboundedSender<Update>,
 ) -> anyhow::Result<()> {
     let ctx = Context::load(store);
-    let listed = in_chat_list;
-    // Folders pick from every chat: their badges, and the open folder's list.
-    let everything: Vec<DialogView> = if folders.any() {
-        let mut all = store.dialogs(0, ALL_DIALOGS)?;
-        all.extend(store.dialogs(1, ALL_DIALOGS)?);
-        all.retain(|d| listed(d) && !is_community(d));
-        all
+    // Folders pick from every chat, and a community's chats may be archived.
+    let mut all = store.dialogs(0, ALL_DIALOGS)?;
+    all.extend(store.dialogs(tdr_data::ARCHIVE_FOLDER, ALL_DIALOGS)?);
+    all.retain(in_chat_list);
+    let groups = community::Groups::new(store, all)?;
+    let everything = &groups.chats;
+    let traits: Vec<ChatTraits> = if folders.any() {
+        (everything.iter())
+            .map(|d| chat_traits(store, d, &ctx))
+            .collect()
     } else {
         Vec::new()
     };
-    let traits: Vec<ChatTraits> = (everything.iter())
-        .map(|d| chat_traits(store, d, &ctx))
-        .collect();
     let items: Vec<DialogItem> = match folders.filter(folders.active) {
-        None => community::grouped(store, &ctx, shown)?,
+        None => groups.main_list(store, &ctx, shown),
         Some(filter) => {
             // The folder's pinned chats first, in its order, then by time
             // (`Dialogs::MainList` of the filter).
-            let mut picked: Vec<(usize, &DialogView)> = everything
+            let pin_of = |peer| {
+                (filter.pinned.iter())
+                    .position(|p| *p == peer)
+                    .unwrap_or(usize::MAX)
+            };
+            let mut picked: Vec<(usize, i32, DialogItem)> = everything
                 .iter()
                 .zip(&traits)
                 .filter(|(_, t)| filter.contains(t))
                 .map(|(d, _)| {
-                    let pin = filter.pinned.iter().position(|p| *p == d.dialog.peer);
-                    (pin.unwrap_or(usize::MAX), d)
+                    let item = dialog_item(store, d, &ctx);
+                    (pin_of(d.dialog.peer), list_time(d), item)
                 })
                 .collect();
-            picked.sort_by(|a, b| a.0.cmp(&b.0).then(list_time(b.1).cmp(&list_time(a.1))));
+            // A community is in a folder only when chosen for it.
+            for (peer, time, item) in groups.rows(store, &ctx) {
+                if filter.has(peer) {
+                    picked.push((pin_of(peer), time, item));
+                }
+            }
+            picked.sort_by_key(|(pin, time, _)| (*pin, std::cmp::Reverse(*time)));
             picked
                 .into_iter()
-                .map(|(pin, d)| DialogItem {
+                .map(|(pin, _, item)| DialogItem {
                     pinned: pin != usize::MAX,
-                    ..dialog_item(store, d, &ctx)
+                    ..item
                 })
                 .collect()
         }
@@ -4996,6 +5047,13 @@ fn send_dialogs(
         folder: folders.active,
         list: items,
     });
+    // The main list has the archived chats of its communities too.
+    let main: Vec<ChatTraits> = (everything.iter().zip(&traits))
+        .map(|(d, t)| ChatTraits {
+            archived: t.archived && !groups.inside(d.dialog.peer),
+            ..*t
+        })
+        .collect();
     // The column: "All chats" and the folders, with their unread chats.
     let column: Vec<FolderItem> = if folders.any() {
         folders
@@ -5006,7 +5064,7 @@ fn send_dialogs(
                     id: 0,
                     title: "All chats".into(),
                     icon: FilterIcon::All,
-                    badge: filters::unread_badge(traits.iter(), None),
+                    badge: filters::unread_badge(main.iter(), None),
                 },
                 FilterEntry::Folder(f) => FolderItem {
                     id: f.id,
@@ -5024,16 +5082,15 @@ fn send_dialogs(
         let _ = tx.send(Update::Folders(column));
     }
     community::send(store, &folders.communities, tx)?;
-    let archive = archive_info(store)?;
+    let archive = archive_info(store, &groups)?;
     if folders.archive_sent.as_ref() != Some(&archive) {
         folders.archive_sent = Some(archive.clone());
         let _ = tx.send(Update::Archive(archive));
     }
     if folders.archive_open {
-        let list = store
-            .dialogs(tdr_data::ARCHIVE_FOLDER, folders.archive_shown)?
-            .iter()
-            .filter(|d| listed(d))
+        let list = groups
+            .archived()
+            .take(folders.archive_shown)
             .map(|d| dialog_item(store, d, &ctx))
             .collect();
         let _ = tx.send(Update::Dialogs {
@@ -5057,9 +5114,11 @@ const ARCHIVE_SCAN: usize = 1000;
 /// The archive's row from the cache (`Folder::lastHistories`,
 /// `ComposeFolderListEntryText`): the 8 latest chats by their last message, the
 /// last of them left out when only one more would follow ("and 2 more chats").
-fn archive_info(store: &Storage) -> anyhow::Result<Option<ArchiveInfo>> {
-    let mut list = store.dialogs(tdr_data::ARCHIVE_FOLDER, ARCHIVE_SCAN)?;
-    list.retain(in_chat_list);
+fn archive_info(
+    store: &Storage,
+    groups: &community::Groups,
+) -> anyhow::Result<Option<ArchiveInfo>> {
+    let mut list: Vec<&DialogView> = groups.archived().take(ARCHIVE_SCAN).collect();
     if list.is_empty() {
         return Ok(None);
     }
@@ -5070,6 +5129,7 @@ fn archive_info(store: &Storage) -> anyhow::Result<Option<ArchiveInfo>> {
         .meta_i64(tdr_data::ARCHIVE_COUNT_KEY)?
         .unwrap_or(0)
         .max(0) as usize)
+        .saturating_sub(groups.archived_inside())
         .max(list.len());
     let unread_of = |d: &DialogView| d.dialog.unread_count > 0 || d.dialog.unread_mark;
     let unread = list.iter().filter(|d| unread_of(d)).count() as u32;
@@ -5420,11 +5480,7 @@ fn topic_items(
     ctx: &Context,
 ) -> Vec<TopicItem> {
     let now = Local::now();
-    let manage = store
-        .peer(peer)
-        .ok()
-        .flatten()
-        .is_some_and(|p| describe::peer_info(&p).manage_topics);
+    let forum = ForumState::load(store, peer, ctx);
     topics
         .iter()
         .filter(|t| !t.hidden || t.id == 1)
@@ -5449,12 +5505,40 @@ fn topic_items(
                 .as_ref()
                 .map(|m| present::dialogs_date(m.date, now))
                 .unwrap_or_default();
-            topic_item(t, manage, last, time)
+            topic_item(t, forum, last, time)
         })
         .collect()
 }
 
-fn topic_item(t: &tdr_data::Topic, manage: bool, last: LastLine, time: String) -> TopicItem {
+/// What a forum's topics take from it.
+#[derive(Clone, Copy, Default)]
+struct ForumState {
+    /// We may close and reopen topics.
+    manage: bool,
+    muted: bool,
+    member: bool,
+    read_inbox: i32,
+}
+
+impl ForumState {
+    fn load(store: &Storage, peer: PeerKey, ctx: &Context) -> Self {
+        let Some(row) = store.peer(peer).ok().flatten() else {
+            return Self::default();
+        };
+        let info = describe::peer_info(&row);
+        let mute = (store.own_mute(peer).ok().flatten())
+            .or_else(|| community_mute(store, info.linked_community));
+        let marks = store.read_marks(peer).ok().flatten();
+        Self {
+            manage: info.manage_topics,
+            muted: mute.map_or(ctx.mute_chats, i64::from) > ctx.now,
+            member: !info.left,
+            read_inbox: marks.map_or(0, |(_, inbox, _)| inbox),
+        }
+    }
+}
+
+fn topic_item(t: &tdr_data::Topic, forum: ForumState, last: LastLine, time: String) -> TopicItem {
     TopicItem {
         id: t.id,
         title: t.title.clone(),
@@ -5464,11 +5548,12 @@ fn topic_item(t: &tdr_data::Topic, manage: bool, last: LastLine, time: String) -
         last,
         time,
         unread: t.unread,
-        muted: t.muted,
+        dot: t.unread == 0 && t.read_inbox < 2 && forum.member && t.top_message > forum.read_inbox,
+        muted: if t.own_mute { t.muted } else { forum.muted },
         pinned: t.pinned,
         closed: t.closed,
         // `ForumTopic::canToggleClosed`.
-        can_write: !t.closed || manage || t.my,
+        can_write: !t.closed || forum.manage || t.my,
     }
 }
 
@@ -8915,10 +9000,30 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
 /// The demo's community.
 const DEMO_COMMUNITY: i64 = 700;
 
+/// The demo bot's commands.
+fn demo_bot_menu() -> describe::BotMenu {
+    let command = |command: &str, description: &str| describe::BotCommand {
+        command: command.into(),
+        description: description.into(),
+    };
+    describe::BotMenu {
+        commands: vec![
+            command("start", "start the bot"),
+            command("help", "what the bot can do"),
+            command("settings", "language, notifications and other settings"),
+            command("status", "show the state of your orders"),
+            command("stats", "your numbers for the last month"),
+            command("cancel", "stop the current operation"),
+        ],
+        ..Default::default()
+    }
+}
+
 /// The topics of the demo's forum.
 fn demo_topics() -> Vec<TopicItem> {
     let now = Local::now().timestamp() as i32;
     let topic = |id: i32, title: &str, color: i32, text: &str, unread: i32| TopicItem {
+        dot: id == 9,
         id,
         title: title.into(),
         icon_color: color,
@@ -8931,7 +9036,7 @@ fn demo_topics() -> Vec<TopicItem> {
         },
         time: present::dialogs_date(now - id * 3600, Local::now()),
         unread,
-        muted: false,
+        muted: matches!(id, 7 | 9),
         pinned: id == 2,
         closed: id == 11,
         can_write: id != 11,
@@ -9378,8 +9483,7 @@ pub fn start_demo(
                 }),
                 extra: RowExtra {
                     main_app: *kind == ChatKind::Bot,
-                    bot_menu: (*kind == ChatKind::Bot)
-                        .then(|| ("Open".into(), "https://telegram.org".into())),
+                    bot_menu: (*kind == ChatKind::Bot).then(demo_bot_menu),
                     topics: (*name == "Design Team").then(|| {
                         let mut topics = demo_topics();
                         topics.sort_by_key(|t| t.id != 7);

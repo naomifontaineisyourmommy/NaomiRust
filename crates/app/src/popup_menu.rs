@@ -159,6 +159,12 @@ pub enum MenuAction {
     ChatMute(PeerKey, bool),
     ChatLeave(PeerKey),
     ChatStub,
+    /// A community's menus: "Ungroup", "View community info", "Search".
+    Ungroup(PeerKey),
+    CommunityInfo(PeerKey),
+    CommunitySearch(PeerKey),
+    /// "Search" of a forum's "⋮".
+    ForumSearch(PeerKey),
     /// The archive menu's other items (a new window, collapsing, marking read, its
     /// settings and the hint box come later).
     ArchiveStub,

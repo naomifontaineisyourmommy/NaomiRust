@@ -377,7 +377,7 @@ impl RecordUi {
     }
 }
 
-fn mix_color(a: Color, b: Color, t: f32) -> Color {
+pub(super) fn mix_color(a: Color, b: Color, t: f32) -> Color {
     let t = t.clamp(0., 1.);
     let ch = |shift: u32| {
         let x = ((a.0 >> shift) & 0xff) as f32;

@@ -261,6 +261,8 @@ pub struct Topic {
     pub muted: bool,
     /// Muted or not by its own setting; else as its forum is.
     pub own_mute: bool,
+    /// Read up to this message; 0 or 1: never opened.
+    pub read_inbox: i32,
     /// We created it.
     pub my: bool,
 }
@@ -1614,7 +1616,14 @@ impl Sync {
         let Some(input) = self.input_peer(peer) else {
             return Ok(());
         };
-        let notify: enums::InputNotifyPeer = types::InputNotifyPeer { peer: input }.into();
+        let community = self
+            .is_community(peer)
+            .then(|| self.input_community(peer))
+            .flatten();
+        let notify: enums::InputNotifyPeer = match community {
+            Some(community) => types::InputNotifyCommunity { community }.into(),
+            None => types::InputNotifyPeer { peer: input }.into(),
+        };
         let enums::PeerNotifySettings::PeerNotifySettings(now) = self
             .client
             .invoke(&functions::account::GetNotifySettings {
@@ -2920,6 +2929,9 @@ fn apply_update(
                 enums::NotifyPeer::NotifyPeer(p) => {
                     w.set_mute_until(convert::peer_key(&p.peer), mute)?;
                 }
+                enums::NotifyPeer::NotifyCommunity(c) => {
+                    w.set_mute_until(PeerKey::channel(c.community_id), mute)?;
+                }
                 enums::NotifyPeer::NotifyUsers => {
                     w.set_meta_i64(MUTE_USERS, mute.unwrap_or(0).into())?
                 }
@@ -3091,6 +3103,7 @@ fn topic_of(topic: &enums::ForumTopic, now: i32) -> Option<Topic> {
         hidden: f.hidden,
         muted: convert::mute_until(&f.notify_settings).is_some_and(|u| u > now),
         own_mute: convert::mute_until(&f.notify_settings).is_some(),
+        read_inbox: f.read_inbox_max_id,
         my: f.my,
     })
 }

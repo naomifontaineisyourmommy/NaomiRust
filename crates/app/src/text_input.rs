@@ -1335,7 +1335,7 @@ impl TextInput {
             cx.propagate();
             return;
         }
-        if self.suggest_key(crate::emoji_suggest::Key::Arrow(-1), cx) {
+        if self.suggest_key(crate::emoji_suggest::Key::Line(-1), cx) {
             return;
         }
         if self.content.is_empty() {
@@ -1352,7 +1352,7 @@ impl TextInput {
             cx.propagate();
             return;
         }
-        if self.suggest_key(crate::emoji_suggest::Key::Arrow(1), cx) {
+        if self.suggest_key(crate::emoji_suggest::Key::Line(1), cx) {
             return;
         }
         if self.content.is_empty() {

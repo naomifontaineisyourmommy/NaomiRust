@@ -422,6 +422,15 @@ impl Storage {
         Ok(out)
     }
 
+    /// The chat's own mute time (`None`: it has no setting of its own).
+    pub fn own_mute(&self, key: PeerKey) -> Result<Option<i32>> {
+        self.conn
+            .prepare_cached("SELECT mute_until FROM dialogs WHERE kind = ?1 AND id = ?2")?
+            .query_row(params![key.kind as i64, key.id], |r| r.get(0))
+            .optional()
+            .map(Option::flatten)
+    }
+
     /// The chat is in the cached chat list (tdesktop's `folderKnown`).
     pub fn has_dialog(&self, key: PeerKey) -> Result<bool> {
         self.conn

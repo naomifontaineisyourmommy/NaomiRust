@@ -1485,16 +1485,43 @@ pub fn full_wallpaper(raw: &Option<(i32, Vec<u8>)>) -> Option<Wallpaper> {
     }
 }
 
-/// The cached full info (`Storage::peer_full`).
-/// The menu button of a bot that opens its mini app (`userFull.bot_info`'s
-/// `botMenuButton`): its text and address.
-pub fn bot_menu(raw: &Option<(i32, Vec<u8>)>) -> Option<(String, String)> {
+/// The button by a bot's message field (`UserData::botInfo`): its mini app's, or
+/// "Menu" with the bot's commands.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BotMenu {
+    pub text: String,
+    /// The mini app (empty: the button shows the commands).
+    pub url: String,
+    pub commands: Vec<BotCommand>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BotCommand {
+    /// Without the slash.
+    pub command: String,
+    pub description: String,
+}
+
+/// From the cached full info (`Storage::peer_full`, `userFull.bot_info`); `None`
+/// without an app and commands.
+pub fn bot_menu(raw: &Option<(i32, Vec<u8>)>) -> Option<BotMenu> {
     let enums::UserFull::UserFull(full) = parse::<enums::UserFull>(raw)?;
     let enums::BotInfo::BotInfo(info) = full.bot_info.as_ref()?;
-    match info.menu_button.as_ref()? {
-        enums::BotMenuButton::BotMenuButton(b) => Some((b.text.clone(), b.url.clone())),
-        _ => None,
-    }
+    let (text, url) = match info.menu_button.as_ref() {
+        Some(enums::BotMenuButton::BotMenuButton(b)) => (b.text.clone(), b.url.clone()),
+        _ => Default::default(),
+    };
+    let commands: Vec<BotCommand> = (info.commands.iter().flatten())
+        .map(|enums::BotCommand::BotCommand(c)| BotCommand {
+            command: c.command.clone(),
+            description: c.description.clone(),
+        })
+        .collect();
+    (!url.is_empty() || !commands.is_empty()).then_some(BotMenu {
+        text,
+        url,
+        commands,
+    })
 }
 
 /// A chat of a community (`communityPeer`).

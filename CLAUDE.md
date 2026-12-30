@@ -562,8 +562,16 @@
 - Communities: `tdr_data::community`, `bridge/community.rs` (`grouped` makes one row of a
   collapsed one, `CommunityView`), `ui/community.rs` (its list in place of the chats, its box, the
   service card). Demo: `--community` (one row), "Telegram Tips" belongs to it.
-- Search inside a topic is a column of its own beside the narrow list (`render_topic_search`,
-  `searching_topic`).
+  Grouping is only a view (`community::Groups`): the server keeps the flag and each chat's
+  archive state. Row flags for menus are in `RowExtra` (`grouped`, `archived`, ...), the
+  menu of the list's rows is `open_row_menu`. Don't toggle "Show as One Chat" on the real
+  account in checks: it changes the server's state.
+- Search in a forum or a topic is a field sliding into the topics column's bar
+  (`topic_search_shown`, `slide_topic_search`); a whole forum shows its topics until
+  something is typed. The narrow list's background and the bar at the forum's row follow
+  `forum_shown_now` (`list_bg`, `render_topics_bar`).
+- Bot commands ("Menu" without an app, a typed "/"): `ui/bot_commands.rs`; the field hands
+  its keys over through `Suggest::list_keys` while `list_open`.
 - Deleted messages fall apart (`ui/dissolve.rs`): `Update::Deleted` names them before the list
   without them comes; rows are captured with GPUI patch 11, so what a row paints must stay inside
   `note_painted`. Texts sent by bot keyboards get a local echo like typed ones.

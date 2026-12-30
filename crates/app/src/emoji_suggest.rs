@@ -71,6 +71,9 @@ pub struct Suggest {
     pub refreshed: bool,
     /// A whole-field word waiting for `exact_due`.
     pending: Option<(Query, usize, usize)>,
+    /// A list over the field (a bot's commands) takes its keys while shown.
+    pub list_open: bool,
+    pub list_keys: Vec<Key>,
     /// A `:` query selects its first row (`selectFirstResult`).
     select_first: bool,
 }
@@ -218,6 +221,10 @@ impl Suggest {
 
     /// `handleKeyEvent` for Enter, Tab and the arrows (`delta` -1 or 1).
     pub fn key(&mut self, key: Key) -> KeyResult {
+        if self.list_open && !matches!(key, Key::Arrow(_)) {
+            self.list_keys.push(key);
+            return KeyResult::Consumed;
+        }
         if !self.visible() {
             return KeyResult::Ignored;
         }
@@ -234,7 +241,7 @@ impl Suggest {
                 }
                 chosen(self)
             }
-            Key::Arrow(delta) => {
+            Key::Arrow(delta) | Key::Line(delta) => {
                 if delta < 0 && self.selected.is_none() {
                     return KeyResult::Ignored;
                 }
@@ -256,11 +263,14 @@ impl Suggest {
 }
 
 /// Keys the suggestions take.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Enter,
     Tab,
+    /// Left and right.
     Arrow(i32),
+    /// Up and down.
+    Line(i32),
 }
 
 /// `emojiSuggestionSize`, `emojiSuggestionsScrolledWidth` (style pixels).

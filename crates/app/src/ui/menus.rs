@@ -153,8 +153,8 @@ impl MainView {
         let service = peer == PeerKey::user(tdr_data::SERVICE_NOTIFICATIONS_ID);
         let stub = |label: &str, icon: Icon| Entry::action(label, icon, MenuAction::ChatStub);
         let mut entries = Vec::new();
-        // `addToggleMuteSubmenu`: not in Saved Messages.
-        if !chat.is_saved {
+        // `addToggleMuteSubmenu`: not in Saved Messages and forums.
+        if !chat.is_saved && !r.forum {
             if chat.muted {
                 let left = chat
                     .mute_until
@@ -196,6 +196,20 @@ impl MainView {
                 stub("View group info", Icon::MenuInfo)
             });
         }
+        // `addViewAsMessages`, `addSearchTopics`.
+        if r.forum {
+            entries.push(stub("View as Messages", Icon::MenuAsMessages));
+            let topics = (self.forum.as_ref())
+                .filter(|f| f.peer == peer)
+                .and_then(|f| f.topics.as_ref());
+            if topics.is_some_and(|t| t.len() > 1) {
+                entries.push(Entry::action(
+                    "Search",
+                    Icon::MenuSearch,
+                    MenuAction::ForumSearch(peer),
+                ));
+            }
+        }
         // `addManageChat`: admins.
         if !user && r.admin && !r.left {
             entries.push(stub(
@@ -221,7 +235,8 @@ impl MainView {
         // `addCreatePoll`: groups we are in, channels we post to, bots.
         let polls = match chat.kind {
             K::Bot => true,
-            K::Group => !r.left,
+            // A forum's are made in its topics.
+            K::Group => !r.left && !r.forum,
             K::Channel => r.can_post && !r.left,
             K::User => false,
         };
@@ -243,8 +258,11 @@ impl MainView {
         // message loaded.
         let has_messages =
             self.selected == Some(peer) && self.messages.iter().any(|m| m.service.is_none());
-        if !r.noforwards && has_messages {
+        if !r.noforwards && (has_messages || r.forum) {
             entries.push(stub("Export chat history", Icon::MenuExport));
+        }
+        if r.forum {
+            entries.push(Entry::WideSeparator);
         }
         // `addReport`: groups and channels we did not make.
         if !user && !r.creator {
@@ -252,7 +270,7 @@ impl MainView {
         }
         // `addClearHistory`.
         let clear = if peer.kind == tdr_data::tdr_storage::PeerKind::Channel {
-            !r.left && (r.delete_messages || (supergroup && !r.public))
+            !r.forum && !r.left && (r.delete_messages || (supergroup && !r.public))
         } else {
             true
         };
@@ -1192,6 +1210,12 @@ impl MainView {
                 self.clear_messages_selection(window, cx);
             }
             MenuAction::ArchiveSearch => self.search_in_archive(window, cx),
+            MenuAction::Ungroup(peer) => {
+                self.layers.show_layer(super::layers::LayerBox::Ungroup(peer));
+            }
+            MenuAction::CommunityInfo(peer) => self.show_community(peer),
+            MenuAction::CommunitySearch(peer) => self.search_in_community(peer, window, cx),
+            MenuAction::ForumSearch(peer) => self.search_in_forum(peer, window, cx),
             MenuAction::AddContact
             | MenuAction::AddToCalendar
             | MenuAction::ViewProfile(_)

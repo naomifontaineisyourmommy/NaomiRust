@@ -23,7 +23,7 @@ use super::layers::LayerBox;
 use super::message_actions::name_matches;
 use super::threads::ThreadKind;
 use super::{Area, MainView, c, px, text_width};
-use crate::anim::{Simple, ease_out_quint};
+use crate::anim::{Simple, ease_out_circ, ease_out_quint};
 use crate::bridge::search::Request;
 use crate::bridge::{Command, DialogItem, TopicItem};
 use crate::icons::{Icon, icon};
@@ -225,6 +225,9 @@ fn place_tags(widths: &[f32], room: f32, line: f32, skip: (f32, f32)) -> (Vec<(f
     let height = if at.is_empty() { 0. } else { y + line };
     (at, height)
 }
+
+/// `slideWrapDuration`: the field in a forum's bar.
+const FIELD_SLIDE: f32 = 150.;
 
 /// "Show messages from".
 pub(super) struct FromBox {
@@ -530,7 +533,7 @@ impl MainView {
             let forum = self.forum.as_ref().is_some_and(|f| f.peer == peer);
             // A topic is searched beside the narrow chat list, in the place of the
             // topics (`_childList` with its own search).
-            if self.forum.is_some() && !(forum && topic.is_some()) {
+            if self.forum.is_some() && !forum {
                 self.close_forum(cx);
             }
             self.close_archive(cx);
@@ -591,7 +594,12 @@ impl MainView {
         cx.notify();
     }
 
-    /// A forum's topic is searched: the narrow chat list stays, the search is where
+    /// The field stands in a forum's bar (or leaves it).
+    pub(super) fn topic_field_shown(&self) -> bool {
+        self.searching_topic() || self.forum.is_some() && self.topic_search_animating()
+    }
+
+    /// A forum or its topic is searched: the narrow chat list stays, the search is where
     /// the topics were.
     pub(super) fn searching_topic(&self) -> bool {
         let inside = self.search_ui.in_chat.as_ref();
@@ -599,55 +607,72 @@ impl MainView {
             && (self.forum.as_ref()).is_some_and(|f| inside.is_some_and(|i| i.peer == Some(f.peer)))
     }
 
-    /// Its column: the back arrow (to the topics) and the field over the results.
-    pub(super) fn render_topic_search(
+    /// How much of the topics' search field is in their bar (`_searchShown`).
+    pub(super) fn topic_search_shown(&self, forum: PeerKey) -> f32 {
+        let on = self.searching_topic();
+        match &self.search_ui.field {
+            Some((peer, to, shown)) if *peer == forum && *to == on => shown.value(),
+            _ if on => 1.,
+            _ => 0.,
+        }
+    }
+
+    pub(super) fn topic_search_animating(&self) -> bool {
+        (self.search_ui.field.as_ref()).is_some_and(|(_, _, shown)| shown.animating())
+    }
+
+    /// The field comes or goes (`slideWrapDuration`).
+    pub(super) fn slide_topic_search(&mut self, forum: PeerKey, from: f32, on: bool) {
+        let shown = Simple::new(from, f32::from(on), FIELD_SLIDE, ease_out_circ);
+        self.search_ui.field = Some((forum, on, shown));
+    }
+
+    /// The results are in the topics' place: for a whole forum only once something
+    /// is asked (`WidgetState::Filtered`).
+    pub(super) fn topic_search_results(&mut self, forum: PeerKey) -> bool {
+        if !self.searching_topic() {
+            return false;
+        }
+        let ui = &mut self.search_ui;
+        let whole = (ui.in_chat.as_ref()).is_some_and(|i| i.topic.is_none());
+        let asked = ui.scope().is_some();
+        let known = (self.forum.as_ref())
+            .filter(|f| whole && f.peer == forum)
+            .and_then(|f| f.topics.as_ref());
+        ui.topics = known.map(|topics| {
+            topics
+                .iter()
+                .filter(|t| !ui.query().is_empty() && name_matches(&t.title, ui.query()))
+                .cloned()
+                .collect()
+        });
+        !whole || asked
+    }
+
+    /// "Search" of a forum's menu (`searchInChat` with its topics open).
+    pub(super) fn search_in_forum(
         &mut self,
-        width: f32,
+        peer: PeerKey,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let p = self.palette();
-        let field = self.render_search(window, cx);
-        let bar = div()
-            .flex_none()
-            .relative()
-            .h(px(super::TOP_BAR_HEIGHT))
-            .w_full()
-            .flex()
-            .items_center()
-            .child(
-                div()
-                    .id("topic-search-back")
-                    .flex_none()
-                    .w(px(super::BACK_WIDTH))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .pl(px(super::BACK_ICON_LEFT))
-                    .cursor_pointer()
-                    .child(icon(Icon::Back, p.box_title_close_fg, window))
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_click(cx.listener(|this, _, window, cx| this.leave_search(window, cx))),
-            )
-            .child(div().flex_1().min_w(px(0.)).pr(px(11.)).child(field));
-        div()
-            .relative()
-            .w(gpui::px(width))
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(c(p.dialogs_bg))
-            .child(bar)
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_hidden()
-                    .children(self.render_search_panel(width, window, cx)),
-            )
-            .children(self.render_place_menu(lg(super::TOP_BAR_HEIGHT), window, cx))
-            .into_any_element()
+    ) {
+        if let Some(item) = self.chat_item(peer).cloned() {
+            self.extra_chats.insert(peer, item);
+        }
+        self.open_forum(peer, cx);
+        self.start_search_in(InChat {
+            peer: Some(peer),
+            community: None,
+            topic: None,
+            place: Place::Chat,
+            from: None,
+            tags: Vec::new(),
+            forum: true,
+            menu: None,
+        });
+        self.ask_search(false, cx);
+        window.focus(&self.search.focus_handle(cx));
+        cx.notify();
     }
 
     /// "Search" in the open archive's menu.
@@ -1298,7 +1323,7 @@ impl MainView {
         let colors = (p.dialogs_menu_icon_fg, p.dialogs_menu_icon_fg_over);
         let mut out = Vec::new();
         // Beside the narrow list the cross stands in the calendar's place.
-        if !has_text && !self.searching_topic() {
+        if !has_text && !self.topic_field_shown() {
             let button = self.icon_button(
                 "search-date",
                 Icon::DialogsCalendar,

@@ -49,13 +49,19 @@ const COMMUNITY_BADGE: f32 = 16.;
 const COMMUNITY_BADGE_SKIP: f32 = -3.;
 const COMMUNITY_BADGE_STROKE: f32 = 2.;
 
+/// `defaultSubsectionTitle`'s font at `searchedBarPosition`.
+const SECTION_FONT: f32 = 14.;
+const SECTION_AT: (f32, f32) = (14., 5.);
+/// `roundRadiusLarge`.
+const TOPICS_BAR_RADIUS: f32 = 6.;
+
 /// A row of the chat list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum ListRow {
     Archive,
     Chat(usize),
     /// Of an open community: a title over the next rows.
-    Title(&'static str),
+    Title(&'static str, Icon),
     Viewable(usize),
     Requestable(usize),
 }
@@ -195,14 +201,20 @@ impl MainView {
         if self.archive_row_shown() {
             rows.push(ListRow::Archive);
         }
+        if self.community_open.is_some() && !self.dialogs.is_empty() {
+            rows.push(ListRow::Title("Chats you are in", Icon::CommunityJoined));
+        }
         rows.extend((0..self.dialogs.len()).map(ListRow::Chat));
         if let Some(view) = self.community_open.and_then(|p| self.communities.get(&p)) {
             if !view.viewable.is_empty() {
-                rows.push(ListRow::Title("Chats you can view"));
+                rows.push(ListRow::Title(
+                    "Chats you can view",
+                    Icon::CommunityViewable,
+                ));
                 rows.extend((0..view.viewable.len()).map(ListRow::Viewable));
             }
             if !view.requestable.is_empty() {
-                rows.push(ListRow::Title("Hidden chats"));
+                rows.push(ListRow::Title("Hidden chats", Icon::CommunityHidden));
                 rows.extend((0..view.requestable.len()).map(ListRow::Requestable));
             }
         }
@@ -212,7 +224,7 @@ impl MainView {
     pub(super) fn list_row_height(&self, row: ListRow, narrow: bool) -> f32 {
         match row {
             ListRow::Chat(i) => self.dialogs.get(i).map_or(0., |d| row_height(d, narrow)),
-            ListRow::Title(_) => lg(super::search::HEADER_HEIGHT),
+            ListRow::Title(..) => lg(super::search::HEADER_HEIGHT),
             ListRow::Viewable(i) => self
                 .community_open
                 .and_then(|p| self.communities.get(&p)?.viewable.get(i))
@@ -244,11 +256,7 @@ impl MainView {
                 Some(item) => self.render_dialog(item, false, window, cx),
                 None => div().into_any_element(),
             },
-            ListRow::Title(text) if self.narrow(window) => {
-                let _ = text;
-                div().into_any_element()
-            }
-            ListRow::Title(text) => self.render_search_header(text, None, window, cx),
+            ListRow::Title(text, glyph) => self.render_section_title(text, glyph, window),
             ListRow::Viewable(i) => match view.and_then(|v| v.viewable.get(i)) {
                 Some(item) => self.render_viewable_row(item, false, window, cx),
                 None => div().into_any_element(),
@@ -258,6 +266,73 @@ impl MainView {
                 None => div().into_any_element(),
             },
         }
+    }
+
+    /// A section of an open community (`paintSection`): blue on the list's own
+    /// background, an icon in the narrow list.
+    fn render_section_title(&self, text: &'static str, glyph: Icon, window: &Window) -> AnyElement {
+        let p = self.palette();
+        let title = div().relative().size_full().bg(c(self.list_bg()));
+        if self.narrow(window) {
+            return title
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(glyph, p.window_active_text_fg, window))
+                .into_any_element();
+        }
+        let font = scale::font(SECTION_FONT);
+        title
+            .child(
+                div()
+                    .absolute()
+                    .left(px(SECTION_AT.0))
+                    .right(px(SECTION_AT.0))
+                    .top(px(SECTION_AT.1))
+                    .h(font.line_height())
+                    .text_size(font.size)
+                    .line_height(font.line_height())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(p.window_active_text_fg))
+                    .child(one_line(text)),
+            )
+            .into_any_element()
+    }
+
+    /// The list's background: beside an open forum the narrow one is lighter
+    /// (`InnerWidget::currentBg`).
+    pub(super) fn list_bg(&self) -> tdr_theme::Color {
+        let p = self.palette();
+        super::record_bar::mix_color(p.dialogs_bg, p.dialogs_bg_over, self.forum_shown_now())
+    }
+
+    /// The bar at the open forum's row (`PaintExpandedTopicsBar`): it comes from
+    /// the left with the topics.
+    pub(super) fn render_topics_bar(&self, peer: PeerKey) -> Option<Div> {
+        let shown = (self.forum_peer_shown() == Some(peer)).then(|| self.forum_shown_now())?;
+        if shown <= 0. {
+            return None;
+        }
+        let (width, radius) = (lg(super::DIALOG_PADDING_X / 2.), lg(TOPICS_BAR_RADIUS));
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .top(px(super::DIALOG_PADDING_Y))
+                .w(gpui::px(width))
+                .h(px(DIALOG_PHOTO))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(gpui::px(-3. * radius - width * (1. - shown)))
+                        .w(gpui::px(3. * radius + width))
+                        .h_full()
+                        .rounded(gpui::px(radius))
+                        .bg(c(self.palette().dialogs_bg_active)),
+                ),
+        )
     }
 
     /// The rows in view, over their whole height.
@@ -590,9 +665,14 @@ impl MainView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (text, _) = chat.extra.bot_menu.as_ref()?;
+        let menu = chat.extra.bot_menu.as_ref()?;
+        let app = !menu.url.is_empty();
         let p = self.palette();
-        let text = if text.is_empty() { "Menu" } else { text };
+        let text = if menu.text.is_empty() {
+            "Menu"
+        } else {
+            &menu.text
+        };
         let font = scale::font(FONT_SIZE);
         let text_w = text_width_emoji(window, text, FONT_SIZE, FontWeight::SEMIBOLD).ceil() + 1.;
         let full = (text_w + 2. * lg(MENU_PADDING)).min(lg(MENU_MAX_WIDTH));
@@ -628,8 +708,12 @@ impl MainView {
                 window.prevent_default();
                 cx.stop_propagation();
             })
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.open_mini_app();
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if app {
+                    this.open_mini_app();
+                } else {
+                    this.toggle_bot_commands(window, cx);
+                }
                 cx.notify();
             }));
         Some(

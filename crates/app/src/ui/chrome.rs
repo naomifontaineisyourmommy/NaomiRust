@@ -1604,7 +1604,7 @@ impl MainView {
         let typed = !self.search.read(cx).is_empty();
         let has_text = typed
             || (self.search_ui.open && self.search_ui.in_chat.is_none())
-            || self.searching_topic();
+            || self.topic_field_shown();
         let cancel = has_text.then(|| {
             let over = self
                 .button_hovered

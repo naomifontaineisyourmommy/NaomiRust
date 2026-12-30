@@ -126,101 +126,161 @@ fn joined(d: &DialogView, info: &describe::PeerInfo) -> bool {
     }
 }
 
-/// The list with the chats of every collapsed community put into one row
-/// (`History::shouldBeInChatList`, `chatsListFor`), at the place of its newest chat.
-pub(super) fn grouped(
-    store: &Storage,
-    ctx: &Context,
-    shown: usize,
-) -> anyhow::Result<Vec<DialogItem>> {
-    let info_of = |d: &DialogView| d.peer.as_ref().map(describe::peer_info).unwrap_or_default();
-    let list: Vec<DialogView> = store
-        .dialogs(0, shown)?
-        .into_iter()
-        .filter(in_chat_list)
-        .collect();
-    let infos: Vec<describe::PeerInfo> = list.iter().map(info_of).collect();
-    // The communities in the list whose chats are one item.
-    let mut collapsed: Vec<(PeerKey, tdr_data::tdr_storage::PeerRow)> = Vec::new();
-    let mut checked: Vec<i64> = Vec::new();
-    for (d, info) in list.iter().zip(&infos) {
-        let id = match info.community {
-            Some(_) => d.dialog.peer.id,
-            None => match info.linked_community {
-                Some(id) => id,
-                None => continue,
-            },
+/// "Show as One Chat" is on and we are in it.
+pub(super) fn is_collapsed(store: &Storage, id: i64) -> bool {
+    collapsed_row(store, PeerKey::channel(id)).is_some()
+}
+
+fn collapsed_row(store: &Storage, key: PeerKey) -> Option<tdr_data::tdr_storage::PeerRow> {
+    let row = store.peer(key).ok().flatten()?;
+    let info = describe::peer_info(&row);
+    (info.community == Some(true) && !info.left).then_some(row)
+}
+
+/// A collapsed community.
+struct Row {
+    entry: DialogView,
+    /// Its chats' places in [`Groups::chats`].
+    chats: Vec<usize>,
+    /// How many chats are before it (the order of pinned ones).
+    before: usize,
+}
+
+/// Every chat, with the communities whose chats are one row of the main list
+/// (`Session::chatsListFor`): the server keeps for each of the chats whether it is
+/// archived, so once ungrouped they are where they were.
+pub(super) struct Groups {
+    /// The main list's chats, then the archived ones; no communities.
+    pub chats: Vec<DialogView>,
+    rows: Vec<Row>,
+    /// Chats inside of them.
+    inside: HashSet<PeerKey>,
+}
+
+impl Groups {
+    pub fn new(store: &Storage, all: Vec<DialogView>) -> anyhow::Result<Self> {
+        let mut out = Self {
+            chats: Vec::with_capacity(all.len()),
+            rows: Vec::new(),
+            inside: HashSet::new(),
         };
-        if checked.contains(&id) {
-            continue;
+        let mut known: HashMap<i64, Option<usize>> = HashMap::new();
+        let mut linked = Vec::new();
+        for d in all {
+            let info = d.peer.as_ref().map(describe::peer_info).unwrap_or_default();
+            if info.community.is_some() {
+                // The server's own entry knows whether it is pinned.
+                if info.community == Some(true) && !info.left {
+                    known.insert(d.dialog.peer.id, Some(out.rows.len()));
+                    out.rows.push(Row {
+                        entry: d,
+                        chats: Vec::new(),
+                        before: out.chats.len(),
+                    });
+                }
+                continue;
+            }
+            if let Some(id) = info.linked_community {
+                linked.push((out.chats.len(), id, joined(&d, &info)));
+            }
+            out.chats.push(d);
         }
-        checked.push(id);
-        let key = PeerKey::channel(id);
-        if let Some(row) = store.peer(key)? {
-            let community = describe::peer_info(&row);
-            if community.community == Some(true) && !community.left {
-                collapsed.push((key, row));
+        for (at, id, joined) in linked {
+            let row = *known.entry(id).or_insert_with(|| {
+                // One the server's list didn't name (`ensureRowInChatList`).
+                let key = PeerKey::channel(id);
+                collapsed_row(store, key).map(|row| {
+                    out.rows.push(Row {
+                        entry: empty_view(key, row),
+                        chats: Vec::new(),
+                        before: out.chats.len(),
+                    });
+                    out.rows.len() - 1
+                })
+            });
+            if let Some(row) = row {
+                out.inside.insert(out.chats[at].dialog.peer);
+                if joined {
+                    out.rows[row].chats.push(at);
+                }
             }
         }
+        Ok(out)
     }
-    if collapsed.is_empty() {
-        return Ok(list
+
+    pub fn inside(&self, chat: PeerKey) -> bool {
+        self.inside.contains(&chat)
+    }
+
+    /// The archive's chats: those of a collapsed community are not there.
+    pub fn archived(&self) -> impl Iterator<Item = &DialogView> {
+        self.in_folder(tdr_data::ARCHIVE_FOLDER)
+            .filter(|d| !self.inside(d.dialog.peer))
+    }
+
+    /// How many archived chats their communities took.
+    pub fn archived_inside(&self) -> usize {
+        self.in_folder(tdr_data::ARCHIVE_FOLDER)
+            .filter(|d| self.inside(d.dialog.peer))
+            .count()
+    }
+
+    fn in_folder(&self, folder: i32) -> impl Iterator<Item = &DialogView> {
+        self.chats
             .iter()
-            .zip(&infos)
-            .filter(|(_, info)| info.community.is_none())
-            .map(|(d, _)| dialog_item(store, d, ctx))
-            .collect());
+            .filter(move |d| d.dialog.folder_id == folder)
     }
-    // Every chat of theirs, the archived ones too.
-    let mut members: HashMap<PeerKey, Vec<DialogView>> = HashMap::new();
-    for folder in [0, tdr_data::ARCHIVE_FOLDER] {
-        for d in store.dialogs(folder, ALL_DIALOGS)? {
-            let info = info_of(&d);
-            if let Some(id) = info.linked_community
-                && collapsed.iter().any(|(k, _)| k.id == id)
-                && joined(&d, &info)
-            {
-                members.entry(PeerKey::channel(id)).or_default().push(d);
+
+    /// The communities' rows, with the time each is sorted by.
+    pub fn rows(
+        &self,
+        store: &Storage,
+        ctx: &Context,
+    ) -> impl Iterator<Item = (PeerKey, i32, DialogItem)> {
+        self.rows.iter().map(move |row| {
+            let chats = row.chats.iter().map(|at| &self.chats[*at]).collect();
+            let (time, item) = community_row(store, &row.entry, chats, ctx);
+            (row.entry.dialog.peer, time, item)
+        })
+    }
+
+    /// The first `shown` rows of "All chats": pinned in their order, the rest by
+    /// time (`History::shouldBeInChatList`).
+    pub fn main_list(&self, store: &Storage, ctx: &Context, shown: usize) -> Vec<DialogItem> {
+        let mut communities: Vec<Option<DialogItem>> = Vec::new();
+        // The row, sorted by (unpinned, its place among the pinned or by time).
+        type Place<'a> = ((bool, i64), Result<&'a DialogView, usize>);
+        let mut order: Vec<Place<'_>> = Vec::new();
+        for (row, (_, time, item)) in self.rows.iter().zip(self.rows(store, ctx)) {
+            let key = if item.pinned {
+                (false, 2 * row.before as i64)
+            } else {
+                (true, -i64::from(time))
+            };
+            order.push((key, Err(communities.len())));
+            communities.push(Some(item));
+        }
+        for (i, d) in self.chats.iter().enumerate() {
+            if d.dialog.folder_id != 0 || self.inside(d.dialog.peer) {
+                continue;
             }
+            let key = if d.dialog.pinned {
+                (false, 2 * i as i64 + 1)
+            } else {
+                (true, -i64::from(list_time(d)))
+            };
+            order.push((key, Ok(d)));
         }
+        order.sort_by_key(|(key, _)| *key);
+        order
+            .into_iter()
+            .take(shown)
+            .filter_map(|(_, row)| match row {
+                Ok(d) => Some(dialog_item(store, d, ctx)),
+                Err(i) => communities[i].take(),
+            })
+            .collect()
     }
-    let mut out: Vec<(bool, i32, DialogItem)> = Vec::new();
-    let mut rows: HashSet<PeerKey> = HashSet::new();
-    let mut push = |d: &DialogView, out: &mut Vec<(bool, i32, DialogItem)>| {
-        let peer = d.dialog.peer;
-        if !rows.insert(peer) {
-            return;
-        }
-        let chats = members.remove(&peer).unwrap_or_default();
-        let (time, item) = community_row(store, d, chats, ctx);
-        out.push((d.dialog.pinned, time, item));
-    };
-    for (d, info) in list.iter().zip(&infos) {
-        let peer = d.dialog.peer;
-        if info.community.is_some() {
-            if collapsed.iter().any(|(k, _)| *k == peer) {
-                push(d, &mut out);
-            }
-        } else if info
-            .linked_community
-            .is_none_or(|id| !collapsed.iter().any(|(k, _)| k.id == id))
-        {
-            out.push((d.dialog.pinned, list_time(d), dialog_item(store, d, ctx)));
-        }
-    }
-    // One the server's list didn't name (`ensureRowInChatList`).
-    for (key, row) in collapsed {
-        push(&empty_view(key, row), &mut out);
-    }
-    // Pinned in their order, the rest by time.
-    out.sort_by_key(|(pinned, time, _)| {
-        if *pinned {
-            (false, 0)
-        } else {
-            (true, -i64::from(*time))
-        }
-    });
-    Ok(out.into_iter().map(|(_, _, item)| item).collect())
 }
 
 /// A chat without its chat list entry.
@@ -252,10 +312,10 @@ pub(super) fn empty_view(peer: PeerKey, row: tdr_data::tdr_storage::PeerRow) -> 
 fn community_row(
     store: &Storage,
     d: &DialogView,
-    mut chats: Vec<DialogView>,
+    mut chats: Vec<&DialogView>,
     ctx: &Context,
 ) -> (i32, DialogItem) {
-    chats.sort_by_key(|c| -list_time(c));
+    chats.sort_by_key(|c| std::cmp::Reverse(list_time(c)));
     let traits: Vec<ChatTraits> = chats.iter().map(|c| chat_traits(store, c, ctx)).collect();
     let unread = traits.iter().filter(|t| t.unread).count() as i32;
     let unmuted = traits.iter().any(|t| t.unread && !t.unread_muted);
@@ -279,11 +339,14 @@ fn community_row(
             (name, t.unread)
         })
         .collect();
-    let time = chats.first().map_or(0, list_time);
+    let time = chats.first().map_or(0, |c| list_time(c));
     let mut item = dialog_item(store, d, ctx);
     item.unread = unread;
-    item.muted = unread > 0 && !unmuted;
-    item.extra.community = Some(CommunityRow { names, more });
+    let muted = item.muted;
+    item.muted = if unread > 0 { !unmuted } else { item.muted };
+    // `PaintDialogDate` is for messages.
+    item.time.clear();
+    item.extra.community = Some(CommunityRow { names, more, muted });
     (time, item)
 }
 
@@ -429,8 +492,10 @@ fn demo_row(dialogs: &[DialogItem]) -> DialogItem {
     let peer = PeerKey::channel(DEMO_COMMUNITY);
     let joined: Vec<&DialogItem> = dialogs.iter().filter(|d| demo_joined(d)).collect();
     let mut item = demo_item(dialogs, "Naomi Fans", peer, ChatKind::Channel);
+    item.time.clear();
     item.unread = joined.iter().filter(|d| d.unread > 0).count() as i32;
     item.extra.community = Some(CommunityRow {
+        muted: false,
         names: joined
             .iter()
             .map(|d| (d.name.clone(), d.unread > 0))
@@ -452,6 +517,10 @@ pub(super) fn demo(dialogs: &[DialogItem], collapsed: bool) -> CommunityView {
         joined: (dialogs.iter())
             .filter(|d| demo_joined(d))
             .cloned()
+            .map(|mut d| {
+                d.extra.grouped = collapsed;
+                d
+            })
             .collect(),
         viewable: vec![other(1, "Announcements", ChatKind::Channel)],
         requestable: vec![
@@ -486,6 +555,145 @@ pub(super) fn demo_card(dialogs: &[DialogItem], from: &str) -> Arc<CommunityCard
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tdr_data::tdr_storage::{DialogRow, PeerRow};
+
+    /// `channel` (a member of `linked`) or `community` as the server sends it.
+    fn chat(id: i64, linked: Option<i64>, community: Option<bool>) -> PeerRow {
+        let bit = |on: bool, n: u32| u32::from(on) << n;
+        let mut raw: Vec<u8> = Vec::new();
+        let mut int = |v: u32| raw.extend(v.to_le_bytes());
+        match community {
+            Some(collapsed) => {
+                int(0x65ef_e954);
+                int(0);
+                int(bit(collapsed, 20));
+            }
+            None => {
+                int(0x7ad1_5240);
+                int(1 << 8);
+                int(bit(linked.is_some(), 20));
+            }
+        }
+        raw.extend(id.to_le_bytes());
+        // An empty title, `chatPhotoEmpty`, the date.
+        raw.extend([0; 4]);
+        raw.extend(0x37c1_011c_u32.to_le_bytes());
+        raw.extend([0; 4]);
+        raw.extend(linked.iter().flat_map(|id| id.to_le_bytes()));
+        PeerRow {
+            key: PeerKey::channel(id),
+            access_hash: Some(1),
+            is_min: false,
+            name: format!("chat {id}"),
+            username: None,
+            is_megagroup: true,
+            members: None,
+            raw: Some((tdr_data::tdr_tl::LAYER, raw)),
+        }
+    }
+
+    fn dialog(id: i64, date: i32, folder_id: i32, pinned: bool, unread: i32) -> DialogRow {
+        DialogRow {
+            peer: PeerKey::channel(id),
+            top_message: 1,
+            top_date: date,
+            pinned,
+            folder_id,
+            unread_count: unread,
+            pts: None,
+            read_inbox_max_id: 0,
+            read_outbox_max_id: 0,
+            mute_until: None,
+            unread_mentions: 0,
+            unread_mark: false,
+            unread_reactions: 0,
+        }
+    }
+
+    /// Community 100 has chats 1 (main list) and 2, 3 (archived); 4 is pinned, 5 is
+    /// an ordinary chat, 6 is archived.
+    fn store(collapsed: bool) -> Storage {
+        let mut store = Storage::open_in_memory().unwrap();
+        store
+            .write(|w| {
+                w.put_peer(&chat(100, None, Some(collapsed)))?;
+                for id in 1..=6 {
+                    w.put_peer(&chat(id, (id <= 3).then_some(100), None))?;
+                }
+                w.put_dialog(&dialog(1, 50, 0, false, 0))?;
+                w.put_dialog(&dialog(2, 90, 1, false, 4))?;
+                w.put_dialog(&dialog(3, 20, 1, false, 0))?;
+                w.put_dialog(&dialog(4, 10, 0, true, 0))?;
+                w.put_dialog(&dialog(5, 70, 0, false, 0))?;
+                w.put_dialog(&dialog(6, 60, 1, false, 0))
+            })
+            .unwrap();
+        store
+    }
+
+    fn groups(store: &Storage) -> Groups {
+        let mut all = store.dialogs(0, 100).unwrap();
+        all.extend(store.dialogs(tdr_data::ARCHIVE_FOLDER, 100).unwrap());
+        Groups::new(store, all).unwrap()
+    }
+
+    fn ids(list: &[DialogItem]) -> Vec<i64> {
+        list.iter().map(|d| d.peer.id).collect()
+    }
+
+    #[test]
+    fn a_collapsed_community_takes_its_chats_from_both_lists() {
+        let store = store(true);
+        let groups = groups(&store);
+        let list = groups.main_list(&store, &Context::load(&store), 100);
+        // By its latest chat, an archived one.
+        assert_eq!(ids(&list), [4, 100, 5]);
+        let row = &list[1];
+        assert_eq!((row.unread, row.time.as_str()), (1, ""));
+        let names = &row.extra.community.as_ref().unwrap().names;
+        let names: Vec<_> = names.iter().map(|(n, u)| (n.as_str(), *u)).collect();
+        assert_eq!(
+            names,
+            [("chat 2", true), ("chat 1", false), ("chat 3", false)]
+        );
+        let archived: Vec<_> = groups.archived().map(|d| d.dialog.peer.id).collect();
+        assert_eq!((archived, groups.archived_inside()), (vec![6], 2));
+        // The list is cut after the community took its place.
+        let cut = groups.main_list(&store, &Context::load(&store), 2);
+        assert_eq!(ids(&cut), [4, 100]);
+    }
+
+    #[test]
+    fn ungrouped_chats_are_where_they_were() {
+        let store = store(false);
+        let groups = groups(&store);
+        let list = groups.main_list(&store, &Context::load(&store), 100);
+        assert_eq!(ids(&list), [4, 5, 1]);
+        let archived: Vec<_> = groups.archived().map(|d| d.dialog.peer.id).collect();
+        assert_eq!(archived, [2, 6, 3]);
+    }
+
+    #[test]
+    fn a_chat_without_its_own_setting_is_muted_as_its_community() {
+        let mut store = store(true);
+        let muted = |store: &Storage, id| {
+            let all = store.dialogs(tdr_data::ARCHIVE_FOLDER, 100).unwrap();
+            let d = all.iter().find(|d| d.dialog.peer.id == id).unwrap();
+            dialog_item(store, d, &Context::load(store)).muted
+        };
+        assert!(!muted(&store, 2));
+        store
+            .write(|w| {
+                w.put_dialog(&dialog(100, 0, 0, false, 0))?;
+                w.set_mute_until(PeerKey::channel(100), Some(i32::MAX))?;
+                // Its own setting wins.
+                w.set_mute_until(PeerKey::channel(3), Some(0))
+            })
+            .unwrap();
+        assert!(muted(&store, 2));
+        assert!(!muted(&store, 3));
+        assert!(!muted(&store, 6));
+    }
 
     #[test]
     fn card_text_has_its_names_bold() {

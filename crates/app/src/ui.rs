@@ -35,6 +35,7 @@ mod ai_compose;
 mod archive;
 pub(crate) mod article;
 mod autoscroll;
+mod bot_commands;
 mod bot_keyboard;
 mod calls_settings;
 mod chat_rows;
@@ -1110,6 +1111,7 @@ pub struct MainView {
     downloads_ui: downloads::DownloadsUi,
     search_ui: search::SearchUi,
     stories_ui: stories::StoriesUi,
+    bot_commands: bot_commands::BotCommands,
     search_bar: Scrollbar,
     share_bar: Scrollbar,
     /// The middle button's scrolling.
@@ -1566,6 +1568,7 @@ impl MainView {
             downloads_ui: Default::default(),
             search_ui: Default::default(),
             stories_ui: Default::default(),
+            bot_commands: Default::default(),
             search_bar: Default::default(),
             share_bar: Default::default(),
             autoscroll: None,
@@ -3676,6 +3679,10 @@ impl MainView {
             cx.notify();
             return;
         }
+        if !self.layers.any() && self.hide_bot_commands(cx) {
+            cx.notify();
+            return;
+        }
         if self.hide_menu() || (!self.layers.any() && self.hide_place_menu()) {
         } else if self.layers.any() {
             if !self.calendar_cancel_selection() {
@@ -4361,13 +4368,23 @@ impl MainView {
             return div().h(gpui::px(row_height)).w_full().into_any_element();
         }
         let p = self.palette();
+        // Only the chat list itself gets lighter beside a forum's topics.
+        let list_bg = match place {
+            RowUse::Filtered(_) | RowUse::Found(_) | RowUse::Boxed => p.dialogs_bg,
+            RowUse::List | RowUse::Community => self.list_bg(),
+        };
         // A found message's row may show its sender: it is told by its chat.
         let opened = |f: &crate::bridge::search::FoundItem| {
             let chat = f.chat.item.peer;
             self.selected == Some(chat) && self.search_opened() == Some((chat, f.message.id))
         };
+        // A forum with an open topic: the topic is the active one (`isRowActive`).
+        let in_topic = item.rights.forum
+            && (self.thread.as_ref())
+                .is_some_and(|t| matches!(t.kind, threads::ThreadKind::Topic { .. }));
         let active = matches!(place, RowUse::Found(f) if opened(f))
             || self.selected == Some(item.peer)
+                && !(in_topic && !searched)
                 && match place {
                     RowUse::List => true,
                     RowUse::Filtered(_) => self.search_opened().is_none(),
@@ -4387,7 +4404,7 @@ impl MainView {
             )
         } else {
             (
-                p.dialogs_bg,
+                list_bg,
                 p.dialogs_name_fg,
                 p.dialogs_text_fg,
                 p.dialogs_date_fg,
@@ -4426,7 +4443,9 @@ impl MainView {
             .ceil()
             + 2. * lg(UNREAD_PADDING))
         .max(lg(UNREAD_HEIGHT));
-        let badge = (item.unread > 0).then(|| {
+        // A community's counter is not for the narrow list.
+        let counted = item.unread > 0 && !(narrow && item.extra.community.is_some());
+        let badge = counted.then(|| {
             let badge_bg = match (active, item.muted) {
                 (true, true) => p.dialogs_unread_bg_muted_active,
                 (true, false) => p.dialogs_unread_bg_active,
@@ -4466,7 +4485,12 @@ impl MainView {
                 d.hover(|s| s.bg(c(p.dialogs_bg_over)))
             })
             .cursor_pointer()
-            .map(|row| self.row_clicks(row, peer, place, cx))
+            .map(|row| self.row_clicks(row, item, place, cx))
+            .children(
+                (listed && !active)
+                    .then(|| self.render_topics_bar(peer))
+                    .flatten(),
+            )
             .child(
                 div()
                     .absolute()
@@ -4489,7 +4513,7 @@ impl MainView {
         // `dialogsOnlineBadgeSize` circle at `dialogsOnlineBadgeSkip` from the corner,
         // its `dialogsOnlineBadgeStroke` outline cut out of the userpic (the row's
         // background shows). Not under a narrow row's counter.
-        let counter_on_userpic = narrow && item.unread > 0 && !has_draft;
+        let counter_on_userpic = narrow && counted && !has_draft;
         let online = item
             .lastseen
             .is_some_and(|l| present::is_online(l, chrono::Local::now()));
@@ -4503,7 +4527,7 @@ impl MainView {
             } else if floating {
                 p.dialogs_bg_over
             } else {
-                p.dialogs_bg
+                list_bg
             };
             let dot_fg = if active {
                 p.dialogs_online_badge_fg_active
@@ -4538,7 +4562,7 @@ impl MainView {
             } else if floating {
                 p.dialogs_bg_over
             } else {
-                p.dialogs_bg
+                list_bg
             };
             row.child(self.render_community_badge(ring, lg(DIALOG_PADDING_X)))
                 // The userpic with the badge opens the community.
@@ -4791,12 +4815,23 @@ impl MainView {
     fn row_clicks(
         &self,
         row: gpui::Stateful<gpui::Div>,
-        peer: PeerKey,
+        item: &DialogItem,
         place: RowUse<'_>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let peer = item.peer;
         match place {
-            RowUse::Community | RowUse::Boxed => row,
+            RowUse::Boxed => row,
+            RowUse::Community => {
+                let menu = item.clone();
+                row.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                        this.open_row_menu(&menu, false, e.position);
+                        cx.notify();
+                    }),
+                )
+            }
             RowUse::List => row
                 .on_mouse_down(
                     MouseButton::Left,
@@ -4804,12 +4839,13 @@ impl MainView {
                         this.row_pressed(peer, e.position.y)
                     }),
                 )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, e: &gpui::MouseDownEvent, _, _| {
-                        this.row_pressed(peer, e.position.y)
-                    }),
-                )
+                .on_mouse_down(MouseButton::Right, {
+                    let menu = item.clone();
+                    cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                        this.open_row_menu(&menu, true, e.position);
+                        cx.notify();
+                    })
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if !std::mem::take(&mut this.suppress_open) {
                         this.open(peer, window, cx);
@@ -7825,6 +7861,7 @@ impl MainView {
         crate::vector::begin_frame(window);
         self.flush_media(window);
         self.update_emoji_suggest(window, cx);
+        self.update_bot_commands(window, cx);
         self.update_emoji_preview(window);
         // Custom emoji painted in the last frame and not known yet.
         let wanted = crate::custom_emoji::take_wanted();
@@ -8143,6 +8180,7 @@ impl MainView {
             .child(
                 div()
                     .relative()
+                    .bg(c(self.list_bg()))
                     .flex_1()
                     .min_h(gpui::px(0.))
                     .overflow_hidden()
@@ -8168,11 +8206,7 @@ impl MainView {
         let topics_width = (dialogs_width - strip).max(0.);
         let live_list = match forum_view {
             Some(forum) if forum_open => {
-                let topics = if self.searching_topic() {
-                    self.render_topic_search(topics_width, window, cx)
-                } else {
-                    self.render_topics_column(&forum, 1., topics_width, window, cx)
-                };
+                let topics = self.render_topics_column(&forum, 1., topics_width, window, cx);
                 div().size_full().flex().child(live_list).child(topics)
             }
             Some(forum) => {
@@ -8329,7 +8363,8 @@ impl MainView {
                     .with_autoscroll(feed, cx)
                     .children(scrollbar)
                     .children(to_down)
-                    .children(self.render_unread_reactions_button(down_shown, window, cx));
+                    .children(self.render_unread_reactions_button(down_shown, window, cx))
+                    .children(self.render_bot_commands(window, cx));
                 let chat_h = f32::from(window.viewport_size().height) - lg(TITLE_HEIGHT);
                 let feed = feed.children(self.render_emoji_panel(chat_h, window, cx));
                 let placeholder = self.field_placeholder();

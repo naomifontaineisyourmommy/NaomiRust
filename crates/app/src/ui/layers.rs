@@ -98,6 +98,8 @@ pub(super) enum LayerBox {
     Community(tdr_data::tdr_storage::PeerKey),
     /// "Do you want to join ...?" (`ShowCommunityChatJoinConfirm`), over the box.
     CommunityJoin,
+    /// "Ungroup Chats" of a community's row.
+    Ungroup(tdr_data::tdr_storage::PeerKey),
     /// "Private by Design" (`DictationInfoBox`), over the Transcription box.
     DictationInfo,
     /// "Delete the downloaded speech models?", over the Transcription box.
@@ -1165,6 +1167,70 @@ impl MainView {
             .into_any_element()
     }
 
+    /// `ConfirmUngroupCommunityChats`: "Show as One Chat" is turned off.
+    fn render_ungroup(
+        &self,
+        peer: tdr_data::tdr_storage::PeerKey,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette();
+        let font = scale::font(14.);
+        let title_font = scale::font(TITLE_FONT);
+        let [pl, _, pr, pb] = BOX_PADDING;
+        let text = [
+            "Chats from this community will appear",
+            "separately in your chat list.",
+        ];
+        let body = div()
+            .flex()
+            .flex_col()
+            .pl(px(pl))
+            .pr(px(pr))
+            .pt(px(14.))
+            .pb(px(pb))
+            .child(
+                div()
+                    .pb(px(12.))
+                    .text_size(title_font.size)
+                    .line_height(title_font.line_height())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(c(p.box_title_fg))
+                    .child("Ungroup Chats"),
+            )
+            .children(text.map(|line| {
+                div()
+                    .text_size(font.size)
+                    .line_height(px(BOX_LABEL_LINE))
+                    .text_color(c(p.box_text_fg))
+                    .child(line)
+            }));
+        let confirm = self.box_button(
+            "ungroup-confirm",
+            "Ungroup",
+            true,
+            window,
+            cx,
+            move |this, _, _| {
+                this.layers.hide_layer();
+                let command = crate::bridge::Command::CollapseCommunity { peer, on: false };
+                let _ = this.commands.send(command);
+            },
+        );
+        let cancel = self.box_button(
+            "ungroup-cancel",
+            "Cancel",
+            false,
+            window,
+            cx,
+            |this, _, _| {
+                this.layers.hide_layer();
+            },
+        );
+        self.box_frame(BOX_WIDTH, body, vec![confirm, cancel])
+            .into_any_element()
+    }
+
     /// The layers over the window's body (below the title bar).
     pub(super) fn render_layers(
         &mut self,
@@ -1347,6 +1413,7 @@ impl MainView {
                 LayerBox::About => self.render_about(window, cx),
                 LayerBox::OpenLink => self.render_open_link(window, cx),
                 LayerBox::Community(peer) => self.render_community_box(peer, window, cx),
+                LayerBox::Ungroup(peer) => self.render_ungroup(peer, window, cx),
                 LayerBox::CommunityJoin => self.render_community_join(window, cx),
                 LayerBox::LogOut(id) => self.render_logout(id, window, cx),
                 LayerBox::Leave(peer) => self.render_leave(peer, window, cx),

@@ -172,6 +172,12 @@ impl ChatFilter {
         }
     }
 
+    /// The chat was chosen for the folder by hand.
+    pub fn has(&self, peer: PeerKey) -> bool {
+        !self.exclude.contains(&peer)
+            && (self.include.contains(&peer) || self.pinned.contains(&peer))
+    }
+
     /// `ChatFilter::contains`.
     pub fn contains(&self, chat: &ChatTraits) -> bool {
         use crate::describe::PeerKind as K;

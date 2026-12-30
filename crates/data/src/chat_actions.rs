@@ -57,17 +57,31 @@ impl Sync {
                 self.mark_unread(peer, dialog(input), true).await?;
                 Ok(Applied::default())
             }
-            ChatAction::MarkRead => {
-                let row = self.store().has_dialog(peer)?;
-                if row {
-                    self.mark_unread(peer, dialog(input), false).await?;
+            // `MarkAsReadChatList`: every chat inside.
+            ChatAction::MarkRead if self.is_community(peer) => {
+                for chat in self.unread_community_chats(peer)? {
+                    self.mark_read(chat).await?;
                 }
-                let top = self.store().history(peer, 1)?.messages;
-                match top.first() {
-                    Some(m) => self.read_history(peer, m.id).await,
-                    None => Ok(Applied::default()),
-                }
+                Ok(Applied::default())
             }
+            ChatAction::MarkRead => self.mark_read(peer).await,
+        }
+    }
+
+    async fn mark_read(&mut self, peer: PeerKey) -> Result<Applied> {
+        let Some(peer_input) = self.input_peer(peer) else {
+            return Ok(Applied::default());
+        };
+        if self.store().has_dialog(peer)? {
+            let input = enums::InputDialogPeer::InputDialogPeer(Box::new(types::InputDialogPeer {
+                peer: peer_input,
+            }));
+            self.mark_unread(peer, input, false).await?;
+        }
+        let top = self.store().history(peer, 1)?.messages;
+        match top.first() {
+            Some(m) => self.read_history(peer, m.id).await,
+            None => Ok(Applied::default()),
         }
     }
 

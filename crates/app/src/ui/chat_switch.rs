@@ -196,6 +196,7 @@ impl MainView {
                         last: Default::default(),
                         time: Default::default(),
                         unread: 0,
+                        dot: false,
                         muted: false,
                         pinned: false,
                         closed: false,
