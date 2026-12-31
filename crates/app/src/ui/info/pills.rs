@@ -80,8 +80,27 @@ pub(super) fn gem(side: f32, color: Rgba) -> gpui::Div {
     )
 }
 
-/// An amount in billionths: the whole Grams and the hundredths (".84").
+/// `GramMinorPart`: an amount in billionths as the whole Grams and always two digits
+/// more (".60"); of an amount less than that, its first digit (".0004").
 pub(super) fn gram_parts(nanos: i64, grouped: bool) -> (String, String) {
+    let (whole, _) = gram_exact(nanos, grouped);
+    let rest = nanos % 1_000_000_000;
+    let fraction = match rest {
+        0 => String::new(),
+        _ if nanos < 10_000_000 => {
+            let mut digits = format!("{nanos:09}");
+            let first = digits.find(|c| c != '0').unwrap_or(8);
+            let step = 10i64.pow(8 - first as u32);
+            digits = format!("{:09}", (nanos + step / 2) / step * step);
+            format!(".{}", digits.trim_end_matches('0'))
+        }
+        _ => format!(".{:02}", rest / 10_000_000),
+    };
+    (whole, fraction)
+}
+
+/// An amount in billionths: the whole Grams and the hundredths there are (".5").
+pub(super) fn gram_exact(nanos: i64, grouped: bool) -> (String, String) {
     let whole = nanos / 1_000_000_000;
     let text = if grouped {
         present::count_decimal(whole.clamp(0, i32::MAX as i64) as i32)
@@ -335,9 +354,11 @@ mod tests {
         };
         assert_eq!(of(6_695_843_000_000, true), "6,695.84");
         assert_eq!(of(6_695_843_000_000, false), "6695.84");
-        assert_eq!(of(1_500_000_000, true), "1.5");
+        assert_eq!(of(1_500_000_000, true), "1.50");
         assert_eq!(of(2_000_000_000, true), "2");
         assert_eq!(of(50_000_000, true), "0.05");
-        assert_eq!(of(1_000, true), "0");
+        assert_eq!(of(1_000, true), "0.000001");
+        assert_eq!(of(456_000, true), "0.0005");
+        assert_eq!(gram_exact(1_500_000_000, true).1, ".5");
     }
 }

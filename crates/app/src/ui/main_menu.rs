@@ -553,6 +553,14 @@ impl MainView {
             .h(px(COVER_HEIGHT - NAME_TOP))
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| this.toggle_menu_accounts(cx)));
+        let name_room = scale::lg(width) - scale::lg(NAME_LEFT) - scale::lg(right_skip);
+        let line = f32::from(scale::font(super::FONT_SIZE).line_height());
+        let own_status = self
+            .status_after(&name, super::FONT_SIZE, name_room, badge_after_name, window)
+            .map(|(left, w)| {
+                let at = (scale::lg(NAME_LEFT) + left, scale::lg(NAME_TOP), w, line);
+                self.status_spot(super::status_panel::StatusSpot::Menu, at, cx)
+            });
         let cover = div()
             .relative()
             .flex_none()
@@ -580,9 +588,16 @@ impl MainView {
                     .text_color(c(p.window_bold_fg))
                     .child(self.name_with_badge(&name, badge_after_name, false, window)),
             )
+            .children(own_status)
             .child(
-                // The emoji status panel comes later.
                 div()
+                    .id("menu-set-status")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.change_status(super::status_panel::StatusSpot::Menu, window, cx);
+                        cx.notify();
+                    }))
                     .absolute()
                     .left(px(NAME_LEFT))
                     .top(px(STATUS_TOP))

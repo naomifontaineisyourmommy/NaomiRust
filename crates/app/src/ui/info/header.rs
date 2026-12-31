@@ -33,6 +33,15 @@ const TITLE_MIN: (f32, f32) = (16., 9.);
 const STATUS_MIN: (f32, f32) = (16., 30.);
 const TITLE_FONT: f32 = 14.;
 const STATUS_FONT: f32 = 13.;
+/// `infoTopicCover.photo`, `infoForumTopicIcon`: a topic's icon.
+const TOPIC_EMOJI: f32 = 36.;
+const TOPIC_ICON: f32 = 32.;
+/// `infoProfileTopBarTopicStatusButton`: the button with the topic's group.
+const GROUP_FONT: f32 = 12.;
+const GROUP_HEIGHT: f32 = 18.;
+const GROUP_RADIUS: f32 = 4.;
+const GROUP_PADDING: f32 = 12.;
+const GROUP_ARROW: f32 = 2.;
 /// `infoLayerTopBarBack`, `infoLayerTopBarClose`.
 const BACK_WIDTH: f32 = 60.;
 const CLOSE_WIDTH: f32 = 48.;
@@ -140,7 +149,7 @@ pub(super) fn cover_acts(of: ActsOf) -> Vec<CoverAct> {
     let group = !of.user;
     let rest = [
         (!of.side && of.calls, CoverAct::Call),
-        (of.discussion, CoverAct::Discuss),
+        (of.discussion && !of.topic, CoverAct::Discuss),
         (group && of.admin && !of.out, CoverAct::Manage),
         (
             group && of.group_call,
@@ -150,7 +159,7 @@ pub(super) fn cover_acts(of: ActsOf) -> Vec<CoverAct> {
                 CoverAct::VideoChat
             },
         ),
-        (of.gifts, CoverAct::Gift),
+        (of.gifts && !of.topic, CoverAct::Gift),
         (group && of.out && !of.admin && !of.topic, CoverAct::Report),
         (group && !of.out && !of.topic, CoverAct::Leave),
     ];
@@ -363,10 +372,6 @@ impl MainView {
     /// `StatusLabel`: under the name, and whether it is a link to the members.
     pub(super) fn info_status(&self, key: ProfileKey, item: &DialogItem) -> (String, bool) {
         let view = self.info.views.get(&key);
-        if key.topic.is_some() {
-            // `lng_forum_topic_...`: the topic's group.
-            return (format!("in {}", item.name), true);
-        }
         if let Some(lastseen) = item.lastseen {
             return (
                 present::lastseen_text(lastseen, chrono::Local::now()),
@@ -780,7 +785,7 @@ impl MainView {
         };
         let view = self.info.views.get(&key);
         let look = self.info_look(view);
-        let actions = key.topic.is_none() && !acts.is_empty();
+        let actions = !acts.is_empty();
         // `progressForHeight`: all of it goes into the bar before the buttons do.
         let min = lg(LAYER_BAR) + if actions { lg(COVER_ACTIONS) } else { 0. };
         let t = ((height - min) / (full - min).max(1.)).clamp(0., 1.);
@@ -857,7 +862,20 @@ impl MainView {
                     .left(gpui::px(photo_left))
                     .top(gpui::px(photo_top.round()))
                     .child(match view.and_then(|v| v.topic.as_ref()) {
-                        Some(topic) => self.topic_picture(topic, photo, p.window_bold_fg, window),
+                        // `TopicIconView`: small, in the userpic's middle.
+                        Some(topic) => {
+                            let side = match topic.icon_emoji {
+                                Some(_) => TOPIC_EMOJI,
+                                None => TOPIC_ICON,
+                            };
+                            div()
+                                .size(px(photo))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(self.topic_picture(topic, side, p.window_bold_fg, window))
+                                .into_any_element()
+                        }
                         None => self.chat_userpic(photo, &item),
                     }),
             );
@@ -936,8 +954,46 @@ impl MainView {
                     .child(self.selectable_label(key, &name, look, text_w + 2., label, window, cx)),
             );
         }
+        // Our own status changes, another's says what it is.
+        let status = match badge {
+            crate::bridge::PeerBadge::Status { id, .. } => Some(Some(id)),
+            crate::bridge::PeerBadge::Premium => Some(None),
+            _ => None,
+        };
+        if let Some(status) = status {
+            let badge_w = self.badge_width(badge, window);
+            let top = mix(lg(TITLE_MIN.1), lg(TITLE_TOP), t).round();
+            let at = (
+                left + own - badge_w,
+                top,
+                badge_w,
+                f32::from(font.line_height()),
+            );
+            let peer = key.peer;
+            cover = cover.child(if self.me_peer() == Some(peer) {
+                self.status_spot(crate::ui::status_panel::StatusSpot::Profile, at, cx)
+            } else {
+                div()
+                    .id(gpui::SharedString::from(format!(
+                        "status-{}",
+                        place == Place::Side
+                    )))
+                    .absolute()
+                    .left(gpui::px(at.0))
+                    .top(gpui::px(at.1))
+                    .w(gpui::px(at.2))
+                    .h(gpui::px(at.3))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.show_status_box(peer, status);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            });
+        }
         // The gift worn beside it opens.
         let worn = (view.and_then(|v| v.info.collectible.as_ref()))
+            .filter(|_| self.me_peer() != Some(key.peer))
             .filter(|_| matches!(badge, crate::bridge::PeerBadge::Status { .. }));
         if let Some(worn) = worn {
             let slug = worn.slug.clone();
@@ -983,7 +1039,48 @@ impl MainView {
         } else {
             look.status
         };
-        cover = cover.child(
+        // `_forumButton`: a topic has a button to its group there.
+        if key.topic.is_some() {
+            let font = scale::font(GROUP_FONT);
+            let arrow = icons::icon_width(Icon::MoreArrow, window);
+            let wide = text_width_emoji(window, &item.name, GROUP_FONT, FontWeight::NORMAL).ceil();
+            let around = lg(GROUP_PADDING) + lg(GROUP_ARROW) + arrow;
+            let (left, own) = place_line(wide + 1. + around, STATUS_MIN.0);
+            let fg = p.window_active_text_fg;
+            cover = cover.child(
+                div()
+                    .id("info-topic-group")
+                    .absolute()
+                    .left(gpui::px(left))
+                    .top(gpui::px(status_top))
+                    .w(gpui::px(own))
+                    .h(px(GROUP_HEIGHT))
+                    .rounded(px(GROUP_RADIUS))
+                    .bg(c(p.light_button_bg_over))
+                    .px(px(GROUP_PADDING / 2.))
+                    .flex()
+                    .items_center()
+                    .text_size(font.size)
+                    .line_height(font.line_height())
+                    .text_color(c(fg))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .w(gpui::px((own - around).max(0.)))
+                            .child(one_line(item.name.clone())),
+                    )
+                    .child(div().flex_none().ml(px(GROUP_ARROW)).child(icon(
+                        Icon::MoreArrow,
+                        fg,
+                        window,
+                    )))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_from_info(key.peer, None, window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        cover = cover.children(key.topic.is_none().then(|| {
             div()
                 .id("info-status")
                 .absolute()
@@ -997,18 +1094,14 @@ impl MainView {
                 .when(members, |d| {
                     d.cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if key.topic.is_some() {
-                                this.show_peer_info(key.peer, cx);
-                            } else {
-                                let page = InfoPage::Members {
-                                    peer: key.peer,
-                                    admins: false,
-                                };
-                                this.push_page(place, page, cx);
-                            }
+                            let page = InfoPage::Members {
+                                peer: key.peer,
+                                admins: false,
+                            };
+                            this.push_page(place, page, cx);
                         }))
-                }),
-        );
+                })
+        }));
 
         if actions {
             let height = height - reserved;
@@ -1269,6 +1362,11 @@ impl MainView {
             }
             CoverAct::Mute | CoverAct::Unmute => {
                 let mute = act == CoverAct::Mute;
+                if let Some(topic) = key.topic {
+                    self.set_topic_muted(peer, topic, mute);
+                    let _ = (self.commands).send(Command::SetTopicMuted { peer, topic, mute });
+                    return;
+                }
                 // At once, the server agrees later.
                 self.set_chat_muted(peer, mute);
                 if let Some(view) = self.info.views.get_mut(&key) {
@@ -1296,6 +1394,23 @@ impl MainView {
             | CoverAct::SetPhoto
             | CoverAct::EditInfo
             | CoverAct::Report => self.show_toast("This is not available yet.", None),
+        }
+    }
+
+    /// At once, the server agrees later.
+    fn set_topic_muted(&mut self, peer: PeerKey, topic: i32, muted: bool) {
+        for view in self.info.views.values_mut() {
+            if view.key.peer == peer
+                && let Some(t) = view.topic.as_mut().filter(|t| t.id == topic)
+            {
+                t.muted = muted;
+            }
+        }
+        let shown = (self.forum.as_mut()).filter(|f| f.peer == peer);
+        if let Some(topics) = shown.and_then(|f| f.topics.as_mut())
+            && let Some(t) = topics.iter_mut().find(|t| t.id == topic)
+        {
+            t.muted = muted;
         }
     }
 
@@ -1350,6 +1465,33 @@ impl MainView {
         let bot = item.kind == ChatKind::Bot;
         let channel = item.kind == ChatKind::Channel;
         let me = view.is_some_and(|v| v.me);
+        if let Some(topic) = view.filter(|_| key.topic.is_some()) {
+            let link = super::body::topic_link(topic).unwrap_or_default();
+            let toast = if r.public {
+                "Link copied to clipboard."
+            } else {
+                "This link will only work for members of this chat."
+            };
+            e.push(MenuEntry::action(
+                "Copy Topic Link",
+                Icon::MenuCopy,
+                MenuAction::Copy(format!("https://{link}"), Some(toast)),
+            ));
+            if r.admin && !r.left {
+                let closed = topic.topic.as_ref().is_some_and(|t| t.closed);
+                e.push(stub("Edit Topic", Icon::MenuEdit));
+                e.push(if closed {
+                    stub("Reopen Topic", Icon::MenuRestore)
+                } else {
+                    stub("Close Topic", Icon::MenuBlock)
+                });
+            }
+            if !r.noforwards {
+                e.push(stub("Export topic history", Icon::MenuExport));
+            }
+            self.open_popup(PopupMenu::new(e, true, at).top_right_origin());
+            return;
+        }
         if me {
             e.push(stub("Share this contact", Icon::MenuShare));
         }

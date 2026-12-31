@@ -15,7 +15,7 @@ use resvg::tiny_skia::{FilterQuality, Pixmap, PixmapPaint, PremultipliedColorU8,
 use tdr_data::tdr_storage::PeerKey;
 
 use super::gifts::centered_words;
-use super::pills::gram_parts;
+use super::pills::{gram_exact, gram_parts};
 use crate::bridge::profile::ProfileKey;
 use crate::scale::{self, lg, px};
 use crate::ui::layers::LayerBox;
@@ -257,8 +257,8 @@ fn outlined(frame: &[u8], side: u32) -> Option<Pixmap> {
 /// `walletCardViewDimNight`, `walletCardViewDimDay`, `kDimColor`.
 const DIM: (f32, f32) = (0.25, 0.07);
 /// How much smaller the blurred window is kept, and how far it is blurred.
-const BLUR_STEP: usize = 4;
-const BLUR_RADIUS: f32 = 24.;
+const BLUR_STEP: f32 = 4.;
+const BLUR_RADIUS: usize = 24;
 /// `CardAngle`: the most it turns, how near the mouse has to be, how long it
 /// takes and the jump that needs no animation (degrees).
 const ANGLE: f32 = 60.;
@@ -318,7 +318,11 @@ impl WalletFx {
         let Some(pixels) = window.capture_rendered(0..self.painted, place) else {
             return;
         };
-        self.behind = blurred(&pixels, (w as usize, h as usize), BLUR_RADIUS * k);
+        self.behind = blurred(
+            &pixels,
+            (w as usize, h as usize),
+            (BLUR_STEP * k).round().max(1.) as usize,
+        );
     }
 
     /// The angle for the mouse `dx` logical pixels from the card's middle, in
@@ -351,16 +355,16 @@ impl WalletFx {
     }
 }
 
-/// A picture of the window (BGRA) made `BLUR_STEP` times smaller and blurred, with a
-/// pixel more on every side.
-fn blurred(pixels: &[u8], (w, h): (usize, usize), radius: f32) -> Option<Behind> {
-    let (sw, sh) = (w.div_ceil(BLUR_STEP), h.div_ceil(BLUR_STEP));
+/// `ProcessBackground`: a picture of the window (BGRA) made `step` times smaller and
+/// blurred, with a pixel more on every side.
+fn blurred(pixels: &[u8], (w, h): (usize, usize), step: usize) -> Option<Behind> {
+    let (sw, sh) = (w.div_ceil(step), h.div_ceil(step));
     let mut now = vec![[0f32; 3]; sw * sh];
     for (y, row) in now.chunks_exact_mut(sw).enumerate() {
         for (x, to) in row.iter_mut().enumerate() {
             let mut count = 0.;
-            for py in y * BLUR_STEP..((y + 1) * BLUR_STEP).min(h) {
-                for px in x * BLUR_STEP..((x + 1) * BLUR_STEP).min(w) {
+            for py in y * step..((y + 1) * step).min(h) {
+                for px in x * step..((x + 1) * step).min(w) {
                     let from = &pixels[(py * w + px) * 4..][..3];
                     for (t, v) in to.iter_mut().zip(from) {
                         *t += f32::from(*v);
@@ -371,12 +375,13 @@ fn blurred(pixels: &[u8], (w, h): (usize, usize), radius: f32) -> Option<Behind>
             to.iter_mut().for_each(|v| *v /= count);
         }
     }
-    // Three box blurs are close to a Gaussian one.
-    let r = (radius / BLUR_STEP as f32 / 2.).round().max(1.) as usize;
+    // `BlurLargeImage` weighs the pixels as a triangle `BLUR_RADIUS` wide on each
+    // side: two box blurs of half of it.
+    let r = BLUR_RADIUS / 2;
     let mut line = Vec::new();
-    let mut pass = |now: &mut [[f32; 3]], start: usize, step: usize, count: usize| {
+    let mut pass = |now: &mut [[f32; 3]], start: usize, stride: usize, count: usize| {
         line.clear();
-        line.extend((0..count).map(|i| now[start + i * step]));
+        line.extend((0..count).map(|i| now[start + i * stride]));
         let at = |i: isize| line[i.clamp(0, count as isize - 1) as usize];
         let mut sum = [0f32; 3];
         for i in -(r as isize)..=r as isize {
@@ -385,14 +390,14 @@ fn blurred(pixels: &[u8], (w, h): (usize, usize), radius: f32) -> Option<Behind>
             }
         }
         for i in 0..count {
-            now[start + i * step] = sum.map(|v| v / (2 * r + 1) as f32);
+            now[start + i * stride] = sum.map(|v| v / (2 * r + 1) as f32);
             let (new, old) = (at((i + r + 1) as isize), at(i as isize - r as isize));
             for (j, s) in sum.iter_mut().enumerate() {
                 *s += new[j] - old[j];
             }
         }
     };
-    for _ in 0..3 {
+    for _ in 0..2 {
         for y in 0..sh {
             pass(&mut now, y * sw, 1, sw);
         }
@@ -414,7 +419,7 @@ fn blurred(pixels: &[u8], (w, h): (usize, usize), radius: f32) -> Option<Behind>
             point(DevicePixels(1), DevicePixels(1)),
             size(DevicePixels(sw as i32), DevicePixels(sh as i32)),
         ),
-        size: ((sw * BLUR_STEP) as f32, (sh * BLUR_STEP) as f32),
+        size: ((sw * step) as f32, (sh * step) as f32),
     })
 }
 
@@ -522,14 +527,18 @@ impl MainView {
             let (whole, fraction) = gram_parts(nanos, true);
             whole + &fraction
         };
+        let exact = |nanos| {
+            let (whole, fraction) = gram_exact(nanos, true);
+            whole + &fraction
+        };
         let name = &view.item.name;
-        let total = grams(card.total());
         let text = if view.me {
             "Your balance is public due to blockchain transparency.".to_string()
         } else if card.staked > 0 {
             format!(
-                "{name} owns {total}, including {} staked.",
-                grams(card.staked)
+                "{name} owns {},\nincluding {} staked.",
+                exact(card.total()),
+                exact(card.staked)
             )
         } else {
             let plural = if card.total() == 1_000_000_000 {
@@ -537,7 +546,10 @@ impl MainView {
             } else {
                 "s"
             };
-            format!("{name} owns {total} Gram{plural} on the TON blockchain.")
+            format!(
+                "{name} owns {} Gram{plural}\non the TON blockchain.",
+                grams(card.total())
+            )
         };
         let k = scale::get();
         let usd = self.info.ton.usd * card.total() as f64 / 1e9;
@@ -606,13 +618,16 @@ impl MainView {
                     .pb(gpui::px(half + lg(LABEL_SKIP)))
                     .opacity(label)
                     .text_color(c(p.window_sub_text_fg))
-                    .child(centered_words(
-                        &[(text, false)],
-                        13.,
-                        18.,
-                        lg(LABEL_WIDTH),
-                        window,
-                    )),
+                    .children(text.lines().map(|line| {
+                        centered_words(
+                            &[(line.to_string(), false)],
+                            13.,
+                            18.,
+                            // Another's text breaks its own lines.
+                            lg(if view.me { LABEL_WIDTH } else { WIDTH }),
+                            window,
+                        )
+                    })),
             )
             .child(
                 canvas(

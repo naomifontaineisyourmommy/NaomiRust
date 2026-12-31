@@ -40,7 +40,10 @@ const MAIN_LEFT: f32 = 23.;
 /// `infoSharedMediaButtonIconPosition`, `infoProfileLabeledButtonQr`.
 const ICON_AT: (f32, f32) = (20., 3.);
 const QR: f32 = 34.;
-const QR_INSET: f32 = 5.;
+const QR_INSET: f32 = 15.;
+/// `infoLabeled.style.lineHeight`, `infoLabelSkip`.
+const DETAIL_LINE: f32 = 19.;
+const DETAIL_SKIP: f32 = 2.;
 const FONT: f32 = 14.;
 const LABEL_FONT: f32 = 13.;
 const CHANNEL_PHOTO: f32 = 42.;
@@ -122,6 +125,16 @@ fn opens_text(minutes: i32) -> String {
     } else {
         format!("opens in {}", count_text((hours + 23) / 24, "day", "days"))
     }
+}
+
+/// `Info::Profile::TopicLink`, without its scheme.
+pub(super) fn topic_link(view: &ProfileView) -> Option<String> {
+    let topic = view.topic.as_ref()?;
+    let base = match view.info.usernames.first() {
+        Some(name) => format!("t.me/{name}"),
+        None => format!("t.me/c/{}", view.key.peer.id),
+    };
+    Some(format!("{base}/{}", topic.id))
 }
 
 /// Of rows with an icon.
@@ -405,7 +418,11 @@ impl MainView {
     ) -> AnyElement {
         let p = self.palette();
         let [l, t, r, b] = LABELED;
-        let room = width - lg(l) - lg(r) - if button.is_some() { lg(QR) } else { 0. };
+        let right = match button {
+            Some(_) => lg(QR) + lg(QR_INSET),
+            None => lg(r),
+        };
+        let room = width - lg(l) - right;
         let value = self.selectable_rich(
             key,
             text,
@@ -427,9 +444,11 @@ impl MainView {
             .pb(px(b))
             .flex()
             .flex_col()
-            .child(div().w(gpui::px(room)).child(value))
+            .child(div().w(gpui::px(room)).min_h(px(DETAIL_LINE)).child(value))
             .child(
                 div()
+                    .mt(px(DETAIL_SKIP))
+                    .h(px(DETAIL_LINE))
                     .w(gpui::px(room))
                     .text_size(font.size)
                     .line_height(font.line_height())
@@ -506,24 +525,20 @@ impl MainView {
                 cx,
             )
         };
-        if let Some(topic) = &view.topic {
-            let base = match view.info.usernames.first() {
-                Some(name) => format!("t.me/{name}"),
-                None => format!("t.me/c/{}", view.key.peer.id),
-            };
-            let link = format!("{base}/{}", topic.id);
+        if let Some(link) = topic_link(view) {
             let label = if view.info.usernames.is_empty() {
                 "This topic link will only work for group members"
             } else {
-                "Link"
+                "Invite link"
             };
+            let public = !view.info.usernames.is_empty();
             rows.push(self.detail(
                 key(LINK),
                 (&link, &mention(&link)),
                 plain(label),
                 CoverLabel::Info("Copy Link"),
                 width,
-                None,
+                public.then(|| self.qr_button(place, view.key.peer, window, cx)),
                 window,
                 cx,
             ));

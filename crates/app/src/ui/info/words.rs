@@ -27,6 +27,8 @@ pub(in crate::ui) struct Run {
     pub click: Option<Click>,
     /// `\u{25c6}` in it is the sign of the Gram, in this color (`tonIconEmoji`).
     pub gem: Option<Color>,
+    /// Or this custom emoji.
+    pub emoji: Option<i64>,
 }
 
 const GEM: char = '\u{25c6}';
@@ -41,6 +43,7 @@ impl Run {
             color: None,
             click: None,
             gem: None,
+            emoji: None,
         }
     }
 
@@ -51,6 +54,11 @@ impl Run {
 
     pub fn gem(mut self, color: Color) -> Self {
         self.gem = Some(color);
+        self
+    }
+
+    pub fn emoji(mut self, id: i64) -> Self {
+        self.emoji = Some(id);
         self
     }
 
@@ -194,7 +202,7 @@ fn pictured(text: &str) -> bool {
 }
 
 fn piece_width(window: &Window, text: &str, size: f32, run: &Run) -> f32 {
-    if run.gem.is_some()
+    if (run.gem.is_some() || run.emoji.is_some())
         && let Some(rest) = text.strip_prefix(GEM)
     {
         return lg(GEM_WIDTH) + text_width(window, rest, size, weight(run));
@@ -203,6 +211,27 @@ fn piece_width(window: &Window, text: &str, size: f32, run: &Run) -> f32 {
         return text_width_emoji(window, text, size, weight(run)).ceil() + 1.;
     }
     text_width(window, text, size, weight(run))
+}
+
+/// A custom emoji among the words.
+fn custom(id: i64, width: f32) -> Div {
+    let side = crate::custom_emoji::size_normal();
+    div()
+        .flex_none()
+        .w(gpui::px(width))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            gpui::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let none = gpui::Hsla::default();
+                    crate::custom_emoji::paint(id, bounds.origin, side, none, window);
+                },
+            )
+            .size(gpui::px(side as f32 / scale::get())),
+        )
 }
 
 /// The text as an element of the width `lines.room`.
@@ -256,6 +285,11 @@ pub(in crate::ui) fn text(id: &'static str, runs: &[Run], lines: Lines, window: 
                                         let run = runs[run].clone();
                                         let own = piece_width(window, &text, size, &run);
                                         let sign = run.gem.filter(|_| text.starts_with(GEM));
+                                        if let Some(emoji) =
+                                            run.emoji.filter(|_| text.starts_with(GEM))
+                                        {
+                                            return custom(emoji, own).id(id);
+                                        }
                                         let text = match sign.is_some() {
                                             true => text[GEM.len_utf8()..].to_string(),
                                             false => text,

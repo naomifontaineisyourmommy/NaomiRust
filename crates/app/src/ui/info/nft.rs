@@ -11,7 +11,7 @@ use tdr_data::profile::{Bought, BoughtItem};
 use tdr_data::tdr_storage::PeerKey;
 
 use super::gifts::{behind, gradient};
-use super::pills::gram_parts;
+use super::pills::gram_exact;
 use super::words::{self, Lines, Run};
 use crate::bridge::profile::Request;
 use crate::icons::{Icon, icon};
@@ -196,7 +196,7 @@ impl MainView {
         };
         let owner =
             (info.owner.or(self.info.nft.of)).and_then(|peer| self.owner_pill(peer, room, cx));
-        let (whole, fraction) = gram_parts(info.crypto_amount, true);
+        let (whole, fraction) = gram_exact(info.crypto_amount, true);
         let crypto = if fraction.is_empty() {
             whole + ".00"
         } else {
@@ -494,7 +494,7 @@ impl MainView {
             rows.push(("Purchased", div().child(date).into_any_element()));
         }
         if info.crypto_amount > 0 {
-            let (whole, fraction) = gram_parts(info.crypto_amount, true);
+            let (whole, fraction) = gram_exact(info.crypto_amount, true);
             let fraction = if fraction.is_empty() {
                 ".00".into()
             } else {

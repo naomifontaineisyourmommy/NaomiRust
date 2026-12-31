@@ -708,6 +708,28 @@ impl MainView {
                 cx,
             )
         });
+        let badge = me.as_ref().map(|m| m.badge).unwrap_or_default();
+        let status_at = self.status_after(&name, TITLE_FONT, width, badge, window);
+        let name_line = f32::from(scale::font(TITLE_FONT).line_height());
+        let status_el = status_at.map(|(left, w)| {
+            let left = lg(NAME_LEFT) + left;
+            div()
+                .absolute()
+                .top(px(NAME_TOP))
+                .left_0()
+                .child(
+                    div()
+                        .absolute()
+                        .left(gpui::px(left))
+                        .top_0()
+                        .child(self.badge_alone(badge, TITLE_FONT, window)),
+                )
+                .child(self.status_spot(
+                    super::status_panel::StatusSpot::Settings,
+                    (left, 0., w, name_line),
+                    cx,
+                ))
+        });
         let phone_el = own.map(|peer| {
             self.selectable_label(
                 (peer, LABEL_PHONE),
@@ -773,6 +795,7 @@ impl MainView {
                     ),
             )
             .children(name_el.map(|el| place(NAME_TOP, el)))
+            .children(status_el)
             .children(phone_el.map(|el| place(PHONE_TOP, el)))
             .child(place(USERNAME_TOP, username_el))
             .child(qr)

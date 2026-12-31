@@ -356,7 +356,7 @@ fn add_traits(
     (out, details)
 }
 
-fn text_of(text: &enums::TextWithEntities) -> String {
+pub(crate) fn text_of(text: &enums::TextWithEntities) -> String {
     let enums::TextWithEntities::TextWithEntities(t) = text;
     t.text.clone()
 }
@@ -396,13 +396,28 @@ fn gift(g: &enums::SavedStarGift, docs: &mut Vec<enums::Document>) -> Option<Gif
     if s.refunded {
         return None;
     }
+    let mut out = of_kind(&s.gift, docs)?;
+    if let Some(key) = s.saved_id.or(s.msg_id.map(i64::from)) {
+        out.key = key;
+    }
+    out.from = s.from_id.as_ref().map(peer_key);
+    out.date = s.date;
+    out.message = s.message.as_ref().map(text_of).unwrap_or_default();
+    out.pinned = s.pinned_to_top;
+    out.hidden = s.unsaved;
+    out.num = s.gift_num.unwrap_or(0);
+    Some(out)
+}
+
+/// A gift as it is, without who gave it.
+pub(crate) fn of_kind(g: &enums::StarGift, docs: &mut Vec<enums::Document>) -> Option<Gift> {
     let mut out = Gift {
-        key: s.saved_id.or(s.msg_id.map(i64::from)).unwrap_or(0),
-        from: s.from_id.as_ref().map(peer_key),
-        date: s.date,
-        message: s.message.as_ref().map(text_of).unwrap_or_default(),
-        pinned: s.pinned_to_top,
-        hidden: s.unsaved,
+        key: 0,
+        from: None,
+        date: 0,
+        message: String::new(),
+        pinned: false,
+        hidden: false,
         kind: 0,
         doc: 0,
         stars: 0,
@@ -410,11 +425,11 @@ fn gift(g: &enums::SavedStarGift, docs: &mut Vec<enums::Document>) -> Option<Gif
         total: 0,
         upgradable: false,
         title: String::new(),
-        num: s.gift_num.unwrap_or(0),
+        num: 0,
         auction: false,
         unique: None,
     };
-    match &s.gift {
+    match g {
         enums::StarGift::StarGift(g) => {
             out.kind = g.id;
             out.doc = doc_id(&g.sticker);
@@ -430,9 +445,7 @@ fn gift(g: &enums::SavedStarGift, docs: &mut Vec<enums::Document>) -> Option<Gif
             let u = unique(g, docs)?;
             out.kind = g.gift_id;
             out.doc = u.model.doc;
-            if out.key == 0 {
-                out.key = g.id;
-            }
+            out.key = g.id;
             out.unique = Some(u);
         }
     }
@@ -451,7 +464,7 @@ pub async fn saved(
     filter: GiftsFilter,
     offset: &str,
 ) -> Result<Gifts> {
-    let enums::payments::SavedStarGifts::SavedStarGifts(a) = client
+    let answer = client
         .invoke(&functions::payments::GetSavedStarGifts {
             exclude_unsaved: false,
             exclude_saved: false,
@@ -468,6 +481,11 @@ pub async fn saved(
             limit: GIFTS_PAGE,
         })
         .await?;
+    Ok(list_of(answer))
+}
+
+pub(crate) fn list_of(answer: enums::payments::SavedStarGifts) -> Gifts {
+    let enums::payments::SavedStarGifts::SavedStarGifts(a) = answer;
     let mut out = Gifts {
         total: a.count,
         next: a.next_offset.clone().filter(|n| !n.is_empty()),
@@ -480,7 +498,7 @@ pub async fn saved(
     for gift in &mut out.gifts {
         name_maker(gift, &out.peers);
     }
-    Ok(out)
+    out
 }
 
 /// Who released it comes with the answer; one without a username isn't told of.
@@ -504,27 +522,7 @@ pub async fn by_slug(client: &Client, slug: &str) -> Result<Gifts> {
         peers: peers_of(&a.chats, &a.users),
         ..Default::default()
     };
-    if let enums::StarGift::Unique(g) = &a.gift
-        && let Some(u) = unique(g, &mut out.docs)
-    {
-        let mut gift = Gift {
-            key: g.id,
-            from: None,
-            date: 0,
-            message: String::new(),
-            pinned: false,
-            hidden: false,
-            kind: g.gift_id,
-            doc: u.model.doc,
-            stars: 0,
-            left: 0,
-            total: 0,
-            upgradable: false,
-            title: String::new(),
-            num: 0,
-            auction: false,
-            unique: Some(u),
-        };
+    if let Some(mut gift) = of_kind(&a.gift, &mut out.docs) {
         name_maker(&mut gift, &out.peers);
         out.gifts.push(gift);
     }

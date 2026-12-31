@@ -8,7 +8,7 @@ use resvg::tiny_skia::{
 use tdr_data::profile::WalletCard;
 
 use super::super::gifts::PATTERN;
-use super::super::pills::gram_parts;
+use super::super::pills::{gram_exact, gram_parts};
 use super::*;
 use crate::icons::Icon;
 use crate::round_overlay::{Face, draw_text_in, text_metrics_in};
@@ -31,8 +31,6 @@ const HALO: f32 = 4.;
 const HALO_SPREAD: f32 = 8.;
 const LIFT: f32 = 0.7;
 /// `kMarkCast`, `kMarkHueStrength`.
-const MARK_CAST: f32 = 99. / 255.;
-const MARK_HUE: f32 = 0.3;
 /// `kStripDarker`, `kStripLighter`, `kInkSurroundContrast`.
 const STRIP_DARKER: f32 = 1.6;
 const STRIP_LIGHTER: f32 = 3.;
@@ -142,37 +140,14 @@ fn surround(card: u32, ink: u32) -> u32 {
     }
 }
 
-/// `CardMarkTinter`: the diamond takes something of the card's color.
-fn tint_mark(pixmap: &mut Pixmap, hue: Rgb) {
-    for pixel in pixmap.pixels_mut() {
-        let c = pixel.demultiply();
-        let own = [c.red(), c.green(), c.blue()];
-        let top = f32::from(own.into_iter().max().unwrap_or(0));
-        let low = f32::from(own.into_iter().min().unwrap_or(0));
-        if top <= low {
-            continue;
-        }
-        let cast = ((top - low) / (top * MARK_CAST)).min(1.) * MARK_HUE;
-        let from = linear(u32::from(own[0]) << 16 | u32::from(own[1]) << 8 | u32::from(own[2]));
-        let light = luminance(from);
-        let to = with_luminance(hue, light);
-        let [r, g, b] = to.map(|v| encoded(light + (v - light) * cast));
-        *pixel = resvg::tiny_skia::ColorU8::from_rgba(r, g, b, c.alpha()).premultiply();
-    }
-}
-
-fn gem(side: u32, hue: Option<Rgb>) -> Option<Pixmap> {
+fn gem(side: u32) -> Option<Pixmap> {
     static BYTES: &[u8] =
         include_bytes!("../../../../../../assets/tdesktop-animations/gram_white.tgs");
     static ART: std::sync::OnceLock<Option<tdr_lottie::Animation>> = std::sync::OnceLock::new();
     let art = ART
         .get_or_init(|| tdr_lottie::Animation::from_tgs(BYTES).ok())
         .as_ref()?;
-    let mut out = art.render(0, side, side)?;
-    if let Some(hue) = hue {
-        tint_mark(&mut out, hue);
-    }
-    Some(out)
+    art.render(0, side, side)
 }
 
 /// How opaque the picture is round every pixel, 0 to 1 (three box blurs).
@@ -310,10 +285,7 @@ impl CardArgs {
         let base = self.px(BALANCE_TOP) + ascent;
         let gem_side = self.px(GEM);
         let canvas = gem_side / (GEM_SPAN.1 - GEM_SPAN.0);
-        if let Some(art) = gem(
-            canvas.round() as u32,
-            self.tint().map(|t| linear(reference(Some(t)))),
-        ) {
+        if let Some(art) = gem(canvas.round() as u32) {
             out.draw_pixmap(
                 (left - canvas * GEM_SPAN.0).round() as i32,
                 (base - canvas * GEM_SPAN.2).round() as i32,
@@ -397,7 +369,7 @@ impl CardArgs {
         if self.card.staked <= 0 {
             return;
         }
-        let (whole, fraction) = gram_parts(self.card.staked, true);
+        let (whole, fraction) = gram_exact(self.card.staked, true);
         let text = format!("{whole}{fraction} staked");
         let size = self.px(11.);
         let (wide, ascent, height) = text_metrics_in(Face::Semibold, &text, size);

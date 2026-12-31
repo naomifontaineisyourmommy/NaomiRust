@@ -84,6 +84,8 @@ pub enum MenuAction {
     None,
     /// The emoji panel's recent emoji: remove one, reset all (asks first).
     EmojiRemoveRecent(u16),
+    /// Our emoji status for some seconds.
+    StatusFor(i64, i32),
     /// A custom emoji leaves the recent ones.
     EmojiRemoveRecentCustom(i64),
     EmojiResetRecent,

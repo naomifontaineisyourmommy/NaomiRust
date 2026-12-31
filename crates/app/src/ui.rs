@@ -56,6 +56,7 @@ mod emoji_set_box;
 mod emoji_suggest_box;
 mod focus;
 mod forward_options;
+mod gift_card;
 mod important_tooltip;
 mod info;
 mod interface_scale;
@@ -86,6 +87,7 @@ mod send_flight;
 mod settings;
 mod share_box;
 mod skeleton;
+mod status_panel;
 mod stories;
 mod threads;
 mod transcripts;
@@ -1143,6 +1145,8 @@ pub struct MainView {
     info_bar: Scrollbar,
     info: info::InfoUi,
     polls: polls::PollsUi,
+    gift_cards: gift_card::GiftCards,
+    status: status_panel::StatusUi,
     /// The userpic beside the messages the mouse went down on.
     userpic_pressed: Option<PeerKey>,
     /// The middle button's scrolling.
@@ -1607,6 +1611,8 @@ impl MainView {
             share_bar: Default::default(),
             info_bar: Default::default(),
             polls: Default::default(),
+            gift_cards: Default::default(),
+            status: Default::default(),
             info: info::InfoUi::new(accounts.read(cx).is_demo()),
             userpic_pressed: None,
             autoscroll: None,
@@ -2843,6 +2849,14 @@ impl MainView {
                 self.download_gone(&key, failed, cx);
                 cx.notify();
             }
+            Update::Statuses(lists) => {
+                self.statuses_came(lists);
+                cx.notify();
+            }
+            Update::GiftBoxes(boxes) => {
+                self.gift_boxes_came(boxes);
+                cx.notify();
+            }
             Update::AnimatedEmoji(list) => {
                 self.animated_emoji_came(list);
                 cx.notify();
@@ -2867,6 +2881,7 @@ impl MainView {
                 cx.notify();
             }
             Update::EmojiSetLoaded { set, found } => {
+                self.status_set_came(&set, found.as_ref());
                 self.emoji_set_loaded(set, found);
                 cx.notify();
             }
@@ -3749,6 +3764,10 @@ impl MainView {
             cx.notify();
             return;
         }
+        if self.text_ui.menu.is_none() && self.status.shown() {
+            self.hide_status_panel(window, cx);
+            return;
+        }
         // The field's emoji suggestions first (`SuggestionsController`'s Escape).
         if self.emoji_suggest.borrow().visible() {
             self.emoji_suggest.borrow_mut().hide();
@@ -4399,6 +4418,16 @@ impl MainView {
             false,
             window,
         )
+    }
+
+    /// What stands after a name, without the name.
+    fn badge_alone(
+        &self,
+        badge: crate::bridge::PeerBadge,
+        size: f32,
+        window: &Window,
+    ) -> AnyElement {
+        self.badge_after("", badge, size, self.badge_colors(false), false, window)
     }
 
     fn badge_after(
@@ -5316,6 +5345,14 @@ impl MainView {
                     .pt(px(SERVICE_MARGIN_TOP))
                     .pb(px(SERVICE_MARGIN_BOTTOM))
                     .child(match &item.community {
+                        _ if item.gift.is_some() => {
+                            let card = item.gift.as_ref().map(Arc::as_ref);
+                            div().children(card.map(|card| {
+                                self.render_gift_message(
+                                    item, card, text, w, pane.live, window, view,
+                                )
+                            }))
+                        }
                         Some(card) => self.render_community_card(item.id, card, window, view),
                         None => service_pill(p, text.clone(), w).children(
                             (pane.live && !item.service_names.is_empty())
@@ -7344,6 +7381,7 @@ impl MainView {
                 crate::bridge::TypeIcon::File => Icon::MiniFile,
                 crate::bridge::TypeIcon::Invoice => Icon::MiniInvoice,
                 crate::bridge::TypeIcon::Poll => Icon::MiniPoll,
+                crate::bridge::TypeIcon::Gift => Icon::MiniGift,
             };
             div()
                 .flex_none()
@@ -9252,6 +9290,7 @@ impl MainView {
                     .map(|e| gpui::deferred(e).with_priority(3)),
             )
             .children(self.render_drag_capture(cx))
+            .children(self.render_status_panel(window, cx))
             .children(self.render_menu(window, cx))
             .children(self.text_ui.toast.as_ref().and_then(|t| {
                 let size = window.viewport_size();

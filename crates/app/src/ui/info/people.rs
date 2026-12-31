@@ -19,8 +19,10 @@ use crate::ui::{MainView, c, text_width};
 
 /// `infoMembersHeader`, `infoMembersIconPosition`, `infoBlockHeaderPosition`.
 const HEADER: f32 = 56.;
-const HEADER_ICON: (f32, f32) = (20., 10.);
-const HEADER_TITLE: (f32, f32) = (79., 17.);
+/// `infoProfileSkip`: over the button, that is a part of the header.
+const HEADER_SKIP: f32 = 7.;
+const HEADER_ICON: (f32, f32) = (20., 3.);
+const HEADER_TITLE: (f32, f32) = (79., 10.);
 const HEADER_BUTTON: f32 = 38.;
 const HEADER_RIGHT: f32 = 12.;
 /// `infoMembersList.item`.
@@ -338,7 +340,7 @@ impl MainView {
         let buttons = div()
             .absolute()
             .right(px(HEADER_RIGHT))
-            .top(gpui::px(((lg(HEADER) - lg(HEADER_BUTTON)) / 2.).floor()))
+            .top_0()
             .flex()
             .when(add, |d| {
                 d.child(self.icon_button(
@@ -377,7 +379,7 @@ impl MainView {
             .hovered_row(
                 ids.2.into(),
                 width,
-                Some(lg(HEADER)),
+                Some(lg(HEADER_BUTTON)),
                 cx,
                 move |this, _, cx| {
                     this.push_page(place, page.clone(), cx);
@@ -406,7 +408,14 @@ impl MainView {
             div()
                 .flex()
                 .flex_col()
-                .child(header)
+                .pt(px(HEADER_SKIP))
+                .child(
+                    div()
+                        .flex_none()
+                        .h(px(HEADER))
+                        .pt(px(HEADER_SKIP))
+                        .child(header),
+                )
                 .child(self.people_rows(place, entry, people, width, viewport, window, cx))
                 .child(div().flex_none().h(px(8.))),
         )

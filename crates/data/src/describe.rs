@@ -62,6 +62,8 @@ pub enum Service {
     },
     JoinedByLink,
     JoinedByRequest,
+    /// Of any kind (`crate::gift_message`).
+    Gift(Box<crate::gift_message::GiftMessage>),
     /// `messageActionChangeCommunity`: added to a community, or (`None`)
     /// removed from it.
     ChangeCommunity {
@@ -721,7 +723,12 @@ pub fn message_info(row: &MessageRow) -> MessageInfo {
             info
         }
         Some(enums::Message::Service(m)) => MessageInfo {
-            service: Some(service(&m.action)),
+            service: Some(
+                match crate::gift_message::of_action(&m.action, m.id, m.date, &mut Vec::new()) {
+                    Some(gift) => Service::Gift(Box::new(gift)),
+                    None => service(&m.action),
+                },
+            ),
             // A pin names its message through the reply header.
             reply: m.reply_to.as_ref().and_then(reply_to),
             reactions: m.reactions.as_ref().and_then(reactions_of),

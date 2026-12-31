@@ -566,7 +566,7 @@ pub fn service_text(
         Service::BoostApply { boosts } => format!("{from} boosted the group {boosts} times"),
         Service::ScreenshotTaken => format!("{from} took a screenshot!"),
         Service::ContactSignUp => format!("{from} joined Telegram"),
-        Service::Other => "Service message".into(),
+        Service::Gift(_) | Service::Other => "Service message".into(),
     }
 }
 

@@ -84,6 +84,10 @@ pub(super) enum LayerBox {
     Rating(tdr_data::tdr_storage::PeerKey),
     /// A person's public wallet.
     WalletCard(tdr_data::tdr_storage::PeerKey),
+    /// About a person's emoji status.
+    Status,
+    /// Stars given or received (`GiftedCreditsBox`).
+    GiftedStars,
     /// The QR code of a profile.
     Qr(tdr_data::tdr_storage::PeerKey),
     /// "Open this link?" (`Layers::open_link`).
@@ -1498,6 +1502,8 @@ impl MainView {
                 LayerBox::InfoBlock => self.render_info_question(true, window, cx),
                 LayerBox::InfoDeleteContact => self.render_info_question(false, window, cx),
                 LayerBox::Gift => self.render_gift_box(window, cx),
+                LayerBox::Status => self.render_status_box(window, cx),
+                LayerBox::GiftedStars => self.render_gifted_stars(window, cx),
                 LayerBox::Bought => self.render_bought(window, cx),
                 LayerBox::Rating(peer) => self.render_rating_box(peer, window, cx),
                 LayerBox::WalletCard(peer) => self.render_wallet_card(peer, window, cx),

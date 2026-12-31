@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info};
 
 pub mod community;
+pub mod gift_message;
 pub mod gifts;
 pub mod polls;
 pub mod profile;
@@ -343,6 +344,15 @@ pub enum Command {
     /// The animated emoji shown for messages of one emoji
     /// (`inputStickerSetAnimatedEmoji`), once.
     LoadAnimatedEmoji,
+    /// What the status panel offers.
+    LoadStatuses,
+    /// Our own status, for some seconds or until it is changed.
+    SetEmojiStatus {
+        choice: Option<tdr_data::emoji_sets::StatusChoice>,
+        seconds: Option<i32>,
+    },
+    /// The boxes gifts of Stars and of Premium come in, once.
+    LoadGiftBoxes,
     /// What Premium costs now (`help.getPremiumPromo`).
     LoadPremium,
     /// The chat of the bot that sells Premium, started (`StartPremiumPayment`):
@@ -391,6 +401,12 @@ pub enum Command {
     /// A channel's "Mute" / "Unmute" button: notifications off forever, or on.
     SetMuted {
         peer: PeerKey,
+        mute: bool,
+    },
+    /// "Mute" / "Unmute" of a forum's topic.
+    SetTopicMuted {
+        peer: PeerKey,
+        topic: i32,
         mute: bool,
     },
     /// The archive was opened: its list comes as `Update::Dialogs` of
@@ -612,6 +628,8 @@ pub enum Update {
     },
     /// The animated emoji for messages of one emoji: each emoji's document.
     AnimatedEmoji(Vec<(String, tdr_data::emoji_sets::EmojiDocument)>),
+    GiftBoxes(tdr_data::gift_message::GiftBoxes),
+    Statuses(tdr_data::emoji_sets::StatusLists),
     /// A language's emoji keywords since its kept version; `remote`: the
     /// languages the server has keywords for.
     EmojiKeywords {
@@ -1322,6 +1340,8 @@ pub enum TypeIcon {
     Invoice,
     /// `dialogsMiniPollIcon` before a poll's question.
     Poll,
+    /// `dialogsMiniGiftIcon` before what is told of a gift.
+    Gift,
 }
 
 /// The formatting a chat list's preview keeps (`DialogsPreviewText`: italic,
@@ -1538,6 +1558,8 @@ fn last_line_of(store: &Storage, m: &MessageRow, is_channel: bool) -> LastLine {
     if let Some(s) = service {
         return LastLine {
             accent: Some(s),
+            type_icon: matches!(info.service, Some(describe::Service::Gift(_)))
+                .then_some(TypeIcon::Gift),
             ..Default::default()
         };
     }
@@ -1743,6 +1765,8 @@ pub struct MessageItem {
     pub media_unread: bool,
     /// The chat was added to a community: a card instead of the text.
     pub community: Option<Arc<community::CommunityCard>>,
+    /// About a gift: its card under the text.
+    pub gift: Option<Arc<gift_message::GiftCard>>,
     /// A call (`HistoryView::Call`): drawn as its own media.
     pub call: Option<CallLine>,
     /// Pinned in its chat (the menu's "Pin" / "Unpin").
@@ -2663,12 +2687,15 @@ const NAME_MID: char = '\u{F0002}';
 const NAME_CLOSE: char = '\u{F0003}';
 
 fn marked_name(store: &Storage, key: PeerKey) -> String {
+    marked(key, &peer_name(store, key))
+}
+
+fn marked(key: PeerKey, name: &str) -> String {
     let kind = match key.kind {
         PeerKind::User => 'u',
         PeerKind::Chat => 'g',
         PeerKind::Channel => 'c',
     };
-    let name = peer_name(store, key);
     format!("{NAME_OPEN}{kind}{}{NAME_MID}{name}{NAME_CLOSE}", key.id)
 }
 
@@ -2737,6 +2764,9 @@ fn marked_content(
             };
         }
         if let Some((text, _)) = community::service(store, m, s, is_channel) {
+            return text;
+        }
+        if let Some((text, _)) = gift_message::service(store, m, s) {
             return text;
         }
         present::service_text(s, &from, from_id, m.out, is_channel, |id| {
@@ -2959,6 +2989,7 @@ pub fn local_echo(
         badge: None,
         media_unread: false,
         community: None,
+        gift: None,
         call: None,
         pinned: false,
         markup: None,
@@ -3469,6 +3500,13 @@ pub(crate) fn message_items(
             let community = (info.service.as_ref())
                 .and_then(|s| community::service(store, m, s, is_channel))
                 .and_then(|(_, card)| card);
+            let gift = (info.service.as_ref())
+                .and_then(|s| gift_message::service(store, m, s))
+                .and_then(|(_, card)| card);
+            if gift.is_some() {
+                let docs = tdr_data::gift_message::documents(m);
+                docs.iter().for_each(know_document);
+            }
             let fwd = info.forward.as_ref();
             let me = PeerKey::user(ctx.self_id);
             // `Message::hasOutLayout`: in Saved Messages everything is drawn as
@@ -3702,6 +3740,7 @@ pub(crate) fn message_items(
                 invert_media: info.invert_media,
                 media_unread: info.media_unread,
                 community,
+                gift,
                 call: call_item,
                 pinned: info.pinned,
                 markup: info.markup.clone().map(Arc::new),
@@ -3988,16 +4027,29 @@ async fn resolve_replies(
     Ok(true)
 }
 
+/// The id a hidden sender's color comes from (`Data::FakePeerIdForJustName`): the
+/// name's CRC-32 in UTF-16.
+fn fake_id(name: &str) -> i64 {
+    let crc = !(name.encode_utf16().flat_map(u16::to_le_bytes)).fold(!0u32, |crc, b| {
+        (0..8).fold(crc ^ u32::from(b), |crc, _| {
+            (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg())
+        })
+    });
+    let base = if name.is_empty() {
+        777
+    } else {
+        (crc as i32).unsigned_abs()
+    };
+    (0xFE << 32) + i64::from(base)
+}
+
 /// A hidden sender ("Forwarded from" a name only): initials and a color from the
-/// name (tdesktop derives a fake peer id from it).
+/// name.
 fn hidden_author(name: &str) -> Author {
-    let hash = name
-        .bytes()
-        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b.into()));
     Author {
         key: None,
         initials: initials(name),
-        color: (hash % 7) as u8,
+        color: color_index(fake_id(name)),
         photo: None,
         verification: None,
         badge: PeerBadge::None,
@@ -5847,6 +5899,7 @@ fn send_history(
                         badge: None,
                         media_unread: false,
                         community: None,
+                        gift: None,
                         call: None,
                         pinned: false,
                         markup: None,
@@ -6313,6 +6366,14 @@ async fn run(
                         Ok(()) => send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?,
                         Err(e) => error!("mute: {e}"),
                     },
+                    Command::SetTopicMuted { peer, topic, mute } => {
+                        match sync.set_topic_muted(peer, topic, mute).await {
+                            Ok(()) => {
+                                let _ = self_tx.send(Command::OpenForum(peer));
+                            }
+                            Err(e) => error!("mute topic: {e}"),
+                        }
+                    }
                     Command::SelectFolder(id) => {
                         folders.active = id;
                         if folders.filter(id).is_none() {
@@ -7447,6 +7508,40 @@ async fn run(
                         if open == Some(peer) {
                             send_history(sync.store(), peer, &shown, None, &tx)?;
                         }
+                    }
+                    Command::LoadStatuses => {
+                        let client = client.clone();
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            match tdr_data::emoji_sets::status_lists(&client).await {
+                                Ok(lists) => drop(tx.send(Update::Statuses(lists))),
+                                Err(e) => tracing::debug!("statuses: {e}"),
+                            }
+                        });
+                    }
+                    Command::SetEmojiStatus { choice, seconds } => {
+                        let now = chrono::Utc::now().timestamp() as i32;
+                        let until = seconds.map(|s| now + s);
+                        match sync.set_emoji_status(choice.as_ref(), until).await {
+                            Ok(()) => send_me(sync.store(), &tx),
+                            Err(e) => {
+                                error!("emoji status: {e}");
+                                let _ = tx.send(Update::Toast(e.to_string()));
+                            }
+                        }
+                    }
+                    Command::LoadGiftBoxes => {
+                        let client = client.clone();
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            match tdr_data::gift_message::boxes(&client).await {
+                                Ok((boxes, docs)) => {
+                                    docs.iter().for_each(know_document);
+                                    let _ = tx.send(Update::GiftBoxes(boxes));
+                                }
+                                Err(e) => tracing::debug!("gift boxes: {e}"),
+                            }
+                        });
                     }
                     Command::LoadAnimatedEmoji => {
                         let client = client.clone();
@@ -9328,6 +9423,7 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
                 badge: None,
                 media_unread: false,
                 community: None,
+                gift: None,
                 call: None,
                 pinned: false,
                 markup: None,
@@ -9381,6 +9477,7 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
                     badge: None,
                     media_unread: false,
                     community: None,
+                    gift: None,
                     call: call_line(&service, out, date),
                     pinned: false,
                     markup: None,
@@ -9522,6 +9619,7 @@ fn demo_bot_messages(date: i32, id: i32) -> Vec<MessageItem> {
         badge: None,
         media_unread: false,
         community: None,
+        gift: None,
         call: None,
         pinned: false,
         markup: Some(Arc::new(markup)),
@@ -10206,6 +10304,7 @@ pub fn start_demo(
                     badge: None,
                     media_unread: false,
                     community: None,
+                    gift: None,
                     call: None,
                     pinned: false,
                     markup: None,
@@ -10247,6 +10346,7 @@ pub fn start_demo(
                 badge: None,
                 media_unread: false,
                 community: None,
+                gift: None,
                 call: None,
                 pinned: false,
                 markup: None,
@@ -10407,7 +10507,7 @@ pub fn start_demo(
                     });
                     continue;
                 }
-                Command::Join(_) => continue,
+                Command::Join(_) | Command::SetTopicMuted { .. } => continue,
                 Command::SaveSendAs { .. } | Command::Pin { .. } => continue,
                 Command::BotCallback { peer, msg_id, .. } => {
                     // A bot thinking for a while: the button's loading shows.
@@ -10527,6 +10627,7 @@ pub fn start_demo(
                             badge: None,
                             media_unread: false,
                             community: None,
+                            gift: None,
                             call: None,
                             pinned: false,
                             markup: None,
@@ -11099,6 +11200,30 @@ pub fn start_demo(
                         }
                     }
                 }
+                Command::LoadStatuses => {
+                    let ids: Vec<i64> = DEMO_CUSTOM_EMOJI.iter().map(|e| e.0).collect();
+                    let _ = up_tx.send(Update::Statuses(tdr_data::emoji_sets::StatusLists {
+                        colored: ids.iter().take(2).copied().collect(),
+                        recent: ids.iter().rev().take(4).copied().collect(),
+                        defaults: ids,
+                        collectibles: Vec::new(),
+                    }));
+                }
+                Command::SetEmojiStatus { choice, .. } => {
+                    me.badge = match choice {
+                        Some(choice) => PeerBadge::Status {
+                            id: choice.document(),
+                            verified: false,
+                        },
+                        None => PeerBadge::Premium,
+                    };
+                    let _ = up_tx.send(Update::Me(me.clone()));
+                }
+                Command::LoadGiftBoxes => {
+                    let ids = DEMO_CUSTOM_EMOJI.iter().map(|e| e.0).collect();
+                    let boxes = tdr_data::gift_message::GiftBoxes::demo(ids);
+                    let _ = up_tx.send(Update::GiftBoxes(boxes));
+                }
                 Command::LoadAnimatedEmoji => {
                     // The demo's animations stand for a few emoji.
                     let list = [("❤", 1usize), ("👋", 0)]
@@ -11139,6 +11264,7 @@ pub fn start_demo(
                                 badge: None,
                                 media_unread: false,
                                 community: None,
+                                gift: None,
                                 call: None,
                                 pinned: false,
                                 markup: None,
@@ -11517,6 +11643,28 @@ pub fn start_demo(
                 } else {
                     history.clone()
                 };
+                if i + 1 == 1 && std::env::args().any(|a| a == "--gifts") {
+                    let like = messages.iter().rev().find(|m| m.service.is_none()).cloned();
+                    let last = messages.iter().map(|m| m.id).max().unwrap_or(0);
+                    for (n, (text, card)) in gift_message::demo(last + 1, today(12, 0))
+                        .into_iter()
+                        .enumerate()
+                    {
+                        messages.extend(like.clone().map(|m| MessageItem {
+                            id: last + 1 + n as i32,
+                            text: String::new(),
+                            entities: Vec::new(),
+                            media: None,
+                            media_view: None,
+                            grouped_id: None,
+                            reply: None,
+                            reactions: None,
+                            service: Some(text),
+                            gift: Some(Arc::new(card)),
+                            ..m
+                        }));
+                    }
+                }
                 // Groups (Rust Developers, Weekend Hiking, Design Team) show sender names.
                 if matches!(i + 1, 2 | 6 | 8) {
                     for m in messages

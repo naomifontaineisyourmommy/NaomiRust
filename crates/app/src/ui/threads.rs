@@ -579,11 +579,17 @@ impl MainView {
             )
             .child(
                 div()
+                    .id("forum-info")
                     .relative()
                     .top(gpui::px(down))
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.show_peer_info(peer, cx);
+                        cx.notify();
+                    }))
                     .flex()
                     .flex_col()
                     .justify_center()

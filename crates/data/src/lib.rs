@@ -18,6 +18,7 @@ pub mod drafts;
 pub mod emoji_keywords;
 pub mod emoji_sets;
 pub mod filters;
+pub mod gift_message;
 pub mod gifts;
 pub mod login;
 pub mod media;
@@ -1636,6 +1637,40 @@ impl Sync {
             Some(community) => types::InputNotifyCommunity { community }.into(),
             None => types::InputNotifyPeer { peer: input }.into(),
         };
+        let mute_until = self.change_mute(notify, mute).await?;
+        self.store
+            .write(|w| w.set_mute_until(peer, Some(mute_until)))?;
+        Ok(())
+    }
+
+    /// The same for a forum's topic; its list is to be loaded again.
+    /// Our own emoji status, `seconds` long or until it is changed.
+    pub async fn set_emoji_status(
+        &mut self,
+        choice: Option<&emoji_sets::StatusChoice>,
+        until: Option<i32>,
+    ) -> Result<()> {
+        let status = emoji_sets::set_emoji_status(&self.client, choice, until).await?;
+        let own = self.self_id;
+        self.store
+            .write(|w| set_status_emoji(w, own, &status).map(|_| ()))?;
+        Ok(())
+    }
+
+    pub async fn set_topic_muted(&mut self, peer: PeerKey, topic: i32, mute: bool) -> Result<()> {
+        let Some(input) = self.input_peer(peer) else {
+            return Ok(());
+        };
+        let notify = types::InputNotifyForumTopic {
+            peer: input,
+            top_msg_id: topic,
+        };
+        self.change_mute(notify.into(), mute).await?;
+        Ok(())
+    }
+
+    /// Changes only the sound of the settings there are.
+    async fn change_mute(&mut self, notify: enums::InputNotifyPeer, mute: bool) -> Result<i32> {
         let enums::PeerNotifySettings::PeerNotifySettings(now) = self
             .client
             .invoke(&functions::account::GetNotifySettings {
@@ -1658,9 +1693,7 @@ impl Sync {
                 settings: settings.into(),
             })
             .await?;
-        self.store
-            .write(|w| w.set_mute_until(peer, Some(mute_until)))?;
-        Ok(())
+        Ok(mute_until)
     }
 
     /// Members of a group or subscribers of a channel (`*.getFullChannel`; basic groups
@@ -3032,6 +3065,11 @@ fn apply_update(
                 applied.other_offline = true;
             }
         }
+        U::UserEmojiStatus(x) => {
+            if set_status_emoji(w, x.user_id, &x.emoji_status)? {
+                applied.marks_changed = true;
+            }
+        }
         // Chats moved into the archive or out of it (`Session::processFolderPeers`):
         // a moved chat is no longer pinned there.
         U::FolderPeers(x) => {
@@ -3097,6 +3135,25 @@ fn set_user_status(
     user_id: i64,
     status: &enums::UserStatus,
 ) -> tdr_storage::Result<bool> {
+    change_user(w, user_id, |u| u.status = Some(status.clone()))
+}
+
+/// `updateUserEmojiStatus`: the same for what stands after the name.
+fn set_status_emoji(
+    w: &tdr_storage::Writer<'_>,
+    user_id: i64,
+    status: &enums::EmojiStatus,
+) -> tdr_storage::Result<bool> {
+    let status = Some(status.clone()).filter(|s| !matches!(s, enums::EmojiStatus::Empty));
+    change_user(w, user_id, |u| u.emoji_status = status)
+}
+
+/// Changes a cached user; whether there is one.
+fn change_user(
+    w: &tdr_storage::Writer<'_>,
+    user_id: i64,
+    change: impl FnOnce(&mut types::User),
+) -> tdr_storage::Result<bool> {
     let Some(row) = w.peer(PeerKey::user(user_id))? else {
         return Ok(false);
     };
@@ -3106,7 +3163,7 @@ fn set_user_status(
     let enums::User::User(u) = &mut user else {
         return Ok(false);
     };
-    u.status = Some(status.clone());
+    change(u);
     match convert::user_row(&user) {
         Some(mut updated) => {
             // Keep what the stored row knew (a status update carries no more).

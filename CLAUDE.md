@@ -640,3 +640,8 @@
 - `PollPlan.info` is the room of the time at the bubble's corner, set by `render_message` once it is known.
 - Gifts for sale: `gifts::Resale`, prices are `gifts.rs`'s `price_text`; a gift is opened by its slug with
   `ask_gift`. `box_divider_bg` is the gifts page's background, `box_bg` its text at the bottom.
+- Messages about gifts: `tdr_data::gift_message` (parsing), `bridge/gift_message.rs` (texts with marked
+  names, `GiftCard`), `ui/gift_card.rs` (cards, the box of Stars). Demo: `--gifts --open=1`.
+- Emoji statuses: `ui/status_panel.rs` (`status_spot` over our own status, the panel, the box about
+  another's). Never change the status on the real account in checks. Demo: `--accounts` (the second has
+  Premium).

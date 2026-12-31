@@ -761,6 +761,7 @@ mod tests {
 
     fn message(id: i32, text: &str) -> MessageItem {
         MessageItem {
+            gift: None,
             id,
             out: false,
             text: text.into(),

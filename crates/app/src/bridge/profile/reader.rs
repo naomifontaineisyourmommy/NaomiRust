@@ -44,6 +44,7 @@ pub fn takes(request: &Request) -> bool {
             | Request::QrBackdrops
             | Request::Value(_)
             | Request::Gift(_)
+            | Request::SavedGift { .. }
             | Request::Sublists
             | Request::Photos(_)
             | Request::Common(_)
@@ -251,6 +252,26 @@ impl Reader {
             Request::Sublists => self.spawn(back, async move {
                 or_log("sublists", tdr_data::saved::sublists(&client).await).map(Got::Sublists)
             }),
+            Request::SavedGift { key, saved, slug } => {
+                let input = saved.input(|peer| profile::input_peer(store, peer));
+                self.spawn(back, async move {
+                    let mut found = None;
+                    if let Some(input) = input {
+                        let list = tdr_data::gift_message::saved(&client, input).await;
+                        // `MatchesCollectibleReceipt`: it may be another one by now.
+                        found = or_log("saved gift", list).filter(|f| {
+                            f.gifts.last().is_some_and(|g| {
+                                let own = g.unique.as_ref().map(|u| &u.slug);
+                                slug.is_none() || own == slug.as_ref()
+                            })
+                        });
+                    }
+                    if let Some(slug) = slug.filter(|_| found.is_none()) {
+                        found = or_log("gift", gifts::by_slug(&client, &slug).await);
+                    }
+                    Some(Got::Gift(key, found))
+                });
+            }
             Request::Gift(slug) => self.spawn(back, async move {
                 let found = gifts::by_slug(&client, &slug).await;
                 Some(Got::Gift(slug, or_log("gift", found)))

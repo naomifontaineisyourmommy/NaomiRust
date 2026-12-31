@@ -374,6 +374,8 @@ pub enum Icon {
     MiniInvoice,
     /// `dialogsMiniPollIcon`.
     MiniPoll,
+    /// `dialogsMiniGiftIcon`.
+    MiniGift,
     /// `historyPinInIcon` / `Out`: a pinned message's mark before its time.
     HistoryPin,
     /// `historyTranscribeInIcon` / `Out` (`chat/voice_to_text`).
@@ -795,6 +797,7 @@ impl Icon {
             Icon::ReplyUser => Source::Png(icon_bytes!("chat__reply_type_user")),
             Icon::MiniAudio => svg_bytes!("menu__rich__audio", 18, 18),
             Icon::MiniFile => svg_bytes!("local_storage__documents", 18, 18),
+            Icon::MiniGift => svg_bytes!("profile__gift", 18, 18),
             Icon::MiniPoll => svg_bytes!("dialogs__dialogs_chatlist_poll", 18, 18),
             Icon::MiniInvoice => Source::PngSized(icon_bytes!("payments__payment_card"), 18, 18),
             Icon::HistoryPin => Source::Png(icon_bytes!("history_pin")),

@@ -358,7 +358,7 @@ impl MainView {
     }
 
     /// `ButtonGradientStops`.
-    fn button_stops(&self) -> Vec<(f32, Color)> {
+    pub(super) fn button_stops(&self) -> Vec<(f32, Color)> {
         let p = self.palette();
         vec![
             (0., p.premium_button_bg1),

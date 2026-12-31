@@ -129,6 +129,7 @@ fn type_icon(kind: TypeIcon) -> Icon {
         TypeIcon::File => Icon::MiniFile,
         TypeIcon::Invoice => Icon::MiniInvoice,
         TypeIcon::Poll => Icon::MiniPoll,
+        TypeIcon::Gift => Icon::MiniGift,
     }
 }
 

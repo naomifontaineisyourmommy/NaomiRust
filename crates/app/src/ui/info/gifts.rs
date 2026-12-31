@@ -70,7 +70,7 @@ pub(super) struct GiftList {
 }
 
 /// A symbol of the pattern: its place as parts of the cover, its scale and opacity.
-pub(super) const PATTERN: [(f32, f32, bool, f32); 18] = [
+pub(in crate::ui) const PATTERN: [(f32, f32, bool, f32); 18] = [
     (0.5, 0.066, false, 0.2),
     (0.177, 0.168, false, 0.2),
     (0.822, 0.168, false, 0.2),
@@ -131,9 +131,19 @@ pub(super) fn pattern(
 /// A rounded picture with a backdrop's gradient: its middle is `middle` (parts of
 /// the size), it ends at half of the width.
 pub(super) fn gradient(
+    size: (f32, f32),
+    corners: (f32, bool),
+    middle: f32,
+    colors: (u32, u32),
+) -> Option<Arc<RenderImage>> {
+    gradient_to(size, corners, (middle, size.0 / 2.), colors)
+}
+
+/// [`gradient`] that ends `reach` from its middle.
+pub(in crate::ui) fn gradient_to(
     (w, h): (f32, f32),
     (radius, only_top): (f32, bool),
-    middle: f32,
+    (middle, reach): (f32, f32),
     (center, edge): (u32, u32),
 ) -> Option<Arc<RenderImage>> {
     let k = scale::get();
@@ -142,9 +152,11 @@ pub(super) fn gradient(
         (h * k).round().max(1.) as u32,
     );
     let r = radius * k;
+    let reach = (reach * k).round().max(1.);
     let key = (
         dw,
         dh,
+        reach.to_bits(),
         r.to_bits(),
         only_top,
         middle.to_bits(),
@@ -158,7 +170,7 @@ pub(super) fn gradient(
         for (i, pixel) in pixmap.pixels_mut().iter_mut().enumerate() {
             let x = (i as u32 % dw) as f32 + 0.5;
             let y = (i as u32 / dw) as f32 + 0.5;
-            let t = ((x - fw / 2.).hypot(y - fh * middle) / (fw / 2.)).min(1.);
+            let t = ((x - fw / 2.).hypot(y - fh * middle) / reach).min(1.);
             // How much of the pixel is inside of the round corner.
             let dx = (r - x).max(x - (fw - r)).max(0.);
             let dy = (r - y)
@@ -199,14 +211,19 @@ pub(super) fn behind(image: Option<Arc<RenderImage>>) -> Option<AnyElement> {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct Ribbon {
-    text: String,
-    bg: u32,
+pub(in crate::ui) struct Ribbon {
+    pub text: String,
+    pub bg: u32,
+    /// How opaque `bg` is.
+    pub alpha: u8,
     /// Drawn over the first at half strength.
-    second: Option<u32>,
-    fg: u32,
+    pub second: Option<u32>,
+    pub fg: u32,
     /// A white line round it.
-    border: bool,
+    pub border: bool,
+    /// Beside, above and under the text, and its size.
+    pub padding: (u8, u8, u8),
+    pub font: u8,
 }
 
 /// "118.3", "0.05": an amount in billionths of a Gram (`FormatGiftGramAmount`).
@@ -256,10 +273,18 @@ pub(super) fn price_text(
 
 /// `ValidateRotatedBadge`: the ribbon over a card's top right corner, and how wide
 /// its square picture is (logical pixels).
-fn ribbon(ribbon: &Ribbon, corner: f32, window: &Window) -> Option<(Arc<RenderImage>, f32)> {
-    let font = scale::font(BADGE_FONT);
+pub(in crate::ui) fn ribbon(
+    ribbon: &Ribbon,
+    corner: f32,
+    window: &Window,
+) -> Option<(Arc<RenderImage>, f32)> {
+    let size = f32::from(ribbon.font);
+    let font = scale::font(size);
     let line = f32::from(font.line_height());
-    let own = text_width(window, &ribbon.text, BADGE_FONT, FontWeight::SEMIBOLD).ceil();
+    let (beside, above, under) = ribbon.padding;
+    let [beside, above, under] = [beside, above, under].map(|v| lg(f32::from(v)));
+    let text_w = text_width(window, &ribbon.text, size, FontWeight::SEMIBOLD).ceil();
+    let own = text_w + 2. * beside;
     let side = own + 2. * line;
     let k = scale::get();
     let device = (side * k).ceil().max(1.) as u32;
@@ -281,8 +306,19 @@ fn ribbon(ribbon: &Ribbon, corner: f32, window: &Window) -> Option<(Arc<RenderIm
             }
             paint
         };
-        let band = PathBuilder::from_rect(Rect::from_xywh(-5. * own, 0., 12. * own, line)?);
-        pixmap.fill_path(&band, &fill(ribbon.bg, 1.), FillRule::Winding, turned, None);
+        let band = PathBuilder::from_rect(Rect::from_xywh(
+            -5. * own,
+            0.,
+            12. * own,
+            above + line + under,
+        )?);
+        pixmap.fill_path(
+            &band,
+            &fill(ribbon.bg, f32::from(ribbon.alpha) / 255.),
+            FillRule::Winding,
+            turned,
+            None,
+        );
         if let Some(second) = ribbon.second {
             pixmap.fill_path(&band, &fill(second, 0.5), FillRule::Winding, turned, None);
         }
@@ -299,7 +335,7 @@ fn ribbon(ribbon: &Ribbon, corner: f32, window: &Window) -> Option<(Arc<RenderIm
             &ribbon.text,
             f32::from(font.size),
             &fill(ribbon.fg, 1.),
-            turned.pre_translate(0., ascent),
+            turned.pre_translate(beside, above + ascent),
         );
         // The card's round corner.
         let r = corner * k;
@@ -434,12 +470,12 @@ impl MainView {
                 ))
                 .children(cards),
         )
-        .child(self.gifts_about(peer, width, window).flex_grow())
+        .child(self.gifts_about(peer, width, window, cx).flex_grow())
     }
 
-    fn gifts_about(&self, peer: PeerKey, width: f32, window: &Window) -> Div {
+    fn gifts_about(&self, peer: PeerKey, width: f32, window: &Window, cx: &gpui::App) -> Div {
         let mine = self.me_peer() == Some(peer);
-        let name = self.chat_item(peer).map(|i| i.name.clone());
+        let name = self.person_item(peer, cx).map(|i| i.name.clone());
         let name = name.unwrap_or_default();
         let parts: Vec<(String, bool)> = if mine {
             vec![(
@@ -687,8 +723,8 @@ impl MainView {
                 .top(px(BADGE_SKIP))
                 .size(px(BADGE_SIDE))
         };
-        if let Some(from) = gift.from.and_then(|from| self.chat_item(from)) {
-            card = card.child(badge(left).child(self.chat_userpic(BADGE_SIDE, from)));
+        if let Some(from) = gift.from.and_then(|from| self.person_item(from, cx)) {
+            card = card.child(badge(left).child(self.chat_userpic(BADGE_SIDE, &from)));
             left += BADGE_SIDE + BADGE_SKIP;
         } else if gift.from.is_none() && unique.is_none() {
             card = card.child(badge(left).child(self.hidden_userpic(BADGE_SIDE, window)));
@@ -718,9 +754,12 @@ impl MainView {
             Some(u) if u.resale.is_some() => Some(Ribbon {
                 text: "on sale".into(),
                 bg: rgb(p.box_text_fg_good),
+                alpha: 0xff,
                 second: None,
                 fg: rgb(p.window_bg),
                 border: true,
+                padding: (0, 0, 0),
+                font: BADGE_FONT as u8,
             }),
             Some(u) if numbered || u.total > 0 => Some(Ribbon {
                 text: if numbered {
@@ -729,9 +768,12 @@ impl MainView {
                     limited(u.total)
                 },
                 bg: u.backdrop.edge,
+                alpha: 0xff,
                 second: Some(u.backdrop.pattern),
                 fg: white,
                 border: false,
+                padding: (0, 0, 0),
+                font: BADGE_FONT as u8,
             }),
             None if gift.total > 0 || gift.auction => Some(Ribbon {
                 text: if gift.auction {
@@ -740,9 +782,12 @@ impl MainView {
                     limited(gift.total)
                 },
                 bg: rgb(p.window_active_text_fg),
+                alpha: 0xff,
                 second: None,
                 fg: rgb(p.window_bg),
                 border: false,
+                padding: (0, 0, 0),
+                font: BADGE_FONT as u8,
             }),
             _ => None,
         };
@@ -901,19 +946,37 @@ impl MainView {
         e
     }
 
-    pub(super) fn open_gift(&mut self, owner: PeerKey, gift: Gift) {
+    pub(in crate::ui) fn open_gift(&mut self, owner: PeerKey, gift: Gift) {
         self.info.gift_box.open(owner, gift);
         self.layers.show_layer(LayerBox::Gift);
     }
 
     /// A gift known by its link alone; `of`: whose it is thought to be.
     pub(super) fn ask_gift(&mut self, slug: String, of: PeerKey) {
+        self.info.gift_told = None;
         self.info.gift_asked = Some((slug.clone(), of));
         self.send_profile(Request::Gift(slug));
     }
 
+    /// A gift told of by a message: as the server knows it now, else `gift` itself
+    /// (`OpenStarGiftLink`).
+    pub(in crate::ui) fn ask_message_gift(
+        &mut self,
+        owner: PeerKey,
+        gift: Gift,
+        saved: tdr_data::gift_message::SavedAs,
+    ) {
+        let key = format!("message {saved:?}");
+        let slug = gift.unique.as_ref().map(|u| u.slug.clone());
+        self.info.gift_asked = Some((key.clone(), owner));
+        self.info.gift_told = Some(gift);
+        self.send_profile(Request::SavedGift { key, saved, slug });
+    }
+
     pub(super) fn gift_came(&mut self, slug: &str, gift: Option<Gift>) {
         let asked = self.info.gift_asked.take_if(|(asked, _)| asked == slug);
+        let told = (self.info.gift_told).take_if(|_| asked.is_some());
+        let gift = gift.or(told);
         let (Some((_, of)), Some(gift)) = (asked, gift) else {
             return;
         };

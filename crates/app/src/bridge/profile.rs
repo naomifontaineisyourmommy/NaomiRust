@@ -93,6 +93,12 @@ pub enum Request {
     Value(String),
     /// A collectible itself, by its slug.
     Gift(String),
+    /// One told of by a message: by its saved id, then by its link.
+    SavedGift {
+        key: String,
+        saved: tdr_data::gift_message::SavedAs,
+        slug: Option<String>,
+    },
     /// A person's photos.
     Photos(PeerKey),
     /// Groups in common with a person.
@@ -1163,6 +1169,9 @@ pub(super) fn demo(
                 })
                 .collect();
             let _ = tx.send(Update::Profile(Answer::Sublists(list)));
+        }
+        Request::SavedGift { key, .. } => {
+            let _ = tx.send(Update::Profile(Answer::Gift(key, None)));
         }
         Request::Gift(slug) => {
             let list = super::gifts::demo_gifts(PeerKey::user(1), GiftsFilter::default());

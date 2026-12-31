@@ -157,7 +157,7 @@ fn pick<T>(list: &[T], chosen: impl Fn(&T) -> bool, turn: usize) -> Option<&T> {
 impl MainView {
     // ----- Parts -----
 
-    pub(super) fn gift_frame(&self, width: f32, window: &Window) -> gpui::Stateful<Div> {
+    pub(in crate::ui) fn gift_frame(&self, width: f32, window: &Window) -> gpui::Stateful<Div> {
         let room = f32::from(window.viewport_size().height) - lg(crate::ui::TITLE_HEIGHT);
         div()
             .id("layer-box")
@@ -176,7 +176,12 @@ impl MainView {
     }
 
     /// The wide "OK" (`giftBox.button`).
-    fn gift_ok(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(in crate::ui) fn gift_ok(
+        &self,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         self.box_wide_button("gift-ok", "OK", None, width, window, cx, |this, _, _| {
             this.info.gift_box.hint = None;
             this.layers.hide_layer();
@@ -448,7 +453,7 @@ impl MainView {
         width: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let item = self.chat_item(peer)?;
+        let item = self.person_item(peer, cx)?;
         Some(
             div()
                 .id(id)
@@ -456,7 +461,7 @@ impl MainView {
                 .items_center()
                 .gap(px(8.))
                 .cursor_pointer()
-                .child(self.chat_userpic(USERPIC, item))
+                .child(self.chat_userpic(USERPIC, &item))
                 .child(
                     div()
                         .w(gpui::px(width))
@@ -865,7 +870,7 @@ impl MainView {
         let _ = gift;
         let note = u.details.as_ref().map(|d| {
             let link = |peer: PeerKey| {
-                let name = self.chat_item(peer).map(|c| c.name.clone());
+                let name = self.person_item(peer, cx).map(|c| c.name.clone());
                 let view = cx.weak_entity();
                 let color = c(p.window_active_text_fg);
                 Run::new(name.unwrap_or_else(|| HIDDEN.into())).link(color, move |_, cx| {
@@ -2091,7 +2096,7 @@ impl MainView {
 const PADDING_SIDE: f32 = 16.;
 
 /// `CreditsIconGradientStops`.
-fn stars_gradient() -> [(f32, tdr_theme::Color); 2] {
+pub(in crate::ui) fn stars_gradient() -> [(f32, tdr_theme::Color); 2] {
     [
         (0., tdr_theme::Color(0xffd9_51ff)),
         (1., tdr_theme::Color(0xf397_1aff)),

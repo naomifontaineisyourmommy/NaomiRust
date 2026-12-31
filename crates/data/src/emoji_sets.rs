@@ -343,19 +343,55 @@ pub fn status_document(status: &enums::EmojiStatus) -> Option<(i64, Option<i32>)
     }
 }
 
-/// `account.getDefaultEmojiStatuses` and `account.getRecentEmojiStatuses`: the
-/// statuses offered first in the status panel (documents).
-pub async fn status_suggestions(client: &Client) -> Result<(Vec<i64>, Vec<i64>)> {
-    let list = |answer: enums::account::EmojiStatuses| -> Vec<i64> {
-        match answer {
-            enums::account::EmojiStatuses::EmojiStatuses(s) => s
-                .statuses
-                .iter()
-                .filter_map(status_document)
-                .map(|(id, _)| id)
-                .collect(),
-            enums::account::EmojiStatuses::NotModified => Vec::new(),
+/// A status to set: a custom emoji or a collectible of ours.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatusChoice(enums::EmojiStatus);
+
+impl StatusChoice {
+    pub fn custom(document_id: i64) -> Self {
+        let status = types::EmojiStatus {
+            document_id,
+            until: None,
+        };
+        Self(enums::EmojiStatus::EmojiStatus(Box::new(status)))
+    }
+
+    pub fn document(&self) -> i64 {
+        status_document(&self.0).map_or(0, |(id, _)| id)
+    }
+
+    /// The same until a time.
+    fn until(&self, time: Option<i32>) -> enums::EmojiStatus {
+        let mut status = self.0.clone();
+        match &mut status {
+            enums::EmojiStatus::EmojiStatus(s) => s.until = time,
+            enums::EmojiStatus::Collectible(s) => s.until = time,
+            _ => {}
         }
+        status
+    }
+}
+
+/// What the status panel offers (documents).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StatusLists {
+    /// The set of the statuses that take the name's color.
+    pub colored: Vec<i64>,
+    pub recent: Vec<i64>,
+    pub defaults: Vec<i64>,
+    pub collectibles: Vec<StatusChoice>,
+}
+
+/// `Data::EmojiStatuses`: the default, recent, colored and collectible statuses.
+pub async fn status_lists(client: &Client) -> Result<StatusLists> {
+    let list = |answer: enums::account::EmojiStatuses| match answer {
+        enums::account::EmojiStatuses::EmojiStatuses(s) => s.statuses,
+        enums::account::EmojiStatuses::NotModified => Vec::new(),
+    };
+    let ids = |list: Vec<enums::EmojiStatus>| -> Vec<i64> {
+        (list.iter().filter_map(status_document))
+            .map(|(id, _)| id)
+            .collect()
     };
     let defaults = client
         .invoke(&functions::account::GetDefaultEmojiStatuses { hash: 0 })
@@ -363,27 +399,56 @@ pub async fn status_suggestions(client: &Client) -> Result<(Vec<i64>, Vec<i64>)>
     let recent = client
         .invoke(&functions::account::GetRecentEmojiStatuses { hash: 0 })
         .await?;
-    Ok((list(defaults), list(recent)))
+    let collectibles = client
+        .invoke(&functions::account::GetCollectibleEmojiStatuses { hash: 0 })
+        .await?;
+    let colored = client
+        .invoke(&functions::messages::GetStickerSet {
+            stickerset: enums::InputStickerSet::EmojiDefaultStatuses,
+            hash: 0,
+        })
+        .await?;
+    let colored = match colored {
+        enums::messages::StickerSet::StickerSet(set) => set
+            .documents
+            .iter()
+            .filter_map(emoji_document)
+            .map(|d| d.id)
+            .collect(),
+        enums::messages::StickerSet::NotModified => Vec::new(),
+    };
+    Ok(StatusLists {
+        colored,
+        recent: ids(list(recent)),
+        defaults: ids(list(defaults)),
+        collectibles: (list(collectibles).into_iter())
+            .filter(|s| status_document(s).is_some())
+            .map(StatusChoice)
+            .collect(),
+    })
 }
 
-/// `account.updateEmojiStatus`: a custom emoji (until a time) or none.
-pub async fn set_emoji_status(
+/// `account.updateEmojiStatus`; the answer is the status as it is now.
+pub(crate) async fn set_emoji_status(
     client: &Client,
-    document: Option<i64>,
+    choice: Option<&StatusChoice>,
     until: Option<i32>,
-) -> Result<()> {
-    let status = match document {
-        Some(document_id) => {
-            enums::EmojiStatus::EmojiStatus(Box::new(types::EmojiStatus { document_id, until }))
+) -> Result<enums::EmojiStatus> {
+    let status = choice.map_or(enums::EmojiStatus::Empty, |c| c.until(until));
+    let input = match &status {
+        enums::EmojiStatus::Collectible(c) => types::InputEmojiStatusCollectible {
+            collectible_id: c.collectible_id,
+            until,
         }
-        None => enums::EmojiStatus::Empty,
+        .into(),
+        other => other.clone(),
     };
     client
         .invoke(&functions::account::UpdateEmojiStatus {
-            emoji_status: status,
+            emoji_status: input,
         })
         .await?;
-    Ok(())
+    Ok(status)
 }
 
 /// A stored document blob (from [`encode`]) as an emoji document.

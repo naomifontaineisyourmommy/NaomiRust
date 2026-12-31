@@ -21,6 +21,9 @@ mod wallet;
 pub(super) use wallet::CLOSING as WALLET_CLOSING;
 pub(super) mod words;
 
+pub(super) use gift_box::stars_gradient;
+pub(super) use gifts::{PATTERN, Ribbon, gradient_to, ribbon};
+
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -325,6 +328,8 @@ pub(super) struct InfoUi {
     sublists: Option<Vec<DialogItem>>,
     /// The gift asked for by its link, whose it may be.
     gift_asked: Option<(String, PeerKey)>,
+    /// The gift as the message told of it.
+    gift_told: Option<tdr_data::gifts::Gift>,
     nft: nft::Nft,
     ton: tdr_data::profile::TonConfig,
     ton_asked: bool,
@@ -1609,7 +1614,7 @@ impl MainView {
         }) + if entry.search_row { lg(SEARCH_ROW) } else { 0. };
         let full = match &entry.page {
             InfoPage::Profile(key) => {
-                if key.topic.is_none() && self.has_actions(place, *key) {
+                if self.has_actions(place, *key) {
                     lg(COVER_MAX) + self.pills_reserve(*key)
                 } else {
                     lg(COVER_NO_ACTIONS)
@@ -1619,6 +1624,34 @@ impl MainView {
             _ => bar,
         };
         (bar, full)
+    }
+
+    /// A chat as a person or a group that did something: we are it by our own name,
+    /// not "Saved Messages".
+    pub(super) fn person_item(
+        &self,
+        peer: PeerKey,
+        cx: &gpui::App,
+    ) -> Option<std::borrow::Cow<'_, DialogItem>> {
+        use std::borrow::Cow;
+        let item = self.chat_item(peer)?;
+        if !item.is_saved {
+            return Some(Cow::Borrowed(item));
+        }
+        let me = (self.accounts.read(cx).active()).and_then(|s| s.me.as_ref());
+        let Some(me) = me.filter(|m| m.peer == peer) else {
+            return Some(Cow::Borrowed(item));
+        };
+        Some(Cow::Owned(DialogItem {
+            is_saved: false,
+            name: me.name.clone(),
+            initials: me.initials.clone(),
+            color: me.color,
+            photo: me.photo,
+            badge: me.badge,
+            status: String::new(),
+            ..item.clone()
+        }))
     }
 
     /// Our own chat.

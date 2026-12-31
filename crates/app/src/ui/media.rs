@@ -1455,6 +1455,50 @@ impl MainView {
         })
     }
 
+    /// `Document::countOptimalSize`: of a file, alone or one of several.
+    fn file_max_width(
+        &self,
+        doc: &DocRef,
+        (item, grouped): (&MessageItem, bool),
+        info_skip: f32,
+        window: &Window,
+    ) -> f32 {
+        let layout = file_layout(doc);
+        let left = lg(layout.padding[0]) + lg(layout.thumb) + lg(layout.thumb_skip);
+        let status = max_status_width(doc, window);
+        // Beside the time, when nothing is under the file.
+        let right = if layout.thumb > FILE.thumb {
+            lg(layout.padding[2])
+        } else if matches!(doc.kind, DocKind::Voice | DocKind::Round) {
+            lg(MEDIA_UNREAD_SKIP) + lg(MEDIA_UNREAD_SIZE) + info_skip + lg(PAD[2])
+        } else {
+            info_skip + lg(PAD[2])
+        };
+        let mut w = lg(FILE_MIN_WIDTH).max(left + status + right);
+        if matches!(doc.kind, DocKind::Voice | DocKind::Round) {
+            w = w.max(
+                WAVE_SAMPLES as f32 * (lg(WAVE_BAR) + lg(WAVE_SKIP))
+                    + lg(layout.padding[0])
+                    + lg(layout.padding[2])
+                    + lg(layout.thumb)
+                    + lg(layout.thumb_skip)
+                    + lg(TRANSCRIBE_SKIP + TRANSCRIBE_SIZE.0),
+            );
+        } else {
+            let name = text_width(window, &file_name(doc), FONT, FontWeight::SEMIBOLD);
+            w = w.max(left + name + lg(layout.padding[2]));
+        }
+        w = w.min(lg(super::MSG_MAX_WIDTH));
+        // The time beside "OPEN WITH" at the bubble's bottom.
+        if layout.thumb > FILE.thumb && (grouped || item.text.is_empty()) {
+            let info = info_skip - lg(super::MSG_DATE_SPACE) + lg(super::MSG_DATE_DELTA_X);
+            let link = file_link_width(window);
+            let right = lg(layout.thumb_skip) + info + lg(layout.padding[2]);
+            w = w.max(left + link + right);
+        }
+        w
+    }
+
     /// The bubble width the media wants (`maxWidth`), its paddings included.
     ///
     /// `info_skip` is the time's skip block (`skipBlockWidth`).
@@ -1482,36 +1526,9 @@ impl MainView {
             Plan::Round(_) | Plan::Sticker { .. } | Plan::Large(_) | Plan::CustomEmoji { .. } => 0.,
             Plan::Files(docs, _) => docs
                 .iter()
-                .map(|d| self.media_max_width(&Plan::File(d.clone()), item, info_skip, window))
+                .map(|d| self.file_max_width(d, (item, true), info_skip, window))
                 .fold(0., f32::max),
-            Plan::File(doc) => {
-                let layout = file_layout(doc);
-                let left = lg(layout.padding[0]) + lg(layout.thumb) + lg(layout.thumb_skip);
-                let status = max_status_width(doc, window);
-                // Beside the time, when nothing is under the file.
-                let right = if layout.thumb > FILE.thumb {
-                    lg(layout.padding[2])
-                } else if matches!(doc.kind, DocKind::Voice | DocKind::Round) {
-                    lg(MEDIA_UNREAD_SKIP) + lg(MEDIA_UNREAD_SIZE) + info_skip + lg(PAD[2])
-                } else {
-                    info_skip + lg(PAD[2])
-                };
-                let mut w = lg(FILE_MIN_WIDTH).max(left + status + right);
-                if matches!(doc.kind, DocKind::Voice | DocKind::Round) {
-                    w = w.max(
-                        WAVE_SAMPLES as f32 * (lg(WAVE_BAR) + lg(WAVE_SKIP))
-                            + lg(layout.padding[0])
-                            + lg(layout.padding[2])
-                            + lg(layout.thumb)
-                            + lg(layout.thumb_skip)
-                            + lg(TRANSCRIBE_SKIP + TRANSCRIBE_SIZE.0),
-                    );
-                } else {
-                    let name = text_width(window, &file_name(doc), FONT, FontWeight::SEMIBOLD);
-                    w = w.max(left + name + lg(layout.padding[2]));
-                }
-                w.min(lg(super::MSG_MAX_WIDTH))
-            }
+            Plan::File(doc) => self.file_max_width(doc, (item, false), info_skip, window),
             Plan::Poll(poll) => poll.width(window).max(lg(FILE_MIN_WIDTH)),
             Plan::WebPage(page, _) => {
                 let texts = [
@@ -1674,11 +1691,7 @@ impl MainView {
             Plan::File(doc) => {
                 let layout = file_layout(doc);
                 let needed = if layout.thumb > FILE.thumb {
-                    let actions = ["DOWNLOAD", "OPEN WITH", "CANCEL"];
-                    let link = (actions.iter())
-                        .map(|t| text_width(window, t, FONT, FontWeight::SEMIBOLD))
-                        .fold(0., f32::max);
-                    lg(layout.thumb) + lg(layout.thumb_skip) + link
+                    lg(layout.thumb) + lg(layout.thumb_skip) + file_link_width(window)
                 } else {
                     let status = text_width(window, &file_status(doc), FONT, FontWeight::NORMAL);
                     lg(FILE.thumb) + lg(MEDIA_UNREAD_SKIP) + status
@@ -5011,6 +5024,15 @@ fn file_status(doc: &DocRef) -> String {
         }
         _ => format_size(doc.size),
     }
+}
+
+/// `thumbedLinkMaxWidth`: the widest of what is under the name of a file with a
+/// picture.
+fn file_link_width(window: &Window) -> f32 {
+    ["DOWNLOAD", "OPEN WITH", "CANCEL"]
+        .iter()
+        .map(|t| text_width(window, t, FONT, FontWeight::SEMIBOLD))
+        .fold(0., f32::max)
 }
 
 /// `MaxStatusWidth`: the widest of what a file says while it is downloaded and
