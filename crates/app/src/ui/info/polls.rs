@@ -9,7 +9,7 @@ use gpui::{
 use tdr_data::describe::{PeerKind as ChatKind, SendKind};
 use tdr_data::tdr_storage::PeerKey;
 
-use super::{ListId, MediaKind, Place};
+use super::{InfoPage, ListId, MediaKind, Place, ProfileKey};
 use crate::anim::{self, Simple};
 use crate::bridge::MessageItem;
 use crate::scale::{self, lg, px};
@@ -124,6 +124,87 @@ impl Polls {
 }
 
 impl MainView {
+    /// Where the messages are on the screen: of the layer's page, else the chat's.
+    pub(in crate::ui) fn messages_area(&self) -> Option<(f32, f32, f32, f32)> {
+        let layer = self.layers.special() == Some(super::Special::Profile);
+        let layer = (self.info.layer.polls.as_ref()).filter(|_| layer);
+        let list = layer.map_or(&self.messages_state, |p| &p.list);
+        let b = list.viewport_bounds();
+        (b.size.width > gpui::px(0.)).then(|| {
+            (
+                f32::from(b.origin.x),
+                f32::from(b.origin.y),
+                f32::from(b.size.width),
+                f32::from(b.size.height),
+            )
+        })
+    }
+
+    /// A message of the open chat or of a profile's page over it.
+    pub(in crate::ui) fn message_of(&self, peer: PeerKey, id: i32) -> Option<&MessageItem> {
+        let open = (self.messages.iter())
+            .find(|m| m.id == id)
+            .filter(|_| self.selected == Some(peer));
+        open.or_else(|| {
+            [Place::Layer, Place::Side].into_iter().find_map(|place| {
+                let stack = self.info.stack(place);
+                let page = stack.pages.last().map(|e| e.page.key().peer);
+                let polls = stack.polls.as_ref().filter(|_| page == Some(peer))?;
+                polls.messages.iter().find(|m| m.id == id)
+            })
+        })
+    }
+
+    /// Sends our reaction; the pages of profiles show it at once.
+    pub(in crate::ui) fn toggle_reaction(
+        &mut self,
+        peer: PeerKey,
+        msg_id: i32,
+        key: tdr_data::describe::ReactionKey,
+    ) {
+        let premium = self.reactions_ui.premium;
+        let mut touched = false;
+        for ((of, ..), pages) in &mut self.info.media {
+            if of.peer != peer {
+                continue;
+            }
+            for item in &mut pages.items {
+                if item.message.id == msg_id {
+                    let message = std::sync::Arc::make_mut(&mut item.message);
+                    let now = message.reactions.take();
+                    message.reactions = crate::bridge::toggled(now, &key, premium);
+                    touched = true;
+                }
+            }
+        }
+        let command = crate::bridge::Command::ToggleReaction { peer, msg_id, key };
+        let _ = self.commands.send(command);
+        if touched {
+            for place in [Place::Layer, Place::Side] {
+                self.media_rows(place);
+            }
+        }
+    }
+
+    /// The author of a message in a page: back to the profile the page is of, or
+    /// theirs over it.
+    pub(in crate::ui) fn show_page_peer(
+        &mut self,
+        place: Place,
+        peer: PeerKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pages = &self.info.stack(place).pages;
+        let below = pages.len().checked_sub(2).map(|i| &pages[i].page);
+        if matches!(below, Some(InfoPage::Profile(key)) if key.peer == peer) {
+            self.info_back(place, window, cx);
+        } else {
+            self.push_page(place, InfoPage::Profile(ProfileKey::of(peer)), cx);
+        }
+        cx.notify();
+    }
+
     /// The polls page an area's scrollbar belongs to.
     pub(in crate::ui) fn polls_of(&self, area: Area) -> Option<&Polls> {
         let place = match area {
@@ -273,6 +354,7 @@ impl MainView {
             unread_bar: None,
             highlight: None,
             live: false,
+            page: Some(place),
             thread_root: None,
         };
         let item = polls.messages[i].clone();

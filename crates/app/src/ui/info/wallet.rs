@@ -1,22 +1,26 @@
 //! A person's public wallet (`Wallet::ShowProfileBalance`): the card with its
 //! balance over the darkened window, in the colors of the gift it is dressed in.
 
+mod card;
+mod motion;
+
+use std::sync::Arc;
+use std::time::Instant;
+
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Styled, Window, canvas, div,
+    AnyElement, Bounds, Context, Corners, DevicePixels, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, RenderImage, Styled, Window, canvas, div, point, size,
 };
-use resvg::tiny_skia::{
-    FilterQuality, Paint, Pixmap, PixmapPaint, PremultipliedColorU8, Transform,
-};
-use tdr_data::profile::{CardSticker, WalletCard};
+use resvg::tiny_skia::{FilterQuality, Pixmap, PixmapPaint, PremultipliedColorU8, Transform};
 use tdr_data::tdr_storage::PeerKey;
 
-use super::gifts::{behind, centered_words, pattern};
-use super::pills::{gem, gram_parts};
+use super::gifts::centered_words;
+use super::pills::gram_parts;
 use crate::bridge::profile::ProfileKey;
-use crate::one_line::one_line;
 use crate::scale::{self, lg, px};
-use crate::ui::{MainView, c, text_width};
+use crate::ui::layers::LayerBox;
+use crate::ui::{MainView, c};
+pub(in crate::ui) use motion::CLOSING;
 
 /// `walletCard*`.
 const WIDTH: f32 = 312.;
@@ -142,25 +146,38 @@ fn card_tint(center: u32, edge: u32, surfaces: [u32; 2]) -> (Rgb, Rgb) {
     )
 }
 
-/// The card's field: the sweep with its soft middle, or their luminance between
-/// the colors of `tint`. Rounded.
-fn field((w, h): (u32, u32), k: f32, tint: Option<(Rgb, Rgb)>) -> Option<Pixmap> {
+/// How light the darkest and the lightest color of the sweep are.
+fn sweep_ends() -> (f32, f32) {
+    (SWEEP.iter())
+        .map(|v| luminance(linear(*v)))
+        .fold((f32::MAX, 0f32), |(a, b), v| (a.min(v), b.max(v)))
+}
+
+/// The card's field turned by `angle` degrees: the sweep with its soft middle, or
+/// their luminance between the colors of `tint`. Rounded.
+fn field((w, h): (u32, u32), k: f32, tint: Option<(Rgb, Rgb)>, angle: f32) -> Option<Pixmap> {
     let mut pixmap = Pixmap::new(w, h)?;
     let (cx, cy) = (w as f32 / 2., h as f32 / 2.);
     let radius = lg(RADIUS) * k;
-    let sweep = SWEEP.map(|v| [16, 8, 0].map(|s| ((v >> s) & 0xff) as f32));
-    let soft = [16, 8, 0].map(|s| ((SOFT_COLOR >> s) & 0xff) as f32);
-    let light = |v: Rgb| {
-        let rgb = (v[0].round() as u32) << 16 | (v[1].round() as u32) << 8 | v[2].round() as u32;
-        luminance(linear(rgb))
-    };
-    let ends = (sweep.iter()).fold((f32::MAX, 0f32), |(a, b), v| {
-        (a.min(light(*v)), b.max(light(*v)))
+    let bytes = |v: u32| [16, 8, 0].map(|s| ((v >> s) & 0xff) as f32);
+    let sweep = SWEEP.map(bytes);
+    let soft = bytes(SOFT_COLOR);
+    let ends = sweep_ends();
+    // `MakeTintRamp`: by how light a color of the sweep is.
+    let light: Vec<f32> = (0..256).map(|v| linear(v as u32 * 0x01_0101)[0]).collect();
+    let ramp: Vec<[u8; 3]> = tint.map_or_else(Vec::new, |(dark, bright)| {
+        (0..=1024)
+            .map(|i| {
+                let t = i as f32 / 1024.;
+                std::array::from_fn(|j| encoded(dark[j] + (bright[j] - dark[j]) * t))
+            })
+            .collect()
     });
+    let turned = angle / 360.;
     for (i, pixel) in pixmap.pixels_mut().iter_mut().enumerate() {
         let x = (i as u32 % w) as f32 + 0.5;
         let y = (i as u32 / w) as f32 + 0.5;
-        let turn = (x - cx).atan2(cy - y) / std::f32::consts::TAU;
+        let turn = (x - cx).atan2(cy - y) / std::f32::consts::TAU - turned;
         let at = turn.rem_euclid(1.) * 24.;
         let (n, part) = (at as usize % 24, at.fract());
         let next = sweep[(n + 1) % 24];
@@ -175,12 +192,12 @@ fn field((w, h): (u32, u32), k: f32, tint: Option<(Rgb, Rgb)>) -> Option<Pixmap>
             let own = sweep[n][j] + (next[j] - sweep[n][j]) * part;
             own + (soft[j] - own) * middle
         });
-        let bytes = match tint {
-            None => color.map(|v| v.round() as u8),
-            Some((dark, bright)) => {
-                let t = ((light(color) - ends.0) / (ends.1 - ends.0)).clamp(0., 1.);
-                std::array::from_fn(|j| encoded(dark[j] + (bright[j] - dark[j]) * t))
-            }
+        let bytes = if ramp.is_empty() {
+            color.map(|v| v.round() as u8)
+        } else {
+            let own = luminance(color.map(|v| light[(v.round() as usize).min(255)]));
+            let t = ((own - ends.0) / (ends.1 - ends.0)).clamp(0., 1.);
+            ramp[(t * 1024.).round() as usize]
         };
         let cover = corner_cover((x, y), (w as f32, h as f32), radius);
         let of = |v: u8| (f32::from(v) * cover).round() as u8;
@@ -237,167 +254,281 @@ fn outlined(frame: &[u8], side: u32) -> Option<Pixmap> {
     Some(out)
 }
 
-/// A gift stuck to the card, playing.
-fn card_sticker(s: &CardSticker) -> Option<AnyElement> {
-    let k = scale::get();
-    let (w, h) = (lg(WIDTH), lg(HEIGHT));
-    let part = |v: f64, of: f32| v as f32 / 100. * of;
-    let side = part(s.w, w).min(part(s.h, h)).min(h);
-    if side <= 1. {
-        return None;
+/// `walletCardViewDimNight`, `walletCardViewDimDay`, `kDimColor`.
+const DIM: (f32, f32) = (0.25, 0.07);
+/// How much smaller the blurred window is kept, and how far it is blurred.
+const BLUR_STEP: usize = 4;
+const BLUR_RADIUS: f32 = 24.;
+/// `CardAngle`: the most it turns, how near the mouse has to be, how long it
+/// takes and the jump that needs no animation (degrees).
+const ANGLE: f32 = 60.;
+const ANGLE_REACH: f32 = 320.;
+const ANGLE_MS: f32 = 340.;
+const ANGLE_JUMP: f32 = 6.;
+
+/// The open card: since when, what is behind it, and its picture.
+#[derive(Default)]
+pub(super) struct WalletFx {
+    peer: Option<PeerKey>,
+    opened: Option<Instant>,
+    /// Since when it goes away, and from what.
+    closing: Option<(Instant, motion::Frame)>,
+    shown: Option<motion::Frame>,
+    /// The pill it comes from.
+    pill: Option<Bounds<Pixels>>,
+    /// How much was painted into the last frame.
+    painted: usize,
+    behind: Option<Behind>,
+    /// Where the field turns: from, to, since when.
+    angle: Option<(f32, f32, Instant)>,
+    painter: card::Painter,
+}
+
+struct Behind {
+    image: Arc<RenderImage>,
+    /// The part of it that is shown, and the size it is shown at (device pixels):
+    /// the rest keeps its neighbours in the atlas off its edges.
+    source: Bounds<DevicePixels>,
+    size: (f32, f32),
+}
+
+impl WalletFx {
+    fn frame_now(&self, places: &motion::Places) -> motion::Frame {
+        let ms = |at: Instant| at.elapsed().as_secs_f32() * 1000.;
+        match (&self.closing, self.opened) {
+            (Some((at, from)), _) => motion::closing(ms(*at), from, places),
+            (None, Some(at)) => motion::opening(ms(at), places),
+            (None, None) => motion::opening(0., places),
+        }
     }
-    let device = (side * k).round() as u32;
-    let doc = s.doc;
-    let turn = (s.rotation % 360.) as f32;
-    let (cx, cy) = (part(s.x, w) * k, part(s.y, h) * k);
-    let half = (device as f32 * (0.5 + OUTLINE) * std::f32::consts::SQRT_2).ceil() + 2.;
-    let (left, top) = ((cx - half).floor(), (cy - half).floor());
-    let full = (2. * half).ceil() as u32 + 1;
-    let place = (left / k, top / k, full as f32 / k);
-    Some(
-        div()
-            .absolute()
-            .left(gpui::px(place.0))
-            .top(gpui::px(place.1))
-            .size(gpui::px(place.2))
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        let Some((frame, pixels)) = crate::custom_emoji::pixels(doc, device) else {
-                            return;
-                        };
-                        let key = (
-                            "wallet-sticker",
-                            doc,
-                            frame,
-                            full,
-                            turn.to_bits(),
-                            left as i32,
-                            top as i32,
-                        );
-                        let image = crate::vector::cached_drawing(&key, || {
-                            let own = outlined(&pixels(), device)?;
-                            let mut out = Pixmap::new(full, full)?;
-                            let at = Transform::from_translate(cx - left, cy - top)
-                                .pre_rotate(turn)
-                                .pre_translate(
-                                    -(own.width() as f32) / 2.,
-                                    -(own.height() as f32) / 2.,
-                                );
-                            let paint = PixmapPaint {
-                                quality: FilterQuality::Bilinear,
-                                ..Default::default()
-                            };
-                            out.draw_pixmap(0, 0, own.as_ref(), &paint, at, None);
-                            // `ClipToCard`.
-                            let (cw, ch, r) = (w * k, h * k, lg(RADIUS) * k);
-                            for (i, pixel) in out.pixels_mut().iter_mut().enumerate() {
-                                let x = left + (i as u32 % full) as f32 + 0.5;
-                                let y = top + (i as u32 / full) as f32 + 0.5;
-                                let inside = x >= 0. && y >= 0. && x <= cw && y <= ch;
-                                let cover = if inside {
-                                    corner_cover((x, y), (cw, ch), r)
-                                } else {
-                                    0.
-                                };
-                                if cover < 1. {
-                                    let of = |v: u8| (f32::from(v) * cover) as u8;
-                                    *pixel = PremultipliedColorU8::from_rgba(
-                                        of(pixel.red()),
-                                        of(pixel.green()),
-                                        of(pixel.blue()),
-                                        of(pixel.alpha()),
-                                    )?;
-                                }
-                            }
-                            Some(out)
-                        });
-                        if let Some(image) = image {
-                            let _ = window.paint_image(bounds, Default::default(), image, 0, false);
-                        }
-                    },
-                )
-                .size_full(),
-            )
-            .into_any_element(),
+
+    /// The window as it was before the card, blurred.
+    fn take_behind(&mut self, body: motion::Rect, k: f32, window: &mut Window) {
+        if self.behind.is_some() || self.closing.is_some() {
+            return;
+        }
+        let (w, h) = (body.2 as i32, body.3 as i32);
+        if w < 8 || h < 8 {
+            return;
+        }
+        let place = Bounds::new(
+            point(DevicePixels(body.0 as i32), DevicePixels(body.1 as i32)),
+            size(DevicePixels(w), DevicePixels(h)),
+        );
+        let Some(pixels) = window.capture_rendered(0..self.painted, place) else {
+            return;
+        };
+        self.behind = blurred(&pixels, (w as usize, h as usize), BLUR_RADIUS * k);
+    }
+
+    /// The angle for the mouse `dx` logical pixels from the card's middle, in
+    /// quarters of a degree; whether it still turns.
+    fn turned(&mut self, dx: f32) -> (i32, bool) {
+        let wanted = ANGLE.copysign(dx) * dx * dx / (dx * dx + ANGLE_REACH * ANGLE_REACH);
+        let wanted = (wanted * 4.).trunc() / 4.;
+        let now = Instant::now();
+        let at = |(from, to, since): (f32, f32, Instant)| {
+            let t = (since.elapsed().as_secs_f32() * 1000. / ANGLE_MS).min(1.);
+            from + (to - from) * t * t * (3. - 2. * t)
+        };
+        match self.angle {
+            None => self.angle = Some((wanted, wanted, now)),
+            Some(turn) if turn.1 != wanted => {
+                let shown = at(turn);
+                self.angle = Some(if (wanted - shown).abs() <= ANGLE_JUMP {
+                    (wanted, wanted, now)
+                } else if (wanted - turn.1).abs() <= ANGLE_JUMP {
+                    (turn.0, wanted, turn.2)
+                } else {
+                    (shown, wanted, now)
+                });
+            }
+            Some(_) => {}
+        }
+        let turn = self.angle.unwrap_or((0., 0., now));
+        let shown = at(turn);
+        ((shown * 4.).round() as i32, shown != turn.1)
+    }
+}
+
+/// A picture of the window (BGRA) made `BLUR_STEP` times smaller and blurred, with a
+/// pixel more on every side.
+fn blurred(pixels: &[u8], (w, h): (usize, usize), radius: f32) -> Option<Behind> {
+    let (sw, sh) = (w.div_ceil(BLUR_STEP), h.div_ceil(BLUR_STEP));
+    let mut now = vec![[0f32; 3]; sw * sh];
+    for (y, row) in now.chunks_exact_mut(sw).enumerate() {
+        for (x, to) in row.iter_mut().enumerate() {
+            let mut count = 0.;
+            for py in y * BLUR_STEP..((y + 1) * BLUR_STEP).min(h) {
+                for px in x * BLUR_STEP..((x + 1) * BLUR_STEP).min(w) {
+                    let from = &pixels[(py * w + px) * 4..][..3];
+                    for (t, v) in to.iter_mut().zip(from) {
+                        *t += f32::from(*v);
+                    }
+                    count += 1.;
+                }
+            }
+            to.iter_mut().for_each(|v| *v /= count);
+        }
+    }
+    // Three box blurs are close to a Gaussian one.
+    let r = (radius / BLUR_STEP as f32 / 2.).round().max(1.) as usize;
+    let mut line = Vec::new();
+    let mut pass = |now: &mut [[f32; 3]], start: usize, step: usize, count: usize| {
+        line.clear();
+        line.extend((0..count).map(|i| now[start + i * step]));
+        let at = |i: isize| line[i.clamp(0, count as isize - 1) as usize];
+        let mut sum = [0f32; 3];
+        for i in -(r as isize)..=r as isize {
+            for (s, v) in sum.iter_mut().zip(at(i)) {
+                *s += v;
+            }
+        }
+        for i in 0..count {
+            now[start + i * step] = sum.map(|v| v / (2 * r + 1) as f32);
+            let (new, old) = (at((i + r + 1) as isize), at(i as isize - r as isize));
+            for (j, s) in sum.iter_mut().enumerate() {
+                *s += new[j] - old[j];
+            }
+        }
+    };
+    for _ in 0..3 {
+        for y in 0..sh {
+            pass(&mut now, y * sw, 1, sw);
+        }
+        for x in 0..sw {
+            pass(&mut now, x, sw, sh);
+        }
+    }
+    let (fw, fh) = (sw as u32 + 2, sh as u32 + 2);
+    let image = image::RgbaImage::from_fn(fw, fh, |x, y| {
+        let of = |v: u32, most: usize| (v.max(1) as usize - 1).min(most - 1);
+        let [b, g, r] = now[of(y, sh) * sw + of(x, sw)].map(|v| v.round().clamp(0., 255.) as u8);
+        image::Rgba([b, g, r, 255])
+    });
+    Some(Behind {
+        image: Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+            image
+        )])),
+        source: Bounds::new(
+            point(DevicePixels(1), DevicePixels(1)),
+            size(DevicePixels(sw as i32), DevicePixels(sh as i32)),
+        ),
+        size: ((sw * BLUR_STEP) as f32, (sh * BLUR_STEP) as f32),
+    })
+}
+
+fn device_rect(bounds: Bounds<Pixels>, k: f32) -> motion::Rect {
+    let of = |v: Pixels| (f32::from(v) * k).round();
+    let (left, top) = (of(bounds.left()), of(bounds.top()));
+    (
+        left,
+        top,
+        of(bounds.right()) - left,
+        of(bounds.bottom()) - top,
     )
 }
 
-/// The address down the card's right side: two lines of groups of four, every
-/// other one dimmer.
-fn address_image(address: &str) -> Option<AnyElement> {
-    if address.is_empty() {
-        return None;
-    }
-    let k = scale::get();
-    let size = lg(ADDRESS) * k;
-    let (step, line) = (size * 0.66, (size * 1.45).round());
-    let chars: Vec<char> = address.chars().collect();
-    let per_line = chars.len().div_ceil(2).next_multiple_of(4);
-    let count = |n: usize| (n + n.saturating_sub(1) / 4) as f32;
-    let long = (count(per_line) * step).ceil() as u32 + 2;
-    let wide = (2. * line) as u32;
-    let text = address.to_string();
-    let image = crate::vector::cached_drawing(&("wallet-address", text, wide, long), || {
-        let mut out = Pixmap::new(wide, long)?;
-        for (i, ch) in chars.iter().enumerate() {
-            let (row, n) = (i / per_line, i % per_line);
-            let mut paint = Paint {
-                anti_alias: true,
-                ..Default::default()
-            };
-            let strong = (i / 4).is_multiple_of(2);
-            paint.set_color_rgba8(255, 255, 255, if strong { 215 } else { 130 });
-            // Down the side, the first line at the right.
-            let x = wide as f32 - (row as f32 + 1.) * line + line * 0.3;
-            let y = (n + n / 4) as f32 * step;
-            let at = Transform::from_translate(x, y).pre_rotate(90.);
-            crate::round_overlay::draw_text(&mut out, &ch.to_string(), size, &paint, at);
-        }
-        Some(out)
-    });
-    let (w, h) = (wide as f32 / k, long as f32 / k);
-    Some(
-        div()
-            .absolute()
-            .top(px(ADDRESS_TOP))
-            .right(px(ADDRESS_RIGHT))
-            .w(gpui::px(w))
-            .h(gpui::px(h))
-            .children(behind(image))
-            .into_any_element(),
+/// The card's place: in the middle.
+fn rest_of(body: motion::Rect, k: f32) -> motion::Rect {
+    let (w, h) = ((lg(WIDTH) * k).round(), (lg(HEIGHT) * k).round());
+    (
+        body.0 + ((body.2 - w) / 2.).floor(),
+        body.1 + ((body.3 - h) / 2.).floor(),
+        w,
+        h,
     )
 }
 
 impl MainView {
+    /// How far what is in the balance's pill went up, and what tells where the pill
+    /// is.
+    pub(super) fn wallet_pill(&self) -> (f32, impl IntoElement + use<>) {
+        let fx = self.info.wallet.clone();
+        let lift = fx.borrow().shown.map_or(0., |f| f.lift);
+        let stands = canvas(
+            move |bounds, _, _| fx.borrow_mut().pill = Some(bounds),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        (lift, stands)
+    }
+
+    /// Painted last in the window: how much of it there is, for the picture of what
+    /// is behind the card. Forgets a card that is gone.
+    pub(in crate::ui) fn wallet_frame_end(&self) -> impl IntoElement + use<> {
+        let fx = self.info.wallet.clone();
+        if !self.layers.wallet_drawn() {
+            let mut fx = fx.borrow_mut();
+            if fx.peer.is_some() {
+                let (pill, painted) = (fx.pill, fx.painted);
+                *fx = WalletFx {
+                    pill,
+                    painted,
+                    ..Default::default()
+                };
+            }
+        }
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| fx.borrow_mut().painted = window.paint_position(),
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_0()
+    }
+
     /// The box's content is the whole window: the text and the card in its middle.
     pub(in crate::ui) fn render_wallet_card(
         &self,
         peer: PeerKey,
         window: &Window,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let view = self.info.views.get(&ProfileKey::of(peer));
         let Some((view, card)) = view.and_then(|v| Some((v, v.info.wallet.as_ref()?))) else {
             return div().into_any_element();
         };
         let p = self.palette();
+        let shows = self.layers.shows(LayerBox::WalletCard(peer));
+        let finished = {
+            let mut fx = self.info.wallet.borrow_mut();
+            if shows && (fx.peer != Some(peer) || fx.closing.is_some()) {
+                let (pill, painted) = (fx.pill, fx.painted);
+                *fx = WalletFx {
+                    peer: Some(peer),
+                    pill,
+                    painted,
+                    ..Default::default()
+                };
+            } else if !shows
+                && fx.closing.is_none()
+                && let Some(shown) = fx.shown
+            {
+                fx.closing = Some((Instant::now(), shown));
+            }
+            fx.shown.is_some_and(|f| f.finished)
+        };
+        if !finished || !shows {
+            window.request_animation_frame();
+        }
+        let shown = self.info.wallet.borrow().shown;
+        let (label, blur, dim) = shown.map_or((0., 0., 0.), |f| (f.label, f.blur, f.dim));
         let grams = |nanos| {
             let (whole, fraction) = gram_parts(nanos, true);
             whole + &fraction
         };
-        let first = if view.first_name.is_empty() {
-            view.item.name.clone()
-        } else {
-            view.first_name.clone()
-        };
+        let name = &view.item.name;
         let total = grams(card.total());
         let text = if view.me {
             "Your balance is public due to blockchain transparency.".to_string()
         } else if card.staked > 0 {
             format!(
-                "{first} owns {total}, including {} staked.",
+                "{name} owns {total}, including {} staked.",
                 grams(card.staked)
             )
         } else {
@@ -406,25 +537,75 @@ impl MainView {
             } else {
                 "s"
             };
-            format!("{first} owns {total} Gram{plural} on the TON blockchain.")
+            format!("{name} owns {total} Gram{plural} on the TON blockchain.")
         };
-        // It is over a blurred window in the original: darker here instead.
-        let shade = if self.dark { 0.55 } else { 0.3 };
+        let k = scale::get();
+        let usd = self.info.ton.usd * card.total() as f64 / 1e9;
+        let rgb = |color: tdr_theme::Color| color.rgba() >> 8;
+        let args = card::CardArgs {
+            card: card.clone(),
+            name: name.clone(),
+            fiat: (usd > 0.).then(|| crate::currency::format((usd * 100.).round() as i64, "USD")),
+            surfaces: [rgb(p.window_bg), rgb(p.window_bg_over)],
+            link: rgb(p.window_active_text_fg),
+            sub: p.window_sub_text_fg,
+            animated: crate::app_settings::animated_card_stickers(),
+            k,
+        };
+        let night = if self.dark { DIM.0 } else { DIM.1 };
+        let whole = || div().absolute().top_0().left_0().size_full();
+        let (first, second) = (self.info.wallet.clone(), self.info.wallet.clone());
+        let third = self.info.wallet.clone();
+        let half = lg(HEIGHT) / 2.;
         div()
+            .relative()
             .size_full()
-            .bg(gpui::hsla(0., 0., 0., shade))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
+            .on_mouse_move(cx.listener(|_, _, _, cx| cx.notify()))
             .child(
-                div()
-                    .mb(px(LABEL_SKIP))
-                    .text_color(c(if self.dark {
-                        p.window_sub_text_fg
-                    } else {
-                        p.video_play_icon_fg
-                    }))
+                whole().opacity(blur).child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let mut fx = first.borrow_mut();
+                            let body = device_rect(bounds, k);
+                            fx.take_behind(body, k, window);
+                            let Some(behind) = fx.behind.as_ref().filter(|_| blur > 0.) else {
+                                return;
+                            };
+                            let to = Bounds::new(
+                                bounds.origin,
+                                size(
+                                    gpui::px(behind.size.0.max(body.2) / k),
+                                    gpui::px(behind.size.1.max(body.3) / k),
+                                ),
+                            );
+                            let _ = window.paint_image_cropped(
+                                to,
+                                Corners::default(),
+                                behind.image.clone(),
+                                0,
+                                behind.source,
+                            );
+                        },
+                    )
+                    .size_full(),
+                ),
+            )
+            .child(whole().bg(gpui::Rgba {
+                a: night * dim,
+                ..gpui::rgb(0x10_1010)
+            }))
+            .child(
+                whole()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_end()
+                    .bottom(gpui::relative(0.5))
+                    .top_auto()
+                    .pb(gpui::px(half + lg(LABEL_SKIP)))
+                    .opacity(label)
+                    .text_color(c(p.window_sub_text_fg))
                     .child(centered_words(
                         &[(text, false)],
                         13.,
@@ -433,107 +614,73 @@ impl MainView {
                         window,
                     )),
             )
-            .child(self.wallet_card(card, &view.item.name, window))
-            // The text keeps the card in the middle.
-            .child(div().h(px(LABEL_SKIP + 36.)))
-            .into_any_element()
-    }
-
-    fn wallet_card(&self, card: &WalletCard, name: &str, window: &Window) -> Div {
-        let p = self.palette();
-        let k = scale::get();
-        let (w, h) = (lg(WIDTH), lg(HEIGHT));
-        let device = ((w * k).round() as u32, (h * k).round() as u32);
-        let look = card.look.as_deref();
-        let rgb = |color: tdr_theme::Color| color.rgba() >> 8;
-        let surfaces = [rgb(p.window_bg), rgb(p.window_bg_over)];
-        let colors = look.map(|u| (u.backdrop.center, u.backdrop.edge, surfaces));
-        let back = crate::vector::cached_drawing(&("wallet-card", device, colors), || {
-            let tint = colors.map(|(center, edge, s)| card_tint(center, edge, s));
-            field(device, k, tint)
-        });
-        let symbols = look
-            .filter(|u| u.symbol.doc != 0)
-            .map(|u| pattern(u.symbol.doc, 0, (0., h * 0.125, w, h * 0.79), true))
-            .unwrap_or_default();
-        let (whole, fraction) = gram_parts(card.total(), false);
-        let usd = self.info.ton.usd * card.total() as f64 / 1e9;
-        let fiat = (usd > 0.).then(|| crate::currency::format((usd * 100.).round() as i64, "USD"));
-        let text = |size: f32| {
-            let font = scale::font(size);
-            div()
-                .text_size(font.size)
-                .line_height(font.line_height())
-                .font_weight(FontWeight::SEMIBOLD)
-                .whitespace_nowrap()
-        };
-        let staked = (card.staked > 0).then(|| {
-            let (whole, fraction) = gram_parts(card.staked, true);
-            div()
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let mut fx = second.borrow_mut();
+                        let fx = &mut *fx;
+                        let body = device_rect(bounds, k);
+                        let rest = rest_of(body, k);
+                        let places = motion::Places {
+                            rest,
+                            pill: fx.pill.map(|b| device_rect(b, k)),
+                        };
+                        let frame = fx.frame_now(&places);
+                        fx.shown = Some(frame);
+                        let middle = (rest.0 + rest.2 / 2.) / k;
+                        let mouse = f32::from(window.mouse_position().x);
+                        let (angle, turns) = fx.turned(mouse - middle);
+                        if turns {
+                            window.request_animation_frame();
+                        }
+                        let Some(card) = fx.painter.frame(args.clone(), angle) else {
+                            return;
+                        };
+                        let own = motion::opening(f32::MAX, &places).card;
+                        if frame.card == own {
+                            crate::vector::paint_animated(
+                                "wallet-card",
+                                (rest.0, rest.1),
+                                card,
+                                window,
+                            );
+                        } else if let Some((picture, at)) =
+                            motion::askew(card, &frame.card, frame.slot, body)
+                        {
+                            crate::vector::paint_animated("wallet-card", at, &picture, window);
+                        }
+                    },
+                )
                 .absolute()
-                .left(px(LEFT))
-                .top(px(20.))
-                .h(px(16.))
-                .px(px(6.))
-                .rounded(px(8.))
-                .bg(gpui::hsla(0., 0., 0., 0.16))
-                .flex()
-                .items_center()
-                .child(text(11.).child(format!("{whole}{fraction} staked")))
-        });
-        let name = name.to_uppercase();
-        let name_w = (text_width(window, &name, NAME, FontWeight::SEMIBOLD) + 2.)
-            .ceil()
-            .min(w - lg(LEFT) - lg(48.));
-        div()
-            .relative()
-            .flex_none()
-            .w(gpui::px(w))
-            .h(gpui::px(h))
-            .text_color(gpui::white())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .children(behind(back))
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .overflow_hidden()
-                    .opacity(0.6)
-                    .children(symbols),
+                .top_0()
+                .left_0()
+                .size_full(),
             )
-            .children(staked)
+            // The clock starts once the first frame is there: it draws the whole card
+            // and blurs the window, and would eat the beginning.
             .child(
-                div()
-                    .absolute()
-                    .left(px(LEFT))
-                    .top(px(BALANCE_TOP))
-                    .flex()
-                    .items_end()
-                    .child(gem(lg(GEM), gpui::rgb(0x45_b4_ff)).mr(px(6.)).mb(px(4.)))
-                    .child(text(MAJOR).child(whole))
-                    .child(text(MINOR).pb(px(2.)).child(fraction))
-                    .child(text(MINOR).ml(px(7.)).pb(px(2.)).opacity(0.6).child("GRAM")),
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, _, _| {
+                        third.borrow_mut().opened.get_or_insert_with(Instant::now);
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_0(),
             )
-            .children(fiat.map(|fiat| {
-                text(FIAT)
-                    .absolute()
-                    .left(px(LEFT))
-                    .top(px(FIAT_TOP))
-                    .opacity(0.75)
-                    .child(fiat)
-            }))
             .child(
-                text(NAME)
-                    .absolute()
-                    .left(px(LEFT))
-                    .bottom(px(NAME_BOTTOM))
-                    .w(gpui::px(name_w))
-                    .child(one_line(name)),
+                whole().flex().items_center().justify_center().child(
+                    div()
+                        .w(px(WIDTH))
+                        .h(px(HEIGHT))
+                        .rounded(px(RADIUS))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                ),
             )
-            .children(address_image(&card.address))
-            .children(card.stickers.iter().filter_map(card_sticker))
+            .into_any_element()
     }
 }
 

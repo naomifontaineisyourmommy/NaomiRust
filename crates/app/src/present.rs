@@ -23,7 +23,7 @@ pub fn server_now() -> i64 {
 }
 
 /// A server timestamp as local time on this computer's clock.
-fn local(date: i32) -> Option<DateTime<Local>> {
+pub fn local(date: i32) -> Option<DateTime<Local>> {
     let offset = SERVER_TIME_OFFSET.load(std::sync::atomic::Ordering::Relaxed);
     Local
         .timestamp_opt(i64::from(date) - i64::from(offset), 0)

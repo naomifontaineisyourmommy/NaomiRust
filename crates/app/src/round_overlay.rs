@@ -183,14 +183,61 @@ impl ttf_parser::OutlineBuilder for Outline {
     }
 }
 
-/// A line of semibold text; `transform` puts its baseline's start in place.
-pub fn draw_text(pixmap: &mut Pixmap, text: &str, size: f32, paint: &Paint, transform: Transform) {
-    let Ok(face) = ttf_parser::Face::parse(FONT, 0) else {
-        return;
-    };
-    let units = size / f32::from(face.units_per_em());
+/// The fonts of text drawn into pictures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Face {
+    Semibold,
+    /// The system's monospaced font (`ManualMonospaceFont`), semibold.
+    Mono,
+}
+
+/// Cascadia Mono's file (or Consolas's bold one), and whether its weight is set by
+/// a variation.
+fn mono_font() -> Option<&'static (Vec<u8>, bool)> {
+    static BYTES: OnceLock<Option<(Vec<u8>, bool)>> = OnceLock::new();
+    BYTES
+        .get_or_init(|| {
+            let fonts = std::path::PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
+            [("CascadiaMono.ttf", true), ("consolab.ttf", false)]
+                .into_iter()
+                .find_map(|(name, varies)| Some((std::fs::read(fonts.join(name)).ok()?, varies)))
+        })
+        .as_ref()
+}
+
+/// The faces a text is drawn with: a letter the first doesn't have is the
+/// second's.
+fn faces(face: Face) -> Vec<ttf_parser::Face<'static>> {
+    let mut out = Vec::new();
+    if face == Face::Mono
+        && let Some((bytes, varies)) = mono_font()
+        && let Ok(mut mono) = ttf_parser::Face::parse(bytes, 0)
+    {
+        if *varies {
+            mono.set_variation(ttf_parser::Tag::from_bytes(b"wght"), 600.);
+        }
+        out.push(mono);
+    }
+    out.extend(ttf_parser::Face::parse(FONT, 0));
+    out
+}
+
+/// A line of text; `transform` puts its baseline's start in place.
+pub fn draw_text_in(
+    face: Face,
+    pixmap: &mut Pixmap,
+    text: &str,
+    size: f32,
+    paint: &Paint,
+    transform: Transform,
+) {
+    let faces = faces(face);
     let mut x = 0.;
-    for glyph in text.chars().filter_map(|ch| face.glyph_index(ch)) {
+    for ch in text.chars() {
+        let Some((face, glyph)) = faces.iter().find_map(|f| Some((f, f.glyph_index(ch)?))) else {
+            continue;
+        };
+        let units = size / f32::from(face.units_per_em());
         let mut outline = Outline(PathBuilder::new());
         if face.outline_glyph(glyph, &mut outline).is_some()
             && let Some(path) = outline.0.finish()
@@ -200,6 +247,32 @@ pub fn draw_text(pixmap: &mut Pixmap, text: &str, size: f32, paint: &Paint, tran
         }
         x += face.glyph_hor_advance(glyph).map_or(0., f32::from) * units;
     }
+}
+
+/// A line's width, its ascent and its height (`QFontMetricsF`).
+pub fn text_metrics_in(face: Face, text: &str, size: f32) -> (f32, f32, f32) {
+    let faces = faces(face);
+    let Some(first) = faces.first() else {
+        return (0., size, size);
+    };
+    let wide = (text.chars())
+        .filter_map(|ch| faces.iter().find_map(|f| Some((f, f.glyph_index(ch)?))))
+        .map(|(f, glyph)| {
+            f.glyph_hor_advance(glyph).map_or(0., f32::from) * size / f32::from(f.units_per_em())
+        })
+        .sum::<f32>();
+    let units = size / f32::from(first.units_per_em());
+    let ascent = f32::from(first.ascender()) * units;
+    (wide, ascent, ascent - f32::from(first.descender()) * units)
+}
+
+/// A line of semibold text.
+pub fn draw_text(pixmap: &mut Pixmap, text: &str, size: f32, paint: &Paint, transform: Transform) {
+    draw_text_in(Face::Semibold, pixmap, text, size, paint, transform);
+}
+
+pub fn text_metrics(text: &str, size: f32) -> (f32, f32, f32) {
+    text_metrics_in(Face::Semibold, text, size)
 }
 
 /// One letter of an arc: its center's angle (degrees clockwise from the

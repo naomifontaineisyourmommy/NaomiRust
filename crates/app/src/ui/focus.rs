@@ -110,10 +110,11 @@ impl MainView {
     /// The message field is there to be written in.
     fn field_shown(&self) -> bool {
         self.editing.is_some()
-            || self
-                .selected
-                .and_then(|p| self.chat_item(p))
-                .is_some_and(|d| d.compose == Compose::Field)
+            || self.saved_from().is_none()
+                && self
+                    .selected
+                    .and_then(|p| self.chat_item(p))
+                    .is_some_and(|d| d.compose == Compose::Field)
     }
 
     /// `HistoryWidget::setInnerFocus`: the field, or the messages while some of

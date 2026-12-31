@@ -323,6 +323,7 @@ impl MainView {
     fn settings_row_clicked(&mut self, id: &'static str, window: &Window, cx: &mut Context<Self>) {
         match id {
             "settings-scale" | "intro-scale" => self.toggle_default_scale(window, cx),
+            "settings-account" => self.show_my_profile(cx),
             "settings-naomi" => self.open_settings_page(Page::Naomi),
             "settings-devices" => self.open_settings_page(Page::Calls),
             "settings-premium" => self.open_settings_page(Page::Premium),
@@ -380,6 +381,11 @@ impl MainView {
             }
             "naomi-share-files" => {
                 crate::app_settings::set_share_files(!crate::app_settings::share_files());
+            }
+            "naomi-card-stickers" => {
+                crate::app_settings::set_animated_card_stickers(
+                    !crate::app_settings::animated_card_stickers(),
+                );
             }
             "naomi-transcript-glow" => {
                 crate::app_settings::set_transcript_glow(!crate::app_settings::transcript_glow());
@@ -469,6 +475,13 @@ impl MainView {
                 crate::app_settings::share_files(),
                 "What one account downloaded is used by the others and isn't downloaded \
                  again. A file you delete from the disk is gone for all of them.",
+            ),
+            (
+                "naomi-card-stickers",
+                "Animated stickers on GRAM card",
+                crate::app_settings::animated_card_stickers(),
+                "The gifts stuck to the wallet's card, which opens from the balance in a \
+                 profile, move. The original app shows them still.",
             ),
         ];
         let mut content = div().flex().flex_col().child(div().flex_none().h(px(SKIP)));
@@ -769,7 +782,7 @@ impl MainView {
     /// clicks select, Ctrl+C copies, its menu copies the selection or `copy` the
     /// whole text.
     #[allow(clippy::too_many_arguments)]
-    fn selectable_label(
+    pub(super) fn selectable_label(
         &self,
         key: super::message_text::TextKey,
         text: &str,
@@ -1850,7 +1863,8 @@ impl MainView {
 impl MainView {
     /// Covers the own number's spoiler again (a click showed it).
     pub(super) fn hide_phone_spoiler(&mut self) {
-        self.text_ui.revealed.retain(|key, _| key.1 != LABEL_PHONE);
+        let phone = |key: i32| key == LABEL_PHONE || super::info::body::is_phone_label(key);
+        self.text_ui.revealed.retain(|key, _| !phone(key.1));
     }
 }
 

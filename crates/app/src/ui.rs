@@ -693,6 +693,8 @@ struct PaneRef<'a> {
     highlight: Option<(i32, f32)>,
     /// Clicks act (the open chat); a sliding copy only shows.
     live: bool,
+    /// A page of a profile, its messages take reactions and open profiles.
+    page: Option<info::Place>,
     /// The thread shown (its replies to the root show no reply box).
     thread_root: Option<i32>,
 }
@@ -3501,7 +3503,9 @@ impl MainView {
         if let Some(thread) = &self.thread {
             // `RepliesList::readTill`: comments and topics are read by
             // their own request.
-            let Some(root) = thread.root else { return };
+            let Some(root) = thread.root.filter(|r| *r > 0) else {
+                return;
+            };
             let Some(last) = self.messages[..visible_end.min(self.messages.len())]
                 .iter()
                 .rev()
@@ -4002,7 +4006,7 @@ impl MainView {
                 // Of the community's box, when it is open.
                 let s = match &self.share_box {
                     Some(b) => b.scroll.0.borrow().base_handle.clone(),
-                    None => self.layers.community_scroll.clone(),
+                    None => self.box_scroll().clone(),
                 };
                 (
                     f32::from(s.bounds().size.height),
@@ -4065,7 +4069,7 @@ impl MainView {
                     let base = b.scroll.0.borrow().base_handle.clone();
                     base.set_offset(point(px(0.), px(-target)));
                 } else {
-                    let scroll = &self.layers.community_scroll;
+                    let scroll = self.box_scroll();
                     scroll.set_offset(point(px(0.), px(-target)));
                 }
             }
@@ -4112,6 +4116,58 @@ impl MainView {
             &item.initials,
             item.color,
             item.is_saved,
+        )
+    }
+
+    /// The list of the box on top that scrolls: a gift's traits, a community.
+    fn box_scroll(&self) -> &gpui::ScrollHandle {
+        match self.layers.current() {
+            Some(layers::LayerBox::GiftTraits) => self.info.traits_scroll(),
+            _ => &self.layers.community_scroll,
+        }
+    }
+
+    /// `EmptyUserpic::PaintHiddenAuthor`: of one who hid the name.
+    pub(super) fn hidden_userpic(&self, size: f32, window: &Window) -> AnyElement {
+        /// `defaultDialogRow.photoSize`: the icon is drawn for it.
+        const FULL: f32 = 46.;
+        let p = self.palette();
+        let color = p.premium_button_fg;
+        let (w, h) = crate::icons::style_size(Icon::HiddenAuthor);
+        let k = size / FULL;
+        div()
+            .flex_none()
+            .size(px(lg(size)))
+            .rounded_full()
+            .bg(gpui::linear_gradient(
+                180.,
+                gpui::linear_color_stop(c(p.premium_button_bg2), 0.),
+                gpui::linear_color_stop(c(p.premium_button_bg3), 1.),
+            ))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(gpui::px(lg(w * k)))
+                    .h(gpui::px(lg(h * k)))
+                    .child(crate::icons::fitted(Icon::HiddenAuthor, color, window)),
+            )
+            .into_any_element()
+    }
+
+    /// The same among people: ours is our own, not Saved Messages'.
+    pub(super) fn own_userpic(&self, size: f32, item: &DialogItem) -> AnyElement {
+        if !item.is_saved {
+            return self.chat_userpic(size, item);
+        }
+        self.userpic(
+            size,
+            Some(item.peer),
+            item.photo,
+            &item.initials,
+            item.color,
+            false,
         )
     }
 
@@ -5100,6 +5156,7 @@ impl MainView {
             unread_bar: self.unread_bar,
             highlight: self.highlight_opacity(),
             live: true,
+            page: None,
             thread_root: self.thread.as_ref().and_then(|t| t.root),
         };
         let element = self.render_message_in(pane, i, window, view);
@@ -5158,6 +5215,7 @@ impl MainView {
             unread_bar: slide.pane.unread_bar,
             highlight: None,
             live: false,
+            page: None,
             thread_root: slide.pane.thread.as_ref().and_then(|t| t.root),
         };
         self.render_message_in(pane, i, window, view)
@@ -5529,6 +5587,8 @@ impl MainView {
         let reactions_fx: &[reactions::PillFx] = shown_reactions
             .as_ref()
             .map_or(&[], |(_, fx)| fx.as_slice());
+        // What acts in a profile's page too.
+        let (page, touch) = (pane.page, pane.live || pane.page.is_some());
         // A link preview under the text takes the time after itself.
         // `Message::_invertMedia`: `invert_media` puts a caption above the
         // media (and a link preview above its text).
@@ -6368,11 +6428,14 @@ impl MainView {
                                     "from-{}-{}",
                                     text_key.0.id, item.id
                                 )))
-                                .when_some(item.author.key.filter(|_| pane.live), |d, peer| {
+                                .when_some(item.author.key.filter(|_| touch), |d, peer| {
                                     let view = view.clone();
                                     d.cursor_pointer().on_click(move |_, window, cx| {
-                                        let _ = view.update(cx, |this, cx| {
-                                            this.show_peer(peer, window, cx);
+                                        let _ = view.update(cx, |this, cx| match page {
+                                            Some(place) => {
+                                                this.show_page_peer(place, peer, window, cx);
+                                            }
+                                            None => this.show_peer(peer, window, cx),
                                         });
                                     })
                                 })
@@ -6483,7 +6546,7 @@ impl MainView {
                         layout,
                         item.out,
                         !bubbleless,
-                        pane.live,
+                        touch,
                         view,
                     ))
             }))
@@ -6850,7 +6913,7 @@ impl MainView {
             (right - info_w - 4. * lg(media::DATE_IMG_PADDING.0), media_h)
         });
         let corner = self.render_corner(
-            pane.peer.filter(|_| live),
+            pane.peer.filter(|_| touch),
             item.id,
             (inner + 2. * pad_x, bubble_h),
             right_side,
@@ -6880,19 +6943,21 @@ impl MainView {
             .children(corner)
             .when(live, |d| {
                 d.child(self.select.track(row_id, selection::Part::Bubble))
-                    .on_mouse_move(move |_, _, cx| {
-                        if let Some(peer) = corner_peer {
-                            let _ = move_view.update(cx, |this, _| this.corner_moved(peer, msg_id));
-                        }
-                    })
-                    .on_hover(move |over, _, cx| {
-                        if !*over && let Some(peer) = corner_peer {
-                            let _ = leave_view.update(cx, |this, cx| {
-                                this.corner_left(peer, msg_id);
-                                cx.notify();
-                            });
-                        }
-                    })
+            })
+            .when(touch, |d| {
+                d.on_mouse_move(move |_, _, cx| {
+                    if let Some(peer) = corner_peer {
+                        let _ = move_view.update(cx, |this, _| this.corner_moved(peer, msg_id));
+                    }
+                })
+                .on_hover(move |over, _, cx| {
+                    if !*over && let Some(peer) = corner_peer {
+                        let _ = leave_view.update(cx, |this, cx| {
+                            this.corner_left(peer, msg_id);
+                            cx.notify();
+                        });
+                    }
+                })
             })
             // The message's menu (over the text the text answers it, with links).
             .on_mouse_down(MouseButton::Right, move |e, _, cx| {
@@ -6962,7 +7027,7 @@ impl MainView {
                             &layout,
                             item.out,
                             false,
-                            pane.live,
+                            touch,
                             view,
                         )),
                 ),
@@ -7019,14 +7084,28 @@ impl MainView {
                 .items_end()
                 // The open chat's float over the list (`render_userpics`).
                 .when(!next_attached && !live_userpics, |d| {
-                    d.child(self.userpic(
+                    let picture = self.userpic(
                         MSG_PHOTO_SIZE,
                         author.key,
                         author.photo,
                         &author.initials,
                         author.color,
                         false,
-                    ))
+                    );
+                    let opens = author.key.zip(page);
+                    let view = view.clone();
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("page-photo-{}", item.id)))
+                            .child(picture)
+                            .when_some(opens, |d, (peer, place)| {
+                                d.cursor_pointer().on_click(move |_, window, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.show_page_peer(place, peer, window, cx);
+                                    });
+                                })
+                            }),
+                    )
                 })
         });
         let row_view = view.clone();
@@ -7914,7 +7993,10 @@ impl MainView {
     ) -> impl IntoElement + use<> {
         let p = self.palette();
         let thread_header = self.thread_header();
-        let info_peer = chat.peer;
+        // Saved Messages from a chat stand under its name.
+        let saved = self.saved_from();
+        let info_peer = saved.unwrap_or(chat.peer);
+        let named = saved.and_then(|p| self.chat_item(p));
         let status = match (&thread_header, chat.lastseen) {
             (Some((_, status)), _) => status.clone(),
             (None, Some(lastseen)) => present::lastseen_text(lastseen, chrono::Local::now()),
@@ -7981,9 +8063,14 @@ impl MainView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(p.window_bold_fg))
                             .child(match &thread_header {
-                                Some((title, _)) => one_line(title.clone()).into_any_element(),
-                                None => self.name_with_verification(
-                                    (&chat.name, chat.badge, chat.verification),
+                                Some((title, _)) if named.is_none() => {
+                                    one_line(title.clone()).into_any_element()
+                                }
+                                _ => self.name_with_verification(
+                                    {
+                                        let chat = named.unwrap_or(chat);
+                                        (&chat.name, chat.badge, chat.verification)
+                                    },
                                     false,
                                     CHAT_TYPE_SKIP,
                                     window,
@@ -8796,8 +8883,7 @@ impl MainView {
                     .child(
                         self.render_topic_closed()
                             .or_else(|| {
-                                self.thread
-                                    .is_none()
+                                (self.thread.is_none() || self.saved_from().is_some())
                                     .then(|| {
                                         self.render_compose_bar(
                                             &chat,
@@ -8855,6 +8941,7 @@ impl MainView {
             columns
         };
         let layers = self.render_layers(window, cx);
+        let painted_end = self.wallet_frame_end();
         // The login screens and the account slide over each other
         // (`Window::SlideAnimation` from the right, `MainWindow::setupIntro` /
         // `setupMain`): the arriving one over, the other shifting under it.
@@ -9029,6 +9116,7 @@ impl MainView {
             .children(flight_el)
             .children(self.render_dissolve())
             .children(layers)
+            .child(painted_end)
             // Over everything painted before (images included).
             .children(
                 self.render_emoji_suggestions(window, cx)
@@ -9048,13 +9136,25 @@ impl MainView {
                 let size = window.viewport_size();
                 let title = lg(TITLE_HEIGHT);
                 let view = cx.entity().downgrade();
-                crate::toast::render(
-                    t,
-                    p,
+                let whole = (
                     0.,
                     title,
                     f32::from(size.width),
                     f32::from(size.height) - title,
+                );
+                // About a message: at the top of the list it is in.
+                let (left, top, w, h) = if t.at_top() {
+                    self.messages_area().unwrap_or(whole)
+                } else {
+                    whole
+                };
+                crate::toast::render(
+                    t,
+                    p,
+                    left,
+                    top,
+                    w,
+                    h,
                     move |_, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.show_premium();

@@ -668,6 +668,7 @@ impl MainView {
                     unread_bar: None,
                     highlight: None,
                     live: false,
+                    page: None,
                     thread_root: None,
                 };
                 let last = messages.len() - 1;

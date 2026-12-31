@@ -10,8 +10,9 @@ use gpui::{
 use tdr_data::profile::{Bought, BoughtItem};
 use tdr_data::tdr_storage::PeerKey;
 
-use super::gifts::{behind, centered_words, gradient};
+use super::gifts::{behind, gradient};
 use super::pills::{gem, gram_parts};
+use super::words::{self, Lines, Run};
 use crate::bridge::profile::Request;
 use crate::icons::{Icon, icon};
 use crate::one_line::one_line;
@@ -161,114 +162,102 @@ impl MainView {
         let width = lg(WIDTH);
         let room = width - 2. * lg(24.);
         let circle = div()
-            .mt(px(24.))
+            .mt(px(24. + 32. - 24.))
             .size(px(CIRCLE))
             .rounded_full()
             .bg(c(p.window_bg_active))
             .flex()
             .items_center()
             .justify_center()
-            .child(phone_animation());
-        let title = scale::font(14.);
-        let bold = FontWeight::SEMIBOLD;
+            .child(phone_animation(self.layers.layer_time()));
         let copied = phone.to_string();
-        let copy_again = copied.clone();
-        let phone_line = div()
-            .id("nft-phone")
-            .cursor_pointer()
-            .text_color(c(p.window_active_text_fg))
-            .child(phone.to_string())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.copy_bought(&BoughtItem::Phone(String::new()), &copied, cx);
-            }));
+        let view = cx.weak_entity();
+        let link = c(p.window_active_text_fg);
+        // `lng_collectible_phone_title`.
+        let title = [
+            Run::new(phone).bold().link(link, move |_, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.copy_bought(&BoughtItem::Phone(String::new()), &copied, cx);
+                });
+            }),
+            Run::new(" is a collectible phone number that belongs to").bold(),
+        ];
+        let title_lines = Lines {
+            size: 17.,
+            height: 24.,
+            room,
+            centered: true,
+            similar: true,
+        };
         let owner = info.owner.and_then(|peer| self.owner_pill(peer, room, cx));
-        let mut price = String::new();
         let (whole, fraction) = gram_parts(info.crypto_amount, true);
         let crypto = if fraction.is_empty() {
             whole + ".00"
         } else {
             whole + &fraction
         };
+        let mut price = format!("\u{25c6}{crypto}");
         if info.amount > 0 {
-            price = format!(
-                " ({})",
-                crate::currency::format(info.amount, &info.currency)
-            );
+            let money = crate::currency::format(info.amount, &info.currency);
+            price.push_str(&format!(" ({money})"));
         }
+        // `lng_collectible_phone_info`.
+        let date = date_text(info.date, "%b %-d, %Y at %H:%M");
         let words = [
-            ("This phone number was bought on ".to_string(), false),
-            ("Fragment".to_string(), true),
-            (
-                format!(" on {}", date_text(info.date, "%b %-d, %Y at %H:%M")),
-                false,
-            ),
+            Run::new("This phone number was bought on "),
+            Run::new("Fragment").bold(),
+            Run::new(format!(" on {date} for ")),
+            Run::new(price).bold().gem(c(p.currency_fg)),
         ];
-        let small = scale::font(13.);
+        let lines = Lines {
+            size: 14.,
+            height: 20.,
+            room,
+            centered: true,
+            similar: true,
+        };
         let url = info.url.clone();
+        let copy_again = phone.to_string();
         self.gift_frame(width, window)
             .items_center()
             .child(circle)
             .child(
                 div()
-                    .mt(px(12.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .text_size(title.size)
-                    .line_height(title.line_height())
-                    .font_weight(bold)
-                    .text_color(c(p.window_bold_fg))
-                    .child(phone_line)
-                    .child(centered_words(
-                        &[("is a collectible phone number that belongs to".into(), true)],
-                        14.,
-                        20.,
-                        room,
-                        window,
-                    )),
+                    .mt(px(12. + 16.))
+                    .text_color(c(p.box_title_fg))
+                    .child(words::text("nft-title", &title, title_lines, window)),
             )
-            .children(owner.map(|o| div().mt(px(12.)).child(o)))
+            .children(owner.map(|o| div().mt(px(12. + 4.)).mb(px(8.)).child(o)))
             .child(
                 div()
                     .mt(px(12.))
+                    .mb(px(12.))
                     .text_color(c(p.window_fg))
-                    .child(centered_words(&words, 13., 18., room, window))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_center()
-                            .items_center()
-                            .text_size(small.size)
-                            .line_height(small.line_height())
-                            .child("for")
-                            .child(gem(lg(14.), c(p.currency_fg)).ml(px(4.)).mr(px(2.)))
-                            .child(format!("{crypto}{price}")),
-                    ),
+                    .child(words::text("nft-info", &words, lines, window)),
             )
-            .child(self.box_wide_button(
+            .child(div().h(px(12.)))
+            .child(self.round_wide_button(
                 "nft-learn",
                 "Learn More",
-                None,
-                width,
+                room,
+                true,
                 window,
                 cx,
                 move |this, _, cx| this.open_web(&url, cx),
             ))
-            .child(
-                div()
-                    .id("nft-copy-phone")
-                    .mb(px(18.))
-                    .mt(px(-10.))
-                    .cursor_pointer()
-                    .text_size(small.size)
-                    .font_weight(bold)
-                    .text_color(c(p.window_active_text_fg))
-                    .child("Copy Phone Number")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.copy_bought(&BoughtItem::Phone(String::new()), &copy_again, cx);
-                        this.layers.hide_layer();
-                    })),
-            )
+            .child(div().h(px(12.)))
+            .child(self.round_wide_button(
+                "nft-copy-phone",
+                "Copy Phone Number",
+                room,
+                false,
+                window,
+                cx,
+                move |this, _, cx| {
+                    this.copy_bought(&BoughtItem::Phone(String::new()), &copy_again, cx);
+                },
+            ))
+            .child(div().h(px(12.)))
             .child(div().absolute().top_0().right_0().child(self.icon_button(
                 "nft-close",
                 Icon::BoxButtonClose,
@@ -283,6 +272,89 @@ impl MainView {
             .into_any_element()
     }
 
+    /// `defaultActiveButton` (`defaultLightButton`) as wide as the box: 36 px, its
+    /// corners 6 px.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn round_wide_button(
+        &self,
+        id: &'static str,
+        text: &'static str,
+        width: f32,
+        active: bool,
+        _: &Window,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let p = self.palette();
+        let font = scale::font(14.);
+        let height = lg(36.);
+        let over = (self.button_hovered.as_ref()).is_some_and(|h| h.as_ref() == id);
+        let (bg, bg_over, fg, ripple) = if active {
+            (
+                p.active_button_bg,
+                p.active_button_bg_over,
+                p.active_button_fg,
+                p.active_button_bg_ripple,
+            )
+        } else {
+            (
+                p.light_button_bg,
+                p.light_button_bg_over,
+                p.light_button_fg,
+                p.light_button_bg_ripple,
+            )
+        };
+        div()
+            .id(id)
+            .relative()
+            .flex_none()
+            .w(gpui::px(width))
+            .h(gpui::px(height))
+            .rounded(px(6.))
+            .overflow_hidden()
+            .bg(c(if over { bg_over } else { bg }))
+            .cursor_pointer()
+            .children(self.ripple_layer(id, width, height, ripple, false))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .left_0()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .text_size(font.size)
+                    .line_height(font.line_height())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(fg))
+                    .child(text),
+            )
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.button_hovered = hovered.then(|| id.into());
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.press_button(id.into(), (width / 2., height / 2.));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.release_buttons();
+                    cx.notify();
+                }),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.release_buttons();
+                on_click(this, window, cx);
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
     /// `MakeOwnerCell`.
     fn owner_pill(&self, peer: PeerKey, room: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.palette();
@@ -291,10 +363,10 @@ impl MainView {
         Some(
             div()
                 .id("nft-owner")
-                .h(px(28.))
+                .h(px(32.))
                 .max_w(gpui::px(room))
-                .rounded(px(14.))
-                .bg(c(p.window_bg_over))
+                .rounded(px(16.))
+                .bg(c(p.contacts_bg_over))
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -302,9 +374,8 @@ impl MainView {
                 .cursor_pointer()
                 .text_size(font.size)
                 .line_height(font.line_height())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(c(p.window_bold_fg))
-                .child(self.chat_userpic(28., item))
+                .text_color(c(p.window_fg))
+                .child(self.chat_userpic(32., item))
                 .child(div().whitespace_nowrap().child(item.name.clone()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.layers.hide_layer();
@@ -507,15 +578,11 @@ impl MainView {
 }
 
 pub(super) fn date_text(date: i32, format: &str) -> String {
-    use chrono::TimeZone;
-    match chrono::Local.timestamp_opt(i64::from(date), 0) {
-        chrono::LocalResult::Single(at) => at.format(format).to_string(),
-        _ => String::new(),
-    }
+    crate::present::local(date).map_or_else(String::new, |at| at.format(format).to_string())
 }
 
 /// `collectible_phone.tgs`, once, then still.
-fn phone_animation() -> AnyElement {
+fn phone_animation(since: f32) -> AnyElement {
     static ANIMATED: LazyLock<Option<tdr_lottie::Animation>> = LazyLock::new(|| {
         let bytes =
             include_bytes!("../../../../../assets/tdesktop-animations/collectible_phone.tgs");
@@ -524,6 +591,7 @@ fn phone_animation() -> AnyElement {
     let side = lg(ANIMATION);
     div()
         .size(gpui::px(side))
+        .mt(px(4.))
         .child(
             canvas(
                 |_, _, _| {},
@@ -531,7 +599,7 @@ fn phone_animation() -> AnyElement {
                     let Some(animation) = ANIMATED.as_ref() else {
                         return;
                     };
-                    paint_lottie("nft-phone", animation, bounds, side, window);
+                    paint_lottie("nft-phone", animation, bounds, (side, since), window);
                 },
             )
             .size_full(),
@@ -539,20 +607,19 @@ fn phone_animation() -> AnyElement {
         .into_any_element()
 }
 
-/// Plays `animation` in a loop at its own speed (30 frames a second at most).
+/// Plays `animation` once from the box's opening `since` milliseconds ago.
 fn paint_lottie(
     key: &'static str,
     animation: &tdr_lottie::Animation,
     bounds: gpui::Bounds<gpui::Pixels>,
-    side: f32,
+    (side, since): (f32, f32),
     window: &mut Window,
 ) {
-    static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
     let k = scale::get();
     let device = (side * k).round().max(1.) as u32;
     let rate = animation.frame_rate.max(1.);
     let count = animation.frame_count().max(1);
-    let frame = (START.elapsed().as_secs_f32() * rate) as usize % count;
+    let frame = ((since / 1000. * rate) as usize).min(count - 1);
     if let Some(pixmap) = animation.render(frame, device, device) {
         let at = (
             (f32::from(bounds.origin.x) * k).round(),
@@ -560,7 +627,9 @@ fn paint_lottie(
         );
         crate::vector::paint_animated(key, at, &pixmap, window);
     }
-    crate::repaint::after_ms(33);
+    if frame + 1 < count {
+        crate::repaint::after_ms(16);
+    }
 }
 
 /// `UsernameSparkles`: small stars that come and go round the name.

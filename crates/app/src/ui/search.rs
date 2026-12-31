@@ -2341,7 +2341,7 @@ impl MainView {
                         .mt(px(8.))
                         .cursor_pointer()
                         .text_color(c(p.window_active_text_fg))
-                        .child("Search in All Messages")
+                        .child("Search in All Chats")
                         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.search_ui.filter = ChatFilter::All;

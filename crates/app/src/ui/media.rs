@@ -474,7 +474,8 @@ impl Plan {
 
     /// Above the caption (`aboveTextByDefault`); link previews go under it.
     pub(super) fn above_text(&self) -> bool {
-        !matches!(self, Plan::WebPage(..))
+        // A poll's text is its description (`Header::_description`).
+        !matches!(self, Plan::WebPage(..) | Plan::Poll(..))
     }
 
     /// At the bubble's bottom the time goes over it (`InfoDisplayType::Image`).

@@ -422,6 +422,10 @@ pub enum Command {
         root: i32,
         msg_id: Option<i32>,
     },
+    /// What was saved from a chat, as a thread of Saved Messages (Back returns).
+    OpenSaved {
+        from: PeerKey,
+    },
     /// A forum's topics list.
     OpenForum(PeerKey),
     /// A community's box or list is shown (`Update::Community` follows, also on
@@ -5368,6 +5372,8 @@ enum Shown {
     /// post's comments begin with the root (the post's copy in the group).
     Thread {
         root: i32,
+        /// It is what was saved from this chat (`messages.getSavedHistory`).
+        saved: Option<PeerKey>,
         rows: Vec<MessageRow>,
         older_done: bool,
         /// The rows reach its newest message (not opened at an older one).
@@ -5384,6 +5390,28 @@ enum Shown {
         /// no cached dialog to join, e.g. one the chat list does not have).
         newer_done: bool,
     },
+}
+
+/// The "root" of what was saved from a chat: there is no message for it.
+pub fn saved_root(from: PeerKey) -> i32 {
+    -1000 - (from.id.unsigned_abs() % 1_000_000_000) as i32
+}
+
+/// A page of a thread.
+async fn thread_page(
+    sync: &mut Sync,
+    peer: PeerKey,
+    (root, saved): (i32, Option<PeerKey>),
+    offset: i32,
+    add: i32,
+) -> tdr_data::Result<(Vec<MessageRow>, i32)> {
+    match saved {
+        Some(from) => sync.saved_page(from, offset, add, WINDOW_PAGE).await,
+        None => {
+            sync.replies_page(peer, root, offset, add, WINDOW_PAGE)
+                .await
+        }
+    }
 }
 
 /// Messages per page of a window.
@@ -5716,6 +5744,7 @@ fn send_history(
             older_done,
             newer_done,
             roots,
+            ..
         } => {
             // Edited ones as the cache has them now. A row the cache lost stays:
             // a busy discussion group's cache is reset by a too long difference
@@ -6294,6 +6323,7 @@ async fn run(
                                 let _ = tx.send(Update::ThreadCount { peer: group, root, count });
                                 shown = Shown::Thread {
                                     root,
+                                    saved: None,
                                     rows,
                                     older_done: done,
                                     newer_done: true,
@@ -6381,12 +6411,41 @@ async fn run(
                         let _ = tx.send(Update::ThreadCount { peer, root, count });
                         shown = Shown::Thread {
                             root,
+                            saved: None,
                             newer_done: msg_id.is_none() || rows.is_empty(),
                             rows,
                             older_done: done,
                             roots: roots_were,
                         };
                         send_history(sync.store(), peer, &shown, msg_id, &tx)?;
+                    }
+                    Command::OpenSaved { from } => {
+                        let me = PeerKey::user(sync.store().meta_i64("self_id").ok().flatten().unwrap_or(0));
+                        if let Some(previous) = open {
+                            back.push((previous, std::mem::replace(&mut shown, Shown::Latest(HISTORY))));
+                        }
+                        open = Some(me);
+                        if let Some(item) = chat_info(sync.store(), me) {
+                            let _ = tx.send(Update::ChatInfo(Box::new(item)));
+                        }
+                        let root = saved_root(from);
+                        let (rows, count, failed) = match thread_page(&mut sync, me, (root, Some(from)), 0, 0).await {
+                            Ok((rows, count)) => (rows, count, false),
+                            Err(e) => {
+                                error!("saved: {e}");
+                                (Vec::new(), 0, true)
+                            }
+                        };
+                        let _ = tx.send(Update::ThreadCount { peer: me, root, count });
+                        shown = Shown::Thread {
+                            root,
+                            saved: Some(from),
+                            older_done: failed || rows.len() as i32 >= count,
+                            rows,
+                            newer_done: true,
+                            roots: Vec::new(),
+                        };
+                        send_history(sync.store(), me, &shown, None, &tx)?;
                     }
                     Command::OpenForum(peer) => match sync.forum_topics(peer, TOPICS_PAGE).await {
                         Ok(topics) => {
@@ -7379,13 +7438,14 @@ async fn run(
                     Command::LoadOlder(peer) if open == Some(peer) => match &mut shown {
                         Shown::Thread {
                             root,
+                            saved,
                             rows,
                             older_done,
                             ..
                         } => {
                             if !*older_done {
                                 let oldest = rows.last().map_or(0, |m| m.id);
-                                match sync.replies_page(peer, *root, oldest, 0, WINDOW_PAGE).await {
+                                match thread_page(&mut sync, peer, (*root, *saved), oldest, 0).await {
                                     Ok((page, _)) => {
                                         *older_done = page.is_empty();
                                         let before = rows.len();
@@ -7435,14 +7495,14 @@ async fn run(
                     Command::LoadNewer(peer) if open == Some(peer) => {
                         if let Shown::Thread {
                             root,
+                            saved,
                             rows,
                             newer_done,
                             ..
                         } = &mut shown
                         {
                             let newest = rows.first().map_or(0, |m| m.id);
-                            match sync
-                                .replies_page(peer, *root, newest, -WINDOW_PAGE, WINDOW_PAGE)
+                            match thread_page(&mut sync, peer, (*root, *saved), newest, -WINDOW_PAGE)
                                 .await
                             {
                                 Ok((page, _)) => {
@@ -8362,6 +8422,53 @@ fn demo_reactions(chat: i64, m: &MessageItem) -> Option<MessageReactions> {
 }
 
 /// `toggleReaction` on the demo's list (no Premium: one of ours).
+/// Our reaction put on a message or taken off it, before the server answers
+/// (without Premium there is one at most).
+pub fn toggled(
+    reactions: Option<MessageReactions>,
+    key: &describe::ReactionKey,
+    premium: bool,
+) -> Option<MessageReactions> {
+    let mut r = reactions.unwrap_or_default();
+    let was = r.buttons.iter().any(|b| b.chosen && b.key == *key);
+    let limit = if premium { 3 } else { 1 };
+    let ours = r.buttons.iter().filter(|b| b.chosen).count();
+    let mut extra = if was {
+        0
+    } else {
+        (ours + 1).saturating_sub(limit)
+    };
+    for b in &mut r.buttons {
+        if b.chosen && (b.key == *key || extra > 0) {
+            if b.key != *key {
+                extra -= 1;
+            }
+            b.chosen = false;
+            b.count -= 1;
+            // Whose pictures are left is known from the server.
+            b.userpics = None;
+        }
+    }
+    if !was {
+        match r.buttons.iter_mut().find(|b| b.key == *key) {
+            Some(b) => {
+                b.chosen = true;
+                b.count += 1;
+                b.userpics = None;
+            }
+            None => r.buttons.push(ReactionButton {
+                key: key.clone(),
+                count: 1,
+                chosen: true,
+                userpics: None,
+                title: None,
+            }),
+        }
+    }
+    r.buttons.retain(|b| b.count > 0);
+    (!r.buttons.is_empty()).then_some(r)
+}
+
 fn demo_toggle(
     reactions: Option<MessageReactions>,
     key: &describe::ReactionKey,
@@ -10271,6 +10378,27 @@ pub fn start_demo(
                         complete: true,
                         newer: false,
                         focus: msg_id,
+                        thread: Some(root),
+                    });
+                    continue;
+                }
+                Command::OpenSaved { from } => {
+                    let me = PeerKey::user(3);
+                    let root = saved_root(from);
+                    let messages: Vec<MessageItem> =
+                        history.iter().rev().take(4).rev().cloned().collect();
+                    let count = messages.len() as i32;
+                    let _ = up_tx.send(Update::ThreadCount {
+                        peer: me,
+                        root,
+                        count,
+                    });
+                    let _ = up_tx.send(Update::History {
+                        peer: me,
+                        messages,
+                        complete: true,
+                        newer: false,
+                        focus: None,
                         thread: Some(root),
                     });
                     continue;

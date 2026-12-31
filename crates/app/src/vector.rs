@@ -109,11 +109,36 @@ pub fn begin_frame(window: &mut Window) {
     }
 }
 
+/// Paints a whole picture at `origin` (device pixels), pixel for pixel.
+pub fn paint_whole(image: Arc<RenderImage>, origin: (f32, f32), window: &mut Window) {
+    let scale = window.scale_factor();
+    let own = image.size(0);
+    let bounds = Bounds::new(
+        gpui::point(px(origin.0 / scale), px(origin.1 / scale)),
+        size(
+            px(own.width.0 as f32 / scale),
+            px(own.height.0 as f32 / scale),
+        ),
+    );
+    let _ = window.paint_image(bounds, Corners::default(), image, 0, false);
+}
+
 /// Paints an animation's new frame at `origin` (device pixels); the frame it
 /// had before leaves the atlas.
 pub fn paint_animated(key: &'static str, origin: (f32, f32), pixmap: &Pixmap, window: &mut Window) {
     let size = (pixmap.width(), pixmap.height());
     paint_animated_render(key, origin, size, to_image(pixmap), window);
+}
+
+/// Every pixel in one color, as opaque as it was.
+pub fn tint(pixmap: &mut Pixmap, color: tdr_theme::Color) {
+    let [r, g, b, a] = color.0.to_be_bytes().map(u32::from);
+    for pixel in pixmap.data_mut().as_chunks_mut::<4>().0 {
+        let own = u32::from(pixel[3]) * a / 255;
+        for (to, from) in pixel.iter_mut().zip([r, g, b, 255]) {
+            *to = (from * own / 255) as u8;
+        }
+    }
 }
 
 /// `paint_animated` for pixels already in GPUI's order (BGRA, straight).

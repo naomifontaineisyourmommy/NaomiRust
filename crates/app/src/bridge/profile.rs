@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tdr_api::Client;
-use tdr_data::gifts::{self, Collection, Gift, GiftsFilter, Post, Traits, Value};
+use tdr_data::gifts::{self, Album, Collection, Gift, GiftsFilter, Post, PostsOf, Traits, Value};
 use tdr_data::media::{DocRef, PhotoRef};
 use tdr_data::profile::{
     self, Bought, BoughtItem, Counts, Found, Member, Members, MembersOf, Profile, Role,
@@ -80,10 +80,15 @@ pub enum Request {
     /// The stories on it, likewise.
     Posts {
         peer: PeerKey,
+        of: PostsOf,
         more: bool,
     },
+    /// The albums of its stories.
+    Albums(PeerKey),
     /// What a kind of collectible gifts can look like.
     Traits(i64),
+    /// The colors QR codes can have.
+    QrBackdrops,
     /// What a collectible costs, by its slug.
     Value(String),
     /// A person's photos.
@@ -165,10 +170,13 @@ pub enum Got {
     },
     Posts {
         peer: PeerKey,
+        of: PostsOf,
         more: bool,
         found: Option<gifts::Posts>,
     },
+    Albums(PeerKey, Vec<Album>),
     Traits(i64, Traits, Vec<enums::Document>),
+    QrBackdrops(Vec<(i32, u32, u32)>),
     Value(String, Option<Value>),
     Photos(PeerKey, Vec<PhotoRef>),
     Collections(PeerKey, Vec<Collection>, Vec<enums::Document>),
@@ -268,14 +276,18 @@ pub enum Answer {
         total: i32,
         next: bool,
     },
+    Albums(PeerKey, Vec<Album>),
     Posts {
         peer: PeerKey,
+        of: PostsOf,
         more: bool,
         list: Vec<Post>,
         total: i32,
         next: bool,
     },
     Traits(i64, Arc<Traits>),
+    /// The id, the middle's color, the edge's.
+    QrBackdrops(Vec<(i32, u32, u32)>),
     /// `None`: it is not known.
     Value(String, Option<Value>),
     Photos(PeerKey, Vec<PhotoRef>),
@@ -348,9 +360,14 @@ fn row_item(store: &Storage, ctx: &Context, peer: PeerKey) -> Option<DialogItem>
 
 /// The same for a person in a list of people: us by our own name.
 fn person(store: &Storage, ctx: &Context, peer: PeerKey) -> Option<DialogItem> {
-    let mut item = row_item(store, ctx, peer)?;
-    if item.is_saved {
-        let row = store.peer(peer).ok().flatten()?;
+    row_item(store, ctx, peer).map(|item| by_name(store, item))
+}
+
+/// We are a person here, not "Saved Messages".
+fn by_name(store: &Storage, mut item: DialogItem) -> DialogItem {
+    if item.is_saved
+        && let Ok(Some(row)) = store.peer(item.peer)
+    {
         let info = describe::peer_info(&row);
         item.is_saved = false;
         item.initials = super::initials_of(&row.name, &info);
@@ -359,7 +376,7 @@ fn person(store: &Storage, ctx: &Context, peer: PeerKey) -> Option<DialogItem> {
         item.lastseen = info.lastseen;
         item.status = String::new();
     }
-    Some(item)
+    item
 }
 
 fn zone_delta(store: &Storage, zone: &str) -> i32 {
@@ -799,7 +816,9 @@ async fn received(
         | Got::Voters { .. }
         | Got::Gifts { .. }
         | Got::Posts { .. }
+        | Got::Albums(..)
         | Got::Traits(..)
+        | Got::QrBackdrops(..)
         | Got::Value(..)
         | Got::Photos(..)
         | Got::Collections(..)
@@ -1041,10 +1060,21 @@ pub(super) fn demo(
                 next: false,
             }));
         }
-        Request::Posts { peer, .. } => {
-            let list = super::gifts::demo_posts(peer, sent.values().flatten());
+        Request::Albums(peer) => {
+            let _ = tx.send(Update::Profile(Answer::Albums(peer, Vec::new())));
+        }
+        Request::Posts { peer, of, .. } => {
+            let list = match of {
+                PostsOf::Saved => super::gifts::demo_posts(peer, sent.values().flatten()),
+                // Our own archive has what Alice shows.
+                _ if peer.id == 3 => {
+                    super::gifts::demo_posts(PeerKey::user(1), sent.values().flatten())
+                }
+                _ => Vec::new(),
+            };
             let _ = tx.send(Update::Profile(Answer::Posts {
                 peer,
+                of,
                 more: false,
                 total: list.len() as i32,
                 list,
@@ -1085,6 +1115,10 @@ pub(super) fn demo(
                 ..Default::default()
             };
             let _ = tx.send(Update::Profile(Answer::TonConfig(config)));
+        }
+        Request::QrBackdrops => {
+            let list = vec![(1, 0xf0_a8_4a, 0xd8_70_38)];
+            let _ = tx.send(Update::Profile(Answer::QrBackdrops(list)));
         }
         Request::Traits(kind) => {
             let traits = Arc::new(super::gifts::demo_traits());
@@ -1306,6 +1340,14 @@ fn demo_view(
     let user = item.kind == ChatKind::User;
     let bot = item.kind == ChatKind::Bot;
     let alice = item.name.starts_with("Alice");
+    let me = item.is_saved;
+    if me {
+        item.is_saved = false;
+        item.name = "Naomi Rust".into();
+        item.initials = "NR".into();
+        item.kind = ChatKind::User;
+        item.status = "online".into();
+    }
     let about = match item.kind {
         ChatKind::User if alice => {
             "Designer, coffee lover. My channel is @telegramtips, portfolio: t.me/alice"
@@ -1337,7 +1379,7 @@ fn demo_view(
             .count();
         counts.set(filter, n as i32);
     }
-    counts.saved = if alice { 4 } else { 0 };
+    counts.saved = if alice { 4 } else { i32::from(me) * 12 };
     item.last = LastLine::default();
     let channel = chats.iter().find(|d| d.kind == ChatKind::Channel);
     let personal = channel.filter(|_| alice).cloned().map(Box::new);
@@ -1387,6 +1429,29 @@ fn demo_view(
             next_level: Some(5_379_000),
         }),
         collectible: alice.then(super::gifts::demo_collectible),
+        share_theme: if alice {
+            let c = super::gifts::demo_collectible();
+            Some(profile::ShareTheme {
+                gift: Some(profile::ShareGift {
+                    model: c.doc,
+                    pattern: c.pattern,
+                    center: c.center,
+                    edge: c.edge,
+                    pattern_color: c.pattern_color,
+                }),
+                ..Default::default()
+            })
+        } else {
+            item.name
+                .starts_with("Daniel")
+                .then(|| profile::ShareTheme {
+                    backdrop: Some(1),
+                    emoji: ["\u{1f389}", "\u{1f525}", "\u{1f60d}"]
+                        .map(|e| profile::ShareEmoji::Emoji(e.into()))
+                        .to_vec(),
+                    gift: None,
+                })
+        },
         collectible_names: alice.then(|| "alicej".into()).into_iter().collect(),
         wallet: alice.then(super::gifts::demo_wallet),
         music: (alice.then(|| demo_songs(1).pop()).flatten()).map(Box::new),
@@ -1408,6 +1473,7 @@ fn demo_view(
         counted: true,
         // Daniel's is an anonymous number from Fragment.
         phone: (alice.then_some("+351 912 345 678"))
+            .or(me.then_some("+351 900 000 000"))
             .or((key.peer == PeerKey::user(7)).then_some("+888 0123 4567"))
             .map(Into::into),
         first_name: names.next().unwrap_or_default(),
@@ -1420,7 +1486,7 @@ fn demo_view(
         }),
         zone_delta: 0,
         contact: contact.unwrap_or(alice),
-        me: false,
+        me,
         deleted: false,
         bot,
         linked: None,

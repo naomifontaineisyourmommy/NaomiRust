@@ -6,6 +6,7 @@ use gpui::{
     Rgba, StatefulInteractiveElement, Styled, Window, canvas, div, point, prelude::FluentBuilder,
 };
 use tdr_data::describe::PeerKind as ChatKind;
+use tdr_data::gifts::PostsOf;
 use tdr_data::tdr_storage::{PeerKey, PeerKind};
 use tdr_theme::Color;
 
@@ -19,6 +20,7 @@ use crate::popup_menu::{Entry as MenuEntry, MenuAction, PopupMenu};
 use crate::present::{self, count_text};
 use crate::scale::{self, lg, px};
 use crate::ui::layers::{BOX_RADIUS, LayerBox};
+use crate::ui::settings::CoverLabel;
 use crate::ui::{BadgeColors, MainView, c, text_width_emoji};
 
 /// `infoProfileTopBarPhotoSize`, `...PhotoTop`, `...TitleTop`, `...StatusTop`.
@@ -72,6 +74,10 @@ pub(super) enum CoverAct {
     Report,
     Leave,
     More,
+    /// Our own profile's.
+    SetPhoto,
+    AddStory,
+    EditInfo,
 }
 
 impl CoverAct {
@@ -90,6 +96,9 @@ impl CoverAct {
             CoverAct::Report => ("Report", Icon::ProfileReport),
             CoverAct::Leave => ("Leave", Icon::ProfileLeave),
             CoverAct::More => ("More", Icon::ProfileMore),
+            CoverAct::SetPhoto => ("Set Photo", Icon::ProfileSetPhoto),
+            CoverAct::AddStory => ("Add Story", Icon::ProfileAddStory),
+            CoverAct::EditInfo => ("Edit Info", Icon::ProfileEditInfo),
         }
     }
 }
@@ -150,7 +159,7 @@ pub(super) fn cover_acts(of: ActsOf) -> Vec<CoverAct> {
             list.push(act);
         }
     }
-    if !of.side && !of.me {
+    if !of.side {
         list.push(CoverAct::More);
     }
     list
@@ -245,6 +254,56 @@ fn actions_place(height: f32) -> (f32, f32) {
         (full * (ratio - 0.5) / 0.5).floor()
     };
     (height - lg(ACTION_BOTTOM) - h, h)
+}
+
+fn mute_lottie(muted: bool) -> Option<&'static tdr_lottie::Animation> {
+    use std::sync::LazyLock;
+    type Animated = LazyLock<Option<tdr_lottie::Animation>>;
+    static MUTING: Animated = LazyLock::new(|| {
+        tdr_lottie::Animation::from_tgs(include_bytes!(
+            "../../../../../assets/tdesktop-animations/profile_muting.tgs"
+        ))
+        .ok()
+    });
+    static UNMUTING: Animated = LazyLock::new(|| {
+        tdr_lottie::Animation::from_tgs(include_bytes!(
+            "../../../../../assets/tdesktop-animations/profile_unmuting.tgs"
+        ))
+        .ok()
+    });
+    if muted {
+        MUTING.as_ref()
+    } else {
+        UNMUTING.as_ref()
+    }
+}
+
+/// The bell while it is turned on or off, in one color.
+fn mute_animation(muted: bool, since: std::time::Instant, color: Color) -> AnyElement {
+    let side = lg(ACTION_ICON);
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let Some(animation) = mute_lottie(muted) else {
+                return;
+            };
+            let k = scale::get();
+            let device = (side * k).round().max(1.) as u32;
+            let frame = (since.elapsed().as_secs_f32() * animation.frame_rate) as usize;
+            let frame = frame.min(animation.frame_count().saturating_sub(1));
+            if let Some(mut pixmap) = animation.render(frame, device, device) {
+                crate::vector::tint(&mut pixmap, color);
+                let at = (
+                    (f32::from(bounds.origin.x) * k).round(),
+                    (f32::from(bounds.origin.y) * k).round(),
+                );
+                crate::vector::paint_animated("profile-mute", at, &pixmap, window);
+            }
+            crate::repaint::after_ms(16);
+        },
+    )
+    .size(gpui::px(side))
+    .into_any_element()
 }
 
 impl MainView {
@@ -471,7 +530,15 @@ impl MainView {
     ) -> AnyElement {
         let bar = match &entry.page {
             InfoPage::Profile(key) => {
-                return self.info_cover(place, section, *key, (width, height), heights, window, cx);
+                let acts = self.info_acts(place, *key);
+                let of = (*key, acts);
+                return self.info_cover(place, section, of, (width, height), heights, window, cx);
+            }
+            InfoPage::Mine(key) => {
+                // `TopBar::setupMyProfileActions`.
+                let acts = vec![CoverAct::SetPhoto, CoverAct::AddStory, CoverAct::EditInfo];
+                let of = (*key, acts);
+                return self.info_cover(place, section, of, (width, height), heights, window, cx);
             }
             InfoPage::Saved(_) => {
                 self.plain_bar(place, section, entry, "Saved Messages".into(), window, cx)
@@ -487,7 +554,7 @@ impl MainView {
                     (super::SECTION_BAR, scale::font(13.))
                 };
                 let small = scale::font(13.);
-                let back = section || self.info.stack(place).pages.len() > 1;
+                let back = section || self.info_goes_back(place);
                 let left = match (back, layer) {
                     (false, _) => 24.,
                     (true, true) => 60.,
@@ -560,8 +627,12 @@ impl MainView {
                 let title = if quiz { "Quiz results" } else { "Poll results" };
                 self.plain_bar(place, section, entry, title.into(), window, cx)
             }
-            InfoPage::Posts(_) => {
-                self.plain_bar(place, section, entry, "Posted Stories".into(), window, cx)
+            InfoPage::Posts(_, of) => {
+                let title = match of {
+                    PostsOf::Archive => "Story Archive",
+                    _ => "Posted Stories",
+                };
+                self.plain_bar(place, section, entry, title.into(), window, cx)
             }
             InfoPage::Common(_) => {
                 self.plain_bar(place, section, entry, "Groups in common".into(), window, cx)
@@ -667,7 +738,7 @@ impl MainView {
         &self,
         place: Place,
         section: bool,
-        key: ProfileKey,
+        (key, acts): (ProfileKey, Vec<CoverAct>),
         (width, height): (f32, f32),
         (_, full): (f32, f32),
         window: &Window,
@@ -698,7 +769,6 @@ impl MainView {
         };
         let view = self.info.views.get(&key);
         let look = self.info_look(view);
-        let acts = self.info_acts(place, key);
         let actions = key.topic.is_none() && !acts.is_empty();
         // `progressForHeight`: all of it goes into the bar before the buttons do.
         let min = lg(LAYER_BAR) + if actions { lg(COVER_ACTIONS) } else { 0. };
@@ -788,7 +858,7 @@ impl MainView {
         }
 
         // The name with its badges and the status.
-        let back = section || self.info.stack(place).pages.len() > 1;
+        let back = section || self.info_goes_back(place);
         let close = if section { 0. } else { lg(CLOSE_WIDTH) };
         let most_left = |x: f32| if back { lg(BACK_WIDTH) } else { lg(x) };
         let name = match view.and_then(|v| v.topic.as_ref()) {
@@ -824,7 +894,11 @@ impl MainView {
                 .text_size(font.size)
                 .line_height(font.line_height())
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(c(look.name))
+                .text_color(if t >= 1. && own + 0.5 >= name_w {
+                    gpui::transparent_black()
+                } else {
+                    gpui::Hsla::from(c(look.name))
+                })
                 .child(self.name_running(
                     (&name, badge, verification),
                     TITLE_FONT,
@@ -833,6 +907,24 @@ impl MainView {
                     window,
                 )),
         );
+        // Open, the name can be selected (`FlatLabel::setSelectable`).
+        let text_w = text_width_emoji(window, &name, TITLE_FONT, FontWeight::SEMIBOLD).ceil();
+        if t >= 1. && own + 0.5 >= name_w {
+            let before = self
+                .verification(verification, false, 2.)
+                .map_or(0., |(_, w)| w);
+            let key = super::body::text_key(place, key, super::body::NAME);
+            let look = (TITLE_FONT, true, look.name);
+            let label = CoverLabel::Name;
+            cover = cover.child(
+                div()
+                    .absolute()
+                    .left(gpui::px(left + before))
+                    .top(px(TITLE_TOP))
+                    .w(gpui::px(text_w + 2.))
+                    .child(self.selectable_label(key, &name, look, text_w + 2., label, window, cx)),
+            );
+        }
         let (status, members) = self.info_status(key, &item);
         let status_w =
             text_width_emoji(window, &status, STATUS_FONT, FontWeight::NORMAL).ceil() + 2.;
@@ -1006,6 +1098,7 @@ impl MainView {
         let font = scale::font(ACTION_FONT);
         let shadow = !self.dark && look.glow.is_none();
         let side = lg(ACTION_ICON);
+        let turned = self.mute_turned(key, acts);
         let button = |i: usize, act: CoverAct, cx: &mut Context<Self>| {
             let (label, glyph) = act.look();
             let id: gpui::SharedString =
@@ -1061,7 +1154,12 @@ impl MainView {
                             .items_center()
                             .justify_center()
                             .opacity(icon_shown)
-                            .child(icon(glyph, look.buttons, window)),
+                            .child(match (act, turned) {
+                                (CoverAct::Mute | CoverAct::Unmute, Some(since)) => {
+                                    mute_animation(act == CoverAct::Unmute, since, look.buttons)
+                                }
+                                _ => icon(glyph, look.buttons, window).into_any_element(),
+                            }),
                     )
                 })
                 .child(
@@ -1136,6 +1234,11 @@ impl MainView {
             }
             CoverAct::Mute | CoverAct::Unmute => {
                 let mute = act == CoverAct::Mute;
+                // At once, the server agrees later.
+                self.set_chat_muted(peer, mute);
+                if let Some(view) = self.info.views.get_mut(&key) {
+                    view.item.muted = mute;
+                }
                 let _ = self.commands.send(Command::SetMuted { peer, mute });
             }
             CoverAct::Discuss => {
@@ -1148,14 +1251,42 @@ impl MainView {
             }
             CoverAct::Leave => self.layers.show_layer(LayerBox::Leave(peer)),
             CoverAct::More => self.open_profile_menu(key, at),
+            CoverAct::AddStory => self.add_story(cx),
             // Calls, gifts, editing and reports are sections of their own.
             CoverAct::Call
             | CoverAct::Manage
             | CoverAct::LiveStream
             | CoverAct::VideoChat
             | CoverAct::Gift
+            | CoverAct::SetPhoto
+            | CoverAct::EditInfo
             | CoverAct::Report => self.show_toast("This is not available yet.", None),
         }
+    }
+
+    /// Since when the sound button turns (`TopBarActionButton::toggle`): from the
+    /// change to the animation's end.
+    fn mute_turned(&self, key: ProfileKey, acts: &[CoverAct]) -> Option<std::time::Instant> {
+        let muted = acts.contains(&CoverAct::Unmute);
+        if !muted && !acts.contains(&CoverAct::Mute) {
+            return None;
+        }
+        let state = &self.info.muted;
+        let since = match state.get() {
+            Some((k, was, since)) if k == key => {
+                if was == muted {
+                    since
+                } else {
+                    Some(std::time::Instant::now())
+                }
+            }
+            _ => None,
+        };
+        let length = |a: &tdr_lottie::Animation| a.frame_count() as f32 / a.frame_rate.max(1.);
+        let since = since
+            .filter(|s| mute_lottie(muted).is_some_and(|a| s.elapsed().as_secs_f32() < length(a)));
+        state.set(Some((key, muted, since)));
+        since
     }
 
     /// A chat opens in place of the profile.
@@ -1183,7 +1314,11 @@ impl MainView {
         let user = item.kind == ChatKind::User;
         let bot = item.kind == ChatKind::Bot;
         let channel = item.kind == ChatKind::Channel;
-        if user && let Some(v) = view.filter(|v| !v.deleted) {
+        let me = view.is_some_and(|v| v.me);
+        if me {
+            e.push(stub("Share this contact", Icon::MenuShare));
+        }
+        if user && let Some(v) = view.filter(|v| !v.deleted && !v.me) {
             if v.contact {
                 e.push(stub("Edit contact", Icon::MenuEdit));
             } else {
@@ -1221,7 +1356,7 @@ impl MainView {
             e.push(stub("Export chat history", Icon::MenuExport));
         }
         if (user || bot)
-            && let Some(v) = view.filter(|v| !v.deleted)
+            && let Some(v) = view.filter(|v| !v.deleted && !v.me)
         {
             let label = match (bot, v.info.blocked) {
                 (false, false) => "Block user",
@@ -1321,6 +1456,6 @@ mod tests {
             me: true,
             ..Default::default()
         };
-        assert_eq!(cover_acts(me), [A::Message]);
+        assert_eq!(cover_acts(me), [A::Message, A::More]);
     }
 }

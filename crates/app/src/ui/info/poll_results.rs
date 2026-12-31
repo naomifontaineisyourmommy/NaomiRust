@@ -1,8 +1,9 @@
 //! "Poll results" (`info_polls_results_inner_widget.cpp`): who chose each answer.
 
+use chrono::Datelike;
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
 };
 use tdr_data::tdr_storage::PeerKey;
 
@@ -17,7 +18,7 @@ use crate::ui::skeleton::RowShape;
 use crate::ui::{MainView, c, present, text_width};
 
 const FONT: f32 = 13.;
-const TITLE_FONT: f32 = 14.;
+const TITLE_FONT: f32 = 16.;
 /// `pollResultsHeaderPadding`, `boxLittleSkip`.
 const HEADER: [f32; 4] = [22., 22., 22., 8.];
 const LITTLE_SKIP: f32 = 10.;
@@ -105,7 +106,8 @@ impl MainView {
         let p = self.palette();
         let page = div()
             .w(gpui::px(width))
-            .min_h(gpui::px(view))
+            // The layer is as high as its content.
+            .when(place == Place::Side, |d| d.min_h(gpui::px(view)))
             .flex()
             .flex_col();
         let Some(poll) = self.poll_now(poll) else {
@@ -127,8 +129,7 @@ impl MainView {
         let question = wrap(window, &poll.question, TITLE_FONT, bold, room, 20);
         let head = div()
             .px(px(HEADER[0]))
-            .pt(px(4.))
-            .pb(px(12.))
+            .pb(px(LITTLE_SKIP))
             .children(question.into_iter().map(|line| {
                 div()
                     .text_size(title.size)
@@ -139,7 +140,7 @@ impl MainView {
             }))
             .child(
                 div()
-                    .pt(px(2.))
+                    .pt(px(LITTLE_SKIP / 2.))
                     .text_size(font.size)
                     .line_height(font.line_height())
                     .text_color(c(p.window_sub_text_fg))
@@ -249,6 +250,14 @@ fn vote_time(date: i32) -> String {
     let (day, time) = present::short_date_and_time(date);
     let today = chrono::Local::now().date_naive();
     let of = present::day_of(date);
+    // `langDayOfMonthShort`.
+    let day = of.map_or(day, |d| {
+        if d.year() == today.year() {
+            d.format("%b %-d").to_string()
+        } else {
+            d.format("%b %-d, %Y").to_string()
+        }
+    });
     if of == Some(today) {
         time
     } else if of.is_some() && of == today.pred_opt() {

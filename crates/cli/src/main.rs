@@ -132,6 +132,7 @@ async fn main() -> Result<()> {
         ["probe", "gifts", username] => probe_gifts(Some(username)).await,
         ["probe", "profile", username] => probe_profile(username).await,
         ["probe", "polls"] => probe_polls().await,
+        ["probe", "strings", path] => probe_strings(path).await,
         ["probe", "members"] => probe_members().await,
         ["probe", "post", channel, from, to] => probe_post(
             channel.parse().context("channel id")?,
@@ -1895,7 +1896,7 @@ async fn probe_gifts(username: Option<&str>) -> Result<()> {
             Ok(_) => {}
             Err(e) => println!("gifts: {e}"),
         }
-        match gifts::posts(&client, input, 0).await {
+        match gifts::posts(&client, input, gifts::PostsOf::default(), 0).await {
             Ok(found) if found.total > 0 => {
                 with_posts += 1;
                 println!("posts: {} of {}", found.list.len(), found.total);
@@ -1995,6 +1996,49 @@ async fn probe_profile(username: &str) -> Result<()> {
 
 /// Polls of the chats that have them: the counter, the search's count and how many
 /// there are.
+/// The English phrases the server has instead of the ones in tdesktop's
+/// `lang.strings`: the original shows the server's.
+async fn probe_strings(path: &str) -> Result<()> {
+    use tdr_tl::{enums, functions};
+    let mut own = std::collections::HashMap::new();
+    for line in std::fs::read_to_string(path)?.lines() {
+        if let Some((key, value)) = line.split_once("\" = \"") {
+            own.insert(
+                key.trim_start_matches('"').to_string(),
+                value.trim_end_matches("\";").replace("\\n", "\n"),
+            );
+        }
+    }
+    let client = logged_in()?;
+    let enums::LangPackDifference::LangPackDifference(pack) = client
+        .invoke(&functions::langpack::GetLangPack {
+            lang_pack: "tdesktop".into(),
+            lang_code: "en".into(),
+        })
+        .await?;
+    let mut differ = 0;
+    let mut check = |key: String, value: String| {
+        if let Some(own) = own.get(&key).filter(|own| **own != value) {
+            differ += 1;
+            println!("{key}\n  - {own:?}\n  + {value:?}");
+        }
+    };
+    for string in pack.strings {
+        match string {
+            enums::LangPackString::LangPackString(s) => check(s.key, s.value),
+            enums::LangPackString::Pluralized(s) => {
+                if let Some(one) = s.one_value {
+                    check(format!("{}#one", s.key), one);
+                }
+                check(format!("{}#other", s.key), s.other_value);
+            }
+            enums::LangPackString::Deleted(_) => {}
+        }
+    }
+    println!("version {}, {differ} differ", pack.version);
+    Ok(())
+}
+
 async fn probe_polls() -> Result<()> {
     use tdr_data::media::{self, MediaView};
     use tdr_data::search::{MediaFilter, PageAt};

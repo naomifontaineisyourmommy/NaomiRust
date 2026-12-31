@@ -2,7 +2,7 @@
 //! over the window, a section in one column, or the third column that follows the
 //! open chat. Each place has its own stack of pages.
 
-mod body;
+pub(in crate::ui) mod body;
 mod gift_box;
 mod gifts;
 mod header;
@@ -18,6 +18,8 @@ mod rating;
 mod skeleton;
 mod tip;
 mod wallet;
+pub(super) use wallet::CLOSING as WALLET_CLOSING;
+mod words;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -30,7 +32,7 @@ use gpui::{
     Window, canvas, div, point, prelude::FluentBuilder,
 };
 use tdr_data::describe::PeerKind as ChatKind;
-use tdr_data::gifts::GiftsFilter;
+use tdr_data::gifts::{GiftsFilter, PostsOf};
 use tdr_data::profile::MembersOf;
 use tdr_data::search::MediaFilter;
 use tdr_data::tdr_storage::{PeerKey, PeerKind};
@@ -97,8 +99,11 @@ pub(super) enum InfoPage {
     Common(PeerKey),
     Similar(PeerKey),
     Gifts(PeerKey),
-    /// "Posted Stories".
-    Posts(PeerKey),
+    /// "Posted Stories", our archive of them.
+    Posts(PeerKey, PostsOf),
+    /// Our own profile from "My Account" (`Info::Stories::MakeMyProfile`): with
+    /// what changes it and the stories on it.
+    Mine(ProfileKey),
     /// "Playlist": the songs of a person's profile.
     Songs(PeerKey),
     /// "Poll results": of a message, its poll.
@@ -108,12 +113,15 @@ pub(super) enum InfoPage {
 impl InfoPage {
     fn key(&self) -> ProfileKey {
         match self {
-            InfoPage::Profile(key) | InfoPage::Saved(key) | InfoPage::Media(key, _) => *key,
+            InfoPage::Profile(key)
+            | InfoPage::Mine(key)
+            | InfoPage::Saved(key)
+            | InfoPage::Media(key, _) => *key,
             InfoPage::Members { peer, .. }
             | InfoPage::Common(peer)
             | InfoPage::Similar(peer)
             | InfoPage::Gifts(peer)
-            | InfoPage::Posts(peer)
+            | InfoPage::Posts(peer, _)
             | InfoPage::Songs(peer)
             | InfoPage::PollResults(peer, ..) => ProfileKey::of(*peer),
         }
@@ -170,6 +178,8 @@ struct Entry {
     voice: MediaFilter,
     /// Which gifts are shown, their order.
     gifts: GiftsFilter,
+    /// The album of the stories, 0: all of them.
+    album: i32,
     /// How wide the page was in its last frame.
     width: Rc<Cell<f32>>,
     /// When it was opened.
@@ -192,6 +202,7 @@ impl Entry {
             query: String::new(),
             voice: MediaFilter::RoundVoice,
             gifts: GiftsFilter::default(),
+            album: 0,
             width: Rc::default(),
             since: Instant::now(),
             hours_open: false,
@@ -203,6 +214,20 @@ impl Entry {
         match kind {
             MediaKind::Voice => self.voice,
             _ => filter_of(kind),
+        }
+    }
+
+    /// The stories of the page.
+    fn posts(&self) -> Option<(PeerKey, PostsOf)> {
+        match self.page {
+            InfoPage::Posts(peer, PostsOf::Archive) => Some((peer, PostsOf::Archive)),
+            InfoPage::Posts(peer, _) | InfoPage::Mine(ProfileKey { peer, .. }) => {
+                Some(match self.album {
+                    0 => (peer, PostsOf::Saved),
+                    id => (peer, PostsOf::Album(id)),
+                })
+            }
+            _ => None,
         }
     }
 
@@ -237,6 +262,8 @@ struct Stack {
     list: MediaList,
     /// The polls page on top.
     polls: Option<polls::Polls>,
+    /// It was opened from Settings: the first page goes back there.
+    settings: bool,
 }
 
 #[derive(Default)]
@@ -259,6 +286,11 @@ struct Pages {
 
 #[derive(Default)]
 pub(super) struct InfoUi {
+    /// What moves in the open QR code's box, and the colors they can have.
+    qr: std::cell::RefCell<qr::QrBox>,
+    qr_backdrops: Vec<(i32, u32, u32)>,
+    /// The wallet's card open or going away.
+    wallet: std::rc::Rc<std::cell::RefCell<wallet::WalletFx>>,
     /// Those who voted, by an answer.
     voters: HashMap<poll_results::VotersId, poll_results::Voters>,
     layer: Stack,
@@ -276,7 +308,10 @@ pub(super) struct InfoUi {
     common: HashMap<PeerKey, Vec<DialogItem>>,
     similar: HashMap<PeerKey, (Vec<DialogItem>, i32)>,
     gifts: HashMap<(PeerKey, GiftsFilter), gifts::GiftList>,
-    posts: HashMap<PeerKey, posts::PostList>,
+    posts: HashMap<(PeerKey, PostsOf), posts::PostList>,
+    albums: HashMap<PeerKey, Vec<tdr_data::gifts::Album>>,
+    /// Whose sound the header last showed on or off, when it changed.
+    muted: Cell<Option<(ProfileKey, bool, Option<Instant>)>>,
     /// The tabs over the gifts.
     collections: HashMap<PeerKey, Vec<tdr_data::gifts::Collection>>,
     music: HashMap<PeerKey, music::Songs>,
@@ -300,6 +335,10 @@ pub(super) struct InfoUi {
 }
 
 impl InfoUi {
+    pub(super) fn traits_scroll(&self) -> &gpui::ScrollHandle {
+        &self.gift_box.traits_scroll
+    }
+
     pub(super) fn new(demo: bool) -> Self {
         Self {
             demo,
@@ -401,12 +440,22 @@ impl MainView {
         self.show_info(page, cx);
     }
 
-    /// "My Profile" of the main menu.
+    /// "My Profile" of the main menu, "My Account" of Settings.
     pub(super) fn show_my_profile(&mut self, cx: &mut Context<Self>) {
+        let settings = self.layers.settings_shown();
         match self.me_peer() {
-            Some(me) => self.show_info(InfoPage::Profile(ProfileKey::of(me)), cx),
+            Some(me) => {
+                self.show_info(InfoPage::Mine(ProfileKey::of(me)), cx);
+                self.info.layer.settings = settings;
+            }
             None => self.layers.hide_all(),
         }
+    }
+
+    /// There is something to go back to in the layer or the column.
+    fn info_goes_back(&self, place: Place) -> bool {
+        let stack = self.info.stack(place);
+        stack.pages.len() > 1 || stack.settings
     }
 
     /// `Info::Memento::DefaultSection`, for a chat that is open.
@@ -522,6 +571,11 @@ impl MainView {
     ) -> bool {
         let stack = self.info.stack_mut(place);
         if stack.pages.len() < 2 {
+            if stack.settings {
+                self.layers.show_special(Special::Settings);
+                cx.notify();
+                return true;
+            }
             return false;
         }
         if let Some(leaving) = stack.pages.pop() {
@@ -606,9 +660,18 @@ impl MainView {
                 self.media_rows(place);
             }
             InfoPage::PollResults(peer, id, poll) => self.poll_results_opened(peer, id, poll),
-            InfoPage::Posts(peer) => {
-                if !self.info.posts.contains_key(&peer) {
-                    self.ask_posts(peer, false);
+            InfoPage::Posts(peer, _) | InfoPage::Mine(ProfileKey { peer, .. }) => {
+                let posts = entry.posts();
+                let mine = matches!(entry.page, InfoPage::Mine(_));
+                let archive = (peer, PostsOf::Archive);
+                for of in posts.into_iter().chain(mine.then_some(archive)) {
+                    if !self.info.posts.contains_key(&of) {
+                        self.ask_posts(of, false);
+                    }
+                }
+                if posts != Some(archive) && !self.info.albums.contains_key(&peer) {
+                    self.info.albums.insert(peer, Vec::new());
+                    self.send_profile(Request::Albums(peer));
                 }
             }
         }
@@ -679,7 +742,8 @@ impl MainView {
             self.info.views.retain(|k, _| watched.contains(k));
             let known = |p: &PeerKey| watched.iter().any(|k| k.peer == *p);
             self.info.gifts.retain(|(p, _), _| known(p));
-            self.info.posts.retain(|p, _| known(p));
+            self.info.posts.retain(|(p, _), _| known(p));
+            self.info.albums.retain(|p, _| known(p));
             self.info.collections.retain(|p, _| known(p));
             self.info.music.retain(|p, _| known(p));
         }
@@ -867,9 +931,11 @@ impl MainView {
                 }
             }
             InfoPage::Songs(peer) => self.ask_songs(peer, true),
-            InfoPage::Posts(peer) => {
-                if (self.info.posts.get(&peer)).is_some_and(|p| p.next && !p.loading) {
-                    self.ask_posts(peer, true);
+            InfoPage::Posts(..) | InfoPage::Mine(_) => {
+                if let Some(of) = entry.posts()
+                    && (self.info.posts.get(&of)).is_some_and(|p| p.next && !p.loading)
+                {
+                    self.ask_posts(of, true);
                 }
             }
             InfoPage::Profile(key) if key.topic.is_none() => {
@@ -925,7 +991,7 @@ impl MainView {
                         self.send_profile(Request::Collections(key.peer));
                     }
                     if posts {
-                        self.ask_posts(key.peer, false);
+                        self.ask_posts((key.peer, PostsOf::Saved), false);
                     }
                 }
             }
@@ -1020,14 +1086,18 @@ impl MainView {
                     gifts.loaded = true;
                 }
             }
+            Answer::Albums(peer, list) => {
+                self.info.albums.insert(peer, list);
+            }
             Answer::Posts {
                 peer,
+                of,
                 more,
                 list,
                 total,
                 next,
             } => {
-                if let Some(posts) = self.info.posts.get_mut(&peer) {
+                if let Some(posts) = self.info.posts.get_mut(&(peer, of)) {
                     if more {
                         let known =
                             |p: &tdr_data::gifts::Post| posts.list.iter().any(|k| k.id == p.id);
@@ -1039,8 +1109,10 @@ impl MainView {
                     }
                     posts.next = next;
                     posts.loading = false;
+                    posts.loaded = true;
                 }
             }
+            Answer::QrBackdrops(list) => self.info.qr_backdrops = list,
             Answer::Traits(kind, traits) => self.info.gift_box.traits_came(kind, traits),
             Answer::Value(slug, value) => self.info.gift_box.value_came(slug, value),
             Answer::Photos(peer, photos) => self.info.gift_box.photos_came(peer, photos),
@@ -1053,6 +1125,10 @@ impl MainView {
     }
 
     fn media_came(&mut self, id: MediaId, page: MediaPage, items: Vec<FoundItem>, next: bool) {
+        if id.1 == MediaFilter::Poll {
+            let messages: Vec<_> = items.iter().map(|i| (*i.message).clone()).collect();
+            self.polls_came(&messages);
+        }
         let pages = self.info.media.entry(id.clone()).or_default();
         pages.loading = false;
         pages.loaded = true;
@@ -1386,7 +1462,7 @@ impl MainView {
             let messages: Vec<_> = messages;
             let copy = messages.clone();
             (stack.polls.get_or_insert_with(|| polls::Polls::new(up))).set(messages);
-            self.polls_came(&copy);
+            self.polls_shown(&copy);
             let stack = self.info.stack_mut(place);
             stack.list.set_rows(rows);
             return;
@@ -1436,12 +1512,7 @@ impl MainView {
         };
         if entry.search_row && section {
             self.close_info_search(Place::Layer, window, cx);
-        } else if !section
-            && !entry.search_row
-            && self.page_searches(entry)
-            // Polls and saved messages have a button for it.
-            && !matches!(entry.page, InfoPage::Media(_, kind) if kind.messages())
-        {
+        } else if !section && !entry.search_row && self.page_searches(entry) {
             if entry.search.is_none() {
                 self.open_info_search(Place::Layer, window, cx);
             }
@@ -1506,7 +1577,7 @@ impl MainView {
     /// How tall the header is with nothing scrolled, over its bar.
     fn header_heights(&self, place: Place, entry: &Entry, section: bool) -> (f32, f32) {
         // A profile's header folds to the same height everywhere.
-        let cover = matches!(entry.page, InfoPage::Profile(_));
+        let cover = matches!(entry.page, InfoPage::Profile(_) | InfoPage::Mine(_));
         let bar = lg(if !cover && (section || place == Place::Side) {
             SECTION_BAR
         } else {
@@ -1520,13 +1591,14 @@ impl MainView {
                     lg(COVER_NO_ACTIONS)
                 }
             }
+            InfoPage::Mine(key) => lg(COVER_MAX) + self.pills_reserve(*key),
             _ => bar,
         };
         (bar, full)
     }
 
     /// Our own chat.
-    fn me_peer(&self) -> Option<PeerKey> {
+    pub(super) fn me_peer(&self) -> Option<PeerKey> {
         let saved = self.dialogs.iter().chain(self.extra_chats.values());
         (saved.into_iter().find(|d| d.is_saved).map(|d| d.peer))
             .or_else(|| self.info.views.values().find(|v| v.me).map(|v| v.key.peer))
@@ -1780,7 +1852,10 @@ impl MainView {
                 let of = (*peer, *id, *poll);
                 self.poll_results_page(place, of, (width, viewport.1), since, window, cx)
             }
-            InfoPage::Posts(peer) => self.posts_page(place, *peer, width, viewport, window, cx),
+            InfoPage::Mine(key) => {
+                self.my_profile_body(place, entry, *key, width, viewport, window, cx)
+            }
+            InfoPage::Posts(..) => self.posts_page(place, entry, width, viewport, window, cx),
             InfoPage::Common(peer) => self.chats_page(
                 place,
                 false,
@@ -1860,8 +1935,9 @@ impl MainView {
             cx,
         );
         let mut parts = vec![body.into_any_element(), header];
-        if let InfoPage::Posts(peer) = &entry.page
-            && let Some(date) = self.posts_date(*peer, width, viewport.0, window)
+        if let Some(of) = entry.posts()
+            && let Some(date) =
+                self.posts_date(of, width, viewport.0 - entry.list_top.get(), window)
         {
             let date = date.top(gpui::px(bar + lg(posts::DATE_TOP)));
             parts.push(date.into_any_element());
@@ -1897,7 +1973,7 @@ impl MainView {
         let layer = place == Place::Layer && !section;
         let bar = if layer { LAYER_BAR } else { SECTION_BAR };
         let font = scale::font(if layer { 16. } else { 14. });
-        let back = section || self.info.stack(place).pages.len() > 1;
+        let back = section || self.info_goes_back(place);
         let left = if back {
             if layer { 60. } else { 54. }
         } else {

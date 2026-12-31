@@ -510,6 +510,7 @@ impl MainView {
         let root = self.thread.as_ref().and_then(|t| match &t.kind {
             ThreadKind::Topic { title } => Some((t.root?, title.clone())),
             ThreadKind::Comments => Some((t.root?, String::new())),
+            ThreadKind::Saved { .. } => None,
         });
         let comments =
             (self.thread.as_ref()).is_some_and(|t| matches!(t.kind, ThreadKind::Comments));

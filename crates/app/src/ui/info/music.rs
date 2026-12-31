@@ -3,12 +3,13 @@
 
 use std::sync::Arc;
 
-use gpui::{Context, Div, Styled, Window, div};
+use gpui::{Context, Div, ParentElement, Styled, Window, div};
 use tdr_data::media::DocRef;
 use tdr_data::tdr_storage::PeerKey;
 
 use super::{InfoPage, ListId, MediaKind, Place};
 use crate::bridge::profile::Request;
+use crate::scale::px;
 use crate::ui::MainView;
 use crate::ui::media_list::{MediaRow, document_title};
 
@@ -92,7 +93,8 @@ impl MainView {
         if !live || !self.info.music.get(&peer).is_some_and(|s| s.loaded) {
             return div().h(gpui::px(viewport.1));
         }
-        self.render_media_list(
+        // `infoMediaMargin`: a little air after the last one.
+        div().pb(px(8.)).child(self.render_media_list(
             ListId::Profile(place),
             MediaKind::Music,
             width,
@@ -100,6 +102,6 @@ impl MainView {
             false,
             window,
             cx,
-        )
+        ))
     }
 }

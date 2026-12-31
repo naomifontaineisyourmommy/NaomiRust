@@ -1181,7 +1181,7 @@ impl IntroView {
         );
         let steps = [
             "Open Telegram on your phone",
-            "Go to Settings > Devices > Link Desktop Device",
+            "Go to Settings > Devices > Add Device",
             "Scan this image to Log In",
         ];
         let mut list = div()
@@ -1237,10 +1237,9 @@ impl IntroView {
 /// neighbours, round finder squares, the middle left empty for the logo.
 fn render_qr(url: &str, scale_factor: f32) -> Option<(Arc<RenderImage>, f32)> {
     // `TelegramQr`: pixel = 180 / size, at least 1, in device pixels.
-    let pixmap = draw_qr(url, |size| {
-        let logical_pixel = ((QR_MAX / size as f32).floor()).max(1.);
-        (logical_pixel * scale_factor).round().max(1.)
-    })?;
+    let code = Code::login(url)?;
+    let logical_pixel = (QR_MAX / code.size as f32).floor().max(1.);
+    let pixmap = code.draw((logical_pixel * scale_factor).round().max(1.))?;
     // GPUI wants BGRA.
     let mut out = image::RgbaImage::new(pixmap.width(), pixmap.height());
     for (px, src) in out.pixels_mut().zip(pixmap.pixels()) {
@@ -1255,39 +1254,86 @@ fn render_qr(url: &str, scale_factor: f32) -> Option<(Arc<RenderImage>, f32)> {
     ))
 }
 
-/// A code of whole pixels, black on white, about `side` pixels wide.
-pub(crate) fn qr_modules(url: &str, side: f32) -> Option<resvg::tiny_skia::Pixmap> {
-    draw_qr(url, |size| (side / size as f32).round().max(1.))
+/// The modules of a code (`Qr::Data`).
+pub(crate) struct Code {
+    size: i32,
+    modules: Vec<bool>,
+    /// Modules left out in the middle for the logo (`ReplaceElements`).
+    hole: i32,
 }
 
-/// `pixel`: a module's size for a code of so many.
-fn draw_qr(url: &str, pixel: impl FnOnce(i32) -> f32) -> Option<resvg::tiny_skia::Pixmap> {
+impl Code {
+    /// The login's: `Redundancy::Quartile`.
+    fn login(url: &str) -> Option<Self> {
+        let level = qrcode::EcLevel::Q;
+        let code = qrcode::QrCode::with_error_correction_level(url.as_bytes(), level).ok()?;
+        let size = code.width() as i32;
+        let hole = size / 3;
+        Some(Self::new(&code, hole + (size - hole) % 2))
+    }
+
+    /// A profile's: `Redundancy::Medium`, one segment of bytes, corrected better if
+    /// the same version has the room (`QrCode::encodeSegments`).
+    pub(crate) fn profile(url: &str) -> Option<Self> {
+        use qrcode::EcLevel::{H, M, Q};
+        let make = |version: i16, level| {
+            let mut bits = qrcode::bits::Bits::new(qrcode::Version::Normal(version));
+            bits.push_byte_data(url.as_bytes()).ok()?;
+            bits.push_terminator(level).ok()?;
+            qrcode::QrCode::with_bits(bits, level).ok()
+        };
+        let version = (1..=40).find(|v| make(*v, M).is_some())?;
+        let code = [H, Q, M].into_iter().find_map(|l| make(version, l))?;
+        let size = code.width() as i32;
+        let hole = size / 4;
+        let mut out = Self::new(&code, hole - (size - hole) % 2);
+        // The original reads them by columns.
+        let own = out.modules.clone();
+        for row in 0..size {
+            for column in 0..size {
+                out.modules[(row * size + column) as usize] = own[(column * size + row) as usize];
+            }
+        }
+        Some(out)
+    }
+
+    fn new(code: &qrcode::QrCode, hole: i32) -> Self {
+        let colors = code.to_colors();
+        Self {
+            size: code.width() as i32,
+            modules: (colors.iter().map(|c| *c == qrcode::Color::Dark)).collect(),
+            hole,
+        }
+    }
+
+    pub(crate) fn size(&self) -> i32 {
+        self.size
+    }
+
+    /// A dark module that is shown.
+    pub(crate) fn dark(&self, row: i32, column: i32) -> bool {
+        let size = self.size;
+        let from = (size - self.hole) / 2;
+        let till = size - from;
+        let blank = |i: i32| (from..till).contains(&i);
+        (0..size).contains(&row)
+            && (0..size).contains(&column)
+            && self.modules[(row * size + column) as usize]
+            && !(blank(row) && blank(column))
+    }
+
+    /// Black on white, `pixel` pixels a module.
+    pub(crate) fn draw(&self, pixel: f32) -> Option<resvg::tiny_skia::Pixmap> {
+        draw_qr(self, pixel)
+    }
+}
+
+fn draw_qr(code: &Code, pixel: f32) -> Option<resvg::tiny_skia::Pixmap> {
     use resvg::tiny_skia::{
         Color as SkColor, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform,
     };
-    let code =
-        qrcode::QrCode::with_error_correction_level(url.as_bytes(), qrcode::EcLevel::Q).ok()?;
-    let size = code.width() as i32;
-    let colors = code.to_colors();
-    let dark = |row: i32, col: i32| {
-        row >= 0
-            && col >= 0
-            && row < size
-            && col < size
-            && colors[(row * size + col) as usize] == qrcode::Color::Dark
-    };
-    // `ReplaceElements`: the middle third is left out (Quartile).
-    let elements = {
-        let e = size / 3;
-        let shift = (size - e) % 2;
-        e + shift
-    };
-    let from = (size - elements) / 2;
-    let till = size - from;
-    let value = |row: i32, col: i32| {
-        dark(row, col) && (row < from || row >= till || col < from || col >= till)
-    };
-    let pixel = pixel(size);
+    let size = code.size;
+    let value = |row: i32, col: i32| code.dark(row, col);
     let side = size as f32 * pixel;
     let mut pixmap = Pixmap::new(side as u32, side as u32)?;
     pixmap.fill(SkColor::WHITE);

@@ -53,6 +53,8 @@ pub(super) enum ThreadKind {
     Comments,
     /// A forum topic: its title, "5 messages".
     Topic { title: String },
+    /// What was saved from a chat: its name, "4 saved messages".
+    Saved { from: PeerKey },
 }
 
 /// A thread shown instead of the chat's own history.
@@ -88,6 +90,15 @@ impl MainView {
                 match thread.count {
                     Some(n) if n > 0 => crate::present::count_text(n, "comment", "comments"),
                     _ => "Comments".into(),
+                },
+            ),
+            ThreadKind::Saved { from } => (
+                self.chat_item(*from)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_default(),
+                match thread.count {
+                    Some(n) => crate::present::count_text(n, "saved message", "saved messages"),
+                    None => "Loading...".into(),
                 },
             ),
             ThreadKind::Topic { title } => (
@@ -150,6 +161,48 @@ impl MainView {
             count: None,
         });
         let _ = self.commands.send(Command::OpenComments { channel, post });
+        cx.notify();
+    }
+
+    /// The chat whose saved messages are open.
+    pub(super) fn saved_from(&self) -> Option<PeerKey> {
+        match self.thread.as_ref()?.kind {
+            ThreadKind::Saved { from } => Some(from),
+            _ => None,
+        }
+    }
+
+    /// What was saved from a chat, in the chat area (`ChatMemento` of a
+    /// `SavedSublist`), Back returns.
+    pub(super) fn open_saved_from(
+        &mut self,
+        from: PeerKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(me) = self.me_peer() else { return };
+        self.layers.hide_all();
+        if self.saved_from() == Some(from) {
+            cx.notify();
+            return;
+        }
+        self.save_draft(cx);
+        if let Some(pane) = self.take_current_pane(cx) {
+            self.back_stack.push(pane.clone());
+            self.slide = Some(Slide {
+                pane,
+                forward: true,
+                start: Instant::now(),
+            });
+        }
+        self.reset_for_thread(me);
+        self.thread = Some(ThreadView {
+            root: Some(crate::bridge::saved_root(from)),
+            kind: ThreadKind::Saved { from },
+            count: None,
+        });
+        let _ = self.commands.send(Command::OpenSaved { from });
+        self.focus_chat(window, cx);
         cx.notify();
     }
 

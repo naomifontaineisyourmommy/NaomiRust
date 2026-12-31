@@ -134,7 +134,12 @@ impl MainView {
             (ROW, PHOTO, PHOTO_AT, NAME_AT)
         };
         let right_w = text.right.as_ref().map_or(lg(RIGHT), |r| {
-            let line = |l| text_width(window, l, STATUS_FONT, FontWeight::NORMAL).ceil();
+            let size = if list.starts_with("voter") {
+                FONT
+            } else {
+                STATUS_FONT
+            };
+            let line = |l| text_width(window, l, size, FontWeight::NORMAL).ceil();
             let own = r.text.split('\n').map(line).fold(0., f32::max);
             let padding = if r.pill { 2. * lg(ROLE_PADDING) } else { 0. };
             own + padding + lg(ROLE_SKIP) + lg(ROLE_RIGHT)
@@ -192,7 +197,15 @@ impl MainView {
         .children(text.right.map(|right| {
             // A date over its time.
             let lines: Vec<String> = right.text.split('\n').map(str::to_string).collect();
-            let line = f32::from(small.line_height()) * lines.len() as f32;
+            let count = lines.len();
+            let voter = list.starts_with("voter");
+            let small = if voter { font } else { small };
+            let line = f32::from(small.line_height()) * count as f32;
+            let line = if voter && count > 1 {
+                line + lg(2.)
+            } else {
+                line
+            };
             // `memberTagPillPadding`: a pixel less at the top.
             let h = if right.pill { line - lg(1.) } else { line };
             let tint = gpui::Rgba {
@@ -212,13 +225,16 @@ impl MainView {
                 .when(right.pill, |d| {
                     d.px(px(ROLE_PADDING)).rounded_full().bg(tint)
                 })
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_end()
-                        .children(lines.into_iter().map(|l| div().child(l))),
-                )
+                .child(div().flex().flex_col().items_end().children(
+                    lines.into_iter().enumerate().map(|(i, l)| {
+                        // `VoterRow`: the time in the text's color.
+                        div()
+                            .when(voter && i + 1 == count, |d| {
+                                d.text_color(c(p.window_fg)).when(i > 0, |d| d.pt(px(2.)))
+                            })
+                            .child(l)
+                    }),
+                ))
         }))
         .into_any_element()
     }

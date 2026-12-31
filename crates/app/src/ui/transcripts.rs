@@ -246,7 +246,7 @@ impl MainView {
                 TranscriptState::Partial(text) if round && text.is_empty() => None,
                 TranscriptState::Done(text) if text.trim().is_empty() => {
                     italic = true;
-                    Some("No words recognized.".to_string())
+                    Some("No speech detected".to_string())
                 }
                 TranscriptState::Done(text) => Some(text.clone()),
                 TranscriptState::Failed(e) => {

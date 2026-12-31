@@ -68,7 +68,7 @@ pub(super) struct GiftList {
 }
 
 /// A symbol of the pattern: its place as parts of the cover, its scale and opacity.
-const PATTERN: [(f32, f32, bool, f32); 18] = [
+pub(super) const PATTERN: [(f32, f32, bool, f32); 18] = [
     (0.5, 0.066, false, 0.2),
     (0.177, 0.168, false, 0.2),
     (0.822, 0.168, false, 0.2),
@@ -387,9 +387,7 @@ impl MainView {
         let name = name.unwrap_or_default();
         let parts: Vec<(String, bool)> = if mine {
             vec![(
-                "These gifts were sent to you by other users. Click on a gift to convert it \
-                 to Stars or change its privacy settings."
-                    .into(),
+                "Click on a gift to convert it to Stars or change its privacy settings.".into(),
                 false,
             )]
         } else {
@@ -426,55 +424,83 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let list = (self.info.collections.get(&peer)).filter(|l| !l.is_empty())?;
+        let all = (0, None, "All Gifts".to_string());
+        let tabs = std::iter::once(all)
+            .chain(list.iter().map(|c| (c.id, c.icon, c.title.clone())))
+            .collect();
+        let bg = self.palette().box_bg;
+        Some(self.sub_tabs(
+            ("gifts", place, bg),
+            tabs,
+            filter.collection,
+            width,
+            window,
+            cx,
+            move |this, id| {
+                let now = GiftsFilter {
+                    collection: id,
+                    ..filter
+                };
+                this.show_gifts(place, now);
+            },
+        ))
+    }
+
+    /// `Ui::SubTabs`: ids, pictures and titles.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sub_tabs(
+        &self,
+        (what, place, bg): (&'static str, Place, tdr_theme::Color),
+        tabs: Vec<(i32, Option<i64>, String)>,
+        chosen: i32,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, i32) + Clone + 'static,
+    ) -> AnyElement {
         let p = self.palette();
         let font = scale::font(13.);
         let side = crate::custom_emoji::size_normal() as f32 / scale::get();
         let height = lg(TABS_MARGIN.1 * 2. + TAB_PADDING.1 * 2.) + f32::from(font.line_height());
-        let all = (0, None, "All Gifts".to_string());
-        let tabs = std::iter::once(all)
-            .chain(list.iter().map(|c| (c.id, c.icon, c.title.clone())))
-            .map(|(id, picture, title)| {
-                let active = filter.collection == id;
-                let name = format!("gifts-tab-{}-{id}", place == Place::Side);
-                let own = text_width(window, &title, 13., FontWeight::SEMIBOLD).ceil() + 1.;
-                div()
-                    .id(SharedString::from(name))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .px(px(TAB_PADDING.0))
-                    .py(px(TAB_PADDING.1))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(c(if active { p.window_bg_ripple } else { p.box_bg }))
-                    .text_color(c(if active {
-                        p.window_bold_fg
-                    } else {
-                        p.window_sub_text_fg
-                    }))
-                    .children(picture.map(|doc| {
-                        div()
-                            .relative()
-                            .flex_none()
-                            .size(gpui::px(side))
-                            .mr(px(if title.is_empty() { 0. } else { 4. }))
-                            .child(sticker(doc, (0., 0.), side, true))
-                    }))
-                    .children((!title.is_empty()).then(|| {
-                        div()
-                            .w(gpui::px(own))
-                            .whitespace_nowrap()
-                            .child(title.clone())
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let now = GiftsFilter {
-                            collection: id,
-                            ..filter
-                        };
-                        this.show_gifts(place, now);
-                        cx.notify();
-                    }))
-            });
+        let tabs = (tabs.into_iter()).map(|(id, picture, title)| {
+            let on_click = on_click.clone();
+            let active = chosen == id;
+            let name = format!("{what}-tab-{}-{id}", place == Place::Side);
+            let own = text_width(window, &title, 13., FontWeight::SEMIBOLD).ceil() + 1.;
+            div()
+                .id(SharedString::from(name))
+                .flex_none()
+                .flex()
+                .items_center()
+                .px(px(TAB_PADDING.0))
+                .py(px(TAB_PADDING.1))
+                .rounded_full()
+                .cursor_pointer()
+                .bg(c(if active { p.window_bg_ripple } else { bg }))
+                .text_color(c(if active {
+                    p.window_bold_fg
+                } else {
+                    p.window_sub_text_fg
+                }))
+                .children(picture.map(|doc| {
+                    div()
+                        .relative()
+                        .flex_none()
+                        .size(gpui::px(side))
+                        .mr(px(if title.is_empty() { 0. } else { 4. }))
+                        .child(sticker(doc, (0., 0.), side, true))
+                }))
+                .children((!title.is_empty()).then(|| {
+                    div()
+                        .w(gpui::px(own))
+                        .whitespace_nowrap()
+                        .child(title.clone())
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    on_click(this, id);
+                    cx.notify();
+                }))
+        });
         let row = div()
             .flex()
             .gap(px(TAB_SKIP))
@@ -482,24 +508,23 @@ impl MainView {
             .mx_auto()
             .px(px(TABS_MARGIN.0))
             .children(tabs);
-        Some(
-            div()
-                .id(SharedString::from(format!(
-                    "gifts-tabs-{}",
-                    place == Place::Side
-                )))
-                .flex_none()
-                .w(gpui::px(width))
-                .h(gpui::px(height))
-                .flex()
-                .items_center()
-                .text_size(font.size)
-                .line_height(font.line_height())
-                .font_weight(FontWeight::SEMIBOLD)
-                .overflow_x_scroll()
-                .child(row)
-                .into_any_element(),
-        )
+        div()
+            .id(SharedString::from(format!(
+                "{what}-tabs-{}",
+                place == Place::Side
+            )))
+            .flex_none()
+            .bg(c(bg))
+            .w(gpui::px(width))
+            .h(gpui::px(height))
+            .flex()
+            .items_center()
+            .text_size(font.size)
+            .line_height(font.line_height())
+            .font_weight(FontWeight::SEMIBOLD)
+            .overflow_x_scroll()
+            .child(row)
+            .into_any_element()
     }
 
     /// "No matching gifts" with a way back to all of them.
@@ -610,15 +635,7 @@ impl MainView {
             card = card.child(badge(left).child(self.chat_userpic(BADGE_SIDE, from)));
             left += BADGE_SIDE + BADGE_SKIP;
         } else if gift.from.is_none() && unique.is_none() {
-            card = card.child(
-                badge(left)
-                    .rounded_full()
-                    .bg(c(p.history_peer5_userpic_bg))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(Icon::GiftHidden, p.premium_button_fg, window)),
-            );
+            card = card.child(badge(left).child(self.hidden_userpic(BADGE_SIDE, window)));
             left += BADGE_SIDE + BADGE_SKIP;
         }
         if let Some(u) = unique.filter(|_| gift.pinned) {
@@ -652,8 +669,9 @@ impl MainView {
                 second: Some(u.backdrop.pattern),
                 fg: white,
             }),
-            None if gift.total > 0 => Some(Ribbon {
+            None if gift.total > 0 || gift.auction => Some(Ribbon {
                 text: match gift.total {
+                    _ if gift.auction => "auction".into(),
                     1 => "unique".into(),
                     n if n % 1000 != 0 && n < 10_000 => {
                         format!("1 of {}", present::count_decimal(n))
@@ -774,7 +792,7 @@ impl MainView {
         for (label, kind) in [
             ("Unlimited", GiftKind::Unlimited),
             ("Limited", GiftKind::Limited),
-            ("Upgradeable", GiftKind::Upgradable),
+            ("Upgradable", GiftKind::Upgradable),
             ("Unique", GiftKind::Unique),
         ] {
             e.push(MenuEntry::check(

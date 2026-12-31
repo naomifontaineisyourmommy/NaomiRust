@@ -261,7 +261,17 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         use crate::bridge::Compose;
+        let saved = self.saved_from();
         let (label, direct, gift) = match chat.compose {
+            _ if let Some(from) = saved => {
+                use tdr_data::describe::PeerKind;
+                let label = match self.chat_item(from).map(|c| c.kind) {
+                    Some(PeerKind::Channel) => "Open Channel",
+                    Some(PeerKind::Group) => "Open Group",
+                    _ => "Open Chat",
+                };
+                (label, false, false)
+            }
             Compose::Field => return None,
             // `HistoryWidget` for an inaccessible user: the name, no field.
             Compose::Deleted => {
@@ -380,9 +390,11 @@ impl MainView {
                     cx.notify();
                 }),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 this.release_buttons();
-                if join {
+                if let Some(from) = saved {
+                    this.go_to_original(from, None, window, cx);
+                } else if join {
                     let _ = this.commands.send(Command::Join(peer));
                 } else {
                     this.set_chat_muted(peer, mute);
@@ -1621,6 +1633,19 @@ impl MainView {
         }
     }
 
+    /// "Add Story": posting them needs Premium, and comes later.
+    pub(super) fn add_story(&mut self, cx: &mut Context<Self>) {
+        let premium = (self.accounts.read(cx).active())
+            .and_then(|s| s.me.as_ref())
+            .is_some_and(|m| m.premium);
+        if premium {
+            self.show_toast("Stories are not supported yet.", None);
+        } else {
+            self.show_premium();
+        }
+        cx.notify();
+    }
+
     /// `dialogsFilter`: a rounded field with "Search" (`ui/search.rs`).
     pub(super) fn render_search(
         &self,
@@ -1675,7 +1700,6 @@ impl MainView {
         // With no stories to show (`ui/stories.rs`) only our own "add a story".
         let stories =
             (!focused && !self.search_ui.open && !typed && self.stories_ui.empty()).then(|| {
-                let color = p.dialogs_menu_icon_fg;
                 div()
                     .absolute()
                     .right(px(STORIES_ADD_RIGHT))
@@ -1683,7 +1707,22 @@ impl MainView {
                     .h_full()
                     .flex()
                     .items_center()
-                    .child(icon(Icon::DialogsAddStory, color, window))
+                    // The field doesn't take the click.
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .child(self.icon_button(
+                        "add-story",
+                        Icon::DialogsAddStory,
+                        (26., 26.),
+                        None,
+                        ((0., 0.), 26.),
+                        (p.dialogs_menu_icon_fg, p.dialogs_menu_icon_fg_over),
+                        window,
+                        cx,
+                        |this, _, cx| this.add_story(cx),
+                    ))
             });
         div()
             .id("search-field")
@@ -2362,7 +2401,7 @@ impl MainView {
 }
 
 /// The collapsed stories' "add a story": a dashed ring with a plus.
-const STORIES_ADD_RIGHT: f32 = 8.;
+const STORIES_ADD_RIGHT: f32 = 4.;
 
 /// `CrossAnimation` at rest: an X in a `CANCEL_SIZE` square, 1.5 px strokes.
 pub(super) fn paint_cross(bounds: gpui::Bounds<Pixels>, color: Color, window: &mut Window) {

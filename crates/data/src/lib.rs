@@ -1916,6 +1916,11 @@ impl Sync {
             self.fetch_messages(peer, &[msg_id]).await?;
             row = self.store.message(peer, msg_id)?;
         }
+        // Not in the cache yet (found by a search in a profile).
+        if row.is_none() {
+            self.fetch_messages(peer, &[msg_id]).await?;
+            row = self.store.message(peer, msg_id)?;
+        }
         let Some(row) = row else {
             return Ok(None);
         };
@@ -3346,6 +3351,40 @@ impl Sync {
                 hash: 0,
             })
             .await?;
+        self.thread_rows(answer)
+    }
+
+    /// What was forwarded to Saved Messages from a chat (`Data::SavedSublist`),
+    /// likewise.
+    pub async fn saved_page(
+        &mut self,
+        from: PeerKey,
+        offset_id: i32,
+        add_offset: i32,
+        limit: i32,
+    ) -> Result<(Vec<MessageRow>, i32)> {
+        let access_hash = self.store.access_hash(from)?;
+        let Some(peer) = convert::input_peer(from, access_hash) else {
+            return Ok((Vec::new(), 0));
+        };
+        let answer = self
+            .client
+            .invoke(&functions::messages::GetSavedHistory {
+                parent_peer: None,
+                peer,
+                offset_id,
+                offset_date: 0,
+                add_offset,
+                limit,
+                max_id: 0,
+                min_id: 0,
+                hash: 0,
+            })
+            .await?;
+        self.thread_rows(answer)
+    }
+
+    fn thread_rows(&mut self, answer: enums::messages::Messages) -> Result<(Vec<MessageRow>, i32)> {
         let (messages, chats, users, count) = match answer {
             enums::messages::Messages::Messages(m) => {
                 let count = m.messages.len() as i32;

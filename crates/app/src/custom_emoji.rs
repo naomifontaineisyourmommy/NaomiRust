@@ -1081,6 +1081,21 @@ pub fn pixels(id: i64, side: u32) -> Option<(usize, impl FnOnce() -> Vec<u8>)> {
     Some((frame, read))
 }
 
+/// The first frame's pixels (straight BGRA), for drawings of what doesn't move.
+pub fn still_pixels(id: i64, side: u32) -> Option<Vec<u8>> {
+    timeline(id, side)?;
+    with(|s| {
+        let i = s.instances.get_mut(&(id, side))?;
+        let alpha_only = i.alpha_only;
+        let raw = i.unpack(0)?;
+        Some(if alpha_only {
+            raw.iter().flat_map(|a| [255, 255, 255, *a]).collect()
+        } else {
+            raw.to_vec()
+        })
+    })
+}
+
 /// The durations of `id`'s frames at `side` once all are rendered (asked for
 /// otherwise): one-shot animations play them on their own clock.
 pub fn timeline(id: i64, side: u32) -> Option<Vec<u16>> {

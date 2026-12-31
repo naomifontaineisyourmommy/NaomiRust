@@ -962,7 +962,7 @@ impl MainView {
             .toggle(false, &super::important_tooltip::AI_COMPOSE);
     }
 
-    /// The AI button's first tooltip ("Rewrite, translate, or correct your
+    /// The AI button's first tooltip ("Rewrite, translate and correct your
     /// text using AI." with a cross), over the button (`pointAt` of the
     /// button grown by `historyAiComposeTooltipSkip`).
     pub(super) fn render_ai_tooltip(
@@ -977,7 +977,7 @@ impl MainView {
         let fg = Hsla::from(c(p.toast_fg));
         let (lines, label_w) = tt::nice_lines(
             window,
-            "Rewrite, translate, or correct your text using AI.",
+            "Rewrite, translate and correct your text using AI.",
             tt::LABEL_FONT,
             lg(tt::LABEL_MAX),
         );

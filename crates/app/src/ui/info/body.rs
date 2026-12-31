@@ -8,6 +8,7 @@ use gpui::{
     prelude::FluentBuilder,
 };
 use tdr_data::describe::PeerKind as ChatKind;
+use tdr_data::gifts::PostsOf;
 use tdr_data::profile::{Birthday, BoughtItem};
 use tdr_data::tdr_storage::PeerKey;
 use tdr_theme::Color;
@@ -52,13 +53,16 @@ const LOCATION: i32 = 4;
 const NOTE: i32 = 5;
 const LINK: i32 = 6;
 const VERIFIED: i32 = 7;
+pub(super) const NAME: i32 = 8;
+/// `settingsButtonRightSkip`.
+const COUNT_RIGHT: f32 = 23.;
 /// `defaultBoxDividerLabelPadding`.
 const NOTE_PADDING: [f32; 4] = [22., 8., 22., 12.];
 /// The first gifts in the row with their count.
 const ROW_GIFTS: usize = 3;
 const ROW_GIFT_SKIP: f32 = 6.;
 
-fn text_key(place: Place, key: ProfileKey, slot: i32) -> TextKey {
+pub(super) fn text_key(place: Place, key: ProfileKey, slot: i32) -> TextKey {
     let place = if place == Place::Side { 10 } else { 0 };
     let topic = if key.topic.is_some() { 20 } else { 0 };
     (key.peer, FIRST_KEY - slot - place - topic)
@@ -71,6 +75,11 @@ fn slot_of(key: i32) -> i32 {
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
+
+/// The phone number of a profile among the selectable texts.
+pub(in crate::ui) fn is_phone_label(key: i32) -> bool {
+    key <= FIRST_KEY && key > FIRST_KEY - 40 && slot_of(key) == PHONE
+}
 
 /// `BirthdayText`, `BirthdayValue`: the date with the age, and its label.
 fn birthday_text(b: Birthday, today: (i32, u32, u32)) -> (String, &'static str) {
@@ -96,7 +105,7 @@ fn birthday_text(b: Birthday, today: (i32, u32, u32)) -> (String, &'static str) 
     let label = if is_today {
         "Birthday today"
     } else {
-        "Date of birth"
+        "Birthday"
     };
     (text, label)
 }
@@ -301,7 +310,7 @@ impl MainView {
         key: TextKey,
         (text, entities): (&str, &[TextEntity]),
         label: AnyElement,
-        copy: &'static str,
+        copy: CoverLabel,
         width: f32,
         button: Option<AnyElement>,
         window: &Window,
@@ -316,7 +325,7 @@ impl MainView {
             entities,
             (FONT, p.window_fg, p.window_active_text_fg),
             room,
-            CoverLabel::Info(copy),
+            copy,
             window,
             cx,
         );
@@ -403,7 +412,7 @@ impl MainView {
                 key(ABOUT),
                 (&view.about.0, &view.about.1),
                 plain(label),
-                "Copy Text",
+                CoverLabel::Info("Copy Text"),
                 width,
                 None,
                 window,
@@ -425,7 +434,7 @@ impl MainView {
                 key(LINK),
                 (&link, &mention(&link)),
                 plain(label),
-                "Copy Link",
+                CoverLabel::Info("Copy Link"),
                 width,
                 None,
                 window,
@@ -443,16 +452,31 @@ impl MainView {
                 let text = view.phone.clone().unwrap_or_else(|| "Hidden".into());
                 // A number from Fragment is a link to its box.
                 let digits: String = text.chars().filter(char::is_ascii_digit).collect();
-                let link = if self.bought_phone(&digits) {
+                let mut link = if self.bought_phone(&digits) {
                     mention(&text)
                 } else {
                     Vec::new()
                 };
+                // Our own may be under a spoiler, as in Settings.
+                let hidden = (self.accounts.read(cx).active())
+                    .and_then(|s| s.me.as_ref())
+                    .is_some_and(|m| m.phone_hidden);
+                let copy = if view.me {
+                    CoverLabel::Phone { hidden }
+                } else {
+                    CoverLabel::Info("Copy Phone Number")
+                };
+                if view.me && hidden {
+                    link.push(TextEntity {
+                        range: 0..text.len(),
+                        kind: Kind::Spoiler,
+                    });
+                }
                 rows.push(self.detail(
                     key(PHONE),
                     (&text, &link),
                     plain("Mobile"),
-                    "Copy Phone Number",
+                    copy,
                     width,
                     None,
                     window,
@@ -469,7 +493,7 @@ impl MainView {
                     key(USERNAME),
                     (&text, &mention(&text)),
                     label,
-                    "Copy Username",
+                    CoverLabel::Info("Copy Username"),
                     width,
                     Some(self.qr_button(place, view.key.peer, window, cx)),
                     window,
@@ -483,7 +507,7 @@ impl MainView {
                     key(BIRTHDAY),
                     (&text, &[]),
                     plain(label),
-                    "Copy Text",
+                    CoverLabel::Info("Copy Text"),
                     width,
                     None,
                     window,
@@ -502,7 +526,7 @@ impl MainView {
                     key(NOTE),
                     (text, entities),
                     label,
-                    "Copy Text",
+                    CoverLabel::Info("Copy Text"),
                     width,
                     None,
                     window,
@@ -520,7 +544,7 @@ impl MainView {
                 key(LINK),
                 (&link, &mention(&link)),
                 label,
-                "Copy Link",
+                CoverLabel::Info("Copy Link"),
                 width,
                 Some(self.qr_button(place, view.key.peer, window, cx)),
                 window,
@@ -540,7 +564,7 @@ impl MainView {
                 key(LOCATION),
                 (text, &link),
                 plain("Location"),
-                "Copy Text",
+                CoverLabel::Info("Copy Text"),
                 width,
                 None,
                 window,
@@ -577,6 +601,92 @@ impl MainView {
             );
         }
         rows
+    }
+
+    /// `Info::Stories::InnerWidget::createProfileTop`: the details, the gifts, the
+    /// archive, then the stories on the profile.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn my_profile_body(
+        &self,
+        place: Place,
+        entry: &Entry,
+        key: ProfileKey,
+        width: f32,
+        viewport: (f32, f32),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut body = div().w(gpui::px(width)).flex().flex_col();
+        let Some(view) = self.info.views.get(&key) else {
+            let blocks = self.profile_skeleton(entry, (true, false), width);
+            return body.children(blocks);
+        };
+        let p = self.palette();
+        let peer = key.peer;
+        let details = self.details(place, entry, view, width, window, cx);
+        let skip = || div().flex_none().h(px(SKIP));
+        body = body.child(skip()).children(details).child(skip());
+        let archive = (peer, PostsOf::Archive);
+        let archived = self.posts_total(archive);
+        let look = (p.window_bold_fg, ROW_LEFT, FontWeight::NORMAL);
+        let font = scale::font(FONT);
+        let counted = |row: AnyElement, count: i32| {
+            div()
+                .relative()
+                .child(row)
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(COUNT_RIGHT))
+                        .top(px(ROW_TOP))
+                        .text_size(font.size)
+                        .line_height(font.line_height())
+                        .text_color(c(p.window_active_text_fg))
+                        .child(count.to_string()),
+                )
+                .into_any_element()
+        };
+        let mut rows = Vec::new();
+        if view.info.gifts > 0 {
+            let row = self.info_row(
+                place,
+                "gifts",
+                Some(Icon::MenuGiftPremium),
+                "Gifts".into(),
+                look,
+                width,
+                window,
+                cx,
+                move |this, _, cx| this.open_gifts(place, peer, cx),
+            );
+            rows.push(counted(row, view.info.gifts));
+        }
+        if archived > 0 {
+            let row = self.info_row(
+                place,
+                "archive",
+                Some(Icon::InfoStoriesArchive),
+                "Archived Posts".into(),
+                look,
+                width,
+                window,
+                cx,
+                move |this, _, cx| {
+                    this.push_page(place, InfoPage::Posts(peer, PostsOf::Archive), cx);
+                },
+            );
+            rows.push(counted(row, archived));
+        }
+        if !rows.is_empty() {
+            body = body
+                .child(self.settings_divider())
+                .child(skip())
+                .children(rows)
+                .child(skip());
+        }
+        let tabs = self.album_tabs(place, entry, archived > 0, width, window, cx);
+        body.child(tabs.unwrap_or_else(|| self.settings_divider().into_any_element()))
+            .child(self.posts_list(place, entry, width, viewport, window, cx))
     }
 
     /// "Username", or "also @b, @c": a click copies the link.
@@ -1108,7 +1218,7 @@ impl MainView {
         let peer = view.key.peer;
         let look = (p.window_bold_fg, ROW_LEFT, FontWeight::NORMAL);
         let mut rows = Vec::new();
-        let posts = self.posts_total(peer);
+        let posts = self.posts_total((peer, PostsOf::Saved));
         if view.key.topic.is_none() && posts > 0 {
             rows.push(self.info_row(
                 place,
@@ -1157,9 +1267,7 @@ impl MainView {
                     .into_any_element(),
             );
         }
-        rows.extend(self.media_buttons(place, view, width, window, cx));
-        if view.counts.saved > 0 && !view.me && view.key.topic.is_none() {
-            let key = view.key;
+        if view.counts.saved > 0 && view.key.topic.is_none() {
             rows.push(self.info_row(
                 place,
                 "saved",
@@ -1169,11 +1277,10 @@ impl MainView {
                 width,
                 window,
                 cx,
-                move |this, _, cx| {
-                    this.push_page(place, InfoPage::Media(key, MediaKind::Saved), cx);
-                },
+                move |this, window, cx| this.open_saved_from(peer, window, cx),
             ));
         }
+        rows.extend(self.media_buttons(place, view, width, window, cx));
         if view.key.topic.is_some() {
             return rows;
         }
@@ -1334,7 +1441,7 @@ impl MainView {
                     ));
                 }
             }
-            ChatKind::User | ChatKind::Bot if view.deleted || view.me => {}
+            ChatKind::User | ChatKind::Bot if view.deleted => {}
             ChatKind::User => {
                 rows.push(self.info_row(
                     place,
@@ -1347,7 +1454,7 @@ impl MainView {
                     cx,
                     later,
                 ));
-                if view.contact {
+                if view.contact && !view.me {
                     rows.push(self.info_row(
                         place,
                         "edit",

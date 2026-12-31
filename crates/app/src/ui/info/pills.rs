@@ -242,7 +242,13 @@ impl MainView {
                 + lg(PADDING.0 + PADDING.1 + LABEL_SKIP + GEM + GEM_SKIP + ARROW_SKIP + GAP)
                 + arrow_w
                 + 4.;
-            pill("balance", cx)
+            // The wallet's card comes out of the pill: what is in it goes up.
+            let (lift, stands) = self.wallet_pill();
+            let content = div()
+                .relative()
+                .top(gpui::px(-lift * lg(HEIGHT)))
+                .flex()
+                .items_center()
                 .child(
                     div()
                         .text_color(c(colors.secondary))
@@ -258,7 +264,11 @@ impl MainView {
                         .pt(px(1.))
                         .child(fraction),
                 )
-                .child(arrow())
+                .child(arrow());
+            pill("balance", cx)
+                .relative()
+                .child(stands)
+                .child(content)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.layers.show_layer(LayerBox::WalletCard(peer));
                     cx.notify();

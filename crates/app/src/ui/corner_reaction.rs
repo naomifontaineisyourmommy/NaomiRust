@@ -461,21 +461,17 @@ impl MainView {
         });
         let shown = corner.strip.shown_frame(&key);
         self.corner_hide();
-        if self.react_premium_error(msg_id, &key, tags) {
+        if self.react_premium_error((Some(peer), msg_id), &key, tags) {
             return;
         }
         let chosen = self
-            .messages
-            .iter()
-            .find(|m| m.id == msg_id)
+            .message_of(peer, msg_id)
             .and_then(|m| m.reactions.as_ref())
             .is_some_and(|r| r.buttons.iter().any(|b| b.key == key && b.chosen));
         if !chosen {
             self.start_fly(peer, msg_id, key.clone(), from, shown);
         }
-        let _ = self
-            .commands
-            .send(Command::ToggleReaction { peer, msg_id, key });
+        self.toggle_reaction(peer, msg_id, key);
         if tags {
             let _ = self.commands.send(Command::LoadSavedTags);
         }

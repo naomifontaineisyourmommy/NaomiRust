@@ -444,7 +444,7 @@ impl MainView {
     pub(super) fn possible_reactions(&self, peer: PeerKey, msg_id: i32) -> Possible {
         use tdr_data::describe::AllowedKind;
         let ui = &self.reactions_ui;
-        let Some(item) = self.messages.iter().find(|m| m.id == msg_id) else {
+        let Some(item) = self.message_of(peer, msg_id) else {
             return Possible::default();
         };
         if item.service.is_some() {
@@ -521,7 +521,7 @@ impl MainView {
     /// `ShowPremiumPreviewBox`).
     pub(super) fn react_premium_error(
         &mut self,
-        msg_id: i32,
+        (peer, msg_id): (Option<PeerKey>, i32),
         key: &ReactionKey,
         tags: bool,
     ) -> bool {
@@ -532,12 +532,11 @@ impl MainView {
             self.show_premium();
             return true;
         }
-        let item = self.messages.iter().find(|m| m.id == msg_id);
+        let item = peer.and_then(|p| self.message_of(p, msg_id));
         let chosen = item
             .and_then(|m| m.reactions.as_ref())
             .is_some_and(|r| r.buttons.iter().any(|b| b.key == *key && b.chosen));
-        let broadcast = self
-            .selected
+        let broadcast = peer
             .and_then(|p| self.chat_item(p))
             .is_some_and(|c| c.kind == tdr_data::describe::PeerKind::Channel);
         if chosen || broadcast || !matches!(key, ReactionKey::Custom(_)) {
@@ -878,7 +877,7 @@ impl MainView {
                                         cx.notify();
                                         return;
                                     }
-                                    if this.react_premium_error(msg_id, &key, false) {
+                                    if this.react_premium_error((Some(peer), msg_id), &key, false) {
                                         cx.notify();
                                         return;
                                     }
@@ -886,11 +885,7 @@ impl MainView {
                                     if !was_chosen {
                                         this.start_fly(peer, msg_id, key.clone(), None, None);
                                     }
-                                    let _ = this.commands.send(Command::ToggleReaction {
-                                        peer,
-                                        msg_id,
-                                        key,
-                                    });
+                                    this.toggle_reaction(peer, msg_id, key);
                                 }
                                 cx.notify();
                             });
@@ -1876,7 +1871,7 @@ impl MainView {
                         .child(link)
                         .on_click(move |_, _, cx| {
                             let _ = view.update(cx, |this, cx| {
-                                this.react_premium_error(0, &ReactionKey::Paid, true);
+                                this.react_premium_error((None, 0), &ReactionKey::Paid, true);
                                 this.hide_menu();
                                 cx.notify();
                             });

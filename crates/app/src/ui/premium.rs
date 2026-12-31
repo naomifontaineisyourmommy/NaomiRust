@@ -142,7 +142,7 @@ const FEATURES: &[(&str, FeatureIcon, &str, &str)] = &[
         "animated_emoji",
         FeatureIcon::One(Icon::SettingsEmoji),
         "Animated Emoji",
-        "Include animated emoji from different packs in any message you send.",
+        "Include animated emoji from different sets in any message you send.",
     ),
     (
         "emoji_status",

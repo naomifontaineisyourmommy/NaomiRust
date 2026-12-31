@@ -139,6 +139,11 @@ pub struct Gift {
     /// 0: not limited.
     pub total: i32,
     pub upgradable: bool,
+    /// What this kind is called and which of them this one is (0: not known).
+    pub title: String,
+    pub num: i32,
+    /// Sold by auctions.
+    pub auction: bool,
     pub unique: Option<Unique>,
 }
 
@@ -353,6 +358,9 @@ fn gift(g: &enums::SavedStarGift, docs: &mut Vec<enums::Document>) -> Option<Gif
         left: 0,
         total: 0,
         upgradable: false,
+        title: String::new(),
+        num: s.gift_num.unwrap_or(0),
+        auction: false,
         unique: None,
     };
     match &s.gift {
@@ -363,6 +371,8 @@ fn gift(g: &enums::SavedStarGift, docs: &mut Vec<enums::Document>) -> Option<Gif
             out.left = g.availability_remains.unwrap_or(0);
             out.total = g.availability_total.unwrap_or(0);
             out.upgradable = g.upgrade_stars.is_some();
+            out.title = g.title.clone().unwrap_or_default();
+            out.auction = g.auction;
             docs.push(g.sticker.clone());
         }
         enums::StarGift::Unique(g) => {
@@ -497,23 +507,87 @@ pub struct Post {
     pub pinned: bool,
 }
 
+/// Which stories of a profile (`Data::StoryAlbumIdsKey`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PostsOf {
+    /// Those on it.
+    #[default]
+    Saved,
+    /// Our own that ran out.
+    Archive,
+    Album(i32),
+}
+
+/// `Data::StoryAlbum`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Album {
+    pub id: i32,
+    pub title: String,
+}
+
+/// The albums of a profile's stories (`stories.getAlbums`).
+pub async fn albums(client: &Client, peer: enums::InputPeer) -> Result<Vec<Album>> {
+    let answer = client
+        .invoke(&functions::stories::GetAlbums { peer, hash: 0 })
+        .await?;
+    let enums::stories::Albums::Albums(a) = answer else {
+        return Ok(Vec::new());
+    };
+    Ok((a.albums.into_iter())
+        .map(|enums::StoryAlbum::StoryAlbum(a)| Album {
+            id: a.album_id,
+            title: a.title,
+        })
+        .collect())
+}
+
 #[derive(Debug, Default)]
 pub struct Posts {
     pub list: Vec<Post>,
     pub total: i32,
-    /// The next page begins after this story.
+    /// The next page begins after this story (an album's: after so many).
     pub next: Option<i32>,
 }
 
-/// The stories on a profile (`stories.getPinnedStories`).
-pub async fn posts(client: &Client, peer: enums::InputPeer, after: i32) -> Result<Posts> {
-    let enums::stories::Stories::Stories(a) = client
-        .invoke(&functions::stories::GetPinnedStories {
-            peer,
-            offset_id: after,
-            limit: POSTS_PAGE,
-        })
-        .await?;
+/// The stories on a profile (`stories.getPinnedStories`), in an album, in our
+/// archive.
+pub async fn posts(
+    client: &Client,
+    peer: enums::InputPeer,
+    of: PostsOf,
+    after: i32,
+) -> Result<Posts> {
+    use functions::stories as f;
+    let limit = POSTS_PAGE;
+    let offset_id = after;
+    let answer = match of {
+        PostsOf::Saved => {
+            let request = f::GetPinnedStories {
+                peer,
+                offset_id,
+                limit,
+            };
+            client.invoke(&request).await?
+        }
+        PostsOf::Archive => {
+            let request = f::GetStoriesArchive {
+                peer,
+                offset_id,
+                limit,
+            };
+            client.invoke(&request).await?
+        }
+        PostsOf::Album(album_id) => {
+            let request = f::GetAlbumStories {
+                peer,
+                album_id,
+                offset: after,
+                limit,
+            };
+            client.invoke(&request).await?
+        }
+    };
+    let enums::stories::Stories::Stories(a) = answer;
     let top = a.pinned_to_top.clone().unwrap_or_default();
     let mut last = 0;
     let mut list: Vec<Post> = Vec::new();
@@ -533,6 +607,14 @@ pub async fn posts(client: &Client, peer: enums::InputPeer, after: i32) -> Resul
     }
     // The pinned ones first, in their own order.
     list.sort_by_key(|p| top.iter().position(|id| *id == p.id).unwrap_or(usize::MAX));
+    if let PostsOf::Album(_) = of {
+        let got = after + a.stories.len() as i32;
+        return Ok(Posts {
+            list,
+            total: a.count,
+            next: (got > after && got < a.count).then_some(got),
+        });
+    }
     let more = last > 0 && after != last && a.stories.len() as i32 >= POSTS_PAGE;
     Ok(Posts {
         list,
@@ -578,6 +660,9 @@ mod tests {
             left: 0,
             total: 0,
             upgradable: false,
+            title: String::new(),
+            num: 0,
+            auction: false,
             unique: None,
         };
         let mut list = vec![gift(0), gift(7), gift(0)];

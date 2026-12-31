@@ -177,6 +177,13 @@ pub fn demo_gifts(peer: PeerKey, filter: GiftsFilter) -> Vec<Gift> {
                 left: if i % 2 == 0 { 0 } else { 1200 },
                 total: if (6..10).contains(&i) { 25_000 } else { 0 },
                 upgradable: i == 8,
+                title: if i == 7 {
+                    "Lucky Box".into()
+                } else {
+                    String::new()
+                },
+                num: if i == 7 { 9_658 } else { 0 },
+                auction: i == 9,
                 unique: collectible,
             }
         })

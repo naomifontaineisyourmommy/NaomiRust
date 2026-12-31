@@ -29,6 +29,11 @@ const ICON_SIZE: f32 = 20.;
 const ICON_PADDING: [f32; 4] = [12., 2., 12., 2.];
 const FONT_SIZE: f32 = 13.;
 const LOTTIE_FPS: f32 = 60.;
+/// `historyInfoToast`: its padding, the icon's place, the time.
+const INFO_ICON: f32 = 24.;
+const INFO_LEFT: f32 = 13.;
+const INFO_SKIP: f32 = 14.;
+const INFO_MS: f32 = 3000.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ToastIcon {
@@ -41,6 +46,8 @@ const WIDE_WIDTH: f32 = 364.;
 
 #[derive(Clone, Debug)]
 pub struct Toast {
+    /// At the top of the messages with an "i" (`historyInfoToast`).
+    top: bool,
     text: SharedString,
     icon: Option<ToastIcon>,
     shown: Instant,
@@ -61,6 +68,7 @@ pub struct Toast {
 impl Toast {
     pub fn new(text: impl Into<SharedString>, icon: Option<ToastIcon>) -> Self {
         Self {
+            top: false,
             text: text.into(),
             icon,
             shown: Instant::now(),
@@ -71,6 +79,19 @@ impl Toast {
             title: None,
             emoji: None,
         }
+    }
+
+    /// `InfoTooltip`: about something in the messages.
+    pub fn info(text: impl Into<SharedString>) -> Self {
+        Self {
+            top: true,
+            duration_ms: INFO_MS,
+            ..Self::new(text, None)
+        }
+    }
+
+    pub fn at_top(&self) -> bool {
+        self.top
     }
 
     /// A title over the text with a custom emoji at the left
@@ -258,7 +279,13 @@ pub fn render(
     } else {
         0.
     };
-    let left_pad = if icon.is_some() { icon_full } else { pl };
+    let left_pad = if toast.top {
+        lg(INFO_LEFT) + lg(INFO_ICON) + lg(INFO_SKIP)
+    } else if icon.is_some() {
+        icon_full
+    } else {
+        pl
+    };
     // A pixel more than measured: the layout snaps the text's box to device
     // pixels, and a box a fraction narrower than the line cuts its last
     // letter into an ellipsis.
@@ -272,7 +299,23 @@ pub fn render(
         height = height.max(lg(ICON_PADDING[1]) + lg(ICON_SIZE) + lg(ICON_PADDING[3]));
     }
     let x = left + ((area_width - width) / 2.).floor();
-    let y = top + ((area_height - height) / 2.).floor();
+    // It slides from the top's edge.
+    let y = if toast.top {
+        top + (lg(MARGIN) * level).round()
+    } else {
+        top + ((area_height - height) / 2.).floor()
+    };
+    let info = toast.top.then(|| {
+        div()
+            .absolute()
+            .left(px(INFO_LEFT))
+            .top(gpui::px(((height - lg(INFO_ICON)) / 2.).floor()))
+            .child(crate::icons::icon(
+                crate::icons::Icon::ToastInfo,
+                p.toast_fg,
+                window,
+            ))
+    });
     let elapsed = toast.shown.elapsed().as_secs_f32();
     let icon_el = icon.map(|(image, count)| {
         let frame = ((elapsed * LOTTIE_FPS) as usize).min(count.saturating_sub(1));
@@ -314,6 +357,7 @@ pub fn render(
             .line_height(f.line_height())
             .font_weight(FontWeight::NORMAL)
             .children(icon_el)
+            .children(info)
             .child(
                 div()
                     .absolute()

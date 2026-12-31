@@ -560,6 +560,7 @@ impl MainView {
         let chat = self.chat_item(key.0);
         // `canReply`: where we can write (`CanSendAnything`).
         let can_reply = item.service.is_none()
+            && self.saved_from().is_none()
             && self
                 .chat_item(key.0)
                 .is_some_and(|c| c.compose == crate::bridge::Compose::Field);
@@ -709,11 +710,11 @@ impl MainView {
         if let Some(&(id, access_hash)) = sets.first() {
             let text = if sets.len() == 1 {
                 match self.emoji_panel.set_title(id) {
-                    Some(title) => format!("This message contains emoji from {title} pack."),
-                    None => "This message contains emoji from 1 pack.".to_string(),
+                    Some(title) => format!("This message contains emoji from {title} set."),
+                    None => "This message contains emoji from 1 set.".to_string(),
                 }
             } else {
-                format!("This message contains emoji from {} packs.", sets.len())
+                format!("This message contains emoji from {} sets.", sets.len())
             };
             e.push(Entry::WideSeparator);
             e.push(Entry::Title {
@@ -723,9 +724,15 @@ impl MainView {
         }
         let service = item.service.is_some();
         self.open_menu(e, at, MenuTag::Message);
-        // `AttachSelectorToMenu`: reactions over the menu of a message that
-        // takes them (not service messages).
         if !service {
+            self.attach_reactions(key);
+        }
+    }
+
+    /// `AttachSelectorToMenu`: reactions over the menu of a message that takes
+    /// them (not service messages).
+    pub(super) fn attach_reactions(&mut self, key: TextKey) {
+        {
             let possible = self.possible_reactions(key.0, key.1);
             if let Some(open) = self.text_ui.menu.as_mut()
                 && !possible.keys.is_empty()
@@ -941,22 +948,18 @@ impl MainView {
         let (peer, msg_id, tags) = (strip.peer, strip.msg_id, strip.tags);
         let shown = strip.shown_frame(&key);
         open.menu.hide();
-        if self.react_premium_error(msg_id, &key, tags) {
+        if self.react_premium_error((Some(peer), msg_id), &key, tags) {
             return;
         }
         // A reaction we add flies from its cell to its pill.
         let chosen = self
-            .messages
-            .iter()
-            .find(|m| m.id == msg_id)
+            .message_of(peer, msg_id)
             .and_then(|m| m.reactions.as_ref())
             .is_some_and(|r| r.buttons.iter().any(|b| b.key == key && b.chosen));
         if !chosen {
             self.start_fly(peer, msg_id, key.clone(), from, shown);
         }
-        let _ = self
-            .commands
-            .send(Command::ToggleReaction { peer, msg_id, key });
+        self.toggle_reaction(peer, msg_id, key);
         if tags {
             let _ = self.commands.send(Command::LoadSavedTags);
         }

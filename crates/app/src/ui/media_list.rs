@@ -1684,7 +1684,12 @@ impl MainView {
             e.insert(place, Entry::action("Copy Text", Icon::MenuCopy, copy));
         }
         if !e.is_empty() {
-            self.open_menu(e, at, super::menus::MenuTag::Other);
+            if row.kind.messages() {
+                self.open_menu(e, at, super::menus::MenuTag::Message);
+                self.attach_reactions(key);
+            } else {
+                self.open_menu(e, at, super::menus::MenuTag::Other);
+            }
         }
     }
 

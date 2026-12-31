@@ -149,7 +149,7 @@ impl MainView {
             Entry::action(
                 "Copy Link",
                 Icon::MenuCopy,
-                MenuAction::Copy(link, Some("Emoji pack link copied to clipboard.")),
+                MenuAction::Copy(link, Some("Emoji set link copied to clipboard.")),
             ),
         ];
         self.open_popup(PopupMenu::new(entries, true, at).top_right_origin());

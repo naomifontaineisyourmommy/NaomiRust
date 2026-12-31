@@ -615,3 +615,18 @@
   profile's lists (polls, "Saved messages") are `ui/info/polls.rs`. Never vote in real polls in
   checks. Demo: Daniel (`--open=7`) has four polls, a quiz among them.
 - Don't send a file of tens of kilobytes through a shell heredoc: it hangs. Use the Write tool.
+- QR code box: `ui/info/qr.rs` (layers drawn by the CPU, everything in device pixels: the scale is
+  `scale::get()`, never `lg(1.)`, which is rounded to a whole pixel), `qr/colors.rs`, `qr/field.rs`; the
+  theme is `Profile.share_theme`. Demo: Alice has a gift theme, Daniel an emoji one.
+- GRAM card: `ui/info/wallet.rs` (`WalletFx`: the blurred window behind, the clock), `wallet/card.rs`
+  (the card as one picture), `wallet/motion.rs` (out of the balance's pill and back). It is a layer that
+  dims by itself (`Layers::wallet_drawn`). Its pictures: the test `a_card_is_drawn` (`WALLET_PNG=<dir>`).
+- "Saved messages" of a profile open as a thread of Saved Messages (`ThreadKind::Saved`,
+  `open_saved_from`). "My Account" in Settings is `InfoPage::Mine`. Texts with links in profile boxes are
+  `ui/info/words.rs`.
+- The server's English texts differ from tdesktop's `lang.strings` here and there and the original shows
+  the server's: `tdr probe strings` lists them, use the server's in the code.
+- A page of the info box with real bubbles draws them on a `PaneRef` with `page`; info toasts with an icon
+  are `Toast::info`.
+- A server date on screen goes through `present::local` (the server clock's offset), never
+  `Local.timestamp_opt`.

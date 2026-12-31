@@ -206,6 +206,8 @@ pub(super) struct Layers {
     menu: bool,
     special: Option<Special>,
     layer: Option<LayerBox>,
+    /// Since when the box is open (its own animations begin then).
+    layer_since: Option<std::time::Instant>,
     /// The AI Editor is under its language, "New Style" or "Cocoon" box.
     pub ai_editor_open: bool,
     /// Still drawn while they fade out.
@@ -295,6 +297,10 @@ impl Layers {
         };
         if layer.is_some() != self.layer.is_some() {
             self.a_layer = fade(layer.is_some());
+            // The wallet's card goes back into its pill meanwhile.
+            if let (Some(LayerBox::WalletCard(_)), Some(a)) = (self.layer, &mut self.a_layer) {
+                *a = Simple::new(1., 0., super::info::WALLET_CLOSING, anim::linear);
+            }
         }
         if layer.is_some() {
             self.layer_drawn = layer;
@@ -354,6 +360,11 @@ impl Layers {
         self.special_drawn
     }
 
+    /// The wallet's card is there or goes away.
+    pub(super) fn wallet_drawn(&self) -> bool {
+        matches!(self.layer_drawn, Some(LayerBox::WalletCard(_)))
+    }
+
     /// This box is on top.
     pub(super) fn shows(&self, layer: LayerBox) -> bool {
         self.layer == Some(layer)
@@ -364,7 +375,14 @@ impl Layers {
             *self.apple.borrow_mut() = Default::default();
             self.about_fits.set(None);
         }
+        self.layer_since = Some(std::time::Instant::now());
         self.start(Action::ShowLayer(layer));
+    }
+
+    /// Milliseconds since the box has opened.
+    pub fn layer_time(&self) -> f32 {
+        self.layer_since
+            .map_or(f32::MAX, |at| at.elapsed().as_secs_f32() * 1000.)
     }
 
     /// Closes the box; a box shown over the Transcription box goes back to it
@@ -893,19 +911,8 @@ impl MainView {
                 ],
                 cx,
             ))
-            .child(label(
-                self,
-                "about-3",
-                vec![
-                    Part::Text("Visit the "),
-                    Part::Link(
-                        "Telegram FAQ".into(),
-                        LinkTarget::Url("https://telegram.org/faq".into()),
-                    ),
-                    Part::Text(" for more info."),
-                ],
-                cx,
-            ));
+            // The room the picture was made for.
+            .child(div().h(px(shown * (ABOUT_LINE + ABOUT_SKIP))));
         let close = self.box_button("about-close", "Close", false, window, cx, |this, _, _| {
             this.layers.hide_layer();
         });
@@ -1288,6 +1295,9 @@ impl MainView {
         if menu_p <= 0. && bg <= 0. && special.is_none() && layer.is_none() {
             return None;
         }
+        // The wallet's card dims and blurs what is under it by itself.
+        let wallet = matches!(layer, Some(LayerBox::WalletCard(_)));
+        let bg = if wallet && special.is_none() { 0. } else { bg };
         let p = self.palette();
         let size = window.viewport_size();
         let (w, h) = (
@@ -1303,7 +1313,11 @@ impl MainView {
             0.
         };
         let special_op = self.layers.special_opacity();
-        let layer_op = self.layers.layer_opacity();
+        let layer_op = if wallet {
+            1.
+        } else {
+            self.layers.layer_opacity()
+        };
         // In a narrow window Settings is a section over the content, not a layer
         // (`Info::LayerWidget::parentResized` moves it into one): no dim under it.
         let section = matches!(
@@ -1421,7 +1435,10 @@ impl MainView {
                 );
         } else if let Some(special) = special {
             let (left, top, width, max_h) = Self::settings_geometry(w, h);
-            let over = layer.map(|_| layer_op * special_op).unwrap_or(0.);
+            let over = layer
+                .filter(|_| !wallet)
+                .map(|_| layer_op * special_op)
+                .unwrap_or(0.);
             root = root.child(
                 div()
                     .absolute()
@@ -1452,6 +1469,27 @@ impl MainView {
                                 .opacity(over),
                         )
                     }),
+            );
+        }
+        if self.layers.layer.is_some() {
+            // What is under the box takes no clicks, wheel or hover: a click beside it
+            // closes it.
+            root = root.child(
+                div()
+                    .id("layer-under-box")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.layers.hide_layer();
+                            cx.notify();
+                        }),
+                    ),
             );
         }
         if let Some(b) = layer {

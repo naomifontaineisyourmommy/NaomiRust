@@ -497,6 +497,7 @@ impl MainView {
             unread_bar: None,
             highlight: None,
             live: false,
+            page: None,
             thread_root: self.thread.as_ref().and_then(|t| t.root),
         };
         self.flight_text_at.replace(Some(text_at));

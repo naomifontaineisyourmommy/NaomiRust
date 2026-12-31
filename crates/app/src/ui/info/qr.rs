@@ -1,6 +1,9 @@
-//! The QR code of a profile's link (`PeerQrBox`): a white card over the profile's
-//! colors, copied as a picture.
+//! The QR code of a profile's link (`PeerQrBox`): a white card over the theme the
+//! profile has chosen (`Data::ShareTheme`): a backdrop's colors with a gift's models
+//! and symbols, or emoji, that drift round the card and can be dragged. The code
+//! blooms out of its middle, the plane flies into its circle and flies on.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use gpui::{
@@ -8,17 +11,25 @@ use gpui::{
     ParentElement, RenderImage, Styled, Window, canvas, div,
 };
 use resvg::tiny_skia::{
-    FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, PremultipliedColorU8, Rect, Transform,
+    BlendMode, FillRule, FilterQuality, Mask, Paint, PathBuilder, Pixmap, PixmapPaint,
+    PremultipliedColorU8, Rect, Stroke, Transform,
 };
+use tdr_data::profile::ShareEmoji;
 use tdr_data::tdr_storage::PeerKey;
 
-use super::gifts::{behind, sticker};
-use crate::bridge::profile::ProfileKey;
+use super::gifts::behind;
+use crate::bridge::profile::{ProfileKey, Request};
 use crate::icons::Icon;
+use crate::round_overlay::{draw_text, text_metrics};
 use crate::scale::{self, lg, px};
 use crate::toast::ToastIcon;
 use crate::ui::MainView;
 use crate::ui::layers::{BOX_RADIUS, LayerBox, box_shadow};
+use colors::{Colors, colors, mix_lab};
+use field::{Area, Item, LARGEST, Motion, SYMBOL_ALPHA};
+
+mod colors;
+mod field;
 
 /// `aboutWidth`, the card in it (`PeerQrSurface`).
 const WIDTH: f32 = 390.;
@@ -31,90 +42,32 @@ const QR_SIDE: f32 = 0.7;
 const QR_TOP: f32 = 0.12;
 const LOGO: f32 = 0.175;
 const NAME_SKIP: f32 = 18.;
+const NAME_SIZES: [f32; 3] = [36., 30., 23.];
+const NAME_MIN: f32 = 13.;
 const SHADOW: (f32, f32, f32) = (0.13, 21., 7.);
 const BUTTON: f32 = 40.;
 const BUTTON_SKIP: f32 = 16.;
-/// `kInkContrast`.
-const INK_CONTRAST: f32 = 4.4;
 /// The gradient's end, in widths of the card.
 const REACH: f32 = 1.6;
 /// `PeerQrDefaultAppearance`.
 const CENTER: u32 = 0x36_37_38;
 const EDGE: u32 = 0x0e_0f_0f;
+/// `kImageScale`.
+const IMAGE_SCALE: f32 = 4.;
 
-/// Where the gifts (large ones) and the symbols stand: the middle in parts of the
-/// box, the size.
-const GIFTS: [(f32, f32, f32); 14] = [
-    (0.14, 0.045, 14.),
-    (0.48, 0.05, 24.),
-    (0.86, 0.045, 14.),
-    (0.29, 0.15, 44.),
-    (0.69, 0.14, 40.),
-    (0.05, 0.2, 20.),
-    (0.95, 0.2, 20.),
-    (0.1, 0.43, 48.),
-    (0.9, 0.46, 40.),
-    (0.05, 0.7, 20.),
-    (0.945, 0.71, 20.),
-    (0.51, 0.94, 28.),
-    (0.32, 0.99, 14.),
-    (0.72, 0.985, 14.),
-];
-const SYMBOLS: [(f32, f32, f32, f32); 14] = [
-    (0.31, 0.06, 18., 0.5),
-    (0.66, 0.07, 18., 0.5),
-    (0.2, 0.12, 14., 0.4),
-    (0.8, 0.14, 14., 0.4),
-    (0.03, 0.09, 16., 0.4),
-    (0.07, 0.32, 16., 0.4),
-    (0.94, 0.33, 16., 0.4),
-    (0.05, 0.57, 16., 0.4),
-    (0.95, 0.59, 16., 0.4),
-    (0.16, 0.81, 20., 0.6),
-    (0.34, 0.79, 24., 0.6),
-    (0.5, 0.85, 26., 0.7),
-    (0.67, 0.79, 24., 0.6),
-    (0.84, 0.82, 20., 0.6),
-];
+const BLOOM_MS: f32 = 800.;
+const BLOOM_SPREAD: f32 = 0.6;
+const FLY_IN_MS: f32 = 500.;
+const LOOP_MS: f32 = 900.;
+/// Lanes of the streaks behind the plane.
+const LANES: [f32; 5] = [-0.78, -0.58, 0.66, -0.38, 0.80];
+const POP_MS: f32 = 315.;
+const MODEL_STAGGER: f32 = 200.;
+const FADE_MS: f32 = 300.;
+const SYMBOL_STAGGER: f32 = 300.;
+const EMOJI_STAGGER: f32 = 60.;
 
-fn luminance(rgb: u32) -> f32 {
-    let channel = |shift: u32| {
-        let v = ((rgb >> shift) & 0xff) as f32 / 255.;
-        if v <= 0.03928 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
-}
-
-/// `BackdropInk`: the edge's hue, stronger, as dark as a code on white has to be.
-fn ink(edge: u32) -> u32 {
-    let rgb = [16u32, 8, 0].map(|s| ((edge >> s) & 0xff) as f32);
-    let most = rgb.iter().fold(0f32, |a, v| a.max(*v));
-    let least = rgb.iter().fold(255f32, |a, v| a.min(*v));
-    let grey = most - least < 14.;
-    let mut k = 255. / most.max(1.);
-    loop {
-        let color = rgb.map(|v| {
-            // The weakest part goes down first: the color gets purer.
-            let purer = if grey {
-                v
-            } else {
-                v - least * 0.8 * (1. - (v - least) / (most - least))
-            };
-            (purer * k).clamp(0., 255.).round() as u32
-        });
-        let out = color[0] << 16 | color[1] << 8 | color[2];
-        if 1.05 / (luminance(out) + 0.05) >= INK_CONTRAST || k <= 0.02 {
-            return out;
-        }
-        k *= 0.96;
-    }
-}
-
-fn rounded(pixmap: &mut Pixmap, (x, y, w, h): (f32, f32, f32, f32), r: f32, paint: &Paint) {
+fn rounded_path((x, y, w, h): (f32, f32, f32, f32), r: f32) -> Option<resvg::tiny_skia::Path> {
     let k = 0.552_284_8 * r;
     let mut pb = PathBuilder::new();
     pb.move_to(x + r, y);
@@ -127,7 +80,11 @@ fn rounded(pixmap: &mut Pixmap, (x, y, w, h): (f32, f32, f32, f32), r: f32, pain
     pb.line_to(x, y + r);
     pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
     pb.close();
-    if let Some(path) = pb.finish() {
+    pb.finish()
+}
+
+fn rounded(pixmap: &mut Pixmap, rect: (f32, f32, f32, f32), r: f32, paint: &Paint) {
+    if let Some(path) = rounded_path(rect, r) {
         pixmap.fill_path(&path, paint, FillRule::Winding, Transform::identity(), None);
     }
 }
@@ -142,55 +99,108 @@ fn fill(rgb: u32, a: f32) -> Paint<'static> {
     paint
 }
 
+fn ease_out_cubic(t: f32) -> f32 {
+    1. - (1. - t).powi(3)
+}
+
+fn ease_out_back(t: f32) -> f32 {
+    const S: f32 = 1.70158;
+    let t = t - 1.;
+    t * t * ((S + 1.) * t + S) + 1.
+}
+
+/// What an emoji of the theme is drawn from.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Art {
+    Document(i64),
+    Emoji(u16),
+}
+
 /// What the pictures are made of.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Look {
     link: String,
-    /// "@NAME", its font size and its width at that size, in tenths.
+    /// "@NAME".
     name: String,
-    size: u32,
-    wide: u32,
     center: u32,
     edge: u32,
 }
 
-/// The colors under everything, with the box's round corners.
-fn background(look: &Look, k: f32, round: bool) -> Option<Pixmap> {
-    let (w, h) = (WIDTH * k, HEIGHT * k);
-    let mut pixmap = Pixmap::new(w.round() as u32, h.round() as u32)?;
-    let wide = pixmap.width();
-    let middle = (CARD_TOP + CARD * CARD_HEIGHT / 2.) * k;
-    let reach = CARD * REACH * k;
-    let r = if round { BOX_RADIUS * k } else { 0. };
-    let (w, h) = (wide as f32, pixmap.height() as f32);
+/// What stands round the card.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Around {
+    Nothing,
+    Gift {
+        model: i64,
+        pattern: i64,
+        color: u32,
+    },
+    Emoji(Vec<Art>),
+}
+
+/// The card in device pixels (`ComputeCardLayout`).
+struct Layout {
+    card: (f32, f32, f32, f32),
+    radius: f32,
+    /// Left, top, side.
+    qr: (f32, f32, f32),
+    logo: (f32, f32, f32),
+}
+
+fn layout(k: f32, (left, top): (f32, f32)) -> Layout {
+    let at = |v: f32| (v * k).round();
+    let (left, top) = (at(left), at(top));
+    let width = at(CARD);
+    let side = (width * QR_SIDE).round();
+    let qr = (
+        left + ((width - side) / 2.).floor(),
+        top + (width * QR_TOP).round(),
+        side,
+    );
+    let logo = (side * LOGO).round();
+    let shift = ((side - logo) / 2.).floor();
+    Layout {
+        card: (left, top, width, (width * CARD_HEIGHT).round()),
+        radius: (width * CARD_RADIUS).round(),
+        qr,
+        logo: (qr.0 + shift, qr.1 + shift, logo),
+    }
+}
+
+/// The colors under everything.
+fn background(look: &Look, (w, h): (u32, u32), middle: (f32, f32), reach: f32) -> Option<Pixmap> {
+    const STEPS: usize = 256;
+    let mut pixmap = Pixmap::new(w, h)?;
+    // `kGradientSteps`: mixed in OKLab at a few points, between them plainly.
+    let stops: Vec<u32> = (0..=8)
+        .map(|i| mix_lab(look.center, look.edge, f64::from(i) / 8.))
+        .collect();
+    let table: Vec<PremultipliedColorU8> = (0..=STEPS)
+        .filter_map(|i| {
+            let at = i as f32 / STEPS as f32 * 8.;
+            let from = (at as usize).min(7);
+            let part = at - from as f32;
+            let of = |shift: u32| {
+                let v = |c: u32| ((c >> shift) & 0xff) as f32;
+                (v(stops[from]) + (v(stops[from + 1]) - v(stops[from])) * part).round() as u8
+            };
+            PremultipliedColorU8::from_rgba(of(16), of(8), of(0), 255)
+        })
+        .collect();
     for (i, pixel) in pixmap.pixels_mut().iter_mut().enumerate() {
-        let x = (i as u32 % wide) as f32 + 0.5;
-        let y = (i as u32 / wide) as f32 + 0.5;
-        let t = ((x - w / 2.).hypot(y - middle) / reach).min(1.);
-        let dx = (r - x).max(x - (w - r)).max(0.);
-        let dy = (r - y).max(y - (h - r)).max(0.);
-        let cover = (r - dx.hypot(dy) + 0.5).clamp(0., 1.);
-        let cover = if round { cover } else { 1. };
-        let of = |shift: u32| {
-            let part = |v: u32| ((v >> shift) & 0xff) as f32;
-            let v = part(look.center) + (part(look.edge) - part(look.center)) * t;
-            (v * cover) as u8
-        };
-        *pixel =
-            PremultipliedColorU8::from_rgba(of(16), of(8), of(0), (255. * cover).round() as u8)?;
+        let x = (i as u32 % w) as f32 + 0.5 - middle.0;
+        let y = (i as u32 / w) as f32 + 0.5 - middle.1;
+        let t = (x.hypot(y) / reach).min(1.);
+        *pixel = *table.get((t * STEPS as f32) as usize)?;
     }
     Some(pixmap)
 }
 
-/// The card with its shadow, the code, the plane and the name, in the box's place.
-fn card(look: &Look, k: f32) -> Option<Pixmap> {
-    let mut out = Pixmap::new((WIDTH * k).round() as u32, (HEIGHT * k).round() as u32)?;
-    let at = |v: f32| (v * k).round();
-    let (left, top) = (at((WIDTH - CARD) / 2.), at(CARD_TOP));
-    let (w, h) = (at(CARD), at(CARD * CARD_HEIGHT));
-    let r = at(CARD * CARD_RADIUS);
-    // A soft shadow: many faint layers.
+/// `PrepareCardShadow` and the card.
+fn paint_card(out: &mut Pixmap, l: &Layout, k: f32) {
+    let (left, top, w, h) = l.card;
     let (alpha, blur, shift) = SHADOW;
+    // A soft shadow: many faint layers.
     let layers = 14;
     for i in 0..layers {
         let grow = blur * k * (1. - 2. * (i as f32 + 0.5) / layers as f32) * 0.5;
@@ -200,112 +210,477 @@ fn card(look: &Look, k: f32) -> Option<Pixmap> {
             w + 2. * grow,
             h + 2. * grow,
         );
-        let radius = (r + grow).max(1.);
-        rounded(&mut out, rect, radius, &fill(0, alpha / layers as f32));
+        let radius = (l.radius + grow).max(1.);
+        rounded(out, rect, radius, &fill(0, alpha / layers as f32));
     }
-    rounded(&mut out, (left, top, w, h), r, &fill(0xff_ffff, 1.));
+    rounded(out, l.card, l.radius, &fill(0xff_ffff, 1.));
+}
 
-    let ink = ink(look.edge);
-    let side = at(CARD * QR_SIDE);
-    let qr = crate::intro::qr_modules(&look.link, side)?;
-    let own = qr.width() as f32;
-    let qr_left = left + ((w - own) / 2.).floor();
-    let qr_top = top + at(CARD * QR_TOP) + ((side - own) / 2.).floor();
-    // Black becomes the ink, white is the card.
-    let mut tinted = qr;
-    let [_, ir, ig, ib] = ink.to_be_bytes();
-    for pixel in tinted.pixels_mut() {
-        let a = 255 - pixel.red();
+/// `FitUsername`: the size and the lines.
+fn fit_name(name: &str, room: f32, band: f32) -> (f32, Vec<String>) {
+    let fits = |lines: &[String], size: f32| {
+        let height = text_metrics("", size).2 * lines.len() as f32;
+        height <= band && lines.iter().all(|l| text_metrics(l, size).0 <= room)
+    };
+    let single = vec![name.to_string()];
+    let smaller = |from: f32| {
+        std::iter::successors(Some(from), |s| Some(s - 1.)).take_while(|s| *s >= NAME_MIN)
+    };
+    let one = NAME_SIZES.into_iter().chain(smaller(NAME_SIZES[2] - 1.));
+    if let Some(size) = one.into_iter().find(|s| fits(&single, *s)) {
+        return (size, single);
+    }
+    let wider = |i: usize| {
+        let (a, b) = name.split_at(i);
+        text_metrics(a, 23.).0.max(text_metrics(b, 23.).0)
+    };
+    let best = (name.char_indices().skip(1).map(|(i, _)| i))
+        .min_by(|a, b| wider(*a).total_cmp(&wider(*b)))
+        .unwrap_or(name.len());
+    let lines = vec![name[..best].to_string(), name[best..].to_string()];
+    let size = smaller(NAME_SIZES[2]).find(|s| fits(&lines, *s));
+    (size.unwrap_or(NAME_MIN), lines)
+}
+
+/// The name in the middle of what is left under the code (`PaintUsername`).
+fn paint_name(out: &mut Pixmap, look: &Look, l: &Layout, ink: u32, k: f32) {
+    let (left, top, w, h) = l.card;
+    let from = l.qr.1 + l.qr.2;
+    let band = top + h - from;
+    let (size, lines) = fit_name(&look.name, CARD - 2. * NAME_SKIP, band / k);
+    let size = size * k;
+    let (_, ascent, height) = text_metrics("", size);
+    let mut line_top = from + (band - lines.len() as f32 * height) / 2.;
+    for line in &lines {
+        let wide = text_metrics(line, size).0;
+        let at = Transform::from_translate(left + (w - wide) / 2., line_top + ascent);
+        draw_text(out, line, size, &fill(ink, 1.), at);
+        line_top += height;
+    }
+}
+
+/// `GenerateFinalQr`: twice as large, then to exactly `side`.
+fn code_image(code: &crate::intro::Code, side: f32, ink: u32) -> Option<Pixmap> {
+    let size = code.size() as f32;
+    let large = code.draw(((2. * side + size - 1.) / size).floor())?;
+    let grey = image::GrayImage::from_fn(large.width(), large.height(), |x, y| {
+        let pixel = large.pixels()[(y * large.width() + x) as usize];
+        image::Luma([255 - pixel.red()])
+    });
+    let side = side as u32;
+    let small = image::imageops::resize(&grey, side, side, image::imageops::FilterType::Triangle);
+    let mut out = Pixmap::new(side, side)?;
+    let [_, r, g, b] = ink.to_be_bytes();
+    for (to, from) in out.pixels_mut().iter_mut().zip(small.pixels()) {
+        let a = from.0[0];
         let of = |v: u8| (u16::from(v) * u16::from(a) / 255) as u8;
-        *pixel = PremultipliedColorU8::from_rgba(of(ir), of(ig), of(ib), a)?;
+        *to = PremultipliedColorU8::from_rgba(of(r), of(g), of(b), a)?;
     }
-    out.draw_pixmap(
-        qr_left as i32,
-        qr_top as i32,
-        tinted.as_ref(),
-        &PixmapPaint::default(),
-        Transform::identity(),
-        None,
-    );
-    // The plane in its circle.
-    let logo = (own * LOGO).round();
-    let (cx, cy) = (qr_left + own / 2., qr_top + own / 2.);
-    let circle = (cx - logo / 2., cy - logo / 2., logo, logo);
-    rounded(&mut out, circle, logo / 2., &fill(ink, 1.));
-    let svg = include_bytes!("../../../../../assets/tdesktop-icons/plane_white.svg");
-    let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).ok()?;
-    let size = tree.size();
-    let place = Transform::from_translate(circle.0, circle.1)
-        .pre_scale(logo / size.width(), logo / size.height());
-    resvg::render(&tree, place, &mut out.as_mut());
-
-    // The name in the middle of what is left.
-    let band = (qr_top + own, top + h);
-    let text = look.size as f32 * k;
-    let wide = look.wide as f32 / 10. * k;
-    let baseline = (band.0 + band.1) / 2. + text * 0.33;
-    let start = Transform::from_translate(left + (w - wide) / 2., baseline);
-    crate::round_overlay::draw_text(&mut out, &look.name, text, &fill(ink, 1.), start);
     Some(out)
 }
 
-/// The picture that is copied: the colors and the card, twice as large.
-fn whole_picture(look: &Look) -> Option<Vec<u8>> {
-    const K: f32 = 2.;
-    let mut out = background(look, K, false)?;
-    let over = card(look, K)?;
+/// The code while it blooms out of its middle (`PaintBloom`): dots that grow, then
+/// the modules as they stay.
+fn bloom_image(code: &crate::intro::Code, whole: &Pixmap, ink: u32, bloom: f32) -> Option<Pixmap> {
+    let side = whole.width() as f32;
+    let count = code.size();
+    let cell = side / count as f32;
+    let middle = count as f32 / 2.;
+    let corner = (middle - 0.5).hypot(middle - 0.5);
+    let mut out = Pixmap::new(whole.width(), whole.height())?;
+    let mut finished = Mask::new(whole.width(), whole.height())?;
+    let mut dots = PathBuilder::new();
+    let mut rects = PathBuilder::new();
+    for row in 0..count {
+        for column in 0..count {
+            let (x, y) = (column as f32 + 0.5, row as f32 + 0.5);
+            let distance = (x - middle).hypot(y - middle) / corner;
+            let value = ((bloom - BLOOM_SPREAD * distance) / (1. - BLOOM_SPREAD)).clamp(0., 1.);
+            if value >= 1. {
+                let rect = Rect::from_xywh(column as f32 * cell, row as f32 * cell, cell, cell)?;
+                rects.push_rect(rect);
+            } else if value > 0. && code.dark(row, column) {
+                dots.push_circle(x * cell, y * cell, cell * ease_out_cubic(value) / 2.);
+            }
+        }
+    }
+    let as_is = Transform::identity();
+    if let Some(path) = dots.finish() {
+        out.fill_path(&path, &fill(ink, 1.), FillRule::Winding, as_is, None);
+    }
+    if let Some(path) = rects.finish() {
+        finished.fill_path(&path, FillRule::Winding, false, as_is);
+        let paint = PixmapPaint::default();
+        out.draw_pixmap(0, 0, whole.as_ref(), &paint, as_is, Some(&finished));
+    }
+    Some(out)
+}
+
+/// The plane in its circle, `ms` from the start (`ComputePlaneState`, `PaintPlane`).
+fn logo_image(side: f32, ink: u32, ms: f32) -> Option<Pixmap> {
+    let mut out = Pixmap::new(side as u32, side as u32)?;
+    let circle = PathBuilder::from_circle(side / 2., side / 2., side / 2.)?;
+    let as_is = Transform::identity();
+    out.fill_path(&circle, &fill(ink, 1.), FillRule::Winding, as_is, None);
+    let mut mask = Mask::new(side as u32, side as u32)?;
+    mask.fill_path(&circle, FillRule::Winding, true, as_is);
+
+    let radius = side / 2.;
+    let travel = (ms % LOOP_MS) / LOOP_MS;
+    let (mut shift, mut size, mut width, mut rotation) = (0., 1., 1., 0.);
+    let (mut opacity, mut streaks) = (1., 1.);
+    if ms < FLY_IN_MS {
+        let t = ms / FLY_IN_MS;
+        let eased = ease_out_cubic(t);
+        shift = 0.55 * radius * (1. - eased) / std::f32::consts::SQRT_2;
+        size = 0.5 + 0.5 * eased;
+        opacity = (2. * t).min(1.);
+        streaks = t;
+    } else {
+        let phase = ((ms - FLY_IN_MS) % LOOP_MS) / LOOP_MS;
+        let roll = (1. - (std::f32::consts::TAU * phase).cos()) / 2.;
+        width = 1. - 0.56 * roll;
+        rotation = -8.6 * roll;
+    }
+
+    // The lanes come from one point far away: no two of them cross in the circle.
+    let angle = 39f32.to_radians();
+    let source = (
+        radius + angle.cos() * 2.5 * radius,
+        radius - angle.sin() * 2.5 * radius,
+    );
+    let stroke = Stroke {
+        width: 0.05 * radius,
+        line_cap: resvg::tiny_skia::LineCap::Round,
+        ..Default::default()
+    };
+    let half = 0.45 * radius / 2.;
+    for (i, lane) in LANES.iter().enumerate() {
+        let lane = angle + (lane / 2.5).asin();
+        let along = (lane.cos(), -lane.sin());
+        let dot = (source.0 - radius) * along.0 + (source.1 - radius) * along.1;
+        let foot = (source.0 - along.0 * dot, source.1 - along.1 * dot);
+        let at = (travel + i as f32 / LANES.len() as f32) % 1.;
+        let way = 2.5 * radius * (0.5 - at);
+        let middle = (foot.0 + along.0 * way, foot.1 + along.1 * way);
+        let mut line = PathBuilder::new();
+        line.move_to(middle.0 - along.0 * half, middle.1 - along.1 * half);
+        line.line_to(middle.0 + along.0 * half, middle.1 + along.1 * half);
+        if let Some(path) = line.finish() {
+            let paint = fill(0xff_ffff, 0.18 * streaks);
+            out.stroke_path(&path, &paint, &stroke, as_is, Some(&mask));
+        }
+    }
+
+    let svg = include_bytes!("../../../../../assets/tdesktop-icons/plane_white.svg");
+    let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).ok()?;
+    let mut plane = Pixmap::new(side as u32, side as u32)?;
+    let (own_w, own_h) = (tree.size().width(), tree.size().height());
+    let center = (side * 0.46, side * 0.525);
+    let anchor = (side * 0.452, side * 0.394);
+    let place = Transform::from_translate(center.0 - shift, center.1 + shift)
+        .pre_scale(size, size)
+        .pre_translate(anchor.0 - center.0, anchor.1 - center.1)
+        .pre_rotate(rotation - 35.)
+        .pre_scale(1., width)
+        .pre_rotate(35.)
+        .pre_translate(-anchor.0, -anchor.1)
+        .pre_scale(side / own_w, side / own_h);
+    resvg::render(&tree, place, &mut plane.as_mut());
+    let paint = PixmapPaint {
+        opacity,
+        ..Default::default()
+    };
+    out.draw_pixmap(0, 0, plane.as_ref(), &paint, as_is, Some(&mask));
+    Some(out)
+}
+
+/// GPUI's pixels (BGRA, straight) as ours, in one color if they are a mask.
+fn art_pixmap(side: u32, bytes: &[u8], color: Option<u32>) -> Option<Pixmap> {
+    let mut out = Pixmap::new(side, side)?;
+    for (to, from) in out.pixels_mut().iter_mut().zip(bytes.as_chunks::<4>().0) {
+        let a = u16::from(from[3]);
+        let [_, r, g, b] = color.map_or([0, from[2], from[1], from[0]], u32::to_be_bytes);
+        let of = |v: u8| (u16::from(v) * a / 255) as u8;
+        *to = PremultipliedColorU8::from_rgba(of(r), of(g), of(b), from[3])?;
+    }
+    Some(out)
+}
+
+/// The picture of an emoji or a sticker now; `None` while it loads.
+fn art_now(art: Art, side: u32, color: Option<u32>, window: &mut Window) -> Option<Pixmap> {
+    match art {
+        Art::Document(id) => {
+            let (_, read) = crate::custom_emoji::pixels(id, side)?;
+            art_pixmap(side, &read(), color)
+        }
+        Art::Emoji(index) => {
+            let image = crate::emoji::image(index, side, window)?;
+            let bytes = image.as_bytes(0)?;
+            // With the clear border of the atlas.
+            let own = ((bytes.len() / 4) as f32).sqrt() as u32;
+            art_pixmap(own, bytes, None)
+        }
+    }
+}
+
+/// Paints `art` as `item` at `k` pixels in a style one.
+fn paint_item(out: &mut Pixmap, art: &Pixmap, item: &Item, size: f32, opacity: f32, k: f32) {
+    let own = art.width() as f32;
+    let size = size * k / own;
+    let at = Transform::from_translate(item.center.0 * k, item.center.1 * k)
+        .pre_rotate(item.rotation)
+        .pre_scale(size, size)
+        .pre_translate(-own / 2., -own / 2.);
+    let paint = PixmapPaint {
+        opacity,
+        blend_mode: BlendMode::SourceOver,
+        quality: FilterQuality::Bilinear,
+    };
+    out.draw_pixmap(0, 0, art.as_ref(), &paint, at, None);
+}
+
+/// When the pictures of the field came, milliseconds from the box's opening.
+#[derive(Default)]
+struct Ready {
+    model: Option<f32>,
+    symbol: Option<f32>,
+}
+
+/// What moves in the open box.
+#[derive(Default)]
+pub(super) struct QrBox {
+    motion: Motion,
+    ready: Ready,
+    background: Option<(Look, (u32, u32), Pixmap)>,
+}
+
+/// Draws the field at `ms`; the sides of the pictures are of the screen.
+#[allow(clippy::too_many_arguments)]
+fn paint_field(
+    out: &mut Pixmap,
+    around: &Around,
+    area: &Area,
+    ready: &mut Ready,
+    (ms, seconds): (f32, f32),
+    screen: f32,
+    k: f32,
+    window: &mut Window,
+) -> bool {
+    let side = |largest: f32| (largest * screen).ceil().max(1.) as u32;
+    match around {
+        Around::Nothing => false,
+        Around::Gift {
+            model,
+            pattern,
+            color,
+        } => {
+            let mut entering = false;
+            if let Some(symbol) = art_now(
+                Art::Document(*pattern),
+                side(LARGEST.1),
+                Some(*color),
+                window,
+            ) {
+                let start = *ready.symbol.get_or_insert(ms);
+                entering |= ms < start + SYMBOL_STAGGER + FADE_MS;
+                for item in area.symbols() {
+                    let t = (ms - start - SYMBOL_STAGGER * item.delay) / FADE_MS;
+                    let shown = ease_out_cubic(t.clamp(0., 1.));
+                    if shown > 0. {
+                        paint_item(out, &symbol, &item, item.size, SYMBOL_ALPHA * shown, k);
+                    }
+                }
+            }
+            if let Some(image) = art_now(Art::Document(*model), side(LARGEST.0), None, window) {
+                let start = *ready.model.get_or_insert(ms);
+                entering |= ms < start + MODEL_STAGGER + POP_MS;
+                for item in area.models() {
+                    let t = (ms - start - MODEL_STAGGER * item.delay) / POP_MS;
+                    let size = item.size * ease_out_back(t.clamp(0., 1.));
+                    if t > 0. && size > 0. {
+                        paint_item(out, &image, &item, size, 1., k);
+                    }
+                }
+            }
+            entering
+        }
+        Around::Emoji(list) => {
+            let images: Vec<Option<Pixmap>> = (list.iter())
+                .map(|art| art_now(*art, side(LARGEST.2), None, window))
+                .collect();
+            for item in area.emoji(list.len(), seconds) {
+                let Some(image) = &images[item.pick] else {
+                    continue;
+                };
+                let t = (ms - EMOJI_STAGGER * item.delay) / POP_MS;
+                let size = item.size * ease_out_back(t.clamp(0., 1.));
+                if t > 0. && size > 0. {
+                    paint_item(out, image, &item, size, 1., k);
+                }
+            }
+            ms < EMOJI_STAGGER + POP_MS
+        }
+    }
+}
+
+/// Clears the corners of the box.
+fn round_corners(out: &mut Pixmap, r: f32) {
+    let (w, h) = (out.width() as usize, out.height() as usize);
+    let n = (r.ceil() as usize).min(w / 2).min(h / 2);
+    let pixels = out.pixels_mut();
+    for y in 0..n {
+        for x in 0..n {
+            let (dx, dy) = (r - x as f32 - 0.5, r - y as f32 - 0.5);
+            let cover = (r - dx.max(0.).hypot(dy.max(0.)) + 0.5).clamp(0., 1.);
+            if cover >= 1. {
+                continue;
+            }
+            for (x, y) in [
+                (x, y),
+                (w - 1 - x, y),
+                (x, h - 1 - y),
+                (w - 1 - x, h - 1 - y),
+            ] {
+                let p = pixels[y * w + x];
+                let of = |v: u8| (f32::from(v) * cover) as u8;
+                let a = (f32::from(p.alpha()) * cover).ceil() as u8;
+                if let Some(cut) =
+                    PremultipliedColorU8::from_rgba(of(p.red()), of(p.green()), of(p.blue()), a)
+                {
+                    pixels[y * w + x] = cut;
+                }
+            }
+        }
+    }
+}
+
+/// The picture that is copied, four times as large (`PreparePeerQrImage`).
+fn whole_picture(
+    look: &Look,
+    around: &Around,
+    offset: (f32, f32),
+    screen: f32,
+    window: Option<&mut Window>,
+) -> Option<Vec<u8>> {
+    const K: f32 = IMAGE_SCALE;
+    let margin = (WIDTH - CARD) / 2.;
+    let size = (WIDTH, CARD * CARD_HEIGHT + 2. * margin);
+    let l = layout(K, (margin, margin));
+    let middle = (l.card.0 + l.card.2 / 2., l.card.1 + l.card.3 / 2.);
+    let device = ((size.0 * K) as u32, (size.1 * K).round() as u32);
+    let mut out = background(look, device, middle, CARD * REACH * K)?;
+    if let Some(window) = window {
+        let area = Area {
+            size,
+            card: (margin, margin, CARD, CARD * CARD_HEIGHT),
+            origin: (middle.0 / K + offset.0, middle.1 / K + offset.1),
+        };
+        // All of it stands already.
+        let mut ready = Ready {
+            model: Some(0.),
+            symbol: Some(0.),
+        };
+        paint_field(
+            &mut out,
+            around,
+            &area,
+            &mut ready,
+            (1e5, 0.),
+            screen,
+            K,
+            window,
+        );
+    }
+    let ink = colors(look.center, look.edge).ink;
+    paint_card(&mut out, &l, K);
+    let code = crate::intro::Code::profile(&look.link)?;
+    let paint = PixmapPaint::default();
+    let as_is = Transform::identity();
+    let qr = code_image(&code, l.qr.2, ink)?;
     out.draw_pixmap(
-        0,
-        0,
-        over.as_ref(),
-        &PixmapPaint::default(),
-        Transform::identity(),
+        l.qr.0 as i32,
+        l.qr.1 as i32,
+        qr.as_ref(),
+        &paint,
+        as_is,
         None,
     );
-    // Without the place for the buttons.
-    let rect = Rect::from_xywh(0., 36. * K, WIDTH * K, (HEIGHT - 110.) * K)?;
-    out.clone_rect(rect.round_out()?)?.encode_png().ok()
+    let logo = logo_image(l.logo.2, ink, FLY_IN_MS)?;
+    let at = (l.logo.0 as i32, l.logo.1 as i32);
+    out.draw_pixmap(at.0, at.1, logo.as_ref(), &paint, as_is, None);
+    paint_name(&mut out, look, &l, ink, K);
+    out.encode_png().ok()
+}
+
+thread_local! {
+    /// The code of the open box: asked for by every frame of the bloom.
+    static CODE: RefCell<Option<(String, crate::intro::Code)>> = const { RefCell::new(None) };
+}
+
+fn with_code<R>(link: &str, f: impl FnOnce(&crate::intro::Code) -> R) -> Option<R> {
+    CODE.with_borrow_mut(|kept| {
+        if kept.as_ref().is_none_or(|(l, _)| l != link) {
+            *kept = Some((link.to_string(), crate::intro::Code::profile(link)?));
+        }
+        kept.as_ref().map(|(_, code)| f(code))
+    })
 }
 
 impl MainView {
     pub(super) fn open_qr(&mut self, peer: PeerKey) {
+        self.info.qr = RefCell::default();
+        let view = self.info.views.get(&ProfileKey::of(peer));
+        let theme = view.and_then(|v| v.info.share_theme.as_ref());
+        if theme.is_some_and(|t| t.backdrop.is_some()) && self.info.qr_backdrops.is_empty() {
+            self.send_profile(Request::QrBackdrops);
+        }
         self.layers.show_layer(LayerBox::Qr(peer));
     }
 
-    /// The link, the name and the colors of a profile's code; the gift and the
-    /// symbol round it.
-    fn qr_look(&self, peer: PeerKey, window: &Window) -> Option<(Look, Option<i64>, Option<i64>)> {
+    /// The link, the name and the theme of a profile's code.
+    fn qr_look(&self, peer: PeerKey) -> Option<(Look, Around)> {
         let view = self.info.views.get(&ProfileKey::of(peer))?;
         let username = view.info.usernames.first()?;
-        let name = format!("@{}", username.to_uppercase());
-        let room = CARD - 2. * NAME_SKIP;
-        let unit = lg(1.);
-        let wide = |size: u32| {
-            crate::ui::text_width(window, &name, size as f32, gpui::FontWeight::SEMIBOLD) / unit
-        };
-        let size = ([36, 30, 23].into_iter())
-            .chain((8..23).rev())
-            .find(|s| wide(*s) <= room)
-            .unwrap_or(8);
-        let (center, edge) = match (&view.info.collectible, &view.color) {
-            (Some(c), _) => (c.center, c.edge),
-            (None, Some(color)) if !color.light.is_empty() => {
-                let edge = color.light[0];
-                (*color.light.get(1).unwrap_or(&edge), edge)
-            }
+        let theme = view.info.share_theme.as_ref();
+        let gift = theme.and_then(|t| t.gift.as_ref());
+        let backdrop = theme.and_then(|t| t.backdrop).and_then(|id| {
+            let mut list = self.info.qr_backdrops.iter();
+            list.find(|(own, ..)| *own == id)
+        });
+        let (center, edge) = match (gift, backdrop) {
+            (Some(g), _) => (g.center, g.edge),
+            (None, Some((_, center, edge))) => (*center, *edge),
             _ => (CENTER, EDGE),
+        };
+        let emoji = theme.map_or(&[][..], |t| &t.emoji);
+        let around = match gift {
+            Some(g) => Around::Gift {
+                model: g.model,
+                pattern: g.pattern,
+                color: g.pattern_color,
+            },
+            None if !emoji.is_empty() => {
+                let art = |e: &ShareEmoji| match e {
+                    ShareEmoji::Custom(id) => Some(Art::Document(*id)),
+                    ShareEmoji::Emoji(text) => {
+                        match crate::emoji::find_all(text).into_iter().next()?.1 {
+                            crate::emoji::Glyph::Emoji(index) => Some(Art::Emoji(index)),
+                            _ => None,
+                        }
+                    }
+                };
+                Around::Emoji(emoji.iter().filter_map(art).take(6).collect())
+            }
+            None => Around::Nothing,
         };
         let look = Look {
             link: format!("https://t.me/{username}"),
-            wide: (wide(size) * 10.).round() as u32,
-            size,
-            name,
+            name: format!("@{}", username.to_uppercase()),
             center,
             edge,
         };
-        let gift = view.info.collectible.as_ref().map(|c| c.doc);
-        let symbol = (view.info.collectible.as_ref().map(|c| c.pattern)).or(view.info.pattern);
-        Some((look, gift, symbol))
+        Some((look, around))
     }
 
     pub(in crate::ui) fn render_qr_box(
@@ -314,50 +689,77 @@ impl MainView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some((look, gift, symbol)) = self.qr_look(peer, window) else {
+        let Some((look, around)) = self.qr_look(peer) else {
             return div().into_any_element();
         };
-        let k = lg(1.) * scale::get();
-        let key = |what| (what, look.clone(), k.to_bits());
-        let back = crate::vector::cached_drawing(&key("qr-back"), || background(&look, k, true));
-        let front = crate::vector::cached_drawing(&key("qr-card"), || card(&look, k));
+        let k = scale::get();
         let (w, h) = (lg(WIDTH), lg(HEIGHT));
-        let symbols = symbol.filter(|id| *id != 0).map(|id| {
-            let color = gpui::Hsla::from(gpui::rgb(ink(look.edge)));
-            SYMBOLS.iter().map(move |&(x, y, side, a)| {
-                let side = lg(side);
-                let device = (side * scale::get()).round().max(1.) as u32;
-                div()
-                    .absolute()
-                    .left(gpui::px(x * w - side / 2.))
-                    .top(gpui::px(y * h - side / 2.))
-                    .size(gpui::px(side))
-                    .opacity(a * 0.5)
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, _, window, _| {
-                                crate::custom_emoji::paint_still_in(
-                                    id, device, bounds, color, window,
-                                );
-                            },
-                        )
-                        .size_full(),
-                    )
-            })
+        let palette = colors(look.center, look.edge);
+        let l = layout(k, ((WIDTH - CARD) / 2., CARD_TOP));
+        let ms = self.layers.layer_time().min(1e6);
+        let key = |what| (what, look.clone(), k.to_bits());
+        let card = crate::vector::cached_drawing(&key("qr-card"), || {
+            let mut out = Pixmap::new((WIDTH * k).round() as u32, (HEIGHT * k).round() as u32)?;
+            paint_card(&mut out, &l, k);
+            paint_name(&mut out, &look, &l, palette.ink, k);
+            Some(out)
         });
-        let gifts = gift.filter(|id| *id != 0).map(|id| {
-            GIFTS.iter().map(move |&(x, y, side)| {
-                let side = lg(side);
-                sticker(id, (x * w - side / 2., y * h - side / 2.), side, true)
-            })
-        });
+
+        let view = cx.entity().downgrade();
+        let field = {
+            let (view, look) = (view.clone(), look.clone());
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    let _ = view.update(cx, |this, _| {
+                        let mut state = this.info.qr.borrow_mut();
+                        let at = device_origin(bounds);
+                        if let Some(image) = state.frame(&look, &around, ms, k, window) {
+                            crate::vector::paint_animated("qr-field", at, &image, window);
+                        }
+                    });
+                },
+            )
+        };
+        let code = {
+            let (look, l) = (look.clone(), layout(k, ((WIDTH - CARD) / 2., CARD_TOP)));
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let at = device_origin(bounds);
+                    let ink = palette.ink;
+                    let qr_at = (at.0 + l.qr.0, at.1 + l.qr.1);
+                    let whole =
+                        || with_code(&look.link, |code| code_image(code, l.qr.2, ink)).flatten();
+                    let bloom = ms / BLOOM_MS;
+                    if bloom >= 1. {
+                        let key = ("qr-code", look.link.clone(), ink, l.qr.2.to_bits());
+                        if let Some(image) = crate::vector::cached_drawing(&key, whole) {
+                            crate::vector::paint_whole(image, qr_at, window);
+                        }
+                    } else if let Some(whole) = whole() {
+                        let now = with_code(&look.link, |c| bloom_image(c, &whole, ink, bloom));
+                        if let Some(image) = now.flatten() {
+                            crate::vector::paint_animated("qr-bloom", qr_at, &image, window);
+                        }
+                        crate::repaint::after_ms(16);
+                    }
+                    if let Some(logo) = logo_image(l.logo.2, ink, ms) {
+                        let at = (at.0 + l.logo.0, at.1 + l.logo.1);
+                        crate::vector::paint_animated("qr-logo", at, &logo, window);
+                        crate::repaint::after_ms(if ms < FLY_IN_MS { 16 } else { 33 });
+                    }
+                },
+            )
+        };
+        let whole = |d: gpui::Canvas<()>| d.absolute().top_0().left_0().size_full();
         let picture = |image: Option<Arc<RenderImage>>| behind(image);
+
         let button =
             |id: &'static str,
              glyph,
-             act: fn(&mut Self, &Window, &mut Context<Self>),
-             cx: &mut _| { self.qr_button_round(id, glyph, &look, act, window, cx) };
+             act: fn(&mut Self, &mut Window, &mut Context<Self>),
+             cx: &mut _| { self.qr_button_round(id, glyph, palette, act, window, cx) };
         let close = button(
             "qr-close",
             Icon::BoxButtonClose,
@@ -370,10 +772,7 @@ impl MainView {
             |this, _, _| this.show_toast("This is not available yet.", None),
             cx,
         );
-        let copy = self
-            .qr_button_round("qr-copy", Icon::MenuCopy, &look, Self::copy_qr, window, cx)
-            .bottom(px(BUTTON_SKIP))
-            .left(px(BUTTON_SKIP));
+        let copy = button("qr-copy", Icon::MenuCopy, Self::copy_qr, cx);
         div()
             .id("layer-box")
             .occlude()
@@ -383,23 +782,43 @@ impl MainView {
             .h(gpui::px(h))
             .rounded(px(BOX_RADIUS))
             .shadow(box_shadow())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .children(picture(back))
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .overflow_hidden()
-                    .children(symbols.into_iter().flatten())
-                    .children(gifts.into_iter().flatten()),
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+                    this.info
+                        .qr
+                        .borrow_mut()
+                        .motion
+                        .press(style_point(e.position));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
             )
-            .children(picture(front))
+            .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, cx| {
+                let mut state = this.info.qr.borrow_mut();
+                if state.motion.dragged() {
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        state.motion.drag(style_point(e.position));
+                    } else {
+                        state.motion.release();
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::qr_released))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::qr_released))
+            .child(whole(field))
+            .children(picture(card))
+            .child(whole(code))
             .child(close.top(px(BUTTON_SKIP)).right(px(BUTTON_SKIP)))
-            .child(copy)
+            .child(copy.bottom(px(BUTTON_SKIP)).left(px(BUTTON_SKIP)))
             .child(share.bottom(px(BUTTON_SKIP)).right(px(BUTTON_SKIP)))
             .into_any_element()
+    }
+
+    fn qr_released(&mut self, _: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.info.qr.borrow_mut().motion.release();
+        cx.notify();
     }
 
     /// A button of glass.
@@ -407,23 +826,18 @@ impl MainView {
         &self,
         id: &'static str,
         glyph: Icon,
-        look: &Look,
-        act: fn(&mut Self, &Window, &mut Context<Self>),
+        palette: Colors,
+        act: fn(&mut Self, &mut Window, &mut Context<Self>),
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let light = luminance(look.edge) > 0.18;
-        let fg = if light {
-            tdr_theme::Color(ink(look.edge) << 8 | 0xff)
-        } else {
-            self.palette().video_play_icon_fg
-        };
-        let glass = if light { 0.35 } else { 0.16 };
+        let fg = tdr_theme::Color(palette.foreground << 8 | 0xff);
         div()
             .absolute()
             .size(px(BUTTON))
             .rounded(px(BUTTON / 2.))
-            .bg(gpui::hsla(0., 0., 1., glass))
+            .bg(gpui::hsla(0., 0., 1., palette.glass as f32 / 100.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(self.icon_button(
                 id,
                 glyph,
@@ -433,7 +847,7 @@ impl MainView {
                 (fg, fg),
                 window,
                 cx,
-                move |this, window, cx| act(this, window, cx),
+                act,
             ))
     }
 
@@ -444,11 +858,13 @@ impl MainView {
         }
     }
 
-    fn copy_qr(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some((look, ..)) = self.qr_peer().and_then(|peer| self.qr_look(peer, window)) else {
+    fn copy_qr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((look, around)) = self.qr_peer().and_then(|peer| self.qr_look(peer)) else {
             return;
         };
-        if let Some(png) = whole_picture(&look) {
+        let offset = self.info.qr.borrow().motion.offset();
+        let screen = scale::get();
+        if let Some(png) = whole_picture(&look, &around, offset, screen, Some(window)) {
             let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, png);
             cx.write_to_clipboard(ClipboardItem::new_image(&image));
             self.show_toast("QR Code copied to clipboard.", Some(ToastIcon::Copy));
@@ -457,37 +873,117 @@ impl MainView {
     }
 }
 
+fn style_point(at: gpui::Point<gpui::Pixels>) -> (f32, f32) {
+    (f32::from(at.x), f32::from(at.y))
+}
+
+fn device_origin(bounds: gpui::Bounds<gpui::Pixels>) -> (f32, f32) {
+    let k = scale::get();
+    (
+        (f32::from(bounds.origin.x) * k).round(),
+        (f32::from(bounds.origin.y) * k).round(),
+    )
+}
+
+impl QrBox {
+    /// The colors and what stands round the card, as they are now.
+    fn frame(
+        &mut self,
+        look: &Look,
+        around: &Around,
+        ms: f32,
+        k: f32,
+        window: &mut Window,
+    ) -> Option<Pixmap> {
+        let still = *around == Around::Nothing || crate::repaint::paused();
+        let quick = self.motion.advance(still);
+        let size = ((WIDTH * k).round() as u32, (HEIGHT * k).round() as u32);
+        let l = layout(k, ((WIDTH - CARD) / 2., CARD_TOP));
+        let middle = (l.card.0 + l.card.2 / 2., l.card.1 + l.card.3 / 2.);
+        if !matches!(&self.background, Some((of, at, _)) if of == look && *at == size) {
+            let made = background(look, size, middle, CARD * REACH * k)?;
+            self.background = Some((look.clone(), size, made));
+        }
+        let mut out = self.background.as_ref()?.2.clone();
+        let offset = self.motion.offset();
+        let area = Area {
+            size: (WIDTH, HEIGHT),
+            card: (
+                (WIDTH - CARD) / 2.,
+                CARD_TOP,
+                CARD,
+                (CARD * CARD_HEIGHT).round(),
+            ),
+            origin: (middle.0 / k + offset.0, middle.1 / k + offset.1),
+        };
+        let times = (ms, ms / 1000.);
+        let entering = paint_field(
+            &mut out,
+            around,
+            &area,
+            &mut self.ready,
+            times,
+            k,
+            k,
+            window,
+        );
+        if *around != Around::Nothing {
+            crate::repaint::after_ms(if quick || entering { 16 } else { 33 });
+        }
+        round_corners(&mut out, BOX_RADIUS * k);
+        Some(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn ink_is_read_on_white() {
-        for edge in [0x4a_b8_c9, 0xff_ff_ff, 0x0e_0f_0f, 0xff_d0_10, 0x33_66_ff] {
-            let contrast = 1.05 / (luminance(ink(edge)) + 0.05);
-            assert!(contrast >= INK_CONTRAST - 0.05, "{edge:x}: {contrast}");
+    fn look() -> Look {
+        Look {
+            link: "https://t.me/example".into(),
+            name: "@EXAMPLE".into(),
+            center: 0x5f_c8_d0,
+            edge: 0x4a_b8_c9,
         }
-        // The hue stays.
-        let [_, r, g, b] = ink(0x4a_b8_c9).to_be_bytes();
-        assert!(b >= g && g > r);
+    }
+
+    #[test]
+    fn the_name_is_in_the_middle() {
+        let k = 2.;
+        let l = layout(k, (0., 0.));
+        let mut out = Pixmap::new(l.card.2 as u32, l.card.3 as u32).unwrap();
+        paint_name(&mut out, &look(), &l, 0, k);
+        let w = out.width() as usize;
+        let columns: Vec<usize> = (out.pixels().iter().enumerate())
+            .filter(|(_, p)| p.alpha() > 128)
+            .map(|(i, _)| i % w)
+            .collect();
+        let (from, till) = (
+            *columns.iter().min().unwrap(),
+            *columns.iter().max().unwrap(),
+        );
+        assert!(
+            (from as i32 - (w - 1 - till) as i32).abs() <= 8,
+            "{from} {till} {w}"
+        );
+    }
+
+    #[test]
+    fn long_names_take_two_lines() {
+        assert_eq!(fit_name("@BOB", 252., 60.).0, 36.);
+        let (size, lines) = fit_name("@WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW", 252., 60.);
+        assert_eq!(lines.len(), 2);
+        assert!((NAME_MIN..=23.).contains(&size));
     }
 
     #[test]
     fn the_code_is_drawn() {
-        let look = Look {
-            link: "https://t.me/example".into(),
-            name: "@EXAMPLE".into(),
-            size: 30,
-            wide: 1500,
-            center: 0x4a_b8_c9,
-            edge: 0x3a_98_a9,
-        };
-        let png = whole_picture(&look).unwrap();
+        let png = whole_picture(&look(), &Around::Nothing, (0., 0.), 1., None).unwrap();
         let picture = image::load_from_memory(&png).unwrap().to_rgb8();
-        // Read as a camera would: dark and light modules in the first finder.
-        let left = (((WIDTH - CARD * QR_SIDE) / 2.) * 2.) as u32 + 6;
-        let top = ((CARD_TOP + CARD * QR_TOP - 36.) * 2.) as u32 + 60;
-        let dark = picture.get_pixel(left, top);
+        // The corner square of the code: dark on white.
+        let l = layout(IMAGE_SCALE, (51., 51.));
+        let dark = picture.get_pixel(l.qr.0 as u32 + 6, l.qr.1 as u32 + 60);
         assert!(dark[0] < 120, "{dark:?}");
         if let Ok(path) = std::env::var("QR_PNG") {
             std::fs::write(path, png).unwrap();

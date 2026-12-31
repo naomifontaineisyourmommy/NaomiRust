@@ -16,7 +16,7 @@ use tdr_data::tdr_tl::{enums, functions};
 use tdr_data::{convert, describe};
 use tokio::sync::mpsc;
 
-use super::{Answer, Got, ProfileKey, Request, cached_members, migrated_from, or_log};
+use super::{Answer, Got, ProfileKey, Request, by_name, cached_members, migrated_from, or_log};
 use crate::bridge::{ChatKind, Command, Context, DialogItem, Update};
 
 /// The account's connection, once there is one.
@@ -39,7 +39,9 @@ pub fn takes(request: &Request) -> bool {
         Request::Open(_)
             | Request::Gifts { .. }
             | Request::Posts { .. }
+            | Request::Albums(..)
             | Request::Traits(_)
+            | Request::QrBackdrops
             | Request::Value(_)
             | Request::Photos(_)
             | Request::Common(_)
@@ -99,7 +101,7 @@ struct Reader {
     tx: mpsc::UnboundedSender<Update>,
     /// Where the next page of the gifts, of the stories begins.
     gifts: HashMap<(PeerKey, GiftsFilter), String>,
-    posts: HashMap<PeerKey, i32>,
+    posts: HashMap<(PeerKey, gifts::PostsOf), i32>,
     /// Whose full info was asked for in this run.
     preloaded: HashSet<PeerKey>,
     colors_asked: bool,
@@ -179,17 +181,26 @@ impl Reader {
                     });
                 }
             }
-            Request::Posts { peer, more } => {
-                let after = match self.posts.remove(&peer) {
+            Request::Albums(peer) => {
+                if let Some(input) = profile::input_peer(store, peer) {
+                    self.spawn(back, async move {
+                        let found = gifts::albums(&client, input).await;
+                        Some(Got::Albums(peer, or_log("albums", found)?))
+                    });
+                }
+            }
+            Request::Posts { peer, of, more } => {
+                let after = match self.posts.remove(&(peer, of)) {
                     Some(next) if more => next,
                     None if more => return,
                     _ => 0,
                 };
                 if let Some(input) = profile::input_peer(store, peer) {
                     self.spawn(back, async move {
-                        let found = gifts::posts(&client, input, after).await;
+                        let found = gifts::posts(&client, input, of, after).await;
                         Some(Got::Posts {
                             peer,
+                            of,
                             more,
                             found: or_log("posts", found),
                         })
@@ -225,6 +236,10 @@ impl Reader {
             }),
             Request::TonConfig => self.spawn(back, async move {
                 or_log("ton config", profile::ton_config(&client).await).map(Got::TonConfig)
+            }),
+            Request::QrBackdrops => self.spawn(back, async move {
+                let found = profile::share_backdrops(&client).await;
+                Some(Got::QrBackdrops(or_log("qr backdrops", found)?))
             }),
             Request::Traits(kind) => self.spawn(back, async move {
                 let found = gifts::traits(&client, kind).await;
@@ -339,11 +354,10 @@ impl Reader {
             let old = migrated_from(store, peer)
                 .filter(|_| whole)
                 .and_then(|p| profile::input_peer(store, p));
-            let me = matches!(input, enums::InputPeer::InputPeerSelf);
             let (client, from) = (client.clone(), input.clone());
             self.spawn(back, async move {
                 let saved = async {
-                    match whole && !me {
+                    match whole {
                         true => profile::saved_from(&client, from, "", 0).await.ok(),
                         false => None,
                     }
@@ -453,7 +467,7 @@ impl Reader {
                 let list = (found.list.iter())
                     .filter_map(|(peer, date)| {
                         let item = items.iter().find(|i| i.peer == *peer)?;
-                        Some((item.clone(), *date))
+                        Some((by_name(store, item.clone()), *date))
                     })
                     .collect();
                 self.answer(Answer::Voters {
@@ -493,13 +507,20 @@ impl Reader {
                     next,
                 });
             }
-            Got::Posts { peer, more, found } => {
+            Got::Albums(peer, list) => self.answer(Answer::Albums(peer, list)),
+            Got::Posts {
+                peer,
+                of,
+                more,
+                found,
+            } => {
                 let found = found.unwrap_or_default();
                 if let Some(after) = found.next {
-                    self.posts.insert(peer, after);
+                    self.posts.insert((peer, of), after);
                 }
                 self.answer(Answer::Posts {
                     peer,
+                    of,
                     more,
                     next: found.next.is_some(),
                     list: found.list,
@@ -530,6 +551,7 @@ impl Reader {
                 self.answer(Answer::Bought(item, found));
             }
             Got::TonConfig(config) => self.answer(Answer::TonConfig(config)),
+            Got::QrBackdrops(list) => self.answer(Answer::QrBackdrops(list)),
             Got::Traits(kind, traits, docs) => {
                 docs.iter().for_each(crate::bridge::know_document);
                 self.answer(Answer::Traits(kind, Arc::new(traits)));

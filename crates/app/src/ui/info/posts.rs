@@ -7,13 +7,13 @@ use std::time::Instant;
 use gpui::{AnyElement, Context, FontWeight};
 use gpui::{
     Corners, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
+    StatefulInteractiveElement, Styled, Window, canvas, div, prelude::FluentBuilder,
 };
-use tdr_data::gifts::Post;
+use tdr_data::gifts::{Post, PostsOf};
 use tdr_data::media::MediaView;
 use tdr_data::tdr_storage::PeerKey;
 
-use super::{InfoPage, ListAct, Place};
+use super::{Entry, InfoPage, ListAct, Place, words};
 use crate::bridge::profile::Request;
 use crate::icons::{Icon, icon};
 use crate::popup_menu::{Entry as MenuEntry, MenuAction, PopupMenu};
@@ -30,6 +30,13 @@ const LEFT: f32 = 3.;
 const FONT: f32 = 13.;
 const PILL: f32 = 5.;
 const PILL_RADIUS: f32 = 10.;
+/// `infoMediaMargin`'s top with `infoMediaSkip`.
+const MARGIN_TOP: f32 = 8.;
+/// `giftListAbout`, its margin.
+const ABOUT_FONT: f32 = 14.;
+const ABOUT_SKIP: f32 = 24.;
+/// The tab that makes an album.
+const ADD_ALBUM: i32 = -1;
 
 #[derive(Default)]
 pub(super) struct PostList {
@@ -37,6 +44,7 @@ pub(super) struct PostList {
     pub(super) total: i32,
     pub(super) next: bool,
     pub(super) loading: bool,
+    pub(super) loaded: bool,
     /// Where the page was, since when it stands, since when the date is there.
     pub(super) moved: Cell<Option<(f32, Instant, Option<Instant>)>>,
 }
@@ -56,29 +64,138 @@ fn columns(width: f32) -> (usize, f32) {
 }
 
 impl MainView {
-    pub(super) fn ask_posts(&mut self, peer: PeerKey, more: bool) {
-        let posts = self.info.posts.entry(peer).or_default();
+    pub(super) fn ask_posts(&mut self, (peer, of): (PeerKey, PostsOf), more: bool) {
+        let posts = self.info.posts.entry((peer, of)).or_default();
         if posts.loading {
             return;
         }
         posts.loading = true;
-        self.send_profile(Request::Posts { peer, more });
+        self.send_profile(Request::Posts { peer, of, more });
     }
 
     pub(super) fn posts_page(
         &self,
         place: Place,
-        peer: PeerKey,
+        entry: &Entry,
+        width: f32,
+        viewport: (f32, f32),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let archive = matches!(entry.page, InfoPage::Posts(_, PostsOf::Archive));
+        let tabs = (!archive)
+            .then(|| self.album_tabs(place, entry, false, width, window, cx))
+            .flatten();
+        let about = archive.then(|| self.archive_about(width, window));
+        div()
+            .w(gpui::px(width))
+            .min_h(gpui::px(viewport.1))
+            .flex()
+            .flex_col()
+            .children(about)
+            .children(tabs)
+            .child(self.posts_list(place, entry, width, viewport, window, cx))
+    }
+
+    /// `createAboutArchive`.
+    fn archive_about(&self, width: f32, window: &Window) -> Div {
+        let p = self.palette();
+        let text = "Only you can see archived stories unless you choose to post them to your \
+                    profile.";
+        let lines = words::Lines {
+            size: FONT,
+            height: 18.,
+            room: width - 2. * lg(22.),
+            centered: true,
+            similar: false,
+        };
+        div()
+            .flex_none()
+            .px(px(22.))
+            .py(px(12.))
+            .bg(c(p.box_divider_bg))
+            .text_color(c(p.window_sub_text_fg))
+            .child(words::text(
+                "stories-archive",
+                &[words::Run::new(text)],
+                lines,
+                window,
+            ))
+    }
+
+    /// The albums of the stories and "+Add Album" (`refreshAlbumsTabs`).
+    pub(super) fn album_tabs(
+        &self,
+        place: Place,
+        entry: &Entry,
+        add: bool,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (peer, _) = entry.posts()?;
+        let albums = self.info.albums.get(&peer).map_or(&[][..], Vec::as_slice);
+        if albums.is_empty() && !add {
+            return None;
+        }
+        let mut tabs = Vec::new();
+        if !albums.is_empty() {
+            tabs.push((0, None, "All Stories".to_string()));
+            tabs.extend(albums.iter().map(|a| (a.id, None, a.title.clone())));
+        }
+        if add {
+            tabs.push((ADD_ALBUM, None, "+Add Album".to_string()));
+        }
+        let strip = self.sub_tabs(
+            ("albums", place, self.palette().box_divider_bg),
+            tabs,
+            entry.album,
+            width,
+            window,
+            cx,
+            move |this, id| {
+                if id == ADD_ALBUM {
+                    this.show_toast("This is not available yet.", None);
+                    return;
+                }
+                if let Some(entry) = this.info.stack_mut(place).pages.last_mut()
+                    && entry.album != id
+                {
+                    entry.album = id;
+                    this.page_opened(place);
+                }
+            },
+        );
+        Some(strip)
+    }
+
+    /// The stories of the page in their rows.
+    pub(super) fn posts_list(
+        &self,
+        place: Place,
+        entry: &Entry,
         width: f32,
         (offset, view): (f32, f32),
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let Some(posts) = self.info.posts.get(&peer) else {
-            return div().h(gpui::px(view));
+        let offset = offset - entry.list_top.get();
+        let posts = entry.posts().and_then(|of| self.info.posts.get(&of));
+        let Some(posts) = posts.filter(|p| p.loaded) else {
+            return div().h(px(80.));
         };
         if posts.list.is_empty() {
-            return div().h(gpui::px(view));
+            let mine = matches!(entry.page, InfoPage::Mine(_));
+            let font = scale::font(ABOUT_FONT);
+            return div()
+                .w_full()
+                .py(px(ABOUT_SKIP))
+                .flex()
+                .justify_center()
+                .text_size(font.size)
+                .line_height(font.line_height())
+                .text_color(c(self.palette().window_sub_text_fg))
+                .children(mine.then_some("Your stories will be here."));
         }
         let (count, side) = columns(width);
         let skip = lg(SKIP);
@@ -86,12 +203,35 @@ impl MainView {
         let rows = posts.list.len().div_ceil(count);
         // Only what is on the screen.
         let from = ((offset / step).floor().max(1.) as usize - 1) * count;
-        let till = ((((offset + view) / step).ceil() as usize + 1) * count).min(posts.list.len());
+        let till =
+            ((((offset + view) / step).ceil().max(0.) as usize + 1) * count).min(posts.list.len());
         let left = ((width - (side + skip) * count as f32 + skip) / 2.).floor();
+        // Where they are in the content: known a frame later.
+        let (top, scroll) = (entry.list_top.clone(), entry.scroll.clone());
+        let me = cx.entity().downgrade();
+        let measure = canvas(
+            move |bounds, _, cx| {
+                let at = f32::from(bounds.origin.y)
+                    - f32::from(scroll.bounds().origin.y)
+                    - f32::from(scroll.offset().y);
+                if (top.replace(at) - at).abs() > 1. {
+                    cx.defer(move |cx| {
+                        let _ = me.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
         div()
             .relative()
+            .flex_none()
+            .mt(px(MARGIN_TOP))
             .w(gpui::px(width))
-            .h(gpui::px((rows as f32 * step).max(view)))
+            .h(gpui::px(rows as f32 * step))
             .children((from.min(till)..till).map(|i| {
                 let at = (
                     left + (i % count) as f32 * (side + skip),
@@ -99,18 +239,19 @@ impl MainView {
                 );
                 self.post_cell(place, &posts.list[i], at, (side, step - skip), window, cx)
             }))
+            .child(measure)
     }
 
     /// The day of the stories at the top, over them while the page moves
     /// (`ListWidget`'s floating date).
     pub(super) fn posts_date(
         &self,
-        peer: PeerKey,
+        of: (PeerKey, PostsOf),
         width: f32,
         offset: f32,
         window: &Window,
     ) -> Option<Div> {
-        let posts = self.info.posts.get(&peer)?;
+        let posts = self.info.posts.get(&of)?;
         let now = Instant::now();
         let ms = |t: Instant| (now - t).as_secs_f32() * 1000.;
         let (at, stood, shown) = posts.moved.get().unwrap_or((offset, now, None));
@@ -246,12 +387,12 @@ impl MainView {
     }
 
     /// "N posts", the first of the shared media (`AddStoriesButton`).
-    pub(super) fn posts_total(&self, peer: PeerKey) -> i32 {
-        self.info.posts.get(&peer).map_or(0, |p| p.total)
+    pub(super) fn posts_total(&self, of: (PeerKey, PostsOf)) -> i32 {
+        self.info.posts.get(&of).map_or(0, |p| p.total)
     }
 
     pub(super) fn open_posts(&mut self, place: Place, peer: PeerKey, cx: &mut Context<Self>) {
-        self.push_page(place, InfoPage::Posts(peer), cx);
+        self.push_page(place, InfoPage::Posts(peer, PostsOf::Saved), cx);
     }
 }
 

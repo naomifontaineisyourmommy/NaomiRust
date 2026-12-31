@@ -33,6 +33,9 @@ static SHOW_DOWNLOAD_SIZES: AtomicBool = AtomicBool::new(true);
 /// "Share files between accounts": what one account downloaded is used by the
 /// others. On by default.
 static SHARE_FILES: AtomicBool = AtomicBool::new(true);
+/// "Animated stickers on GRAM card". On by default; the original
+/// shows their first frames.
+static ANIMATED_CARD_STICKERS: AtomicBool = AtomicBool::new(true);
 
 /// `kScaleMin`, `kScaleMax` (`MaxScaleForRatio(1)`), percent.
 pub const SCALE_MIN: u32 = 50;
@@ -97,6 +100,7 @@ pub fn load(demo: bool) {
             "open_links_silently" => OPEN_LINKS_SILENTLY.store(on, Ordering::Relaxed),
             "show_download_sizes" => SHOW_DOWNLOAD_SIZES.store(on, Ordering::Relaxed),
             "share_files" => SHARE_FILES.store(on, Ordering::Relaxed),
+            "animated_card_stickers" => ANIMATED_CARD_STICKERS.store(on, Ordering::Relaxed),
             "interface_scale" => {
                 let percent = check_scale(value.trim().parse().unwrap_or(0));
                 INTERFACE_SCALE.store(percent, Ordering::Relaxed);
@@ -116,7 +120,7 @@ fn save() {
         "highlight_mono={}\nkeep_local_drafts={}\ntranscript_glow={}\n\
          all_media_in_downloads={}\nhide_third_party_verification={}\nhide_news={}\n\
          menu_skips_muted={}\nopen_links_silently={}\nshow_download_sizes={}\nshare_files={}\n\
-         interface_scale={}\n",
+         interface_scale={}\nanimated_card_stickers={}\n",
         u8::from(highlight_mono()),
         u8::from(keep_local_drafts()),
         u8::from(transcript_glow()),
@@ -128,6 +132,7 @@ fn save() {
         u8::from(show_download_sizes()),
         u8::from(share_files()),
         interface_scale(),
+        u8::from(animated_card_stickers()),
     );
     if let Err(e) = tdr_api::write_atomic(&path(), text.as_bytes()) {
         tracing::error!("settings: {e}");
@@ -160,6 +165,15 @@ pub fn transcript_glow() -> bool {
 
 pub fn set_transcript_glow(on: bool) {
     TRANSCRIPT_GLOW.store(on, Ordering::Relaxed);
+    save();
+}
+
+pub fn animated_card_stickers() -> bool {
+    ANIMATED_CARD_STICKERS.load(Ordering::Relaxed)
+}
+
+pub fn set_animated_card_stickers(on: bool) {
+    ANIMATED_CARD_STICKERS.store(on, Ordering::Relaxed);
     save();
 }
 

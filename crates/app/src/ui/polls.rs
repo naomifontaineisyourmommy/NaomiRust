@@ -487,7 +487,7 @@ impl PollPlan {
         } else {
             0.
         };
-        let text = present::count_short(a.voters);
+        let text = present::count_decimal(a.voters);
         text_width(window, &text, FONT, FontWeight::NORMAL).ceil() + pics
     }
 
@@ -499,11 +499,15 @@ impl PollPlan {
     fn targets(&self) -> Vec<Shown> {
         let poll = &self.poll;
         let votes: Vec<i32> = poll.answers.iter().map(|a| a.voters).collect();
-        let max = votes.iter().copied().max().unwrap_or(0).max(1) as f32;
         let percents = tdr_data::polls::percents(&votes, poll.total_voters);
         let shown = if self.show_votes { 1. } else { 0. };
-        (votes.iter().zip(percents))
-            .map(|(v, percent)| (percent as f32 * shown, *v as f32 / max * shown, shown))
+        percents
+            .into_iter()
+            .map(|percent| {
+                // `answer.filling`: of all the votes, not of the most chosen.
+                let share = percent as f32 / 100.;
+                (percent as f32 * shown, share * shown, shown)
+            })
             .collect()
     }
 }
@@ -1072,7 +1076,7 @@ impl MainView {
         );
         let text_h = row.lines.len() as f32 * line;
         if answer.voters > 0 {
-            let text = present::count_short(answer.voters);
+            let text = present::count_decimal(answer.voters);
             let own = plan.votes_width(answer, window);
             let right = aleft + text_w - lg(FILLING_RIGHT);
             let y = top + text_h - if row.below { 0. } else { line };
@@ -1191,7 +1195,7 @@ impl MainView {
                         .rounded_full()
                         .bg(c(bubble))
                         .p(gpui::px(line))
-                        .child(self.chat_userpic(size, item))
+                        .child(self.own_userpic(size, item))
                         .into_any_element(),
                 )
             })
@@ -1285,7 +1289,9 @@ impl MainView {
         } else if plan.show_votes
             && let Some(a) = poll.answers.iter().find(|a| a.option == option)
         {
-            self.show_toast(&votes_text(poll, a.voters, true), None);
+            // `elementShowTooltip`: at the top of the messages.
+            let text = votes_text(poll, a.voters, true);
+            self.text_ui.toast = Some(crate::toast::Toast::info(text));
         }
     }
 
@@ -1476,6 +1482,16 @@ impl MainView {
     }
 
     /// The messages came anew: their polls are not older than what we know.
+    /// Those shown again from before don't take the place of what came since.
+    pub(super) fn polls_shown(&mut self, list: &[crate::bridge::MessageItem]) {
+        for m in list {
+            if let Some(tdr_data::media::MediaView::Poll(poll)) = m.media_view.as_deref() {
+                let now = self.polls.now.entry(poll.id);
+                now.or_insert_with(|| poll.clone());
+            }
+        }
+    }
+
     pub(super) fn polls_came(&mut self, list: &[crate::bridge::MessageItem]) {
         for m in list {
             if let Some(tdr_data::media::MediaView::Poll(poll)) = m.media_view.as_deref() {

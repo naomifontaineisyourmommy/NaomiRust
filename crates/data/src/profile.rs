@@ -203,6 +203,85 @@ impl WalletCard {
     }
 }
 
+/// An emoji round a QR code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShareEmoji {
+    Emoji(String),
+    Custom(i64),
+}
+
+/// A collectible round a QR code, colors as `0xRRGGBB`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareGift {
+    pub model: i64,
+    pub pattern: i64,
+    pub center: u32,
+    pub edge: u32,
+    pub pattern_color: u32,
+}
+
+/// The theme of a profile's QR code (`Data::ShareTheme`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShareTheme {
+    /// One of `share_backdrops`.
+    pub backdrop: Option<i32>,
+    pub emoji: Vec<ShareEmoji>,
+    pub gift: Option<ShareGift>,
+}
+
+fn share_theme(
+    theme: Option<&enums::ShareTheme>,
+    docs: &mut Vec<enums::Document>,
+) -> Option<ShareTheme> {
+    match theme? {
+        enums::ShareTheme::Default | enums::ShareTheme::InputShareThemeGift(_) => None,
+        enums::ShareTheme::EmojiBackdrop(t) => Some(ShareTheme {
+            backdrop: t.backdrop_id,
+            emoji: (t.emojis.iter().flatten())
+                .filter_map(|r| match r {
+                    enums::Reaction::Emoji(e) => Some(ShareEmoji::Emoji(e.emoticon.clone())),
+                    enums::Reaction::CustomEmoji(e) => Some(ShareEmoji::Custom(e.document_id)),
+                    _ => None,
+                })
+                .collect(),
+            gift: None,
+        }),
+        enums::ShareTheme::Gift(t) => {
+            let enums::StarGift::Unique(gift) = &t.stargift else {
+                return None;
+            };
+            let gift = crate::gifts::unique(gift, docs)?;
+            Some(ShareTheme {
+                gift: Some(ShareGift {
+                    model: gift.model.doc,
+                    pattern: gift.symbol.doc,
+                    center: gift.backdrop.center,
+                    edge: gift.backdrop.edge,
+                    pattern_color: gift.backdrop.pattern,
+                }),
+                ..Default::default()
+            })
+        }
+    }
+}
+
+/// The colors a QR code can have: the id, the middle's, the edge's
+/// (`messages.getShareThemeBackdrops`).
+pub async fn share_backdrops(client: &Client) -> Result<Vec<(i32, u32, u32)>> {
+    let request = functions::messages::GetShareThemeBackdrops { hash: 0 };
+    let color = |c: i32| c as u32 & 0xff_ffff;
+    Ok(match client.invoke(&request).await? {
+        enums::ShareThemeBackdrops::NotModified => Vec::new(),
+        enums::ShareThemeBackdrops::ShareThemeBackdrops(list) => (list.backdrops.iter())
+            .map(
+                |enums::ShareThemeBackdropOption::ShareThemeBackdropOption(o)| {
+                    (o.backdrop_id, color(o.center_color), color(o.edge_color))
+                },
+            )
+            .collect(),
+    })
+}
+
 /// The details of a profile, from the peer's own object and its full info.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Profile {
@@ -240,6 +319,8 @@ pub struct Profile {
     pub pattern: Option<i64>,
     pub rating: Option<Rating>,
     pub collectible: Option<Collectible>,
+    /// How its QR code looks; `None`: as all do.
+    pub share_theme: Option<ShareTheme>,
     pub wallet: Option<WalletCard>,
     /// The song under the name.
     pub music: Option<Box<DocRef>>,
@@ -411,6 +492,7 @@ pub fn profile(row: &PeerRow, full: &Option<(i32, Vec<u8>)>) -> Profile {
                     out.linked_chat = f.linked_chat_id;
                     out.gifts = f.stargifts_count.unwrap_or(0);
                     out.stories = f.stories_pinned_available;
+                    out.share_theme = share_theme(f.share_theme.as_ref(), &mut out.docs);
                     out.verified_by = verified_by(f.bot_verification.as_ref());
                     out.photo = photo_ref(&f.chat_photo);
                     if let Some(enums::ChannelLocation::ChannelLocation(l)) = &f.location {
@@ -465,6 +547,7 @@ fn can_add_members(chat: &enums::Chat) -> bool {
 
 fn user_details(out: &mut Profile, f: &types::UserFull) {
     out.full = true;
+    out.share_theme = share_theme(f.share_theme.as_ref(), &mut out.docs);
     out.about = f.about.clone().unwrap_or_default();
     out.photo = [&f.personal_photo, &f.profile_photo, &f.fallback_photo]
         .into_iter()
@@ -822,7 +905,9 @@ pub async fn counts(client: &Client, peer: enums::InputPeer, topic: Option<i32>)
         if exact[i] && Some(i) != polls {
             continue;
         }
-        let narrow = (topic, filter.tl(), 1);
+        // Asked for one message, the server miscounts them too: a whole page.
+        let limit = if Some(i) == polls { MEDIA_PAGE } else { 1 };
+        let narrow = (topic, filter.tl(), limit);
         let at = PageAt::Older(0);
         let found = crate::search::in_chat_filtered(client, peer.clone(), narrow, "", at).await?;
         out.set(filter, found.total);

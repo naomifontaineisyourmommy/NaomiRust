@@ -16,7 +16,8 @@ use tdr_data::media::PhotoRef;
 use tdr_data::tdr_storage::{PeerKey, PeerKind};
 
 use super::gifts::{CARD_RADIUS, behind, centered_words, gradient, pattern, sticker};
-use super::{MainView, Place};
+use super::words::{self, Lines, Run};
+use super::{Area, MainView, Place};
 use crate::bridge::profile::{ProfileKey, Request};
 use crate::icons::{self, Icon, icon};
 use crate::one_line::one_line;
@@ -56,8 +57,10 @@ const TRAIT_CARD: f32 = 108.;
 const TRAIT_STICKER: f32 = 64.;
 const TRAIT_NAME_TOP: f32 = 84.;
 const TRAIT_SKIP: f32 = 10.;
+const TRAIT_ROW_SKIP: f32 = 8.;
+const HIDDEN: &str = "Hidden User";
 const TAB_H: f32 = 34.;
-const TRAITS_LIST: f32 = 330.;
+const TRAITS_LIST: f32 = 460.;
 /// Random traits change this often.
 const RANDOM_MS: u128 = 3000;
 /// `shortInfoWidth`, `shortInfoCover`.
@@ -93,7 +96,7 @@ pub(in crate::ui) struct GiftBox {
     chosen: Chosen,
     since: Option<Instant>,
     scroll: ScrollHandle,
-    traits_scroll: ScrollHandle,
+    pub(in crate::ui) traits_scroll: ScrollHandle,
     hint: Option<(String, Point<Pixels>, Instant)>,
     /// Whose short profile is open, which photo of it.
     pub(super) short: Option<PeerKey>,
@@ -261,7 +264,7 @@ impl MainView {
         &self,
         width: f32,
         rows: Vec<(&'static str, AnyElement)>,
-        note: Option<AnyElement>,
+        note: Option<(AnyElement, bool)>,
         window: &Window,
     ) -> Div {
         let p = self.palette();
@@ -318,7 +321,8 @@ impl MainView {
                     ),
             );
         }
-        if let Some(note) = note {
+        // What is told of a collectible stands as the labels do.
+        if let Some((note, header)) = note {
             table = table.child(
                 div()
                     .w_full()
@@ -326,6 +330,8 @@ impl MainView {
                     .border_color(line)
                     .px(px(CELL.0))
                     .py(px(CELL.1))
+                    .rounded_b(px(TABLE_RADIUS))
+                    .when(header, |d| d.bg(c(p.window_bg_over)))
                     .text_color(c(p.window_fg))
                     .child(note),
             );
@@ -702,37 +708,50 @@ impl MainView {
                 .items_center()
                 .gap(px(6.))
                 .whitespace_nowrap()
-                .child(format!("~{}", crate::currency::format(*amount, currency)))
+                .child(match week_change(u.value_usd, u.value_week_ago_usd) {
+                    None => div().child(format!("~{}", crate::currency::format(*amount, currency))),
+                    Some(0) => div().child("0%"),
+                    Some(n) if n > 0 => {
+                        let good = c(p.settings_icon_bg2);
+                        div().text_color(good).child(format!("+{n}%"))
+                    }
+                    Some(n) => {
+                        let bad = c(p.attention_button_fg);
+                        div().text_color(bad).child(format!("\u{2212}{}%", -n))
+                    }
+                })
                 .child(more);
             rows.push(("Value", value.into_any_element()));
         }
         let _ = gift;
         let note = u.details.as_ref().map(|d| {
-            let name = |peer: PeerKey| {
-                self.chat_item(peer)
-                    .map_or_else(|| "Hidden User".to_string(), |c| c.name.clone())
+            let link = |peer: PeerKey| {
+                let name = self.chat_item(peer).map(|c| c.name.clone());
+                let view = cx.weak_entity();
+                let color = c(p.window_active_text_fg);
+                Run::new(name.unwrap_or_else(|| HIDDEN.into())).link(color, move |_, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.open_short_info(peer);
+                        cx.notify();
+                    });
+                })
             };
-            let date = value_date(d.date);
-            let mut parts = Vec::new();
+            let date = short_date(d.date);
+            let mut runs = Vec::new();
             match d.from {
                 Some(from) => {
-                    parts.push(("Gifted by ".to_string(), false));
-                    parts.push((name(from), true));
-                    parts.push((" to ".to_string(), false));
+                    runs.extend([Run::new("Gifted by "), link(from), Run::new(" to ")]);
                 }
-                None => parts.push(("Gifted to ".to_string(), false)),
+                None => runs.push(Run::new("Gifted to ")),
             }
-            parts.push((name(d.to), true));
-            parts.push(if d.message.is_empty() {
-                (format!(" on {date}."), false)
+            runs.push(link(d.to));
+            runs.push(Run::new(if d.message.is_empty() {
+                format!(" on {date}.")
             } else {
-                (
-                    format!(" on {date} with the comment \"{}\".", d.message),
-                    false,
-                )
-            });
-            let room = width - 2. * lg(TABLE_SIDE + CELL.0) - 4.;
-            centered_words(&parts, TABLE_FONT, 17., room, window).into_any_element()
+                format!(" on {date} with the comment \"{}\".", d.message)
+            }));
+            let text = words::text("gift-details", &runs, note_lines(width), window);
+            (text.into_any_element(), true)
         });
         // `AddUniqueGiftCover`'s last line: where the chain shows it.
         let on_chain = if u.address.is_empty() {
@@ -821,31 +840,30 @@ impl MainView {
             .child(
                 self.cover_line(TITLE_TOP, 16., FontWeight::SEMIBOLD)
                     .text_color(c(p.window_bold_fg))
-                    .child("Gift"),
-            )
-            .child(div().absolute().top_0().right_0().child(self.icon_button(
-                "gift-close",
-                Icon::BoxButtonClose,
-                (48., 48.),
-                None,
-                ((4., 4.), 40.),
-                (p.box_title_close_fg, p.box_title_close_fg_over),
-                window,
-                cx,
-                |this, _, _| this.layers.hide_layer(),
-            )));
+                    .child(if gift.num > 0 && !gift.title.is_empty() {
+                        let num = present::count_decimal(gift.num);
+                        format!("{} #{num}", gift.title)
+                    } else {
+                        "Gift".into()
+                    }),
+            );
         let mut rows: Vec<(&'static str, AnyElement)> = Vec::new();
         let from = (gift.from).and_then(|f| self.person_value("gift-from", f, lg(150.), cx));
         rows.push((
             "From",
-            from.unwrap_or_else(|| div().child("Hidden User").into_any_element()),
+            from.unwrap_or_else(|| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(self.hidden_userpic(USERPIC, window))
+                    .child(HIDDEN)
+                    .into_any_element()
+            }),
         ));
         if gift.date > 0 {
-            let (date, time) = present::short_date_and_time(gift.date);
-            rows.push((
-                "Date",
-                div().child(format!("{date} {time}")).into_any_element(),
-            ));
+            let date = super::nft::date_text(gift.date, "%b %-d, %Y at %H:%M");
+            rows.push(("Date", div().child(date).into_any_element()));
         }
         if gift.stars > 0 {
             rows.push((
@@ -862,15 +880,40 @@ impl MainView {
             rows.push(("Availability", div().child(text).into_any_element()));
         }
         let note = (!gift.message.is_empty()).then(|| {
-            let room = width - 2. * lg(TABLE_SIDE + CELL.0) - 4.;
-            let parts = [(gift.message.clone(), false)];
-            centered_words(&parts, TABLE_FONT, 17., room, window).into_any_element()
+            let runs = [Run::new(gift.message.clone())];
+            let text = words::text("gift-message", &runs, note_lines(width), window);
+            (text.into_any_element(), false)
         });
+        // `CreateCreditsTermsLabel`.
+        let view = cx.weak_entity();
+        let terms = [
+            Run::new("Review the "),
+            Run::new("Terms of Service").link(c(p.window_active_text_fg), move |_, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.open_web("https://telegram.org/tos/stars", cx);
+                });
+            }),
+            Run::new(" for Stars."),
+        ];
+        let lines = Lines {
+            size: 13.,
+            height: 18.,
+            room: width - 2. * lg(TABLE_SIDE),
+            centered: true,
+            similar: false,
+        };
+        let terms = div()
+            .px(px(TABLE_SIDE))
+            .pt(px(8.))
+            .pb(px(4.))
+            .text_color(c(p.window_sub_text_fg))
+            .child(words::text("gift-terms", &terms, lines, window));
         div()
             .flex()
             .flex_col()
             .child(cover)
             .child(self.gift_table(width, rows, note, window))
+            .child(terms)
     }
 
     // ----- What it is worth -----
@@ -940,7 +983,7 @@ impl MainView {
             ]
         } else {
             vec![
-                ("This is the average sale price of ".into(), false),
+                ("The average sale price of ".into(), false),
                 (u.title.clone(), true),
                 (
                     " gifts on Telegram and Fragment over the past month.".into(),
@@ -1243,16 +1286,22 @@ impl MainView {
                         ),
                 )
                 .child(
+                    // `mix(bg, fg, 0.3)`, its right end over the button's.
                     div()
                         .absolute()
-                        .right(gpui::px(-lg(2.)))
-                        .top(gpui::px(-line / 2.))
+                        .right(gpui::px(-lg(4.)))
+                        .top(gpui::px(-lg(10.)))
                         .px(px(4.))
                         .rounded_full()
-                        .bg(gpui::rgb(backdrop.edge))
+                        .bg(crate::ui::mix(
+                            gpui::rgb(backdrop.pattern),
+                            gpui::rgb(backdrop.text),
+                            0.3,
+                            1.,
+                        ))
                         .text_size(small.size)
                         .line_height(gpui::px(line))
-                        .text_color(gpui::rgb(backdrop.text))
+                        .text_color(c(p.video_play_icon_fg))
                         .child(percent),
                 )
         };
@@ -1286,14 +1335,14 @@ impl MainView {
         let shown = |m: &&Trait| m.crafted == state.crafted;
         let models: Vec<&Trait> = traits.models.iter().filter(shown).collect();
         let (count, what) = match state.tab {
-            Tab::Models if state.crafted => (models.len(), "crafted model"),
+            Tab::Models if state.crafted => (models.len(), "craftable model"),
             Tab::Models => (models.len(), "unique model"),
             Tab::Backdrops => (traits.backdrops.len(), "unique backdrop"),
             Tab::Symbols => (traits.symbols.len(), "unique symbol"),
         };
         let plural = if count == 1 { "" } else { "s" };
         let about = [
-            ("This collectible features ".to_string(), false),
+            ("This collection features ".to_string(), false),
             (count.to_string(), true),
             (format!(" {what}{plural}."), false),
         ];
@@ -1309,14 +1358,14 @@ impl MainView {
         let mut card = |index: usize,
                         key: String,
                         on: bool,
-                        b: &Backdrop,
+                        b: Option<&Backdrop>,
                         pics: (i64, i64),
                         name: &str,
                         percent: String,
                         set: Chosen| {
             let at = (
                 lg(PADDING_SIDE) + (index % 3) as f32 * (card_w + skip),
-                (index / 3) as f32 * (card_h + skip),
+                (index / 3) as f32 * (card_h + lg(TRAIT_ROW_SKIP)),
             );
             // Only the ones near the view.
             let from = -f32::from(state.traits_scroll.offset().y);
@@ -1350,8 +1399,8 @@ impl MainView {
                         ..chosen
                     };
                     let key = format!("trait-m-{}-{i}", m.doc);
-                    let pics = (m.doc, symbol.doc);
-                    card(k, key, on, backdrop, pics, &m.name, m.rarity.text(), set);
+                    let pics = (m.doc, 0);
+                    card(k, key, on, None, pics, &m.name, m.rarity.text(), set);
                 }
             }
             Tab::Symbols => {
@@ -1369,7 +1418,7 @@ impl MainView {
                         k,
                         key,
                         on,
-                        backdrop,
+                        Some(backdrop),
                         (0, m.doc),
                         &m.name,
                         m.rarity.text(),
@@ -1389,7 +1438,7 @@ impl MainView {
                     };
                     let key = format!("trait-b-{}", b.id);
                     let pics = (model.doc, symbol.doc);
-                    card(k, key, on, b, pics, &b.name, b.rarity.text(), set);
+                    card(k, key, on, Some(b), pics, &b.name, b.rarity.text(), set);
                 }
             }
         }
@@ -1397,18 +1446,16 @@ impl MainView {
         let crafted = state.crafted;
         let list = div()
             .id("traits-scroll")
-            .flex_shrink()
-            .min_h(px(120.))
-            .h(px(TRAITS_LIST))
+            .size_full()
             .overflow_y_scroll()
             .track_scroll(&state.traits_scroll)
             .child(
                 div()
                     .flex_none()
-                    .py(px(12.))
+                    .py(px(24.))
                     .px(px(20.))
                     .text_color(c(p.window_sub_text_fg))
-                    .child(centered_words(&about, 13., 18., width - lg(40.), window))
+                    .child(centered_words(&about, 14., 20., width - lg(40.), window))
                     .when(craftable, |d| {
                         let text = if crafted {
                             "View primary models \u{203a}"
@@ -1439,12 +1486,28 @@ impl MainView {
                     .relative()
                     .flex_none()
                     .w_full()
-                    .h(gpui::px((rows * (card_h + skip)).max(1.)))
+                    .h(gpui::px((rows * (card_h + lg(TRAIT_ROW_SKIP))).max(1.)))
                     .children(cards),
             );
         frame
             .child(cover)
-            .child(list)
+            .child(
+                div()
+                    .id("traits-area")
+                    .relative()
+                    .flex_shrink()
+                    .min_h(px(120.))
+                    .h(px(TRAITS_LIST))
+                    .bg(c(p.box_divider_bg))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.area_hovered(Area::Share, *hovered, cx);
+                    }))
+                    .on_scroll_wheel(cx.listener(|this, _, _, cx| {
+                        this.scrolled(Area::Share, cx);
+                    }))
+                    .child(list)
+                    .children(self.render_scrollbar(Area::Share, cx)),
+            )
             .child(self.trait_tabs(width, window, cx))
             .into_any_element()
     }
@@ -1454,7 +1517,7 @@ impl MainView {
         &self,
         key: String,
         on: bool,
-        backdrop: &Backdrop,
+        backdrop: Option<&Backdrop>,
         (picture, symbol): (i64, i64),
         (name, percent): (&str, String),
         (x, y): (f32, f32),
@@ -1465,17 +1528,15 @@ impl MainView {
     ) -> AnyElement {
         let p = self.palette();
         let id: SharedString = key.into();
-        let over = self.button_hovered.as_ref() == Some(&id);
-        let hover = id.clone();
         let side = lg(TRAIT_STICKER);
         let small = scale::font(12.);
-        let badge = scale::font(10.);
-        // A symbol is shown in the backdrop's color, in place of a model.
+        let badge = scale::font(12.);
+        // A symbol is shown white, in place of a model.
         let main = if picture != 0 {
-            sticker(picture, ((w - side) / 2., lg(16.)), side, over).into_any_element()
+            sticker(picture, ((w - side) / 2., lg(16.)), side, true).into_any_element()
         } else {
             let device = (side * scale::get()).round() as u32;
-            let color = gpui::Hsla::from(gpui::rgb(backdrop.pattern));
+            let color = gpui::white();
             div()
                 .absolute()
                 .left(gpui::px(((w - side) / 2.).round()))
@@ -1494,7 +1555,34 @@ impl MainView {
                 )
                 .into_any_element()
         };
-        let behind_symbol = if picture != 0 { symbol } else { 0 };
+        let white = c(p.video_play_icon_fg);
+        // `PaintGiftCardBackground` for a model: no backdrop.
+        let (name_fg, badge_bg, badge_fg) = match backdrop {
+            Some(b) => (white, gpui::rgb(b.pattern), white),
+            None if on => (
+                c(p.window_bold_fg),
+                c(p.window_bg_active),
+                c(p.window_fg_active),
+            ),
+            None => (
+                c(p.window_bold_fg),
+                c(p.window_bg_over),
+                c(p.window_sub_text_fg),
+            ),
+        };
+        let background = match backdrop {
+            Some(b) => self.gift_background(b, symbol, (w, h)),
+            None => vec![
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .rounded(px(CARD_RADIUS))
+                    .bg(c(p.window_bg))
+                    .into_any_element(),
+            ],
+        };
         div()
             .id(id)
             .absolute()
@@ -1504,7 +1592,7 @@ impl MainView {
             .h(gpui::px(h))
             .overflow_hidden()
             .cursor_pointer()
-            .children(self.gift_background(backdrop, behind_symbol, (w, h)))
+            .children(background)
             .child(main)
             .child(
                 div()
@@ -1517,7 +1605,7 @@ impl MainView {
                     .text_size(small.size)
                     .line_height(small.line_height())
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(p.video_play_icon_fg))
+                    .text_color(name_fg)
                     .child(fitted(name, 12., w - 2. * lg(6.), window)),
             )
             .child(
@@ -1525,13 +1613,12 @@ impl MainView {
                     .absolute()
                     .right(px(6.))
                     .top(px(6.))
-                    .px(px(5.))
-                    .rounded_full()
-                    .bg(gpui::rgb(backdrop.pattern))
+                    .px(px(4.))
+                    .rounded(px(CARD_RADIUS - 6.))
+                    .bg(badge_bg)
                     .text_size(badge.size)
                     .line_height(badge.line_height())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(p.video_play_icon_fg))
+                    .text_color(badge_fg)
                     .child(percent),
             )
             .when(on, |d| {
@@ -1546,15 +1633,19 @@ impl MainView {
                         .border(px(2.))
                         .border_color(c(p.box_bg)),
                 )
+                .when(backdrop.is_none(), |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .rounded(px(CARD_RADIUS))
+                            .border(px(2.))
+                            .border_color(c(p.window_bg_active)),
+                    )
+                })
             })
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered {
-                    this.button_hovered = Some(hover.clone());
-                } else if this.button_hovered.as_ref() == Some(&hover) {
-                    this.button_hovered = None;
-                }
-                cx.notify();
-            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.info.gift_box.chosen = set;
                 this.info.gift_box.since = Some(Instant::now());
@@ -1871,6 +1962,27 @@ fn stars_gradient() -> [(f32, tdr_theme::Color); 2] {
 /// "June 22, 2024".
 fn value_date(date: i32) -> String {
     present::day_of(date).map_or_else(String::new, |d| d.format("%B %-d, %Y").to_string())
+}
+
+/// The value's change in a week, percent (`MakeUniqueGiftValueLabel`); `None`: it is
+/// not known what it was.
+fn week_change(now: i64, was: i64) -> Option<i64> {
+    (was > 0).then(|| (100. * (now - was) as f64 / was as f64).round() as i64)
+}
+
+fn short_date(date: i32) -> String {
+    present::day_of(date).map_or_else(String::new, |d| d.format("%b %-d, %Y").to_string())
+}
+
+/// A text in the table under its rows.
+fn note_lines(width: f32) -> Lines {
+    Lines {
+        size: 13.,
+        height: 17.,
+        room: width - 2. * lg(TABLE_SIDE + CELL.0) - 4.,
+        centered: false,
+        similar: false,
+    }
 }
 
 /// A name cut with "…" where it doesn't fit.
