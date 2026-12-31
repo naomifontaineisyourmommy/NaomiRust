@@ -9,7 +9,7 @@ use tdr_data::describe::PeerKind as ChatKind;
 use tdr_data::tdr_storage::{PeerKey, PeerKind};
 use tdr_theme::Color;
 
-use super::{COVER_ACTIONS, Entry, InfoPage, LAYER_BAR, Place};
+use super::{COVER_ACTIONS, Entry, InfoPage, LAYER_BAR, MediaKind, Place};
 use crate::anim::mix;
 use crate::bridge::profile::{ProfileKey, ProfileView};
 use crate::bridge::{Command, Compose, DialogItem};
@@ -19,12 +19,12 @@ use crate::popup_menu::{Entry as MenuEntry, MenuAction, PopupMenu};
 use crate::present::{self, count_text};
 use crate::scale::{self, lg, px};
 use crate::ui::layers::{BOX_RADIUS, LayerBox};
-use crate::ui::{MainView, c, text_width_emoji};
+use crate::ui::{BadgeColors, MainView, c, text_width_emoji};
 
 /// `infoProfileTopBarPhotoSize`, `...PhotoTop`, `...TitleTop`, `...StatusTop`.
 const PHOTO: f32 = 80.;
 const PHOTO_TOP: f32 = 24.;
-const TITLE_TOP: f32 = 113.;
+pub(super) const TITLE_TOP: f32 = 113.;
 const STATUS_TOP: f32 = 134.;
 /// `titleWithSubtitlePosition`, `subtitlePosition`.
 const TITLE_MIN: (f32, f32) = (16., 9.);
@@ -168,6 +168,20 @@ fn luminance(v: Rgba) -> f32 {
     0.2126 * channel(v.r) + 0.7152 * channel(v.g) + 0.0722 * channel(v.b)
 }
 
+/// `CountContrast`.
+pub(super) fn contrast(a: Rgba, b: Rgba) -> f32 {
+    let (a, b) = (luminance(a) + 0.05, luminance(b) + 0.05);
+    a.max(b) / a.min(b)
+}
+
+/// `kMinContrast`: less than this between a color and the header's edge is not
+/// read (`TopBar::adjustColors`).
+const LEGIBLE: f32 = 5.5;
+
+fn opaque(v: Rgba) -> Color {
+    Color(u32::from(v) | 0xff)
+}
+
 /// How the header is painted: over the profile's color, or plainly.
 struct Look {
     /// The middle and the edge.
@@ -178,6 +192,11 @@ struct Look {
     buttons: Color,
     button_bg: Rgba,
     button_over: Rgba,
+    /// The badges after the name and before the status over a colored edge.
+    badges: Option<BadgeColors>,
+    /// The level's text and shape.
+    level: (Color, Color),
+    pattern: gpui::Hsla,
 }
 
 /// A piece of the pattern: its middle, its size, when it goes into the photo.
@@ -340,31 +359,22 @@ impl MainView {
             a: color.a * a,
             ..color
         };
-        match set.filter(|s| !s.is_empty()) {
-            Some(set) => {
-                let edge = rgba(set[0]);
-                let center = rgba(*set.get(1).unwrap_or(&set[0]));
-                // White unless the edge is a light color.
-                let contrast = 1.05 / (luminance(edge) + 0.05);
-                let fg = if contrast >= 1.6 { WHITE } else { BLACK };
-                let pale = Color((fg.0 & 0xff_ff_ff_00) | 0xb4);
-                let bg = Rgba {
-                    r: mix(edge.r, 0., ACTION_BG_OPACITY),
-                    g: mix(edge.g, 0., ACTION_BG_OPACITY),
-                    b: mix(edge.b, 0., ACTION_BG_OPACITY),
-                    a: 1.,
-                };
-                Look {
-                    glow: Some((center, edge)),
-                    name: fg,
-                    status: pale,
-                    online: fg,
-                    buttons: fg,
-                    button_bg: bg,
-                    button_over: faded(c(fg), 0.125),
-                }
-            }
-            None => Look {
+        let blend = |a: Rgba, b: Rgba, t: f32| Rgba {
+            r: mix(a.r, b.r, t),
+            g: mix(a.g, b.g, t),
+            b: mix(a.b, b.b, t),
+            a: 1.,
+        };
+        let worn = view.and_then(|v| v.info.collectible.as_ref());
+        let glow = match (worn, set.filter(|s| !s.is_empty())) {
+            // A collectible status brings its own backdrop.
+            (Some(w), _) => Some((rgba(w.center), rgba(w.edge))),
+            (None, Some(set)) => Some((rgba(*set.get(1).unwrap_or(&set[0])), rgba(set[0]))),
+            (None, None) => None,
+        };
+        let grey = if self.dark { 0.5 } else { 0.3 };
+        let Some((center, edge)) = glow else {
+            return Look {
                 glow: None,
                 name: p.window_bold_fg,
                 status: p.window_sub_text_fg,
@@ -372,7 +382,78 @@ impl MainView {
                 buttons: p.window_bold_fg,
                 button_bg: faded(c(p.box_bg), 1. - ACTION_BG_OPACITY),
                 button_over: faded(c(p.window_bg_over), 0.6),
-            },
+                badges: None,
+                level: (p.window_fg_active, p.window_bg_active),
+                pattern: gpui::hsla(0., 0., grey, 0.6),
+            };
+        };
+        let light = contrast(edge, c(WHITE)) < 1.6;
+        let legible = |color: Color| contrast(c(color), edge) >= LEGIBLE;
+        let over = |own: Color, strong: Color| match worn {
+            _ if legible(own) => own,
+            Some(w) => opaque(rgba(w.text)),
+            None if light => BLACK,
+            None => strong,
+        };
+        let name = over(p.window_bold_fg, p.group_call_members_fg);
+        let status = over(p.window_sub_text_fg, p.group_call_video_sub_text_fg);
+        let buttons = if light {
+            BLACK
+        } else {
+            p.group_call_members_fg
+        };
+        let badges = (!legible(p.profile_verified_check_bg)).then(|| {
+            let check = match (worn, set) {
+                (Some(_), _) | (None, None) => blend(edge, center, 0.2),
+                (None, Some(set)) => {
+                    let last = rgba(*set.last().unwrap_or(&0));
+                    let to = if set.len() == 1 { WHITE } else { BLACK };
+                    blend(last, c(to), 0.2)
+                }
+            };
+            BadgeColors {
+                star: if light {
+                    BLACK
+                } else {
+                    p.group_call_members_fg
+                },
+                check: opaque(check),
+                status: if light {
+                    BLACK
+                } else {
+                    p.group_call_video_sub_text_fg
+                },
+            }
+        });
+        let level = if legible(p.window_bg_active) {
+            (p.window_fg_active, p.window_bg_active)
+        } else {
+            (opaque(edge), if light { BLACK } else { p.window_fg_active })
+        };
+        let pattern = match worn {
+            // `CalculatePatternColors`.
+            Some(w) => {
+                let own = rgba(w.pattern_color);
+                let deep = blend(own, c(BLACK), if self.dark { 140. } else { 160. } / 255.);
+                if contrast(deep, edge) > contrast(own, edge) {
+                    gpui::Hsla::from(deep)
+                } else {
+                    gpui::Hsla::from(own)
+                }
+            }
+            None => gpui::hsla(0., 0., 0., 0.8),
+        };
+        Look {
+            glow,
+            name,
+            status,
+            online: name,
+            buttons,
+            button_bg: blend(edge, c(BLACK), ACTION_BG_OPACITY),
+            button_over: faded(c(buttons), 0.125),
+            badges,
+            level,
+            pattern,
         }
     }
 
@@ -394,6 +475,53 @@ impl MainView {
             }
             InfoPage::Saved(_) => {
                 self.plain_bar(place, section, entry, "Saved Messages".into(), window, cx)
+            }
+            InfoPage::Media(key, MediaKind::Saved) => {
+                let found = self.chat_item(key.peer).map(|c| c.name.clone());
+                let count = self.info.views.get(key).map_or(0, |v| v.counts.saved);
+                let titled = entry.search.is_none() || entry.search_row;
+                let layer = place == Place::Layer && !section;
+                let (bar, name_font) = if layer {
+                    (LAYER_BAR, scale::font(14.))
+                } else {
+                    (super::SECTION_BAR, scale::font(13.))
+                };
+                let small = scale::font(13.);
+                let back = section || self.info.stack(place).pages.len() > 1;
+                let left = match (back, layer) {
+                    (false, _) => 24.,
+                    (true, true) => 60.,
+                    (true, false) => 54.,
+                };
+                let what = if count == 1 { "message" } else { "messages" };
+                let count = format!("{} saved {what}", crate::present::count_decimal(count));
+                let p = self.palette();
+                let lines = div()
+                    .absolute()
+                    .left(px(left))
+                    .right(px(100.))
+                    .top_0()
+                    .h(px(bar))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_size(name_font.size)
+                            .line_height(name_font.line_height())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(p.box_title_fg))
+                            .child(one_line(found.unwrap_or_default())),
+                    )
+                    .child(
+                        div()
+                            .text_size(small.size)
+                            .line_height(small.line_height())
+                            .text_color(c(p.window_sub_text_fg))
+                            .child(one_line(count)),
+                    );
+                self.plain_bar(place, section, entry, String::new(), window, cx)
+                    .children(titled.then_some(lines))
             }
             InfoPage::Media(_, kind) => {
                 let bar = if section || place == Place::Side {
@@ -424,6 +552,14 @@ impl MainView {
                 self.plain_bar(place, section, entry, title.into(), window, cx)
             }
             InfoPage::Gifts(_) => self.plain_bar(place, section, entry, "Gifts".into(), window, cx),
+            InfoPage::Songs(_) => {
+                self.plain_bar(place, section, entry, "Playlist".into(), window, cx)
+            }
+            InfoPage::PollResults(_, _, poll) => {
+                let quiz = self.poll_now(*poll).is_some_and(|p| p.quiz);
+                let title = if quiz { "Quiz results" } else { "Poll results" };
+                self.plain_bar(place, section, entry, title.into(), window, cx)
+            }
             InfoPage::Posts(_) => {
                 self.plain_bar(place, section, entry, "Posted Stories".into(), window, cx)
             }
@@ -567,17 +703,22 @@ impl MainView {
         // `progressForHeight`: all of it goes into the bar before the buttons do.
         let min = lg(LAYER_BAR) + if actions { lg(COVER_ACTIONS) } else { 0. };
         let t = ((height - min) / (full - min).max(1.)).clamp(0., 1.);
+        // The song and the balance: a row under the buttons, a part of the header
+        // that goes first.
+        let reserve = if actions { self.pills_reserve(key) } else { 0. };
+        let reserved = (reserve * t).round();
 
         let photo = mix(PHOTO * 0.25, PHOTO, t);
         let photo_left = ((width - lg(photo)) / 2.).floor();
         let photo_top = mix(-lg(PHOTO * 0.25), lg(PHOTO_TOP), t);
         if let Some((center, edge)) = look.glow {
             let scale = window.scale_factor();
-            let shift = lg(if actions {
-                GLOW_SHIFT
-            } else {
-                GLOW_SHIFT_NO_ACTIONS
-            });
+            let shift = reserve / 2.
+                + lg(if actions {
+                    GLOW_SHIFT
+                } else {
+                    GLOW_SHIFT_NO_ACTIONS
+                });
             let glow = icons::glow_image(
                 (width * scale).round() as u32,
                 (full * scale).round() as u32,
@@ -616,12 +757,14 @@ impl MainView {
                 .size_full(),
             );
         }
-        if let Some(id) = view.and_then(|v| v.info.pattern)
+        let worn = view.and_then(|v| v.info.collectible.as_ref());
+        if let Some(id) = (worn.map(|w| w.pattern)).or_else(|| view.and_then(|v| v.info.pattern))
+            && id != 0
             && t > 0.
         {
             cover = cover.children(self.cover_pattern(
                 id,
-                look.glow.is_some(),
+                look.pattern,
                 (photo_left, photo_top, lg(photo)),
                 t,
             ));
@@ -685,7 +828,7 @@ impl MainView {
                 .child(self.name_running(
                     (&name, badge, verification),
                     TITLE_FONT,
-                    look.glow.is_some(),
+                    look.badges,
                     2.,
                     window,
                 )),
@@ -693,7 +836,20 @@ impl MainView {
         let (status, members) = self.info_status(key, &item);
         let status_w =
             text_width_emoji(window, &status, STATUS_FONT, FontWeight::NORMAL).ceil() + 2.;
-        let (left, own) = place_line(status_w, STATUS_MIN.0);
+        // The level before it goes with the photo.
+        let rating = (view.and_then(|v| v.info.rating)).filter(|_| key.topic.is_none() && t > 0.);
+        let level_w = rating.map_or(0., |_| lg(super::rating::WIDTH) * t);
+        let (left, own) = place_line(status_w + level_w, STATUS_MIN.0);
+        let status_top = mix(lg(STATUS_MIN.1), lg(STATUS_TOP), t).round();
+        cover = cover.children(rating.map(|rating| {
+            div()
+                .absolute()
+                .left(gpui::px(left))
+                .top(gpui::px(status_top))
+                .opacity(t)
+                .child(self.rating_badge(place, key.peer, rating, look.level, window, cx))
+        }));
+        let (left, own) = (left + level_w, (own - level_w).max(0.));
         let font = scale::font(STATUS_FONT);
         let status_fg = if status == "online" {
             look.online
@@ -705,7 +861,7 @@ impl MainView {
                 .id("info-status")
                 .absolute()
                 .left(gpui::px(left))
-                .top(gpui::px(mix(lg(STATUS_MIN.1), lg(STATUS_TOP), t).round()))
+                .top(gpui::px(status_top))
                 .w(gpui::px(own))
                 .text_size(font.size)
                 .line_height(font.line_height())
@@ -728,9 +884,19 @@ impl MainView {
         );
 
         if actions {
+            let height = height - reserved;
             cover = cover
                 .child(self.cover_actions(place, key, &acts, &look, width, height, window, cx));
         }
+        let pills_top = if actions {
+            height - reserved - lg(ACTION_BOTTOM) + lg(super::pills::SKIP)
+        } else {
+            status_top + lg(super::pills::UNDER_STATUS)
+        };
+        let edge = look.glow.map(|(_, edge)| edge);
+        cover = cover
+            .children(self.cover_pills(place, key, edge, width, pills_top, t, window, cx))
+            .children(self.badge_tip(key, &name, width, t, window));
         let colors = if look.glow.is_some() {
             (look.name, look.name)
         } else {
@@ -752,22 +918,15 @@ impl MainView {
     fn cover_pattern(
         &self,
         id: i64,
-        colored: bool,
+        color: gpui::Hsla,
         (left, top, photo): (f32, f32, f32),
         t: f32,
     ) -> Vec<AnyElement> {
         let base = scale::get();
         let unit = lg(1.);
         let side = (lg(PATTERN) * base).round().max(1.) as u32;
-        // Black over a color, else grey.
-        let color = if colored {
-            gpui::black()
-        } else if self.dark {
-            gpui::hsla(0., 0., 0.5, 1.)
-        } else {
-            gpui::hsla(0., 0., 0.3, 1.)
-        };
-        let strength = if colored { 0.8 } else { 0.6 };
+        let strength = color.a;
+        let color = gpui::Hsla { a: 1., ..color };
         let (acx, acy) = (left + photo / 2., top + photo / 2.);
         let points = pattern_points(left / unit, top / unit, photo / unit);
         points
@@ -1105,7 +1264,11 @@ impl MainView {
     }
 
     /// The width a badge takes after a name (`name_with_badge`).
-    fn badge_width(&self, badge: crate::bridge::PeerBadge, window: &Window) -> f32 {
+    pub(in crate::ui) fn badge_width(
+        &self,
+        badge: crate::bridge::PeerBadge,
+        window: &Window,
+    ) -> f32 {
         use crate::bridge::PeerBadge as B;
         let status = crate::custom_emoji::size_normal() as f32 / scale::get() + lg(4.);
         match badge {

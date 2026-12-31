@@ -1236,6 +1236,32 @@ impl IntroView {
 /// tdesktop's `Qr::Generate` (lib_qr): modules with rounded ends that join their
 /// neighbours, round finder squares, the middle left empty for the logo.
 fn render_qr(url: &str, scale_factor: f32) -> Option<(Arc<RenderImage>, f32)> {
+    // `TelegramQr`: pixel = 180 / size, at least 1, in device pixels.
+    let pixmap = draw_qr(url, |size| {
+        let logical_pixel = ((QR_MAX / size as f32).floor()).max(1.);
+        (logical_pixel * scale_factor).round().max(1.)
+    })?;
+    // GPUI wants BGRA.
+    let mut out = image::RgbaImage::new(pixmap.width(), pixmap.height());
+    for (px, src) in out.pixels_mut().zip(pixmap.pixels()) {
+        let c = src.demultiply();
+        *px = image::Rgba([c.blue(), c.green(), c.red(), c.alpha()]);
+    }
+    let side = pixmap.width() as f32;
+    let frame = image::Frame::new(out);
+    Some((
+        Arc::new(RenderImage::new(smallvec::smallvec![frame])),
+        side / scale_factor,
+    ))
+}
+
+/// A code of whole pixels, black on white, about `side` pixels wide.
+pub(crate) fn qr_modules(url: &str, side: f32) -> Option<resvg::tiny_skia::Pixmap> {
+    draw_qr(url, |size| (side / size as f32).round().max(1.))
+}
+
+/// `pixel`: a module's size for a code of so many.
+fn draw_qr(url: &str, pixel: impl FnOnce(i32) -> f32) -> Option<resvg::tiny_skia::Pixmap> {
     use resvg::tiny_skia::{
         Color as SkColor, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform,
     };
@@ -1261,9 +1287,7 @@ fn render_qr(url: &str, scale_factor: f32) -> Option<(Arc<RenderImage>, f32)> {
     let value = |row: i32, col: i32| {
         dark(row, col) && (row < from || row >= till || col < from || col >= till)
     };
-    // `TelegramQr`: pixel = 180 / size, at least 1, in device pixels.
-    let logical_pixel = ((QR_MAX / size as f32).floor()).max(1.);
-    let pixel = (logical_pixel * scale_factor).round().max(1.);
+    let pixel = pixel(size);
     let side = size as f32 * pixel;
     let mut pixmap = Pixmap::new(side as u32, side as u32)?;
     pixmap.fill(SkColor::WHITE);
@@ -1389,17 +1413,7 @@ fn render_qr(url: &str, scale_factor: f32) -> Option<(Arc<RenderImage>, f32)> {
     large(&mut pixmap, 0., 0.);
     large(&mut pixmap, (size - 7) as f32 * pixel, 0.);
     large(&mut pixmap, 0., (size - 7) as f32 * pixel);
-    // GPUI wants BGRA.
-    let mut out = image::RgbaImage::new(pixmap.width(), pixmap.height());
-    for (px, src) in out.pixels_mut().zip(pixmap.pixels()) {
-        let c = src.demultiply();
-        *px = image::Rgba([c.blue(), c.green(), c.red(), c.alpha()]);
-    }
-    let frame = image::Frame::new(out);
-    Some((
-        Arc::new(RenderImage::new(smallvec::smallvec![frame])),
-        side / scale_factor,
-    ))
+    Some(pixmap)
 }
 
 /// The start screen's description, in lines (the original's says "the official

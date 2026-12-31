@@ -618,6 +618,7 @@ impl MainView {
                 MenuAction::Edit(key.1),
             ));
         }
+        e.extend(self.poll_entries(key, item));
         if can_pin {
             e.push(if item.pinned {
                 Entry::action(
@@ -1192,6 +1193,8 @@ impl MainView {
             }
             // Contacts, calendar export, profiles and notifications come later.
             MenuAction::Reply(peer, msg_id) => self.start_reply(peer, msg_id, window, cx),
+            MenuAction::RetractVote(peer, id, poll) => self.retract_vote((peer, id), poll),
+            MenuAction::StopPoll(peer, id, poll) => self.ask_stop_poll((peer, id), poll),
             MenuAction::PinMessage(peer, id, unpin) => self.show_pin_box(peer, id, unpin),
             MenuAction::QuoteReply => self.quote_reply(window, cx),
             MenuAction::Edit(id) => self.edit_message(id, window, cx),

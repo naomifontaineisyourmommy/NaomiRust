@@ -18,7 +18,7 @@ use gpui::{
     ParentElement, Pixels, RenderImage, StatefulInteractiveElement, Styled, Window, canvas, div,
     point, prelude::FluentBuilder,
 };
-use tdr_data::media::{DocKind, DocRef, FileLoc, MediaView, PhotoRef, PollView};
+use tdr_data::media::{DocKind, DocRef, FileLoc, MediaView, PhotoRef};
 use tdr_data::tdr_storage::PeerKey;
 use tdr_theme::Color;
 
@@ -216,26 +216,6 @@ pub(super) const LARGE_EMOJI_OUTLINE: f32 = 1.;
 const LARGE_EMOJI_SKIP: f32 = 4.;
 /// `emojiSize`: an emoji in text.
 const EMOJI_SIZE: f32 = 18.;
-/// `historyPollQuestionTop`, `historyPollSubtitleSkip`,
-/// `historyPollAnswersSkip`, `historyPollAnswerPaddingNoMedia`,
-/// `historyPollPercentSkip`, `historyPollFillingHeight/Top/Right/Radius/BgOpacity`,
-/// `historyPollRadio` (diameter, thickness), `historyPollTotalVotesSkip`,
-/// `historyPollBottomButtonSkip`, `historyPollBottomButtonTop`.
-const POLL_QUESTION_TOP: f32 = 7.;
-const POLL_SUBTITLE_SKIP: f32 = 4.;
-const POLL_ANSWERS_SKIP: f32 = 2.;
-const POLL_ANSWER_PADDING: [f32; 4] = [32., 10., 0., 10.];
-const POLL_PERCENT_SKIP: f32 = 5.;
-const POLL_FILLING_HEIGHT: f32 = 4.;
-const POLL_FILLING_TOP: f32 = 6.;
-const POLL_FILLING_RIGHT: f32 = 4.;
-const POLL_FILLING_RADIUS: f32 = 2.;
-const POLL_FILLING_BG_OPACITY: f32 = 0.15;
-const POLL_RADIO: f32 = 18.;
-const POLL_RADIO_THICKNESS: f32 = 2.;
-const POLL_TOTAL_VOTES_SKIP: f32 = 5.;
-const POLL_BOTTOM_BUTTON_SKIP: f32 = 15.;
-const POLL_BOTTOM_BUTTON_TOP: f32 = 4.;
 /// `historyPagePreview.padding`, `webPagePhotoDelta`, `contactsPhotoSize`,
 /// `locationSize`.
 const PAGE_PADDING: [f32; 4] = [10., 5., 7., 7.];
@@ -334,6 +314,8 @@ pub(super) struct MediaUi {
 
 /// A video not painted for this long stops (its thread and its frames go).
 const PLAYER_KEEP: Duration = Duration::from_secs(1);
+/// GIFs of a grid downloaded at once.
+const GIF_CELLS_LOADING: usize = 4;
 /// Its file is kept (and keeps downloading) for this long after that.
 const STREAM_KEEP: Duration = Duration::from_secs(20);
 
@@ -425,7 +407,7 @@ pub(super) enum Plan {
     File(DocRef),
     /// An album of files or music (`GroupedMedia` in `Mode::Column`).
     Files(Vec<DocRef>, Vec<i32>),
-    Poll(PollView),
+    Poll(super::polls::PollPlan),
     /// `true`: the text doesn't show the link (`previewOfHiddenUrl`).
     WebPage(Box<tdr_data::media::WebPageView>, bool),
     Geo(tdr_data::media::GeoView),
@@ -733,6 +715,7 @@ impl MainView {
             return Some((p.image.clone(), p.size));
         }
         if !self.media_ui.failed.contains(&key) && self.media_ui.asked.borrow_mut().insert(key) {
+            crate::repaint::soon();
             self.media_ui
                 .wanted
                 .borrow_mut()
@@ -855,6 +838,7 @@ impl MainView {
         if !self.media_ui.docs.contains_key(&key)
             && self.media_ui.docs_asked.borrow_mut().insert(key.clone())
         {
+            crate::repaint::soon();
             self.media_ui.docs_wanted.borrow_mut().push((
                 loc,
                 self.media_ui.origin.get(),
@@ -894,6 +878,7 @@ impl MainView {
         let autoload = doc.kind == DocKind::File && document(source, DocumentKind::File, doc.size);
         let loc_key = key.clone();
         if self.media_ui.docs_asked.borrow_mut().insert(key) {
+            crate::repaint::soon();
             self.media_ui
                 .docs_wanted
                 .borrow_mut()
@@ -950,9 +935,25 @@ impl MainView {
         self.stream_frame(doc.file(), doc.size.max(0) as usize, side)
     }
 
-    /// A GIF of a profile's list playing in a `w` x `h` cell.
+    /// A GIF of a profile's list playing in a `w` x `h` cell: while it downloads, a few
+    /// of them at once, so that the pictures of the others aren't held up.
     pub(super) fn gif_cell(&self, doc: &DocRef, size: (f32, f32)) -> Option<AnyElement> {
-        let (image, frame) = self.video_frame(doc, size)?.frame?;
+        let key = doc.file().key();
+        let playing = if self.media_ui.videos_failed.borrow().contains(&key) {
+            self.video_frame(doc, size)?
+        } else {
+            let known = self.media_ui.streams.borrow().contains_key(&key);
+            let (streams, asked) = (&self.media_ui.streams, &self.media_ui.videos_asked);
+            let loading = |(f, _): &&(Arc<crate::stream::StreamFile>, Instant)| !f.is_complete();
+            let coming = streams.borrow().values().filter(loading).count() + asked.borrow().len();
+            if !known && !asked.borrow().contains_key(&key) && coming >= GIF_CELLS_LOADING {
+                crate::repaint::after_ms(150);
+                return None;
+            }
+            let side = ((size.0.max(size.1) * scale::get()).ceil() as u32).max(2);
+            self.stream_frame(doc.file(), doc.size.max(0) as usize, side)?
+        };
+        let (image, frame) = playing.frame?;
         Some(frame_canvas(image, frame, Corners::default()))
     }
 
@@ -967,6 +968,7 @@ impl MainView {
             let mut asked = self.media_ui.videos_asked.borrow_mut();
             if let std::collections::hash_map::Entry::Vacant(e) = asked.entry(key) {
                 e.insert(side);
+                crate::repaint::soon();
                 self.media_ui.videos_wanted.borrow_mut().push((
                     loc,
                     self.media_ui.origin.get(),
@@ -1340,7 +1342,10 @@ impl MainView {
                 }
                 _ => Plan::File(doc.clone()),
             },
-            MediaView::Poll(poll) => Plan::Poll(poll.clone()),
+            MediaView::Poll(poll) => {
+                let forwarded = item.forwarded.is_some() || item.original.is_some();
+                Plan::Poll(self.poll_plan(poll, self.selected, item.id, item.out, forwarded))
+            }
             MediaView::WebPage(page) => {
                 let shown = item.entities.iter().filter_map(|e| match &e.kind {
                     crate::rich_text::Kind::Url(url)
@@ -1506,18 +1511,7 @@ impl MainView {
                 }
                 w.min(lg(super::MSG_MAX_WIDTH))
             }
-            Plan::Poll(poll) => {
-                let mut w = lg(FILE_MIN_WIDTH);
-                w = w.max(pads + text_width(window, &poll.question, FONT, FontWeight::SEMIBOLD));
-                for a in &poll.answers {
-                    w = w.max(
-                        pads + lg(POLL_ANSWER_PADDING[0])
-                            + text_width(window, &a.text, FONT, FontWeight::NORMAL)
-                            + lg(POLL_ANSWER_PADDING[2]),
-                    );
-                }
-                w.min(lg(super::MSG_MAX_WIDTH))
-            }
+            Plan::Poll(poll) => poll.width(window).max(lg(FILE_MIN_WIDTH)),
             Plan::WebPage(page, _) => {
                 let texts = [
                     (&page.site_name, FontWeight::SEMIBOLD),
@@ -1745,7 +1739,7 @@ impl MainView {
                 let bottom_pad = lg(FILE.padding[3]) - lg(FILE_GROUPED.padding[3]);
                 top_pad + parts + bottom_pad
             }
-            Plan::Poll(poll) => poll_height(poll, w - pads, window),
+            Plan::Poll(poll) => poll.height(w, window),
             Plan::WebPage(page, _) => self.webpage_layout(page, w, (top, bottom), window).height,
             Plan::Geo(geo) => {
                 let (mw, mh) = (lg(LOCATION_SIZE.0), lg(LOCATION_SIZE.1));
@@ -1904,7 +1898,7 @@ impl MainView {
             Plan::Files(docs, ids) => {
                 self.render_files(docs, (key.0, ids), (w, h), (out, top), window)
             }
-            Plan::Poll(poll) => self.render_poll(poll, (w, h), out, window),
+            Plan::Poll(poll) => self.render_poll(poll, key, (w, h), out, corners, window),
             Plan::WebPage(page, hidden) => {
                 self.render_webpage((page, *hidden), (w, h), (out, top, bottom), corners, window)
             }
@@ -3167,219 +3161,6 @@ impl MainView {
             );
             y += part_h;
         }
-        root.into_any_element()
-    }
-
-    /// `Poll::draw`: the question, the kind, the answers (radio buttons, or
-    /// the results with their bars), the votes at the bottom.
-    fn render_poll(
-        &self,
-        poll: &PollView,
-        (w, h): (f32, f32),
-        out: bool,
-        window: &Window,
-    ) -> AnyElement {
-        let p = self.palette();
-        let pads = lg(PAD[0]) + lg(PAD[2]);
-        let inner = w - pads;
-        let left = lg(PAD[0]);
-        let line_h = scale::font(FONT).height;
-        let text_fg = if out {
-            p.history_text_out_fg
-        } else {
-            p.history_text_in_fg
-        };
-        let date_fg = if out {
-            p.msg_out_date_fg
-        } else {
-            p.msg_in_date_fg
-        };
-        let file_bg = if out {
-            p.msg_file_out_bg
-        } else {
-            p.msg_file_in_bg
-        };
-        let link_fg = if out {
-            p.msg_file_thumb_link_out_fg
-        } else {
-            p.msg_file_thumb_link_in_fg
-        };
-        let mut root = div()
-            .relative()
-            .w(gpui::px(w))
-            .h(gpui::px(h))
-            .text_size(scale::font(FONT).size);
-        let mut y = lg(POLL_QUESTION_TOP);
-        for line in wrap(
-            window,
-            &poll.question,
-            FONT,
-            FontWeight::SEMIBOLD,
-            inner,
-            20,
-        ) {
-            root = root.child(text_line(
-                line,
-                (left, y),
-                inner,
-                text_fg,
-                FontWeight::SEMIBOLD,
-            ));
-            y += line_h;
-        }
-        y += lg(POLL_SUBTITLE_SKIP);
-        let subtitle = if poll.closed {
-            "Final results"
-        } else if poll.quiz {
-            if poll.public {
-                "Quiz"
-            } else {
-                "Anonymous Quiz"
-            }
-        } else if poll.public {
-            "Poll"
-        } else {
-            "Anonymous Poll"
-        };
-        root = root.child(text_line(
-            subtitle.into(),
-            (left, y),
-            inner,
-            date_fg,
-            FontWeight::NORMAL,
-        ));
-        y += line_h + lg(POLL_ANSWERS_SKIP);
-        let show_votes = poll.voted || poll.closed;
-        let max_votes = poll
-            .answers
-            .iter()
-            .map(|a| a.voters)
-            .max()
-            .unwrap_or(0)
-            .max(1);
-        let total = poll.total_voters.max(1);
-        let text_w = inner - lg(POLL_ANSWER_PADDING[0]) - lg(POLL_ANSWER_PADDING[2]);
-        for answer in &poll.answers {
-            let lines = wrap(window, &answer.text, FONT, FontWeight::NORMAL, text_w, 20);
-            let text_top = y + lg(POLL_ANSWER_PADDING[1]);
-            let aleft = left + lg(POLL_ANSWER_PADDING[0]);
-            for (k, line) in lines.iter().enumerate() {
-                root = root.child(text_line(
-                    line.clone(),
-                    (aleft, text_top + k as f32 * line_h),
-                    text_w,
-                    text_fg,
-                    FontWeight::NORMAL,
-                ));
-            }
-            let text_h = lines.len() as f32 * line_h;
-            if show_votes {
-                // `paintPercent` and `paintFilling`.
-                let percent = (answer.voters as f32 * 100. / total as f32).round() as i32;
-                let label = format!("{percent}%");
-                let pw = text_width(window, &label, FONT, FontWeight::SEMIBOLD);
-                root = root.child(text_line(
-                    label,
-                    (aleft - pw - lg(POLL_PERCENT_SKIP), text_top),
-                    pw + 2.,
-                    text_fg,
-                    FontWeight::SEMIBOLD,
-                ));
-                let max = text_w - lg(POLL_FILLING_RIGHT);
-                let filling = answer.voters as f32 / max_votes as f32;
-                let size = lg(POLL_FILLING_HEIGHT) + (max - lg(POLL_FILLING_HEIGHT)) * filling;
-                let ftop = text_top + text_h.max(line_h) + lg(POLL_FILLING_TOP);
-                let mut bar_bg = c(file_bg);
-                bar_bg.a *= POLL_FILLING_BG_OPACITY;
-                root = root
-                    .child(
-                        div()
-                            .absolute()
-                            .left(gpui::px(aleft))
-                            .top(gpui::px(ftop))
-                            .w(gpui::px(max))
-                            .h(gpui::px(lg(POLL_FILLING_HEIGHT)))
-                            .rounded(gpui::px(lg(POLL_FILLING_RADIUS)))
-                            .bg(bar_bg),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(gpui::px(aleft))
-                            .top(gpui::px(ftop))
-                            .w(gpui::px(size))
-                            .h(gpui::px(lg(POLL_FILLING_HEIGHT)))
-                            .rounded(gpui::px(lg(POLL_FILLING_RADIUS)))
-                            .bg(c(file_bg)),
-                    );
-                if answer.chosen || answer.correct {
-                    let wrong = answer.chosen && poll.quiz && !answer.correct;
-                    let icon_kind = if wrong {
-                        Icon::PollChoiceWrong
-                    } else {
-                        Icon::PollChoiceRight
-                    };
-                    let side = lg(12.);
-                    root = root.child(
-                        div()
-                            .absolute()
-                            .left(gpui::px(aleft - lg(POLL_PERCENT_SKIP) - side))
-                            .top(gpui::px(ftop - (side - lg(POLL_FILLING_HEIGHT)) / 2.))
-                            .size(gpui::px(side))
-                            .rounded_full()
-                            .bg(c(if wrong { p.box_text_fg_error } else { file_bg }))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(icon_kind, p.active_button_fg, window)),
-                    );
-                }
-            } else {
-                // `paintRadio`: an empty circle (a rounded square with many
-                // answers allowed).
-                let radio = lg(POLL_RADIO);
-                let mut ring = c(date_fg);
-                ring.a *= 0.7;
-                root = root.child(
-                    div()
-                        .absolute()
-                        .left(gpui::px(left))
-                        .top(gpui::px(text_top))
-                        .size(gpui::px(radio))
-                        .border(gpui::px(lg(POLL_RADIO_THICKNESS)))
-                        .border_color(ring)
-                        .when(poll.multiple, |d| d.rounded(gpui::px(lg(3.))))
-                        .when(!poll.multiple, |d| d.rounded_full()),
-                );
-            }
-            y += answer_height(text_h, show_votes, line_h);
-        }
-        // The footer (`Poll::Footer`): the votes, or "Vote" / "View Votes".
-        y += lg(POLL_TOTAL_VOTES_SKIP);
-        let votes_text = poll_votes_text(poll);
-        let link = !show_votes && poll.multiple || (show_votes && poll.public);
-        let footer = if link {
-            if show_votes {
-                format!("View Votes ({})", poll.total_voters)
-            } else {
-                "Vote".into()
-            }
-        } else {
-            votes_text
-        };
-        let fy = y + lg(POLL_BOTTOM_BUTTON_SKIP) + lg(POLL_BOTTOM_BUTTON_TOP)
-            - lg(POLL_BOTTOM_BUTTON_SKIP);
-        root = root.child(
-            div()
-                .absolute()
-                .left(gpui::px(left))
-                .top(gpui::px(fy + lg(PAD[3])))
-                .w(gpui::px(inner))
-                .h(gpui::px(line_h))
-                .text_color(c(if link { link_fg } else { date_fg }))
-                .when(link, |d| d.font_weight(FontWeight::SEMIBOLD))
-                .child(one_line(footer).centered()),
-        );
         root.into_any_element()
     }
 
@@ -5243,58 +5024,6 @@ fn max_status_width(doc: &DocRef, window: &Window) -> f32 {
     (texts.iter())
         .map(|t| text_width(window, t, FONT, FontWeight::NORMAL))
         .fold(0., f32::max)
-}
-
-/// The height of an answer row (`countAnswerGeometry` without media).
-fn answer_height(text_h: f32, show_votes: bool, line_h: f32) -> f32 {
-    let filling = if show_votes {
-        text_h.max(line_h) + lg(POLL_FILLING_TOP) + lg(POLL_FILLING_HEIGHT)
-    } else {
-        0.
-    };
-    lg(POLL_ANSWER_PADDING[1]) + text_h.max(filling) + lg(POLL_ANSWER_PADDING[3])
-}
-
-/// `Poll::countCurrentSize`: the header, the answers, the footer.
-fn poll_height(poll: &PollView, inner: f32, window: &Window) -> f32 {
-    let line_h = scale::font(FONT).height;
-    let question = wrap(
-        window,
-        &poll.question,
-        FONT,
-        FontWeight::SEMIBOLD,
-        inner,
-        20,
-    )
-    .len() as f32;
-    let mut h = lg(POLL_QUESTION_TOP)
-        + question * line_h
-        + lg(POLL_SUBTITLE_SKIP)
-        + line_h
-        + lg(POLL_ANSWERS_SKIP);
-    let show_votes = poll.voted || poll.closed;
-    let text_w = inner - lg(POLL_ANSWER_PADDING[0]) - lg(POLL_ANSWER_PADDING[2]);
-    for a in &poll.answers {
-        let lines = wrap(window, &a.text, FONT, FontWeight::NORMAL, text_w, 20).len() as f32;
-        h += answer_height(lines * line_h, show_votes, line_h);
-    }
-    // `Footer::computeLayout`: the votes line, room for the time under it.
-    h + lg(POLL_TOTAL_VOTES_SKIP) + lg(POLL_BOTTOM_BUTTON_SKIP) + line_h + line_h + lg(PAD[3])
-}
-
-/// `lng_polls_votes_count` / `lng_polls_answers_count`.
-fn poll_votes_text(poll: &PollView) -> String {
-    let n = poll.total_voters;
-    let (none, one, many) = if poll.quiz {
-        ("No answers", "answer", "answers")
-    } else {
-        ("No votes", "vote", "votes")
-    };
-    match n {
-        0 => none.into(),
-        1 => format!("1 {one}"),
-        n => format!("{} {many}", crate::present::count_short(n)),
-    }
 }
 
 /// `Ui::FillAmountAndCurrency`; Stars by their code.

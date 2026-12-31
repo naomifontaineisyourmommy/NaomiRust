@@ -90,6 +90,8 @@ pub struct Unique {
     pub owner: Option<PeerKey>,
     pub owner_name: String,
     pub owner_address: String,
+    /// In whose profile a gift of a wallet is shown.
+    pub host: Option<PeerKey>,
     pub model: Trait,
     pub symbol: Trait,
     pub backdrop: Backdrop,
@@ -101,6 +103,19 @@ pub struct Unique {
     pub value_usd: i64,
     pub value_week_ago_usd: i64,
     pub on_sale: bool,
+    /// Its own address on the blockchain.
+    pub address: String,
+    /// The owner takes offers (`starsMinOffer`, not at a fixed price).
+    pub offers: bool,
+}
+
+/// `Data::GiftCollection`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Collection {
+    pub id: i32,
+    pub title: String,
+    pub icon: Option<i64>,
+    pub count: i32,
 }
 
 /// `Data::SavedStarGift`.
@@ -130,6 +145,8 @@ pub struct Gift {
 /// `Api::GiftsFilter`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct GiftsFilter {
+    /// One of the profile's collections; 0 for all the gifts.
+    pub collection: i32,
     pub by_value: bool,
     pub skip_unlimited: bool,
     pub skip_limited: bool,
@@ -289,7 +306,10 @@ fn text_of(text: &enums::TextWithEntities) -> String {
     t.text.clone()
 }
 
-fn unique(g: &tdr_tl::types::StarGiftUnique, docs: &mut Vec<enums::Document>) -> Option<Unique> {
+pub(crate) fn unique(
+    g: &tdr_tl::types::StarGiftUnique,
+    docs: &mut Vec<enums::Document>,
+) -> Option<Unique> {
     let (mut traits, details) = add_traits(&g.attributes, docs);
     Some(Unique {
         id: g.id,
@@ -299,6 +319,7 @@ fn unique(g: &tdr_tl::types::StarGiftUnique, docs: &mut Vec<enums::Document>) ->
         owner: g.owner_id.as_ref().map(peer_key),
         owner_name: g.owner_name.clone().unwrap_or_default(),
         owner_address: g.owner_address.clone().unwrap_or_default(),
+        host: g.host_id.as_ref().map(peer_key),
         model: traits.models.pop()?,
         symbol: traits.symbols.pop()?,
         backdrop: traits.backdrops.pop()?,
@@ -308,6 +329,8 @@ fn unique(g: &tdr_tl::types::StarGiftUnique, docs: &mut Vec<enums::Document>) ->
         value: g.value_amount.zip(g.value_currency.clone()),
         value_usd: g.value_usd_amount.unwrap_or(0),
         value_week_ago_usd: g.value_week_ago_usd_amount.unwrap_or(0),
+        address: g.gift_address.clone().unwrap_or_default(),
+        offers: g.offer_min_stars.is_some_and(|m| m >= 0) && !g.fixed_sale,
         on_sale: g.resell_amount.as_ref().is_some_and(|a| !a.is_empty()),
     })
 }
@@ -379,7 +402,7 @@ pub async fn saved(
             peer_color_available: false,
             exclude_hosted: false,
             peer,
-            collection_id: None,
+            collection_id: Some(filter.collection).filter(|id| *id != 0),
             offset: offset.to_string(),
             limit: GIFTS_PAGE,
         })
@@ -394,6 +417,32 @@ pub async fn saved(
         .filter_map(|g| gift(g, &mut out.docs))
         .collect();
     Ok(out)
+}
+
+/// The collections a profile's gifts are put into (`payments.getStarGiftCollections`).
+pub async fn collections(
+    client: &Client,
+    peer: enums::InputPeer,
+) -> Result<(Vec<Collection>, Vec<enums::Document>)> {
+    let answer = client
+        .invoke(&functions::payments::GetStarGiftCollections { peer, hash: 0 })
+        .await?;
+    let enums::payments::StarGiftCollections::StarGiftCollections(a) = answer else {
+        return Ok(Default::default());
+    };
+    let mut docs = Vec::new();
+    let list = (a.collections.iter())
+        .map(|enums::StarGiftCollection::StarGiftCollection(c)| {
+            docs.extend(c.icon.clone());
+            Collection {
+                id: c.collection_id,
+                title: c.title.clone(),
+                icon: c.icon.as_ref().map(doc_id),
+                count: c.gifts_count,
+            }
+        })
+        .collect();
+    Ok((list, docs))
 }
 
 /// Adds the next page of gifts, without the ones that moved to it meanwhile.

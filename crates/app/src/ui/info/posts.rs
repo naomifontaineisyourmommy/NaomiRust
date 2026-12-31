@@ -1,7 +1,10 @@
 //! "Posted Stories" of a profile (`Info::Stories`): a grid of tall pictures. The
 //! stories themselves can't be opened yet.
 
-use gpui::{AnyElement, Context};
+use std::cell::Cell;
+use std::time::Instant;
+
+use gpui::{AnyElement, Context, FontWeight};
 use gpui::{
     Corners, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
@@ -16,7 +19,7 @@ use crate::icons::{Icon, icon};
 use crate::popup_menu::{Entry as MenuEntry, MenuAction, PopupMenu};
 use crate::scale::{self, lg, px};
 use crate::ui::media::format_duration;
-use crate::ui::{MainView, c};
+use crate::ui::{FONT_SIZE, MainView, c, service_pill, text_width};
 
 /// `kStoryRatio`: a cell's height by its width.
 const RATIO: f32 = 1.46;
@@ -34,7 +37,14 @@ pub(super) struct PostList {
     pub(super) total: i32,
     pub(super) next: bool,
     pub(super) loading: bool,
+    /// Where the page was, since when it stands, since when the date is there.
+    pub(super) moved: Cell<Option<(f32, Instant, Option<Instant>)>>,
 }
+
+/// `kScrollDateHideTimeout`, the date's animation.
+const DATE_STAYS: f32 = 1000.;
+const DATE_MS: f32 = 200.;
+pub(super) const DATE_TOP: f32 = 8.;
 
 /// How many cells stand in a row and how wide they are.
 fn columns(width: f32) -> (usize, f32) {
@@ -89,6 +99,51 @@ impl MainView {
                 );
                 self.post_cell(place, &posts.list[i], at, (side, step - skip), window, cx)
             }))
+    }
+
+    /// The day of the stories at the top, over them while the page moves
+    /// (`ListWidget`'s floating date).
+    pub(super) fn posts_date(
+        &self,
+        peer: PeerKey,
+        width: f32,
+        offset: f32,
+        window: &Window,
+    ) -> Option<Div> {
+        let posts = self.info.posts.get(&peer)?;
+        let now = Instant::now();
+        let ms = |t: Instant| (now - t).as_secs_f32() * 1000.;
+        let (at, stood, shown) = posts.moved.get().unwrap_or((offset, now, None));
+        let gone = |stood: Instant| ms(stood) >= DATE_STAYS + DATE_MS;
+        let (stood, shown) = if (at - offset).abs() > 0.5 {
+            let shown = shown.filter(|_| !gone(stood)).unwrap_or(now);
+            (now, Some(shown))
+        } else {
+            (stood, shown.filter(|_| !gone(stood)))
+        };
+        posts.moved.set(Some((offset, stood, shown)));
+        let appear = (ms(shown?) / DATE_MS).min(1.);
+        let leave = ((ms(stood) - DATE_STAYS) / DATE_MS).clamp(0., 1.);
+        crate::repaint::after_ms(16);
+        let (count, side) = columns(width);
+        let step = (side * RATIO).floor() + lg(SKIP);
+        let first = (offset.max(0.) / step).floor() as usize * count;
+        let day = crate::present::day_of(posts.list.get(first)?.date)?;
+        let text = crate::present::day_divider(day, chrono::Local::now().date_naive());
+        let w = text_width(window, &text, FONT_SIZE, FontWeight::SEMIBOLD).ceil() + 1.;
+        let font = scale::font(FONT_SIZE);
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .w_full()
+                .flex()
+                .justify_center()
+                .text_size(font.size)
+                .line_height(font.line_height())
+                .opacity(appear * (1. - leave))
+                .child(service_pill(self.palette(), text, w)),
+        )
     }
 
     fn post_cell(

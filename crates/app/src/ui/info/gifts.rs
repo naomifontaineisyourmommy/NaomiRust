@@ -7,7 +7,7 @@ use std::time::Instant;
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, RenderImage, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
-    div, point,
+    div, point, prelude::FluentBuilder,
 };
 use resvg::tiny_skia::{
     Color as SkColor, FillRule, Paint, PathBuilder, Pixmap, PremultipliedColorU8, Rect, Transform,
@@ -44,6 +44,11 @@ const ABOUT_MARGIN: f32 = 24.;
 const ABOUT_SIDE: f32 = 12.;
 const ABOUT_FONT: f32 = 14.;
 const ABOUT_LINE: f32 = 20.;
+/// `giftBoxTabs*`: the collections over the gifts.
+const TABS_MARGIN: (f32, f32) = (20., 4.);
+const TAB_PADDING: (f32, f32) = (8., 2.);
+const TAB_SKIP: f32 = 2.;
+const TABS_SKIP: f32 = 6.;
 
 /// The pinned gifts of a header: how many, their size and glow, how long they
 /// appear.
@@ -323,25 +328,34 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> Div {
         let p = self.palette();
+        // The layer is only as tall as its gifts.
+        let fill = place == Place::Side || self.one_column();
+        let loaded = (self.info.gifts.get(&(peer, filter))).is_some_and(|g| g.loaded);
+        let least = if fill { view } else { lg(TOP + CARD_H * 2.) };
         let page = div()
             .w(gpui::px(width))
-            .min_h(gpui::px(view))
+            .when(fill || !loaded, |d| d.min_h(gpui::px(least)))
             .flex()
             .flex_col()
-            .bg(c(p.box_divider_bg));
+            .bg(c(p.box_bg))
+            .children(self.collection_tabs(place, peer, filter, width, window, cx));
         let Some(gifts) = self.info.gifts.get(&(peer, filter)).filter(|g| g.loaded) else {
             return page;
         };
         if gifts.list.is_empty() {
-            return page.child(self.no_gifts(place, width, view, cx));
+            let room = if fill { view } else { least };
+            return page.child(self.no_gifts(place, width, room, cx));
         }
         let (per_row, one) = columns(width, gifts.list.len());
         let (skip, step) = (lg(SKIP.0), lg(CARD_H) + lg(SKIP.1));
         let rows = gifts.list.len().div_ceil(per_row);
         let used = per_row as f32 * (one + skip) - skip;
         let left = ((width - used) / 2.).floor();
+        // Closer to the tabs, when they are there.
+        let tabs = (self.info.collections.get(&peer)).is_some_and(|l| !l.is_empty());
+        let top = lg(if tabs { TABS_SKIP } else { TOP });
         let shown = |row: usize| {
-            let y = lg(TOP) + row as f32 * step;
+            let y = top + row as f32 * step;
             y + step > offset - view && y < offset + 2. * view
         };
         let cards = (gifts.list.iter().enumerate())
@@ -349,31 +363,28 @@ impl MainView {
             .map(|(i, gift)| {
                 let at = (
                     left + (i % per_row) as f32 * (one + skip),
-                    lg(TOP) + (i / per_row) as f32 * step,
+                    top + (i / per_row) as f32 * step,
                 );
-                self.gift_card((place, i), peer, gift, at, (one, lg(CARD_H)), window, cx)
+                let size = (one, lg(CARD_H));
+                self.gift_card((place, i), (peer, filter), gift, at, size, window, cx)
             });
         page.child(
             div()
                 .relative()
                 .flex_none()
                 .w_full()
-                .h(gpui::px(lg(TOP) + rows as f32 * step - lg(SKIP.1)))
+                .h(gpui::px(
+                    top + rows as f32 * step - lg(SKIP.1) + lg(PADDING),
+                ))
                 .children(cards),
         )
-        .child(self.gifts_about(peer, width, window))
+        .child(self.gifts_about(peer, width, window).flex_grow())
     }
 
     fn gifts_about(&self, peer: PeerKey, width: f32, window: &Window) -> Div {
         let mine = self.me_peer() == Some(peer);
-        let name = (self.chat_item(peer))
-            .map(|item| match item.name.split_once(' ') {
-                Some((first, _)) if item.kind == tdr_data::describe::PeerKind::User => {
-                    first.to_string()
-                }
-                _ => item.name.clone(),
-            })
-            .unwrap_or_default();
+        let name = self.chat_item(peer).map(|i| i.name.clone());
+        let name = name.unwrap_or_default();
         let parts: Vec<(String, bool)> = if mine {
             vec![(
                 "These gifts were sent to you by other users. Click on a gift to convert it \
@@ -385,7 +396,7 @@ impl MainView {
             vec![
                 ("These gifts were sent to ".into(), false),
                 (name, true),
-                (" by other users.".into(), false),
+                (".".into(), false),
             ]
         };
         div()
@@ -393,6 +404,7 @@ impl MainView {
             .w_full()
             .py(px(ABOUT_MARGIN))
             .px(px(ABOUT_SIDE))
+            .bg(c(self.palette().box_divider_bg))
             .text_color(c(self.palette().window_sub_text_fg))
             .child(centered_words(
                 &parts,
@@ -401,6 +413,93 @@ impl MainView {
                 width - 2. * lg(ABOUT_SIDE),
                 window,
             ))
+    }
+
+    /// `Ui::SubTabs`: "All Gifts" and the collections, in a row that scrolls.
+    fn collection_tabs(
+        &self,
+        place: Place,
+        peer: PeerKey,
+        filter: GiftsFilter,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let list = (self.info.collections.get(&peer)).filter(|l| !l.is_empty())?;
+        let p = self.palette();
+        let font = scale::font(13.);
+        let side = crate::custom_emoji::size_normal() as f32 / scale::get();
+        let height = lg(TABS_MARGIN.1 * 2. + TAB_PADDING.1 * 2.) + f32::from(font.line_height());
+        let all = (0, None, "All Gifts".to_string());
+        let tabs = std::iter::once(all)
+            .chain(list.iter().map(|c| (c.id, c.icon, c.title.clone())))
+            .map(|(id, picture, title)| {
+                let active = filter.collection == id;
+                let name = format!("gifts-tab-{}-{id}", place == Place::Side);
+                let own = text_width(window, &title, 13., FontWeight::SEMIBOLD).ceil() + 1.;
+                div()
+                    .id(SharedString::from(name))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px(px(TAB_PADDING.0))
+                    .py(px(TAB_PADDING.1))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(c(if active { p.window_bg_ripple } else { p.box_bg }))
+                    .text_color(c(if active {
+                        p.window_bold_fg
+                    } else {
+                        p.window_sub_text_fg
+                    }))
+                    .children(picture.map(|doc| {
+                        div()
+                            .relative()
+                            .flex_none()
+                            .size(gpui::px(side))
+                            .mr(px(if title.is_empty() { 0. } else { 4. }))
+                            .child(sticker(doc, (0., 0.), side, true))
+                    }))
+                    .children((!title.is_empty()).then(|| {
+                        div()
+                            .w(gpui::px(own))
+                            .whitespace_nowrap()
+                            .child(title.clone())
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let now = GiftsFilter {
+                            collection: id,
+                            ..filter
+                        };
+                        this.show_gifts(place, now);
+                        cx.notify();
+                    }))
+            });
+        let row = div()
+            .flex()
+            .gap(px(TAB_SKIP))
+            // In the middle while they fit.
+            .mx_auto()
+            .px(px(TABS_MARGIN.0))
+            .children(tabs);
+        Some(
+            div()
+                .id(SharedString::from(format!(
+                    "gifts-tabs-{}",
+                    place == Place::Side
+                )))
+                .flex_none()
+                .w(gpui::px(width))
+                .h(gpui::px(height))
+                .flex()
+                .items_center()
+                .text_size(font.size)
+                .line_height(font.line_height())
+                .font_weight(FontWeight::SEMIBOLD)
+                .overflow_x_scroll()
+                .child(row)
+                .into_any_element(),
+        )
     }
 
     /// "No matching gifts" with a way back to all of them.
@@ -447,7 +546,7 @@ impl MainView {
     fn gift_card(
         &self,
         (place, index): (Place, usize),
-        owner: PeerKey,
+        (owner, filter): (PeerKey, GiftsFilter),
         gift: &Gift,
         (x, y): (f32, f32),
         (w, h): (f32, f32),
@@ -456,7 +555,6 @@ impl MainView {
     ) -> AnyElement {
         let p = self.palette();
         let id: SharedString = format!("gift-{}-{index}", place == Place::Side).into();
-        let over = self.button_hovered.as_ref() == Some(&id);
         let unique = gift.unique.as_ref();
         let mut card = div()
             .id(id.clone())
@@ -482,7 +580,7 @@ impl MainView {
             gift.doc,
             ((w - side) / 2., lg(STICKER_TOP)),
             side,
-            over,
+            true,
         ));
         if gift.hidden {
             card = card.child(
@@ -544,7 +642,12 @@ impl MainView {
                 fg: rgb(p.window_bg),
             }),
             Some(u) => Some(Ribbon {
-                text: format!("#{}", present::count_decimal(u.num)),
+                // In a collection: how many there are.
+                text: if filter.collection != 0 && u.total > 0 {
+                    format!("1 of {}", present::count_short(u.total))
+                } else {
+                    format!("#{}", present::count_decimal(u.num))
+                },
                 bg: u.backdrop.edge,
                 second: Some(u.backdrop.pattern),
                 fg: white,
@@ -630,13 +733,25 @@ impl MainView {
         at: gpui::Point<gpui::Pixels>,
         right: bool,
     ) {
-        self.info.gift_link = slug;
         let act = |act| MenuAction::InfoList(place, act);
-        let entries = vec![
+        let me = self.me_peer();
+        let mut lists = self.info.gifts.values().flat_map(|g| g.list.iter());
+        let known = lists.find_map(|g| g.unique.as_ref().filter(|u| u.slug == slug));
+        // `MakeOfferToBuy`: another person's that takes offers.
+        let offers = (known.or_else(|| self.info.gift_box.unique().filter(|u| u.slug == slug)))
+            .is_some_and(|u| {
+                let user = |o: PeerKey| o.kind == tdr_data::tdr_storage::PeerKind::User;
+                u.offers && u.owner.is_some_and(|o| user(o) && Some(o) != me)
+            });
+        self.info.gift_link = slug;
+        let mut entries = vec![
             MenuEntry::action("Copy Link", Icon::MenuCopy, act(ListAct::GiftLink)),
             MenuEntry::action("Share", Icon::MenuShare, act(ListAct::Stub)),
-            MenuEntry::action("Offer to Buy", Icon::MenuEarn, act(ListAct::Stub)),
         ];
+        if offers {
+            let offer = MenuEntry::action("Offer to Buy", Icon::MenuEarn, act(ListAct::Stub));
+            entries.push(offer);
+        }
         let menu = PopupMenu::new(entries, true, at);
         self.open_popup(if right { menu.top_right_origin() } else { menu });
     }
@@ -744,7 +859,7 @@ impl MainView {
                                 .top(gpui::px((glow - own) / 2.))
                                 .size(gpui::px(own))
                                 .cursor_pointer()
-                                .child(sticker(gift.doc, (0., 0.), own, false))
+                                .child(sticker(gift.doc, (0., 0.), own, true))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_gift(peer, opened.clone());
                                     cx.notify();

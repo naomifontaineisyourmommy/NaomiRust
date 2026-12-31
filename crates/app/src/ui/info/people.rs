@@ -38,10 +38,10 @@ const ROLE_RIGHT: f32 = 18. + ROLE_SKIP;
 /// `memberTagPillPadding`.
 const ROLE_PADDING: f32 = 5.;
 /// `infoCommonGroupsListItem`: the row, the photo and its place, the name's.
-const GROUP_ROW: f32 = 52.;
-const GROUP_PHOTO: f32 = 40.;
-const GROUP_PHOTO_AT: (f32, f32) = (16., 6.);
-const GROUP_NAME_AT: (f32, f32) = (71., 15.);
+pub(super) const GROUP_ROW: f32 = 52.;
+pub(super) const GROUP_PHOTO: f32 = 40.;
+pub(super) const GROUP_PHOTO_AT: (f32, f32) = (16., 6.);
+pub(super) const GROUP_NAME_AT: (f32, f32) = (71., 15.);
 /// `kEnableSearchMembersAfterCount`.
 pub(super) const SEARCH_FROM: i32 = 20;
 
@@ -53,18 +53,18 @@ fn rows_shown(count: usize, row: f32, top: f32, (offset, view): (f32, f32)) -> (
     (first.saturating_sub(2).min(count), (last + 2).min(count))
 }
 
-struct RowText {
-    status: String,
-    online: bool,
-    right: Option<RoleTag>,
+pub(super) struct RowText {
+    pub(super) status: String,
+    pub(super) online: bool,
+    pub(super) right: Option<RoleTag>,
 }
 
 /// A member's role: a pill for the owner and the admins, a plain text for a
 /// member with a title (`MemberListRow::TagMode`).
-struct RoleTag {
-    text: String,
-    color: tdr_theme::Color,
-    pill: bool,
+pub(super) struct RoleTag {
+    pub(super) text: String,
+    pub(super) color: tdr_theme::Color,
+    pub(super) pill: bool,
 }
 
 impl MainView {
@@ -105,7 +105,7 @@ impl MainView {
 
     /// `PeerListRow`.
     #[allow(clippy::too_many_arguments)]
-    fn person_row(
+    pub(super) fn person_row(
         &self,
         place: Place,
         list: &str,
@@ -127,14 +127,15 @@ impl MainView {
         let font = scale::font(FONT);
         let small = scale::font(STATUS_FONT);
         // Groups in common have a name alone, in the middle.
-        let group = list == "chat" && text.status.is_empty();
+        let group = text.status.is_empty() && (list == "chat" || list.starts_with("voter"));
         let (row_h, photo, photo_at, name_at) = if group {
             (GROUP_ROW, GROUP_PHOTO, GROUP_PHOTO_AT, GROUP_NAME_AT)
         } else {
             (ROW, PHOTO, PHOTO_AT, NAME_AT)
         };
         let right_w = text.right.as_ref().map_or(lg(RIGHT), |r| {
-            let own = text_width(window, &r.text, STATUS_FONT, FontWeight::NORMAL).ceil();
+            let line = |l| text_width(window, l, STATUS_FONT, FontWeight::NORMAL).ceil();
+            let own = r.text.split('\n').map(line).fold(0., f32::max);
             let padding = if r.pill { 2. * lg(ROLE_PADDING) } else { 0. };
             own + padding + lg(ROLE_SKIP) + lg(ROLE_RIGHT)
         });
@@ -189,7 +190,9 @@ impl MainView {
                 .child(one_line(text.status)),
         )
         .children(text.right.map(|right| {
-            let line = f32::from(small.line_height());
+            // A date over its time.
+            let lines: Vec<String> = right.text.split('\n').map(str::to_string).collect();
+            let line = f32::from(small.line_height()) * lines.len() as f32;
             // `memberTagPillPadding`: a pixel less at the top.
             let h = if right.pill { line - lg(1.) } else { line };
             let tint = gpui::Rgba {
@@ -209,7 +212,13 @@ impl MainView {
                 .when(right.pill, |d| {
                     d.px(px(ROLE_PADDING)).rounded_full().bg(tint)
                 })
-                .child(right.text)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .children(lines.into_iter().map(|l| div().child(l))),
+                )
         }))
         .into_any_element()
     }

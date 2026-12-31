@@ -9,7 +9,8 @@ use tdr_storage::{PeerKey, PeerKind, PeerRow};
 use tdr_tl::{enums, functions, types};
 
 use crate::describe::{self, Entity};
-use crate::media::{PhotoRef, photo_ref};
+use crate::gifts::Unique;
+use crate::media::{DocRef, PhotoRef, doc_ref, photo_ref};
 use crate::search::{FoundMessages, MediaFilter, PageAt};
 use crate::{Applied, Result, Sync, convert};
 
@@ -18,6 +19,7 @@ const MEDIA_PAGE: i32 = 100;
 /// `kParticipantsPerPage`, `kCommonGroupsPerPage`.
 pub const MEMBERS_PAGE: i32 = 200;
 pub const COMMON_PAGE: i32 = 100;
+const MUSIC_PAGE: i32 = 50;
 
 const DAY: i32 = 24 * 60;
 const WEEK: i32 = 7 * DAY;
@@ -147,6 +149,60 @@ pub struct BotInvite {
     pub channel_admin: bool,
 }
 
+/// `Data::EmojiStatusCollectible`: a gift worn beside the name. Colors `0xRRGGBB`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Collectible {
+    pub id: i64,
+    pub doc: i64,
+    pub pattern: i64,
+    pub title: String,
+    pub slug: String,
+    pub center: u32,
+    pub edge: u32,
+    pub pattern_color: u32,
+    pub text: u32,
+}
+
+/// `Data::StarsRating`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rating {
+    pub level: i32,
+    pub this_level: i64,
+    pub stars: i64,
+    /// `None`: it is the last level.
+    pub next_level: Option<i64>,
+}
+
+/// A gift stuck to a wallet's card: its center, sides (in percents of the
+/// card's) and angle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardSticker {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub rotation: f64,
+    pub doc: i64,
+}
+
+/// `Data::WalletCard`; amounts in billionths of a Gram.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WalletCard {
+    pub address: String,
+    pub balance: i64,
+    pub staked: i64,
+    pub monthly: i64,
+    pub stickers: Vec<CardSticker>,
+    /// The gift whose colors and symbol the card has.
+    pub look: Option<Box<Unique>>,
+}
+
+impl WalletCard {
+    pub fn total(&self) -> i64 {
+        self.balance.saturating_add(self.staked)
+    }
+}
+
 /// The details of a profile, from the peer's own object and its full info.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Profile {
@@ -155,6 +211,8 @@ pub struct Profile {
     pub about: String,
     /// Active usernames, the main one first.
     pub usernames: Vec<String>,
+    /// Those of them bought on Fragment.
+    pub collectible_names: Vec<String>,
     pub birthday: Option<Birthday>,
     pub hours: Option<WorkingHours>,
     pub location: Option<Location>,
@@ -180,8 +238,15 @@ pub struct Profile {
     /// The color of the profile (`profile_color`) and its pattern's emoji.
     pub color: Option<u8>,
     pub pattern: Option<i64>,
-    /// `stars_rating`'s level.
-    pub level: Option<i32>,
+    pub rating: Option<Rating>,
+    pub collectible: Option<Collectible>,
+    pub wallet: Option<WalletCard>,
+    /// The song under the name.
+    pub music: Option<Box<DocRef>>,
+    /// Who verified it (`botVerification`'s description).
+    pub verified_by: Option<(String, Vec<Entity>)>,
+    /// Pictures of what is above, for `know_document`.
+    pub docs: Vec<enums::Document>,
     /// It has pinned stories or posts.
     pub stories: bool,
     /// `canAddMembers`.
@@ -232,6 +297,77 @@ fn active(main: Option<&String>, list: Option<&[enums::Username]>) -> Vec<String
     }
 }
 
+/// `UsernamesInfo`: those that can't be edited were bought.
+fn bought(list: Option<&[enums::Username]>) -> Vec<String> {
+    (list.unwrap_or_default().iter())
+        .filter(|enums::Username::Username(u)| u.active && !u.editable)
+        .map(|enums::Username::Username(u)| u.username.clone())
+        .collect()
+}
+
+fn collectible(status: Option<&enums::EmojiStatus>) -> Option<Collectible> {
+    let enums::EmojiStatus::Collectible(c) = status? else {
+        return None;
+    };
+    let color = |c: i32| c as u32 & 0xff_ffff;
+    Some(Collectible {
+        id: c.collectible_id,
+        doc: c.document_id,
+        pattern: c.pattern_document_id,
+        title: c.title.clone(),
+        slug: c.slug.clone(),
+        center: color(c.center_color),
+        edge: color(c.edge_color),
+        pattern_color: color(c.pattern_color),
+        text: color(c.text_color),
+    })
+}
+
+fn song(document: &enums::Document) -> Option<DocRef> {
+    doc_ref(document, false, false, false)
+}
+
+fn verified_by(v: Option<&enums::BotVerification>) -> Option<(String, Vec<Entity>)> {
+    let enums::BotVerification::BotVerification(v) = v?;
+    let enums::TextWithEntities::TextWithEntities(t) = &v.description;
+    (!t.text.is_empty()).then(|| (t.text.clone(), describe::entities(&t.entities)))
+}
+
+fn nft_gift(nft: &enums::wallet::NftItem, docs: &mut Vec<enums::Document>) -> Option<Unique> {
+    let enums::wallet::NftItem::NftItem(nft) = nft;
+    match nft.gift.as_ref()? {
+        enums::StarGift::Unique(g) => crate::gifts::unique(g, docs),
+        enums::StarGift::StarGift(_) => None,
+    }
+}
+
+fn wallet_card(card: &enums::wallet::Card, docs: &mut Vec<enums::Document>) -> WalletCard {
+    let enums::wallet::Card::Card(c) = card;
+    let mut out = WalletCard {
+        address: c.address.clone(),
+        balance: c.balance.max(0),
+        staked: c.staked_balance.unwrap_or(0).max(0),
+        monthly: c.monthly_profit.unwrap_or(0).max(0),
+        ..Default::default()
+    };
+    for enums::wallet::CardSticker::CardSticker(s) in c.stickers.iter().flatten() {
+        let enums::MediaAreaCoordinates::MediaAreaCoordinates(at) = &s.coordinates;
+        if let Some(gift) = nft_gift(&s.nft, docs) {
+            out.stickers.push(CardSticker {
+                x: at.x,
+                y: at.y,
+                w: at.w,
+                h: at.h,
+                rotation: at.rotation,
+                doc: gift.model.doc,
+            });
+        }
+    }
+    let look = c.bg_nft_item.as_ref().and_then(|n| nft_gift(n, docs));
+    out.look = look.map(Box::new);
+    out
+}
+
 fn point(geo: &enums::GeoPoint) -> Option<(f64, f64)> {
     match geo {
         enums::GeoPoint::GeoPoint(g) => Some((g.lat, g.long)),
@@ -247,6 +383,8 @@ pub fn profile(row: &PeerRow, full: &Option<(i32, Vec<u8>)>) -> Profile {
             if let Some(enums::User::User(u)) = describe::parse::<enums::User>(&row.raw) {
                 out.usernames = active(u.username.as_ref(), u.usernames.as_deref());
                 (out.color, out.pattern) = peer_color(&u.profile_color);
+                out.collectible_names = bought(u.usernames.as_deref());
+                out.collectible = collectible(u.emoji_status.as_ref());
                 out.invite.no_groups = u.bot_nochats;
             }
             if let Some(enums::UserFull::UserFull(f)) = describe::parse(full) {
@@ -257,6 +395,8 @@ pub fn profile(row: &PeerRow, full: &Option<(i32, Vec<u8>)>) -> Profile {
             if let Some(enums::Chat::Channel(c)) = describe::parse::<enums::Chat>(&row.raw) {
                 out.usernames = active(c.username.as_ref(), c.usernames.as_deref());
                 (out.color, out.pattern) = peer_color(&c.profile_color);
+                out.collectible_names = bought(c.usernames.as_deref());
+                out.collectible = collectible(c.emoji_status.as_ref());
             }
             if let Some(chat) = describe::parse::<enums::Chat>(&row.raw) {
                 out.add_members = can_add_members(&chat);
@@ -271,6 +411,7 @@ pub fn profile(row: &PeerRow, full: &Option<(i32, Vec<u8>)>) -> Profile {
                     out.linked_chat = f.linked_chat_id;
                     out.gifts = f.stargifts_count.unwrap_or(0);
                     out.stories = f.stories_pinned_available;
+                    out.verified_by = verified_by(f.bot_verification.as_ref());
                     out.photo = photo_ref(&f.chat_photo);
                     if let Some(enums::ChannelLocation::ChannelLocation(l)) = &f.location {
                         out.location = Some(Location {
@@ -377,10 +518,15 @@ fn user_details(out: &mut Profile, f: &types::UserFull) {
     out.stories = f.stories_pinned_available;
     out.invite.group_admin = f.bot_group_admin_rights.is_some();
     out.invite.channel_admin = f.bot_broadcast_admin_rights.is_some();
-    out.level = f
-        .stars_rating
-        .as_ref()
-        .map(|enums::StarsRating::StarsRating(r)| r.level);
+    out.rating = (f.stars_rating.as_ref()).map(|enums::StarsRating::StarsRating(r)| Rating {
+        level: r.level,
+        this_level: r.current_level_stars,
+        stars: r.stars,
+        next_level: r.next_level_stars,
+    });
+    out.verified_by = verified_by(f.bot_verification.as_ref());
+    out.wallet = (f.wallet_card.as_ref()).map(|c| wallet_card(c, &mut out.docs));
+    out.music = f.saved_music.as_ref().and_then(song).map(Box::new);
     if let Some(enums::BotInfo::BotInfo(info)) = &f.bot_info {
         out.privacy_policy = info.privacy_policy_url.clone();
         let has = |name: &str| {
@@ -570,6 +716,8 @@ pub struct Counts {
     pub polls: i32,
     pub voice: i32,
     pub gifs: i32,
+    /// Messages of the chat forwarded to Saved Messages.
+    pub saved: i32,
 }
 
 impl Counts {
@@ -594,6 +742,7 @@ impl Counts {
             MediaFilter::Poll => self.polls,
             MediaFilter::RoundVoice | MediaFilter::Voice | MediaFilter::Round => self.voice,
             MediaFilter::Gif => self.gifs,
+            MediaFilter::Saved => self.saved,
         }
     }
 
@@ -607,6 +756,7 @@ impl Counts {
             MediaFilter::Poll => &mut self.polls,
             MediaFilter::RoundVoice | MediaFilter::Voice | MediaFilter::Round => &mut self.voice,
             MediaFilter::Gif => &mut self.gifs,
+            MediaFilter::Saved => &mut self.saved,
         } = count;
     }
 
@@ -619,6 +769,7 @@ impl Counts {
     pub fn write(&self) -> Vec<u8> {
         let list: Vec<String> = Self::FILTERS
             .iter()
+            .chain(&[MediaFilter::Saved])
             .map(|f| self.of(*f).to_string())
             .collect();
         list.join(" ").into_bytes()
@@ -631,6 +782,7 @@ impl Counts {
         for f in Self::FILTERS {
             out.set(f, parts.next()?.parse().ok()?);
         }
+        out.saved = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
         Some(out)
     }
 }
@@ -646,20 +798,34 @@ pub async fn counts(client: &Client, peer: enums::InputPeer, topic: Option<i32>)
     let filters: Vec<_> = Counts::FILTERS.iter().map(|f| f.tl()).collect();
     let answer = client
         .invoke(&functions::messages::GetSearchCounters {
-            peer,
+            peer: peer.clone(),
             saved_peer_id: None,
             top_msg_id: topic,
             filters: filters.clone(),
         })
         .await?;
     let mut out = Counts::default();
+    let mut exact = [true; Counts::FILTERS.len()];
     for enums::messages::SearchCounter::SearchCounter(c) in &answer {
         if let Some(i) = filters
             .iter()
             .position(|f| f.constructor_id() == c.filter.constructor_id())
         {
             out.set(Counts::FILTERS[i], c.count);
+            exact[i] = !c.inexact;
         }
+    }
+    // The polls' counter is wrong even when it is said to be exact: the search
+    // tells the number tdesktop shows.
+    let polls = Counts::FILTERS.iter().position(|f| *f == MediaFilter::Poll);
+    for (i, filter) in Counts::FILTERS.into_iter().enumerate() {
+        if exact[i] && Some(i) != polls {
+            continue;
+        }
+        let narrow = (topic, filter.tl(), 1);
+        let at = PageAt::Older(0);
+        let found = crate::search::in_chat_filtered(client, peer.clone(), narrow, "", at).await?;
+        out.set(filter, found.total);
     }
     Ok(out)
 }
@@ -673,7 +839,157 @@ pub async fn media(
     query: &str,
     at: PageAt,
 ) -> Result<FoundMessages> {
+    if let (MediaFilter::Saved, PageAt::Older(before)) = (filter, at) {
+        return saved_from(client, peer, query, before).await;
+    }
     crate::search::in_chat_filtered(client, peer, (topic, filter.tl(), MEDIA_PAGE), query, at).await
+}
+
+/// A page of the songs on a profile (`users.getSavedMusic`), and how many there are.
+pub async fn music(
+    client: &Client,
+    user: enums::InputUser,
+    offset: i32,
+) -> Result<(Vec<DocRef>, i32)> {
+    let answer = client
+        .invoke(&functions::users::GetSavedMusic {
+            id: user,
+            offset,
+            limit: MUSIC_PAGE,
+            hash: 0,
+        })
+        .await?;
+    Ok(match answer {
+        enums::users::SavedMusic::SavedMusic(m) => {
+            (m.documents.iter().filter_map(song).collect(), m.count)
+        }
+        enums::users::SavedMusic::NotModified(m) => (Vec::new(), m.count),
+    })
+}
+
+/// What was forwarded to Saved Messages from a chat (`messages.getSavedHistory`),
+/// the newest first, before `before` (0: from the end), or found there by a query.
+pub async fn saved_from(
+    client: &Client,
+    peer: enums::InputPeer,
+    query: &str,
+    before: i32,
+) -> Result<FoundMessages> {
+    crate::search::saved_from(client, peer, query, before, MEDIA_PAGE).await
+}
+
+/// A phone number or a username bought on Fragment (`fragment.getCollectibleInfo`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bought {
+    pub owner: Option<PeerKey>,
+    pub owner_address: String,
+    pub date: i32,
+    pub currency: String,
+    pub amount: i64,
+    pub crypto_currency: String,
+    pub crypto_amount: i64,
+    pub url: String,
+    /// Center, edge, pattern and text colors.
+    pub backdrop: Option<[u32; 4]>,
+}
+
+/// What the app config says about numbers, names and wallets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TonConfig {
+    /// Dollars for a Gram (`ton_usd_rate`); 0: not known.
+    pub usd: f64,
+    /// Numbers that begin so are bought (`fragment_prefixes`).
+    pub prefixes: Vec<String>,
+    /// `ton_blockchain_explorer_url`.
+    pub explorer: String,
+}
+
+impl Default for TonConfig {
+    fn default() -> Self {
+        Self {
+            usd: 0.,
+            prefixes: vec!["888".into()],
+            explorer: "https://tonviewer.com".into(),
+        }
+    }
+}
+
+pub async fn ton_config(client: &Client) -> Result<TonConfig> {
+    let config = client
+        .invoke(&functions::help::GetAppConfig { hash: 0 })
+        .await?;
+    let mut out = TonConfig::default();
+    let enums::help::AppConfig::AppConfig(config) = config else {
+        return Ok(out);
+    };
+    let enums::JSONValue::JsonObject(object) = &config.config else {
+        return Ok(out);
+    };
+    for entry in &object.value {
+        let enums::JSONObjectValue::JsonObjectValue(entry) = entry;
+        match (entry.key.as_str(), &entry.value) {
+            ("ton_usd_rate", enums::JSONValue::JsonNumber(n)) => out.usd = n.value,
+            ("ton_blockchain_explorer_url", enums::JSONValue::JsonString(s))
+                if s.value.starts_with("https://") =>
+            {
+                out.explorer = s.value.trim_end_matches('/').to_string();
+            }
+            ("fragment_prefixes", enums::JSONValue::JsonArray(list)) => {
+                let texts = list.value.iter().filter_map(|v| match v {
+                    enums::JSONValue::JsonString(s) => Some(s.value.clone()),
+                    _ => None,
+                });
+                out.prefixes = texts.filter(|t| !t.is_empty()).collect();
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// What is asked about ([`bought_info`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum BoughtItem {
+    Username(String),
+    /// Only digits.
+    Phone(String),
+}
+
+pub async fn bought_info(client: &Client, item: &BoughtItem) -> Result<(Bought, Vec<PeerRow>)> {
+    let collectible = match item {
+        BoughtItem::Username(username) => types::InputCollectibleUsername {
+            username: username.clone(),
+        }
+        .into(),
+        BoughtItem::Phone(phone) => types::InputCollectiblePhone {
+            phone: phone.clone(),
+        }
+        .into(),
+    };
+    let enums::fragment::CollectibleInfo::CollectibleInfo(i) = client
+        .invoke(&functions::fragment::GetCollectibleInfo { collectible })
+        .await?;
+    let peers = (i.users.iter().filter_map(convert::user_row))
+        .chain(i.chats.iter().filter_map(convert::chat_row))
+        .collect();
+    let backdrop = (i.backdrop.as_ref()).map(
+        |enums::ShareThemeBackdropOption::ShareThemeBackdropOption(b)| {
+            [b.center_color, b.edge_color, b.pattern_color, b.text_color]
+                .map(|c| c as u32 & 0xff_ffff)
+        },
+    );
+    let info = Bought {
+        owner: i.assigned_to.as_ref().map(convert::peer_key),
+        owner_address: i.owner_address.clone().unwrap_or_default(),
+        date: i.purchase_date,
+        currency: i.currency.clone(),
+        amount: i.amount,
+        crypto_currency: i.crypto_currency.clone(),
+        crypto_amount: i.crypto_amount,
+        url: i.url.clone(),
+        backdrop,
+    };
+    Ok((info, peers))
 }
 
 /// `messages.getCommonChats` after `max_id`.
@@ -730,6 +1046,31 @@ pub async fn similar(client: &Client, peer: enums::InputPeer) -> Result<(Vec<Pee
         }
         _ => Ok((Vec::new(), 0)),
     }
+}
+
+/// How the server is told about a cached peer.
+pub fn input_peer(store: &tdr_storage::Storage, peer: PeerKey) -> Option<enums::InputPeer> {
+    let hash = store.access_hash(peer).ok().flatten();
+    // The made-up "Telegram" account has no access hash: tdesktop sends 0.
+    let telegram = peer == PeerKey::user(crate::SERVICE_NOTIFICATIONS_ID);
+    convert::input_peer(peer, hash.or(telegram.then_some(0)))
+}
+
+pub fn input_user_in(store: &tdr_storage::Storage, peer: PeerKey) -> Option<enums::InputUser> {
+    match input_peer(store, peer)? {
+        enums::InputPeer::User(u) => Some(input_user(&u)),
+        enums::InputPeer::InputPeerSelf => Some(enums::InputUser::InputUserSelf),
+        _ => None,
+    }
+}
+
+pub fn input_channel(store: &tdr_storage::Storage, peer: PeerKey) -> Option<enums::InputChannel> {
+    let access_hash = store.access_hash(peer).ok().flatten()?;
+    let channel = types::InputChannel {
+        channel_id: peer.id,
+        access_hash,
+    };
+    (peer.kind == PeerKind::Channel).then(|| channel.into())
 }
 
 fn input_user(u: &types::InputPeerUser) -> enums::InputUser {
@@ -979,11 +1320,7 @@ pub async fn set_blocked(client: &Client, peer: enums::InputPeer, on: bool) -> R
 
 impl Sync {
     pub fn input_user(&self, peer: PeerKey) -> Option<enums::InputUser> {
-        match self.input_peer(peer)? {
-            enums::InputPeer::User(u) => Some(input_user(&u)),
-            enums::InputPeer::InputPeerSelf => Some(enums::InputUser::InputUserSelf),
-            _ => None,
-        }
+        input_user_in(&self.store, peer)
     }
 
     /// Keeps a user's full info and the people and chats that came with it.

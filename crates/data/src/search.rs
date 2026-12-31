@@ -521,6 +521,8 @@ pub enum MediaFilter {
     Poll,
     Voice,
     Round,
+    /// What was forwarded from a chat to Saved Messages (not a filter of the server).
+    Saved,
 }
 
 /// Which page of a list is asked for.
@@ -547,6 +549,7 @@ impl MediaFilter {
             MediaFilter::Poll => enums::MessagesFilter::InputMessagesFilterPoll,
             MediaFilter::Voice => enums::MessagesFilter::InputMessagesFilterVoice,
             MediaFilter::Round => enums::MessagesFilter::InputMessagesFilterRoundVideo,
+            MediaFilter::Saved => enums::MessagesFilter::InputMessagesFilterEmpty,
         }
     }
 }
@@ -834,17 +837,75 @@ async fn search_page(
             hash: 0,
         })
         .await?;
+    Ok(whole_or_page(answer, input, offset_id > 0 || max_date > 0))
+}
+
+/// The messages sent to Saved Messages from `from` (`Data::SavedSublist`).
+pub(crate) async fn saved_from(
+    client: &Client,
+    from: enums::InputPeer,
+    query: &str,
+    before: i32,
+    limit: i32,
+) -> Result<FoundMessages> {
+    let answer = if query.is_empty() {
+        client
+            .invoke(&functions::messages::GetSavedHistory {
+                parent_peer: None,
+                peer: from,
+                offset_id: before,
+                offset_date: 0,
+                add_offset: 0,
+                limit,
+                max_id: 0,
+                min_id: 0,
+                hash: 0,
+            })
+            .await?
+    } else {
+        client
+            .invoke(&functions::messages::Search {
+                peer: enums::InputPeer::InputPeerSelf,
+                q: query.to_string(),
+                from_id: None,
+                saved_peer_id: Some(from),
+                saved_reaction: None,
+                top_msg_id: None,
+                filter: enums::MessagesFilter::InputMessagesFilterEmpty,
+                min_date: 0,
+                max_date: 0,
+                offset_id: before,
+                add_offset: 0,
+                limit,
+                max_id: 0,
+                min_id: 0,
+                hash: 0,
+            })
+            .await?
+    };
+    Ok(whole_or_page(
+        answer,
+        enums::InputPeer::InputPeerSelf,
+        before > 0,
+    ))
+}
+
+fn whole_or_page(
+    answer: enums::messages::Messages,
+    input: enums::InputPeer,
+    further: bool,
+) -> FoundMessages {
     // Everything in one answer: there is no next page.
     let whole = matches!(answer, enums::messages::Messages::Messages(_));
     let mut found = found(answer, None, false);
-    let more = !whole && (offset_id > 0 || max_date > 0 || found.total > found.rows.len() as i32);
+    let more = !whole && (further || found.total > found.rows.len() as i32);
     found.next = found.rows.last().filter(|_| more).map(|last| Cursor {
         rate: 0,
         peer: last.peer,
         input: Some(input),
         id: last.id,
     });
-    Ok(found)
+    found
 }
 
 /// How many members "Show messages from" loads at once

@@ -8,7 +8,7 @@ use gpui::{
     prelude::FluentBuilder,
 };
 use tdr_data::describe::PeerKind as ChatKind;
-use tdr_data::profile::Birthday;
+use tdr_data::profile::{Birthday, BoughtItem};
 use tdr_data::tdr_storage::PeerKey;
 use tdr_theme::Color;
 
@@ -25,7 +25,7 @@ use crate::ui::settings::CoverLabel;
 use crate::ui::{MainView, c};
 
 /// `infoProfileSkip`.
-const SKIP: f32 = 7.;
+pub(super) const SKIP: f32 = 7.;
 /// `infoProfileLabeledPadding`.
 const LABELED: [f32; 4] = [23., 9., 20., 7.];
 /// `infoProfileButton.padding`; a row is a 20 px line in it.
@@ -51,6 +51,12 @@ const BIRTHDAY: i32 = 3;
 const LOCATION: i32 = 4;
 const NOTE: i32 = 5;
 const LINK: i32 = 6;
+const VERIFIED: i32 = 7;
+/// `defaultBoxDividerLabelPadding`.
+const NOTE_PADDING: [f32; 4] = [22., 8., 22., 12.];
+/// The first gifts in the row with their count.
+const ROW_GIFTS: usize = 3;
+const ROW_GIFT_SKIP: f32 = 6.;
 
 fn text_key(place: Place, key: ProfileKey, slot: i32) -> TextKey {
     let place = if place == Place::Side { 10 } else { 0 };
@@ -121,7 +127,17 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut body = div().w(gpui::px(width)).flex().flex_col();
+        let (no_details, no_rows) =
+            super::skeleton::missing(self.info.views.get(&key), key.topic.is_some());
         let Some(view) = self.info.views.get(&key) else {
+            for (i, block) in (self.profile_skeleton(entry, (true, true), width))
+                .into_iter()
+                .enumerate()
+            {
+                body = body
+                    .children((i > 0).then(|| self.settings_divider()))
+                    .child(block);
+            }
             return body;
         };
         let mut blocks: Vec<Div> = Vec::new();
@@ -141,11 +157,19 @@ impl MainView {
             blocks.push(block(vec![channel]));
         }
         let details = self.details(place, entry, view, width, window, cx);
-        if !details.is_empty() {
+        // Something of them may be known before the full info.
+        let waits = no_details && details.len() < 2;
+        if waits {
+            blocks.extend(self.profile_skeleton(entry, (true, false), width));
+        } else if !details.is_empty() {
             blocks.push(block(details));
         }
+        // The text about the verification stands on the divider after them.
+        let note = (self.verified_note(place, view, width, window, cx)).map(|n| (blocks.len(), n));
         let shared = self.shared_rows(place, view, width, window, cx);
-        if !shared.is_empty() {
+        if no_rows {
+            blocks.extend(self.profile_skeleton(entry, (false, true), width));
+        } else if !shared.is_empty() {
             blocks.push(block(shared));
         }
         if key.topic.is_none() {
@@ -165,13 +189,58 @@ impl MainView {
                 blocks.push(members);
             }
         }
+        let (at, mut note) = match note {
+            Some((at, note)) => (at, Some(note)),
+            None => (0, None),
+        };
         for (i, one) in blocks.into_iter().enumerate() {
-            if i > 0 {
+            if i == at && note.is_some() {
+                body = body.children(note.take());
+            } else if i > 0 {
                 body = body.child(self.settings_divider());
             }
             body = body.child(one);
         }
-        body
+        body.children(note)
+    }
+
+    /// `AddBotVerifiedNote`: who verified it and why, on a divider.
+    fn verified_note(
+        &self,
+        place: Place,
+        view: &ProfileView,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if crate::app_settings::hide_third_party_verification() || view.key.topic.is_some() {
+            return None;
+        }
+        let (text, entities) = view.verified.as_ref()?;
+        let p = self.palette();
+        let [l, t, r, b] = NOTE_PADDING;
+        let value = self.selectable_rich(
+            text_key(place, view.key, VERIFIED),
+            text,
+            entities,
+            (LABEL_FONT, p.window_sub_text_fg, p.window_active_text_fg),
+            width - lg(l) - lg(r),
+            CoverLabel::Info("Copy Text"),
+            window,
+            cx,
+        );
+        Some(
+            div()
+                .flex_none()
+                .w(gpui::px(width))
+                .pl(px(l))
+                .pt(px(t))
+                .pr(px(r))
+                .pb(px(b))
+                .bg(c(p.box_divider_bg))
+                .child(value)
+                .into_any_element(),
+        )
     }
 
     /// What is kept in Saved Messages.
@@ -284,7 +353,13 @@ impl MainView {
             .into_any_element()
     }
 
-    fn qr_button(&self, place: Place, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn qr_button(
+        &self,
+        place: Place,
+        peer: PeerKey,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = self.palette();
         let id = match place {
             Place::Layer => "info-qr",
@@ -299,7 +374,7 @@ impl MainView {
             (p.window_active_text_fg, p.window_active_text_fg),
             window,
             cx,
-            |this, _, _| this.show_toast("QR codes are not available yet.", None),
+            move |this, _, _| this.open_qr(peer),
         )
         .into_any_element()
     }
@@ -352,7 +427,7 @@ impl MainView {
                 plain(label),
                 "Copy Link",
                 width,
-                Some(self.qr_button(place, window, cx)),
+                None,
                 window,
                 cx,
             ));
@@ -366,9 +441,16 @@ impl MainView {
             let hidden = view.info.usernames.is_empty() && view.about.0.is_empty();
             if !view.bot && (view.phone.is_some() || (hidden && view.info.full)) {
                 let text = view.phone.clone().unwrap_or_else(|| "Hidden".into());
+                // A number from Fragment is a link to its box.
+                let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+                let link = if self.bought_phone(&digits) {
+                    mention(&text)
+                } else {
+                    Vec::new()
+                };
                 rows.push(self.detail(
                     key(PHONE),
-                    (&text, &[]),
+                    (&text, &link),
                     plain("Mobile"),
                     "Copy Phone Number",
                     width,
@@ -389,7 +471,7 @@ impl MainView {
                     label,
                     "Copy Username",
                     width,
-                    Some(self.qr_button(place, window, cx)),
+                    Some(self.qr_button(place, view.key.peer, window, cx)),
                     window,
                     cx,
                 ));
@@ -440,7 +522,7 @@ impl MainView {
                 label,
                 "Copy Link",
                 width,
-                Some(self.qr_button(place, window, cx)),
+                Some(self.qr_button(place, view.key.peer, window, cx)),
                 window,
                 cx,
             ));
@@ -467,6 +549,17 @@ impl MainView {
         }
         if !person && !view.about.0.is_empty() {
             rows.push(about(self, "Description", cx));
+        }
+        if person && !view.contact && !view.bot && !view.me && view.info.full {
+            let peer = view.key.peer;
+            rows.push(self.main_row(
+                place,
+                "add",
+                "ADD TO CONTACTS",
+                width,
+                cx,
+                move |this, _, _| this.add_contact(peer),
+            ));
         }
         // "View Channel", "View Group": not when it is the chat beside.
         let opened = place == Place::Side && self.selected == Some(view.key.peer);
@@ -500,7 +593,8 @@ impl MainView {
         let p = self.palette();
         let mut line = div().flex().flex_wrap().child("also\u{a0}");
         for (i, name) in others.iter().enumerate() {
-            let link = format!("https://t.me/{name}");
+            let link = name.clone();
+            let bought = view.info.collectible_names.contains(name);
             let comma = if i + 1 < others.len() { ",\u{a0}" } else { "" };
             line = line
                 .child(
@@ -513,12 +607,21 @@ impl MainView {
                         .cursor_pointer()
                         .child(format!("@{name}"))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.copy_link(&link, cx);
+                            this.username_clicked(&link, bought, cx);
                         })),
                 )
                 .child(comma);
         }
         line.into_any_element()
+    }
+
+    /// A bought username tells about itself, another one's link is copied.
+    fn username_clicked(&mut self, name: &str, bought: bool, cx: &mut Context<Self>) {
+        if bought {
+            self.open_bought(BoughtItem::Username(name.into()), format!("@{name}"));
+        } else {
+            self.copy_link(&format!("https://t.me/{name}"), cx);
+        }
     }
 
     pub(super) fn copy_link(&mut self, link: &str, cx: &mut Context<Self>) {
@@ -669,7 +772,8 @@ impl MainView {
         )
     }
 
-    /// The person's own channel with its last post (`setupPersonalChannel`).
+    /// The person's own channel (`setupPersonalChannel`): with its last post, or
+    /// only its name.
     fn personal_channel(
         &self,
         place: Place,
@@ -684,50 +788,78 @@ impl MainView {
         let font = scale::font(FONT);
         let small = scale::font(LABEL_FONT);
         let peer = channel.peer;
-        let over = self.button_hovered.as_ref() == Some(&id);
-        Some(
-            self.hovered_row(id, width, None, cx, move |this, window, cx| {
-                this.open_from_info(peer, None, window, cx);
+        let post = view
+            .personal_post
+            .filter(|_| channel.last != Default::default());
+        let people = channel.status.trim();
+        let label = if people.is_empty() || !people.starts_with(|ch: char| ch.is_ascii_digit()) {
+            "Channel".to_string()
+        } else {
+            format!("Channel \u{2022} {people}")
+        };
+        let name = |fg: Color| {
+            div()
+                .flex_1()
+                .min_w(gpui::px(0.))
+                .text_color(c(fg))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(self.name_sized(
+                    (&channel.name, channel.badge, channel.verification),
+                    FONT,
+                    false,
+                    2.,
+                    window,
+                ))
+        };
+        let row = self
+            .hovered_row(id, width, None, cx, move |this, window, cx| {
+                this.open_from_info(peer, post, window, cx);
             })
-            .when(over, |d| d.bg(c(p.window_bg_over)))
             .pl(px(ROW_LEFT))
             .pt(px(LABELED[1]))
             .pr(px(LABELED[2]))
-            .pb(px(LABELED[3]))
-            .child(
+            .pb(px(LABELED[3]));
+        let label = div()
+            .text_size(small.size)
+            .line_height(small.line_height())
+            .text_color(c(p.window_sub_text_fg))
+            .child(label);
+        let line = || {
+            div()
+                .flex()
+                .gap(px(8.))
+                .text_size(font.size)
+                .line_height(font.line_height())
+        };
+        if post.is_none() {
+            let glyph = div().absolute().left(px(25.)).top(px(12.)).child(icon(
+                Icon::MenuChannel,
+                p.window_bold_fg,
+                window,
+            ));
+            return Some(
+                row.child(glyph)
+                    .child(line().child(name(p.window_active_text_fg)))
+                    .child(label)
+                    .into_any_element(),
+            );
+        }
+        Some(
+            row.child(
                 div()
                     .absolute()
-                    .left(px(18.))
+                    .left(px(((ROW_LEFT - CHANNEL_PHOTO) / 2.).floor() + 5.))
                     .top(px(LABELED[1]))
                     .child(self.chat_userpic(CHANNEL_PHOTO, channel)),
             )
             .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .text_size(font.size)
-                    .line_height(font.line_height())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(gpui::px(0.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c(p.window_bold_fg))
-                            .child(self.name_sized(
-                                (&channel.name, channel.badge, channel.verification),
-                                FONT,
-                                false,
-                                2.,
-                                window,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(small.size)
-                            .text_color(c(p.window_sub_text_fg))
-                            .child(channel.status.clone()),
-                    ),
+                line().child(name(p.window_bold_fg)).child(
+                    div()
+                        .flex_none()
+                        .text_size(small.size)
+                        .text_color(c(p.window_sub_text_fg))
+                        .child(channel.time.clone()),
+                ),
             )
             .child(
                 div()
@@ -740,13 +872,7 @@ impl MainView {
                         window,
                     )),
             )
-            .child(
-                div()
-                    .text_size(small.size)
-                    .line_height(small.line_height())
-                    .text_color(c(p.window_sub_text_fg))
-                    .child("Channel"),
-            )
+            .child(label)
             .into_any_element(),
         )
     }
@@ -819,7 +945,6 @@ impl MainView {
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {
-        let p = self.palette();
         let id: SharedString = format!("info-row-{}-{id}", place == Place::Side).into();
         let height = lg(ROW_TOP) + lg(ROW_LINE) + lg(ROW_BOTTOM);
         let font = scale::font(FONT);
@@ -831,7 +956,7 @@ impl MainView {
                 .absolute()
                 .left(px(ICON_AT.0 + shift(w)))
                 .top(px(ICON_AT.1 + shift(h)))
-                .child(icon(glyph, p.window_bold_fg, window))
+                .child(icon(glyph, fg, window))
         });
         self.hovered_row(id, width, Some(height), cx, on_click)
             .children(glyph)
@@ -998,19 +1123,57 @@ impl MainView {
             ));
         }
         if view.key.topic.is_none() && view.info.gifts > 0 {
-            rows.push(self.info_row(
+            let text = count_text(view.info.gifts, "gift", "gifts");
+            let after = lg(ROW_LEFT)
+                + crate::ui::text_width(window, &text, FONT, FontWeight::NORMAL).ceil()
+                + lg(ROW_GIFT_SKIP);
+            let row = self.info_row(
                 place,
                 "gifts",
                 Some(Icon::MenuGiftPremium),
-                count_text(view.info.gifts, "gift", "gifts"),
+                text,
                 look,
                 width,
                 window,
                 cx,
                 move |this, _, cx| this.open_gifts(place, peer, cx),
-            ));
+            );
+            // The last ones, as emoji.
+            let list = (self.info.gifts).get(&(peer, tdr_data::gifts::GiftsFilter::default()));
+            let side = crate::custom_emoji::size_normal() as f32 / scale::get();
+            let top = ((lg(ROW_TOP + ROW_LINE + ROW_BOTTOM) - side) / 2.).floor();
+            let icons = (list.into_iter())
+                .flat_map(|g| g.list.iter().take(ROW_GIFTS))
+                .enumerate()
+                .map(|(i, gift)| {
+                    let left = after + i as f32 * (side + lg(1.));
+                    super::gifts::sticker(gift.doc, (left, top), side, true)
+                });
+            rows.push(
+                div()
+                    .relative()
+                    .child(row)
+                    .children(icons)
+                    .into_any_element(),
+            );
         }
         rows.extend(self.media_buttons(place, view, width, window, cx));
+        if view.counts.saved > 0 && !view.me && view.key.topic.is_none() {
+            let key = view.key;
+            rows.push(self.info_row(
+                place,
+                "saved",
+                Some(Icon::MenuSaved),
+                count_text(view.counts.saved, "saved message", "saved messages"),
+                look,
+                width,
+                window,
+                cx,
+                move |this, _, cx| {
+                    this.push_page(place, InfoPage::Media(key, MediaKind::Saved), cx);
+                },
+            ));
+        }
         if view.key.topic.is_some() {
             return rows;
         }
@@ -1207,18 +1370,6 @@ impl MainView {
                         cx,
                         move |this, _, _| this.ask_delete_contact(peer),
                     ));
-                } else {
-                    rows.push(self.info_row(
-                        place,
-                        "add",
-                        Some(Icon::InfoAddMember),
-                        "Add to contacts".into(),
-                        look,
-                        width,
-                        window,
-                        cx,
-                        move |this, _, _| this.add_contact(peer),
-                    ));
                 }
             }
             ChatKind::Bot => {
@@ -1288,7 +1439,7 @@ impl MainView {
                     "report",
                     Some(Icon::InfoReport),
                     "Report".into(),
-                    look,
+                    red,
                     width,
                     window,
                     cx,
@@ -1310,7 +1461,7 @@ impl MainView {
                 "block",
                 Some(Icon::InfoBlock),
                 text.into(),
-                if on { red } else { look },
+                red,
                 width,
                 window,
                 cx,
@@ -1437,7 +1588,14 @@ impl MainView {
             .cloned();
         match (slot_of(key.1), link) {
             (USERNAME, Link::Mention(name)) => {
-                self.copy_link(&format!("https://t.me/{name}"), cx);
+                let bought = view.is_some_and(|v| v.info.collectible_names.contains(name));
+                self.username_clicked(name, bought, cx);
+            }
+            (PHONE, _) => {
+                if let Some(phone) = view.and_then(|v| v.phone) {
+                    let digits: String = phone.chars().filter(char::is_ascii_digit).collect();
+                    self.open_bought(BoughtItem::Phone(digits), phone);
+                }
             }
             (LINK, _) => {
                 let topic = (FIRST_KEY - key.1) >= 20;

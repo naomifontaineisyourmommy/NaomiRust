@@ -1,13 +1,17 @@
 //! Profiles on the data side (`Info::Profile`): what is cached shows at once, the
 //! server's answers come from tasks as commands ([`Request::Got`]) and are kept.
 
+pub mod reader;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tdr_api::Client;
-use tdr_data::gifts::{self, Gift, GiftsFilter, Post, Traits, Value};
-use tdr_data::media::PhotoRef;
-use tdr_data::profile::{self, Counts, Found, Member, Members, MembersOf, Profile, Role};
+use tdr_data::gifts::{self, Collection, Gift, GiftsFilter, Post, Traits, Value};
+use tdr_data::media::{DocRef, PhotoRef};
+use tdr_data::profile::{
+    self, Bought, BoughtItem, Counts, Found, Member, Members, MembersOf, Profile, Role,
+};
 use tdr_data::search::{FoundMessages, MediaFilter, PageAt};
 use tdr_data::tdr_storage::{PeerKey, PeerKind, PeerRow, Storage};
 use tdr_data::tdr_tl::enums;
@@ -86,6 +90,26 @@ pub enum Request {
     Photos(PeerKey),
     /// Groups in common with a person.
     Common(PeerKey),
+    /// Who chose an answer of a poll.
+    Voters {
+        peer: PeerKey,
+        id: i32,
+        option: Vec<u8>,
+        offset: Option<String>,
+    },
+    /// Chats known by their ids alone (a poll's last voters).
+    Know(Vec<PeerKey>),
+    /// The tabs of the gifts.
+    Collections(PeerKey),
+    /// The songs a person shows.
+    Music {
+        peer: PeerKey,
+        offset: i32,
+    },
+    /// Who bought a phone number or a username, and for how much.
+    Bought(BoughtItem),
+    /// The rate of a Gram and the like.
+    TonConfig,
     Block {
         peer: PeerKey,
         on: bool,
@@ -101,6 +125,9 @@ pub enum Request {
     Got(Arc<Got>),
 }
 
+/// An answer of a message's poll.
+pub type VotersId = (PeerKey, i32, Vec<u8>);
+
 #[derive(Debug)]
 pub enum Got {
     User(PeerKey, enums::users::UserFull),
@@ -110,6 +137,11 @@ pub enum Got {
     Zones(Vec<(String, i32)>),
     Similar(PeerKey, Vec<PeerRow>, i32),
     Common(PeerKey, Vec<PeerRow>),
+    Voters {
+        of: VotersId,
+        more: bool,
+        found: tdr_data::polls::Voters,
+    },
     Members {
         peer: PeerKey,
         of: MembersOf,
@@ -139,6 +171,17 @@ pub enum Got {
     Traits(i64, Traits, Vec<enums::Document>),
     Value(String, Option<Value>),
     Photos(PeerKey, Vec<PhotoRef>),
+    Collections(PeerKey, Vec<Collection>, Vec<enums::Document>),
+    Music {
+        peer: PeerKey,
+        offset: i32,
+        list: Vec<DocRef>,
+        total: i32,
+    },
+    Bought(BoughtItem, Option<(Bought, Vec<PeerRow>)>),
+    TonConfig(profile::TonConfig),
+    /// Only to be kept.
+    Peers(Vec<PeerRow>),
 }
 
 /// A profile as the window draws it.
@@ -150,13 +193,18 @@ pub struct ProfileView {
     pub info: Profile,
     pub about: (String, Vec<TextEntity>),
     pub note: Option<(String, Vec<TextEntity>)>,
+    /// What an organization says of it ("This user was verified by ...").
+    pub verified: Option<(String, Vec<TextEntity>)>,
     pub counts: Counts,
+    /// The counters are known (`false`: they are still asked for).
+    pub counted: bool,
     /// Formatted; `None`: not shown to us.
     pub phone: Option<String>,
     pub first_name: String,
     pub last_name: String,
     /// The person's own channel with the message shown there.
     pub personal: Option<Box<DialogItem>>,
+    pub personal_post: Option<i32>,
     pub color: Option<profile::ProfileColor>,
     /// Minutes from the owner's time to ours (working hours).
     pub zone_delta: i32,
@@ -180,6 +228,7 @@ pub struct MemberItem {
 #[derive(Debug, Clone)]
 pub enum Answer {
     View(Box<ProfileView>),
+    Counts(ProfileKey, Counts),
     Media {
         key: ProfileKey,
         filter: MediaFilter,
@@ -200,6 +249,14 @@ pub enum Answer {
     Common {
         peer: PeerKey,
         list: Vec<DialogItem>,
+    },
+    /// `more`: after those there.
+    Voters {
+        of: VotersId,
+        more: bool,
+        list: Vec<(DialogItem, i32)>,
+        total: i32,
+        next: Option<String>,
     },
     /// Chats named by the answer after this one.
     Known(Vec<DialogItem>),
@@ -222,6 +279,16 @@ pub enum Answer {
     /// `None`: it is not known.
     Value(String, Option<Value>),
     Photos(PeerKey, Vec<PhotoRef>),
+    Collections(PeerKey, Vec<Collection>),
+    Music {
+        peer: PeerKey,
+        offset: i32,
+        list: Vec<DocRef>,
+        total: i32,
+    },
+    /// `None`: it isn't told.
+    Bought(BoughtItem, Option<Box<Bought>>),
+    TonConfig(profile::TonConfig),
     /// Similar channels or bots, and how many Premium shows.
     Similar {
         peer: PeerKey,
@@ -243,11 +310,6 @@ pub struct State {
     members: HashSet<(PeerKey, MembersOf)>,
     /// How many members are loaded.
     offsets: HashMap<(PeerKey, MembersOf), i32>,
-    /// Where the next page of the gifts, of the stories begins.
-    gifts: HashMap<(PeerKey, GiftsFilter), String>,
-    posts: HashMap<PeerKey, i32>,
-    colors_asked: bool,
-    zones_asked: bool,
 }
 
 /// The text of a description with what a client finds in it marked
@@ -312,20 +374,30 @@ fn zone_delta(store: &Storage, zone: &str) -> i32 {
     offset.map_or(0, |theirs| (ours - theirs) / 60)
 }
 
-fn counts_of(store: &Storage, key: ProfileKey) -> Counts {
+fn counts_of(store: &Storage, key: ProfileKey) -> Option<Counts> {
     store
         .meta(&profile::counts_key(key.peer, key.topic))
         .ok()
         .flatten()
         .and_then(|b| Counts::read(&b))
-        .unwrap_or_default()
 }
 
 pub(super) fn view(store: &Storage, key: ProfileKey) -> Option<ProfileView> {
+    let row = store.peer(key.peer).ok().flatten()?;
+    view_of(store, key, row, &store.peer_full(key.peer).ok().flatten())
+}
+
+/// The same with what may not be in the cache yet.
+fn view_of(
+    store: &Storage,
+    key: ProfileKey,
+    row: PeerRow,
+    full: &Option<(i32, Vec<u8>)>,
+) -> Option<ProfileView> {
     let ctx = Context::load(store);
     let peer = key.peer;
-    let row = store.peer(peer).ok().flatten()?;
-    let info = profile::profile(&row, &store.peer_full(peer).ok().flatten());
+    let info = profile::profile(&row, full);
+    info.docs.iter().for_each(super::know_document);
     let basic = describe::peer_info(&row);
     let user = describe::user(&row);
     let (first_name, last_name) = match &user {
@@ -359,6 +431,7 @@ pub(super) fn view(store: &Storage, key: ProfileKey) -> Option<ProfileView> {
         .get()
         .map(Vec::as_slice)
         .unwrap_or_default();
+    let personal_post = info.personal_channel.map(|(_, id)| id).filter(|id| *id > 0);
     let personal = info.personal_channel.and_then(|(channel, id)| {
         let row = store.peer(channel).ok().flatten()?;
         let mut view = super::community::empty_view(channel, row);
@@ -374,6 +447,7 @@ pub(super) fn view(store: &Storage, key: ProfileKey) -> Option<ProfileView> {
         .and_then(|id| row_item(store, &ctx, PeerKey::channel(id)))
         .map(Box::new);
     let hours = info.hours.as_ref();
+    let counts = counts_of(store, key);
     Some(ProfileView {
         key,
         topic,
@@ -382,7 +456,11 @@ pub(super) fn view(store: &Storage, key: ProfileKey) -> Option<ProfileView> {
             .note
             .as_ref()
             .map(|(text, entities)| super::message_text(text, entities)),
-        counts: counts_of(store, key),
+        verified: (info.verified_by.as_ref())
+            .map(|(text, entities)| super::message_text(text, entities)),
+        personal_post,
+        counted: counts.is_some(),
+        counts: counts.unwrap_or_default(),
         phone: basic
             .phone
             .filter(|p| user_kind && !p.is_empty())
@@ -428,8 +506,8 @@ fn or_log<T>(what: &'static str, result: tdr_data::Result<T>) -> Option<T> {
 }
 
 /// The basic group a supergroup was made from.
-fn migrated_from(sync: &Sync, peer: PeerKey) -> Option<PeerKey> {
-    describe::full_info(&sync.store().peer_full(peer).ok()?)?.migrated_from
+fn migrated_from(store: &Storage, peer: PeerKey) -> Option<PeerKey> {
+    describe::full_info(&store.peer_full(peer).ok()?)?.migrated_from
 }
 
 /// The value by which people are sorted (`Data::SortByOnlineValue`).
@@ -566,99 +644,6 @@ fn ask_members(
     });
 }
 
-fn open(
-    key: ProfileKey,
-    sync: &mut Sync,
-    state: &mut State,
-    commands: &mpsc::UnboundedSender<Command>,
-    tx: &mpsc::UnboundedSender<Update>,
-) {
-    let peer = key.peer;
-    let client: Client = sync.client().clone();
-    send(sync.store(), &[key], tx);
-    let row = sync.store().peer(peer).ok().flatten();
-    let info = row.as_ref().map(describe::peer_info).unwrap_or_default();
-    let group = peer.kind == PeerKind::Chat || info.kind == ChatKind::Group;
-    if group
-        && key.topic.is_none()
-        && let Some(members) = cached_members(sync.store(), peer)
-    {
-        let _ = tx.send(Update::Profile(members));
-    }
-    // Its full info.
-    if key.topic.is_none() {
-        let client = client.clone();
-        match peer.kind {
-            PeerKind::User => {
-                if let Some(user) = sync.input_user(peer) {
-                    spawn(commands, async move {
-                        let full = profile::full_user(&client, user).await;
-                        Some(Got::User(peer, or_log("user", full)?))
-                    });
-                }
-            }
-            PeerKind::Channel => {
-                if let Some(request) = sync.full_channel_request(peer) {
-                    spawn(commands, async move {
-                        let full = client.invoke(&request).await.map_err(Into::into);
-                        Some(Got::Chat(peer, or_log("channel", full)?))
-                    });
-                }
-            }
-            PeerKind::Chat => {
-                let request =
-                    tdr_data::tdr_tl::functions::messages::GetFullChat { chat_id: peer.id };
-                spawn(commands, async move {
-                    let full = client.invoke(&request).await.map_err(Into::into);
-                    Some(Got::Chat(peer, or_log("group", full)?))
-                });
-            }
-        }
-    }
-    // What was shared, with the basic group's before the upgrade.
-    if let Some(input) = sync.input_peer(peer) {
-        let old = migrated_from(sync, peer).and_then(|p| sync.input_peer(p));
-        let client = client.clone();
-        spawn(commands, async move {
-            let counts = profile::counts(&client, input, key.topic).await;
-            let mut counts = or_log("counters", counts)?;
-            if let Some(old) = old.filter(|_| key.topic.is_none())
-                && let Some(more) = or_log("counters", profile::counts(&client, old, None).await)
-            {
-                counts.add(&more);
-            }
-            Some(Got::Counts(key, counts))
-        });
-    }
-    if key.topic.is_none() && matches!(info.kind, ChatKind::Channel | ChatKind::Bot) {
-        ask_similar(sync, peer, commands);
-    }
-    if group && key.topic.is_none() && peer.kind == PeerKind::Channel {
-        ask_members(sync, state, commands, (peer, MembersOf::Recent, false));
-    }
-    if !state.colors_asked {
-        state.colors_asked = true;
-        let client = client.clone();
-        spawn(commands, async move {
-            Some(Got::Colors(or_log(
-                "colors",
-                profile::colors(&client).await,
-            )?))
-        });
-    }
-}
-
-fn ask_similar(sync: &Sync, peer: PeerKey, commands: &mpsc::UnboundedSender<Command>) {
-    let Some(input) = sync.input_peer(peer) else {
-        return;
-    };
-    let client = sync.client().clone();
-    spawn(commands, async move {
-        let (rows, total) = or_log("similar", profile::similar(&client, input).await)?;
-        Some(Got::Similar(peer, rows, total))
-    });
-}
-
 /// A profile command in the data loop. `true`: the chat list changed too.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle(
@@ -672,10 +657,10 @@ pub(super) async fn handle(
 ) -> anyhow::Result<bool> {
     let client: Client = sync.client().clone();
     match request {
+        // The rest of it is the reader's ([`reader::takes`]).
         Request::Open(key) => {
             shown.retain(|k| *k != key);
             shown.push(key);
-            open(key, sync, state, commands, tx);
         }
         Request::Close(key) => shown.retain(|k| *k != key),
         Request::Media {
@@ -713,82 +698,6 @@ pub(super) async fn handle(
         Request::Members { peer, of, more } => {
             ask_members(sync, state, commands, (peer, of, more));
         }
-        Request::Gifts { peer, filter, more } => {
-            let offset = match state.gifts.remove(&(peer, filter)) {
-                Some(next) if more => next,
-                None if more => return Ok(false),
-                _ => String::new(),
-            };
-            if let Some(input) = sync.input_peer(peer) {
-                spawn(commands, async move {
-                    let found = gifts::saved(&client, input, filter, &offset).await;
-                    Some(Got::Gifts {
-                        peer,
-                        filter,
-                        more,
-                        found: or_log("gifts", found),
-                    })
-                });
-            }
-        }
-        Request::Posts { peer, more } => {
-            let after = match state.posts.remove(&peer) {
-                Some(next) if more => next,
-                None if more => return Ok(false),
-                _ => 0,
-            };
-            if let Some(input) = sync.input_peer(peer) {
-                spawn(commands, async move {
-                    let found = gifts::posts(&client, input, after).await;
-                    Some(Got::Posts {
-                        peer,
-                        more,
-                        found: or_log("posts", found),
-                    })
-                });
-            }
-        }
-        Request::Traits(kind) => spawn(commands, async move {
-            let found = gifts::traits(&client, kind).await;
-            let (traits, docs) = or_log("gift traits", found)?;
-            Some(Got::Traits(kind, traits, docs))
-        }),
-        Request::Value(slug) => spawn(commands, async move {
-            let found = gifts::value(&client, &slug).await;
-            Some(Got::Value(slug, or_log("gift value", found)))
-        }),
-        Request::Photos(peer) => {
-            if let Some(user) = sync.input_user(peer) {
-                spawn(commands, async move {
-                    let found = profile::photos(&client, user).await;
-                    Some(Got::Photos(peer, or_log("photos", found)?))
-                });
-            }
-        }
-        Request::Common(peer) => {
-            if let Some(user) = sync.input_user(peer) {
-                spawn(commands, async move {
-                    let mut all: Vec<PeerRow> = Vec::new();
-                    // Page by page: the next one after the last group's id.
-                    loop {
-                        let last = all.last().map_or(0, |p: &PeerRow| p.key.id);
-                        let page = profile::common_groups(&client, user.clone(), last).await;
-                        let page = or_log("common groups", page)?;
-                        let size = page.len();
-                        let fresh = page
-                            .into_iter()
-                            .filter(|p| !all.iter().any(|a| a.key == p.key))
-                            .collect::<Vec<_>>();
-                        let done = fresh.is_empty() || size < profile::COMMON_PAGE as usize;
-                        all.extend(fresh);
-                        if done {
-                            break;
-                        }
-                    }
-                    Some(Got::Common(peer, all))
-                });
-            }
-        }
         Request::Block { peer, on } => {
             if let Some(input) = sync.input_peer(peer) {
                 spawn(commands, async move {
@@ -818,9 +727,10 @@ pub(super) async fn handle(
             return Ok(true);
         }
         Request::Got(got) => match Arc::try_unwrap(got) {
-            Ok(got) => return received(got, sync, state, shown, search, commands, tx).await,
+            Ok(got) => return received(got, sync, state, shown, search, tx).await,
             Err(_) => error!("a profile answer is shared"),
         },
+        _ => {}
     }
     Ok(false)
 }
@@ -832,7 +742,6 @@ async fn received(
     state: &mut State,
     shown: &[ProfileKey],
     search: &mut super::search::State,
-    commands: &mpsc::UnboundedSender<Command>,
     tx: &mpsc::UnboundedSender<Update>,
 ) -> anyhow::Result<bool> {
     let of_peer = |peer: PeerKey| -> Vec<ProfileKey> {
@@ -859,14 +768,6 @@ async fn received(
                 }
                 send(sync.store(), &of_peer(peer), tx);
             }
-            if info.hours.is_some() && !state.zones_asked {
-                state.zones_asked = true;
-                let client = sync.client().clone();
-                spawn(commands, async move {
-                    let zones = profile::timezones(&client).await;
-                    Some(Got::Zones(or_log("time zones", zones)?))
-                });
-            }
         }
         Got::Chat(peer, full) => {
             sync.keep_full(peer, &full)?;
@@ -892,74 +793,19 @@ async fn received(
             sync.set_meta(ZONES_KEY, rows.join("\n").as_bytes())?;
             send(sync.store(), shown, tx);
         }
-        Got::Similar(peer, rows, total) => {
-            sync.store_peers(&rows)?;
-            let ctx = Context::load(sync.store());
-            let list = rows
-                .iter()
-                .filter_map(|r| row_item(sync.store(), &ctx, r.key))
-                .collect();
-            let _ = tx.send(Update::Profile(Answer::Similar { peer, list, total }));
-        }
-        Got::Gifts {
-            peer,
-            filter,
-            more,
-            found,
-        } => {
-            let found = found.unwrap_or_default();
-            found.docs.iter().for_each(super::know_document);
-            sync.store_peers(&found.peers)?;
-            let ctx = Context::load(sync.store());
-            let known = (found.peers.iter())
-                .filter_map(|r| row_item(sync.store(), &ctx, r.key))
-                .collect();
-            let _ = tx.send(Update::Profile(Answer::Known(known)));
-            let next = found.next.is_some();
-            if let Some(offset) = found.next {
-                state.gifts.insert((peer, filter), offset);
-            }
-            let _ = tx.send(Update::Profile(Answer::Gifts {
-                peer,
-                filter,
-                more,
-                list: found.gifts,
-                total: found.total,
-                next,
-            }));
-        }
-        Got::Posts { peer, more, found } => {
-            let found = found.unwrap_or_default();
-            if let Some(after) = found.next {
-                state.posts.insert(peer, after);
-            }
-            let _ = tx.send(Update::Profile(Answer::Posts {
-                peer,
-                more,
-                next: found.next.is_some(),
-                list: found.list,
-                total: found.total,
-            }));
-        }
-        Got::Traits(kind, traits, docs) => {
-            docs.iter().for_each(super::know_document);
-            let _ = tx.send(Update::Profile(Answer::Traits(kind, Arc::new(traits))));
-        }
-        Got::Value(slug, value) => {
-            let _ = tx.send(Update::Profile(Answer::Value(slug, value)));
-        }
-        Got::Photos(peer, photos) => {
-            let _ = tx.send(Update::Profile(Answer::Photos(peer, photos)));
-        }
-        Got::Common(peer, rows) => {
-            sync.store_peers(&rows)?;
-            let ctx = Context::load(sync.store());
-            let list = rows
-                .iter()
-                .filter_map(|r| row_item(sync.store(), &ctx, r.key))
-                .collect();
-            let _ = tx.send(Update::Profile(Answer::Common { peer, list }));
-        }
+        Got::Peers(rows) => sync.store_peers(&rows)?,
+        Got::Similar(..)
+        | Got::Common(..)
+        | Got::Voters { .. }
+        | Got::Gifts { .. }
+        | Got::Posts { .. }
+        | Got::Traits(..)
+        | Got::Value(..)
+        | Got::Photos(..)
+        | Got::Collections(..)
+        | Got::Music { .. }
+        | Got::TonConfig(..)
+        | Got::Bought(..) => {}
         Got::Members {
             peer,
             of,
@@ -1035,7 +881,7 @@ async fn received(
             let next = match &found.next {
                 Some(cursor) => Some((from, cursor.id)),
                 None if from == key.peer && key.topic.is_none() => {
-                    migrated_from(sync, key.peer).map(|old| (old, 0))
+                    migrated_from(sync.store(), key.peer).map(|old| (old, 0))
                 }
                 None => None,
             };
@@ -1132,7 +978,16 @@ pub(super) fn demo(
             let Some(chat) = find(key.peer) else { return };
             let mut items: Vec<FoundItem> = messages(key.peer)
                 .iter()
-                .filter(|m| super::search::demo_kind(m, filter))
+                .filter(|m| {
+                    // Four of the chat's stand for those saved from it.
+                    let saved = filter == MediaFilter::Saved;
+                    (saved && !m.text.is_empty()) || super::search::demo_kind(m, filter)
+                })
+                .take(if filter == MediaFilter::Saved {
+                    4
+                } else {
+                    usize::MAX
+                })
                 .filter(|m| {
                     query.is_empty()
                         || !tdr_data::search::highlights(&m.text, &query).is_empty()
@@ -1142,7 +997,9 @@ pub(super) fn demo(
                 })
                 .map(|m| super::search::demo_found(&chat, m))
                 .collect();
-            items.extend(demo_media(&items));
+            if filter != MediaFilter::Saved {
+                items.extend(demo_media(&items));
+            }
             items.sort_by_key(|i| std::cmp::Reverse(i.message.date));
             match page {
                 MediaPage::Till(date) => items.retain(|i| i.message.date <= date),
@@ -1194,6 +1051,41 @@ pub(super) fn demo(
                 next: false,
             }));
         }
+        Request::Collections(peer) => {
+            let list = super::gifts::demo_collections(peer);
+            let _ = tx.send(Update::Profile(Answer::Collections(peer, list)));
+        }
+        Request::Music { peer, offset } => {
+            let _ = tx.send(Update::Profile(Answer::Music {
+                peer,
+                offset,
+                list: demo_songs(5),
+                total: 5,
+            }));
+        }
+        Request::Bought(item) => {
+            let phone = matches!(item, BoughtItem::Phone(_));
+            let info = Bought {
+                owner: Some(PeerKey::user(1)),
+                owner_address: super::gifts::DEMO_ADDRESS.into(),
+                date: 1_700_000_000,
+                currency: "USD".into(),
+                amount: 34_529,
+                crypto_currency: "TON".into(),
+                crypto_amount: 500_000_000_000,
+                url: "https://fragment.com".into(),
+                backdrop: (!phone).then_some([0x58b4c8, 0x538bc2, 0x07609b, 0xcde8fd]),
+            };
+            let answer = Answer::Bought(item, Some(Box::new(info)));
+            let _ = tx.send(Update::Profile(answer));
+        }
+        Request::TonConfig => {
+            let config = profile::TonConfig {
+                usd: 0.6882,
+                ..Default::default()
+            };
+            let _ = tx.send(Update::Profile(Answer::TonConfig(config)));
+        }
         Request::Traits(kind) => {
             let traits = Arc::new(super::gifts::demo_traits());
             let _ = tx.send(Update::Profile(Answer::Traits(kind, traits)));
@@ -1215,6 +1107,34 @@ pub(super) fn demo(
             let _ = tx.send(Update::Profile(Answer::Common {
                 peer,
                 list: groups.collect(),
+            }));
+        }
+        Request::Know(peers) => {
+            let list = all().filter(|d| peers.contains(&d.peer)).cloned();
+            let _ = tx.send(Update::Profile(Answer::Known(list.collect())));
+        }
+        Request::Voters {
+            peer,
+            id,
+            option,
+            offset,
+        } => {
+            let now = chrono::Local::now().timestamp() as i32;
+            let people = all().filter(|d| d.kind == ChatKind::User && !d.is_saved);
+            let list: Vec<_> = (people.enumerate())
+                .map(|(i, d)| (d.clone(), now - 40_000 * i as i32))
+                .collect();
+            let shown = if offset.is_some() {
+                4..list.len().max(4)
+            } else {
+                0..4
+            };
+            let _ = tx.send(Update::Profile(Answer::Voters {
+                of: (peer, id, option),
+                more: offset.is_some(),
+                total: list.len() as i32,
+                next: offset.is_none().then(|| "more".into()),
+                list: list.get(shown).unwrap_or_default().to_vec(),
             }));
         }
         Request::Block { peer, on } => {
@@ -1267,6 +1187,33 @@ fn demo_author(sent: &HashMap<PeerKey, Vec<MessageItem>>, peer: PeerKey) -> Opti
         .find(|m| m.author.key == Some(peer))?;
     let name = m.sender.as_ref().map(|(n, _)| n.clone());
     Some(demo_person(peer, &name.unwrap_or_else(|| "Someone".into())))
+}
+
+/// The songs of Alice's profile.
+fn demo_songs(count: i64) -> Vec<DocRef> {
+    let names = [
+        ("The Demos", "First Light"),
+        ("The Demos", "Second Wind"),
+        ("Night Train", "Harbour"),
+        ("Night Train", "Lighthouse"),
+        ("Paper Boats", "Slow River"),
+    ];
+    (0..count)
+        .map(|i| {
+            let (performer, title) = names[i as usize % names.len()];
+            DocRef {
+                id: 7_700 + i,
+                size: 3_600_000 + i * 410_000,
+                mime: "audio/mpeg".into(),
+                name: format!("{title}.mp3"),
+                kind: tdr_data::media::DocKind::Audio,
+                duration: 184. + 17. * i as f64,
+                performer: performer.into(),
+                title: title.into(),
+                ..super::demo_document()
+            }
+        })
+        .collect()
 }
 
 fn demo_person(peer: PeerKey, name: &str) -> DialogItem {
@@ -1390,6 +1337,7 @@ fn demo_view(
             .count();
         counts.set(filter, n as i32);
     }
+    counts.saved = if alice { 4 } else { 0 };
     item.last = LastLine::default();
     let channel = chats.iter().find(|d| d.kind == ChatKind::Channel);
     let personal = channel.filter(|_| alice).cloned().map(Box::new);
@@ -1431,8 +1379,21 @@ fn demo_view(
         members: (item.kind == ChatKind::Group).then_some(14),
         add_members: item.kind == ChatKind::Group,
         view_members: item.kind == ChatKind::Group,
-        color: alice.then_some(1),
-        level: alice.then_some(5),
+        color: user.then_some(1),
+        rating: alice.then_some(profile::Rating {
+            level: 24,
+            this_level: 3_200_000,
+            stars: 4_155_000,
+            next_level: Some(5_379_000),
+        }),
+        collectible: alice.then(super::gifts::demo_collectible),
+        collectible_names: alice.then(|| "alicej".into()).into_iter().collect(),
+        wallet: alice.then(super::gifts::demo_wallet),
+        music: (alice.then(|| demo_songs(1).pop()).flatten()).map(Box::new),
+        verified_by: alice.then(|| {
+            let text = "This user was verified by Demo Trust.";
+            (text.to_string(), Vec::new())
+        }),
         ..Default::default()
     };
     ProfileView {
@@ -1440,12 +1401,19 @@ fn demo_view(
         topic,
         about: marked(about, true, bot),
         note: None,
+        verified: (info.verified_by.as_ref())
+            .map(|(text, entities)| super::message_text(text, entities)),
+        personal_post: alice.then_some(1),
         counts,
-        phone: alice.then(|| "+351 912 345 678".into()),
+        counted: true,
+        // Daniel's is an anonymous number from Fragment.
+        phone: (alice.then_some("+351 912 345 678"))
+            .or((key.peer == PeerKey::user(7)).then_some("+888 0123 4567"))
+            .map(Into::into),
         first_name: names.next().unwrap_or_default(),
         last_name: names.next().unwrap_or_default(),
         personal,
-        color: alice.then(|| profile::ProfileColor {
+        color: user.then(|| profile::ProfileColor {
             id: 1,
             light: vec![0xc27c3e, 0xdca148],
             dark: vec![0x8b5a2c, 0xb07b36],

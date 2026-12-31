@@ -24,6 +24,7 @@ use tracing::{debug, error, info};
 
 pub mod community;
 pub mod gifts;
+pub mod polls;
 pub mod profile;
 pub mod search;
 pub mod stories;
@@ -35,6 +36,8 @@ use crate::rich_text::{Kind as TextKind, TextEntity};
 pub enum Command {
     /// The search over the chat list.
     Search(search::Request),
+    /// Votes and the like (`bridge::polls`).
+    Poll(polls::Request),
     /// The server's stories (`bridge::stories`).
     StoriesLoaded(Arc<tdr_data::stories::Loaded>),
     /// A chat's context menu: archive, pin, mark read or unread.
@@ -478,6 +481,8 @@ pub struct ArchiveInfo {
 
 #[derive(Debug, Clone)]
 pub enum Update {
+    /// A poll's results, the end of a vote.
+    Poll(polls::Answer),
     /// Someone is typing (recording, ...) in a chat or its thread `root`;
     /// `None`: not any more.
     SendAction {
@@ -1089,6 +1094,13 @@ fn me_info(store: &Storage) -> Option<MeInfo> {
             .flatten()
             .is_some_and(|v| v != 0),
     })
+}
+
+/// A country's name by its two letters.
+pub fn country_name(iso: &str) -> Option<String> {
+    let list = COUNTRIES.get()?;
+    let found = list.iter().find(|c| c.iso2.eq_ignore_ascii_case(iso))?;
+    Some(found.name.clone())
 }
 
 /// The countries' phone patterns, once loaded (for the own number in Settings).
@@ -1965,7 +1977,7 @@ fn spawn_stream_downloader(
     });
 }
 
-fn know_document(doc: &tdr_data::tdr_tl::enums::Document) {
+pub(crate) fn know_document(doc: &tdr_data::tdr_tl::enums::Document) {
     if let tdr_data::tdr_tl::enums::Document::Document(d) = doc {
         KNOWN_DOCS.lock().unwrap().insert(d.id, doc.clone());
     }
@@ -3633,6 +3645,7 @@ pub(crate) fn message_items(
                 media_view: tdr_data::media::of_message(&m.raw)
                     .filter(|_| !is_article)
                     .map(|v| {
+                        let v = polls::seen(v, &m.raw, (peer, m.id), ctx.self_id);
                         // Stickers (and a set link's) are downloaded like custom
                         // emoji.
                         let know = |raw: &tdr_data::tdr_tl::enums::Document| {
@@ -4860,6 +4873,13 @@ pub fn start(
         downloads.clone(),
     );
     let cache_reader = spawn_cache_reader(paths.cache.clone(), up_tx.clone());
+    let server = profile::reader::Server::default();
+    let profiles = profile::reader::start(
+        paths.cache.clone(),
+        server.clone(),
+        data_tx.clone(),
+        up_tx.clone(),
+    );
     let self_tx = data_tx.clone();
     // Userpic requests go to the userpic thread, everything else to the data thread.
     {
@@ -4920,8 +4940,20 @@ pub fn start(
                             });
                         }
                         cmd => {
+                            use profile::reader::{Job, takes};
+                            if let Command::Profile(request) = &cmd
+                                && takes(request)
+                            {
+                                let job = Job::Ask(request.clone(), profiles.clone());
+                                let _ = profiles.send(job);
+                                // The loop keeps what is open up to date.
+                                if !matches!(request, profile::Request::Open(_)) {
+                                    continue;
+                                }
+                            }
                             if let Command::OpenChat(peer) = &cmd {
                                 let _ = cache_reader.send(CacheJob::Chat(*peer));
+                                let _ = profiles.send(Job::Preload(*peer, profiles.clone()));
                             }
                             if let Command::OpenForum(peer) = &cmd {
                                 let _ = cache_reader.send(CacheJob::Forum(*peer));
@@ -4945,7 +4977,7 @@ pub fn start(
                 .expect("tokio runtime");
             let account = paths.account;
             rt.block_on(async move {
-                let channels = (cmd_rx, self_tx);
+                let channels = (cmd_rx, self_tx, server);
                 if let Err(e) =
                     run(config, paths, channels, up_tx.clone(), pics_tx, downloads).await
                 {
@@ -5832,6 +5864,13 @@ async fn after_applied(
     folders: &mut Folders,
     tx: &mpsc::UnboundedSender<Update>,
 ) -> anyhow::Result<()> {
+    for update in &applied.polls {
+        let me = sync.store().meta_i64("self_id").ok().flatten();
+        if let Some((view, at)) = polls::changed(update, me.unwrap_or(0)) {
+            sync.apply_poll(update, &at)?;
+            let _ = tx.send(Update::Poll(polls::Answer::Changed(Box::new(view))));
+        }
+    }
     if !changed(applied) && !applied.filters_changed {
         return Ok(());
     }
@@ -5924,9 +5963,10 @@ const SAVE_CLOUD_DRAFT_DELAY: Duration = Duration::from_millis(1000);
 async fn run(
     config: Config,
     paths: Paths,
-    (mut commands, self_tx): (
+    (mut commands, self_tx, server): (
         mpsc::UnboundedReceiver<Command>,
         mpsc::UnboundedSender<Command>,
+        profile::reader::Server,
     ),
     tx: mpsc::UnboundedSender<Update>,
     pics: std::sync::mpsc::Sender<PicJob>,
@@ -5958,6 +5998,7 @@ async fn run(
         anyhow::bail!("Not logged in. Run `tdr login` once, then start the app again.");
     }
     let client = Client::new(config, session);
+    let _ = server.set((client.clone(), tokio::runtime::Handle::current()));
     let sync_clock = |client: &Client| {
         present::set_server_time_offset(
             client.server_time() - chrono::Utc::now().timestamp() as i32,
@@ -6110,6 +6151,17 @@ async fn run(
                     Command::Search(request) => {
                         search::handle(request, &mut sync, &mut search_state, &self_tx, &tx)
                             .await?;
+                    }
+                    Command::Poll(polls::Request::Got(updates, poll)) => {
+                        let applied = sync.feed((*updates).clone()).await?;
+                        after_applied(&mut sync, &applied, open, &mut shown, shown_dialogs, &mut folders, &tx).await?;
+                        if let Some(poll) = poll {
+                            let _ = tx.send(Update::Poll(polls::Answer::Done(poll, None)));
+                        }
+                    }
+                    Command::Poll(request) => {
+                        let input = request.peer().and_then(|p| sync.input_peer(p));
+                        polls::ask(client.clone(), input, request, self_tx.clone(), tx.clone());
                     }
                     Command::Profile(request) => {
                         let changed = profile::handle(
@@ -7193,8 +7245,14 @@ async fn run(
                         if let Some(id) = doc {
                             loading.remove(&id);
                         }
-                        let row = match sync.fetch_messages(peer, &[msg_id]).await {
-                            Ok(_) => sync.store().message(peer, msg_id).ok().flatten(),
+                        let found = if msg_id > 0 {
+                            sync.fetch_messages(peer, &[msg_id]).await.map(|_| ())
+                        } else {
+                            // A song of a profile: in no message.
+                            Err(tdr_data::Error::Unsupported("no message"))
+                        };
+                        let row = match found {
+                            Ok(()) => sync.store().message(peer, msg_id).ok().flatten(),
                             Err(e) => {
                                 tracing::debug!("refresh file reference: {e}");
                                 None
@@ -7970,7 +8028,7 @@ async fn run(
                     online.update(&mut sync, true).await;
                 }
                 send_user_actions(&sync, &applied, &tx);
-                if changed(&applied) || applied.filters_changed {
+                if changed(&applied) || applied.filters_changed || !applied.polls.is_empty() {
                     after_applied(&mut sync, &applied, open, &mut shown, shown_dialogs, &mut folders, &tx).await?;
                     save(&client);
                 }
@@ -8571,6 +8629,31 @@ pub fn recorded_doc_view(
     }
 }
 
+/// A file with nothing in it, for the demo's to be made of.
+fn demo_document() -> tdr_data::media::DocRef {
+    tdr_data::media::DocRef {
+        id: 0,
+        access_hash: 0,
+        file_reference: Vec::new(),
+        dc_id: 0,
+        size: 0,
+        mime: String::new(),
+        name: String::new(),
+        kind: tdr_data::media::DocKind::File,
+        w: 0,
+        h: 0,
+        duration: 0.,
+        waveform: Vec::new(),
+        performer: String::new(),
+        title: String::new(),
+        sticker: None,
+        alt: String::new(),
+        thumbs: Vec::new(),
+        stripped: None,
+        raw: None,
+    }
+}
+
 fn demo_media_history(start: i32) -> Vec<MessageItem> {
     use tdr_data::media::{
         ContactView, DocKind, DocRef, GeoView, MediaView as V, PhotoRef, PollAnswerView, PollView,
@@ -8593,24 +8676,8 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
     };
     let doc = |id: i64, kind: DocKind| DocRef {
         id,
-        access_hash: 0,
-        file_reference: Vec::new(),
-        dc_id: 0,
-        size: 0,
-        mime: String::new(),
-        name: String::new(),
         kind,
-        w: 0,
-        h: 0,
-        duration: 0.,
-        waveform: Vec::new(),
-        performer: String::new(),
-        title: String::new(),
-        sticker: None,
-        alt: String::new(),
-        thumbs: Vec::new(),
-        stripped: None,
-        raw: None,
+        ..demo_document()
     };
     let video = |id: i64, kind: DocKind, w: i32, h: i32, duration: f64, bytes: i64| DocRef {
         w,
@@ -8792,10 +8859,11 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
         None,
     );
     let answer = |text: &str, voters: i32, chosen: bool| PollAnswerView {
+        option: text.as_bytes().to_vec(),
         text: text.into(),
         voters,
         chosen,
-        correct: false,
+        ..Default::default()
     };
     push(
         false,
@@ -8807,12 +8875,9 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
                 answer("Night", 0, false),
                 answer("Both, it depends", 0, false),
             ],
+            id: 1,
             total_voters: 128,
-            closed: false,
-            quiz: false,
-            public: false,
-            multiple: false,
-            voted: false,
+            ..Default::default()
         })),
         None,
     );
@@ -8826,12 +8891,59 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
                 answer("Next month", 51, false),
                 answer("When it's done", 15, false),
             ],
+            id: 2,
             total_voters: 100,
-            closed: false,
-            quiz: false,
             public: true,
-            multiple: false,
             voted: true,
+            creator: true,
+            recent: vec![PeerKey::user(1), PeerKey::user(2)],
+            ..Default::default()
+        })),
+        None,
+    );
+    push(
+        false,
+        "",
+        Some(V::Poll(PollView {
+            question: "What does Rust call its package manager?".into(),
+            answers: vec![
+                answer("Crate", 4, false),
+                answer("Cargo", 21, false),
+                answer("Ferris", 9, false),
+            ],
+            id: 3,
+            total_voters: 34,
+            quiz: true,
+            solution: Some((
+                "Cargo builds the code and downloads its libraries, the crates.".into(),
+                Vec::new(),
+            )),
+            ..Default::default()
+        })),
+        None,
+    );
+    push(
+        false,
+        "",
+        Some(V::Poll(PollView {
+            question: "Which features do you use every day?".into(),
+            answers: vec![
+                answer("Folders", 12, false),
+                answer(
+                    "Search in chats and in the posts of channels, with all of its tabs",
+                    7,
+                    false,
+                ),
+                answer("Voice messages", 0, false),
+            ],
+            id: 4,
+            total_voters: 15,
+            multiple: true,
+            public: true,
+            open: true,
+            close_date: Some(chrono::Local::now().timestamp() as i32 + 90 * 60),
+            recent: vec![PeerKey::user(3), PeerKey::user(1)],
+            ..Default::default()
         })),
         None,
     );
@@ -10003,6 +10115,13 @@ pub fn start_demo(
                         &mut demo_recent,
                         &up_tx,
                     );
+                    continue;
+                }
+                Command::Poll(request) => {
+                    std::thread::sleep(Duration::from_millis(350));
+                    for answer in polls::demo(&request, &mut demo_sent) {
+                        let _ = up_tx.send(Update::Poll(answer));
+                    }
                     continue;
                 }
                 Command::Profile(request) => {

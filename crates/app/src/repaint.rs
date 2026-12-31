@@ -34,6 +34,14 @@ pub fn after_ms(ms: u64) {
     at(Instant::now() + Duration::from_millis(ms));
 }
 
+/// Paint once more, whether the window is active or not: something was asked for while
+/// painting, and it is sent with the next paint.
+pub fn soon() {
+    let now = Instant::now();
+    let mut next = NEXT.lock().unwrap();
+    *next = Some(next.map_or(now, |n| n.min(now)));
+}
+
 /// A new paint starts: the requests are made again by what is painted.
 pub fn begin() {
     *NEXT.lock().unwrap() = None;

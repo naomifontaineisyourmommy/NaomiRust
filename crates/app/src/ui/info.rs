@@ -6,12 +6,21 @@ mod body;
 mod gift_box;
 mod gifts;
 mod header;
+mod music;
+mod nft;
 mod people;
+mod pills;
+mod poll_results;
 mod polls;
 mod posts;
+mod qr;
+mod rating;
+mod skeleton;
+mod tip;
+mod wallet;
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -52,6 +61,8 @@ const SNAP_MS: f32 = 260.;
 const PAGE_SLIDE_MS: f32 = 240.;
 /// More of a list is asked for this many screens before its end.
 const PRELOAD: f32 = 3.;
+/// Profiles opened before are shown at once from what is kept of so many.
+const KEPT_VIEWS: usize = 40;
 const SIDE_PREF: &str = "info_column";
 /// `mediaGridZoomStep` of the settings.
 const ZOOM_PREF: &str = "media_grid_zoom";
@@ -88,6 +99,10 @@ pub(super) enum InfoPage {
     Gifts(PeerKey),
     /// "Posted Stories".
     Posts(PeerKey),
+    /// "Playlist": the songs of a person's profile.
+    Songs(PeerKey),
+    /// "Poll results": of a message, its poll.
+    PollResults(PeerKey, i32, i64),
 }
 
 impl InfoPage {
@@ -98,7 +113,9 @@ impl InfoPage {
             | InfoPage::Common(peer)
             | InfoPage::Similar(peer)
             | InfoPage::Gifts(peer)
-            | InfoPage::Posts(peer) => ProfileKey::of(*peer),
+            | InfoPage::Posts(peer)
+            | InfoPage::Songs(peer)
+            | InfoPage::PollResults(peer, ..) => ProfileKey::of(*peer),
         }
     }
 
@@ -108,7 +125,11 @@ impl InfoPage {
             InfoPage::Media(_, kind) => {
                 matches!(
                     kind,
-                    MediaKind::File | MediaKind::Link | MediaKind::Music | MediaKind::Poll
+                    MediaKind::File
+                        | MediaKind::Link
+                        | MediaKind::Music
+                        | MediaKind::Poll
+                        | MediaKind::Saved
                 )
             }
             InfoPage::Members { admins, .. } => !admins,
@@ -151,6 +172,8 @@ struct Entry {
     gifts: GiftsFilter,
     /// How wide the page was in its last frame.
     width: Rc<Cell<f32>>,
+    /// When it was opened.
+    since: Instant,
     /// The business hours show every day; in the owner's time.
     hours_open: bool,
     hours_theirs: bool,
@@ -170,6 +193,7 @@ impl Entry {
             voice: MediaFilter::RoundVoice,
             gifts: GiftsFilter::default(),
             width: Rc::default(),
+            since: Instant::now(),
             hours_open: false,
             hours_theirs: false,
         }
@@ -192,6 +216,11 @@ impl Entry {
 }
 
 type MediaId = (ProfileKey, MediaFilter, String);
+
+/// A sticker by its document (a poll's answer).
+pub(super) fn poll_sticker(doc: i64, side: f32) -> gpui::AnyElement {
+    gifts::sticker(doc, (0., 0.), side, true).into_any_element()
+}
 
 struct PageSlide {
     start: Instant,
@@ -230,6 +259,8 @@ struct Pages {
 
 #[derive(Default)]
 pub(super) struct InfoUi {
+    /// Those who voted, by an answer.
+    voters: HashMap<poll_results::VotersId, poll_results::Voters>,
     layer: Stack,
     side: Stack,
     /// `thirdSectionInfoEnabled`.
@@ -246,7 +277,18 @@ pub(super) struct InfoUi {
     similar: HashMap<PeerKey, (Vec<DialogItem>, i32)>,
     gifts: HashMap<(PeerKey, GiftsFilter), gifts::GiftList>,
     posts: HashMap<PeerKey, posts::PostList>,
+    /// The tabs over the gifts.
+    collections: HashMap<PeerKey, Vec<tdr_data::gifts::Collection>>,
+    music: HashMap<PeerKey, music::Songs>,
+    /// Whose gifts and posts were asked for since the profile was opened (what is
+    /// there may be from the last time).
+    asked_lists: HashSet<PeerKey>,
     pub(super) gift_box: gift_box::GiftBox,
+    nft: nft::Nft,
+    ton: tdr_data::profile::TonConfig,
+    ton_asked: bool,
+    /// Since when a collectible status is over the header (`tip.rs`).
+    tip: std::cell::Cell<Option<(ProfileKey, i64, Instant)>>,
     /// The collectible whose menu is open.
     gift_link: String,
     /// The profiles the data side keeps us told about.
@@ -317,6 +359,7 @@ fn filter_of(kind: MediaKind) -> MediaFilter {
         MediaKind::Voice => MediaFilter::RoundVoice,
         MediaKind::Gif => MediaFilter::Gif,
         MediaKind::Poll => MediaFilter::Poll,
+        MediaKind::Saved => MediaFilter::Saved,
     }
 }
 
@@ -518,6 +561,10 @@ impl MainView {
     fn page_opened(&mut self, place: Place) {
         self.use_layer_scroll();
         self.watch_profiles();
+        if !self.info.ton_asked {
+            self.info.ton_asked = true;
+            self.send_profile(Request::TonConfig);
+        }
         let Some(entry) = self.info.top(place) else {
             return;
         };
@@ -552,6 +599,13 @@ impl MainView {
                     self.ask_gifts(peer, filter, false);
                 }
             }
+            InfoPage::Songs(peer) => {
+                if !self.info.music.contains_key(&peer) {
+                    self.ask_songs(peer, false);
+                }
+                self.media_rows(place);
+            }
+            InfoPage::PollResults(peer, id, poll) => self.poll_results_opened(peer, id, poll),
             InfoPage::Posts(peer) => {
                 if !self.info.posts.contains_key(&peer) {
                     self.ask_posts(peer, false);
@@ -607,17 +661,27 @@ impl MainView {
         }
         for key in std::mem::take(&mut self.info.watched) {
             if !wanted.contains(&key) {
-                self.info.gifts.retain(|(p, _), _| *p != key.peer);
-                self.info.posts.remove(&key.peer);
+                // The first pages stay: it opens with them the next time.
+                let first = GiftsFilter::default();
+                (self.info.gifts).retain(|(p, f), _| *p != key.peer || *f == first);
+                self.info.asked_lists.remove(&key.peer);
                 self.send_profile(Request::Close(key));
                 self.info.media.retain(|(k, _, _), _| *k != key);
                 self.info
                     .people
                     .retain(|(p, of), _| *p != key.peer || *of == MembersOf::Recent);
-                self.info.views.remove(&key);
             } else {
                 self.info.watched.push(key);
             }
+        }
+        if self.info.views.len() > KEPT_VIEWS {
+            let watched = &self.info.watched;
+            self.info.views.retain(|k, _| watched.contains(k));
+            let known = |p: &PeerKey| watched.iter().any(|k| k.peer == *p);
+            self.info.gifts.retain(|(p, _), _| known(p));
+            self.info.posts.retain(|p, _| known(p));
+            self.info.collections.retain(|p, _| known(p));
+            self.info.music.retain(|p, _| known(p));
         }
         for key in wanted {
             if !self.info.watched.contains(&key) {
@@ -802,6 +866,7 @@ impl MainView {
                     self.ask_gifts(peer, filter, true);
                 }
             }
+            InfoPage::Songs(peer) => self.ask_songs(peer, true),
             InfoPage::Posts(peer) => {
                 if (self.info.posts.get(&peer)).is_some_and(|p| p.next && !p.loading) {
                     self.ask_posts(peer, true);
@@ -834,20 +899,53 @@ impl MainView {
                 for other in [&view.linked, &view.personal].into_iter().flatten() {
                     self.know_chat(other);
                 }
-                let (key, info) = (view.key, &view.info);
-                if self.info.watched.contains(&key) {
-                    let (gifts, posts) = (info.gifts > 0, info.stories);
-                    self.info.views.insert(key, *view);
-                    // The pinned gifts are in the header, the posts' count in its row.
-                    let first = (key.peer, GiftsFilter::default());
-                    if gifts && !self.info.gifts.contains_key(&first) {
-                        self.ask_gifts(first.0, first.1, false);
+                let key = view.key;
+                let mut view = *view;
+                // What came before it was kept in the cache is newer.
+                if let Some(old) = self.info.views.remove(&key) {
+                    if old.info.full && !view.info.full {
+                        let item = view.item;
+                        view = ProfileView { item, ..old };
+                    } else if old.counted && !view.counted {
+                        view.counts = old.counts;
+                        view.counted = true;
                     }
-                    if posts && !self.info.posts.contains_key(&key.peer) {
+                }
+                let (gifts, posts) = (view.info.gifts > 0, view.info.stories);
+                let full = view.info.full;
+                self.info.views.insert(key, view);
+                // The pinned gifts are in the header, the posts' count in its row.
+                if full
+                    && (gifts || posts)
+                    && self.info.watched.contains(&key)
+                    && self.info.asked_lists.insert(key.peer)
+                {
+                    if gifts {
+                        self.ask_gifts(key.peer, GiftsFilter::default(), false);
+                        self.send_profile(Request::Collections(key.peer));
+                    }
+                    if posts {
                         self.ask_posts(key.peer, false);
                     }
                 }
             }
+            Answer::Counts(key, counts) => {
+                if let Some(view) = self.info.views.get_mut(&key) {
+                    view.counts = counts;
+                    view.counted = true;
+                }
+            }
+            Answer::Collections(peer, list) => {
+                self.info.collections.insert(peer, list);
+            }
+            Answer::Music {
+                peer,
+                offset,
+                list,
+                total,
+            } => self.music_came(peer, offset, list, total),
+            Answer::Bought(item, info) => self.bought_came(item, info, cx),
+            Answer::TonConfig(config) => self.info.ton = config,
             Answer::Media {
                 key,
                 filter,
@@ -882,6 +980,23 @@ impl MainView {
                 list.iter().for_each(|c| self.know_chat(c));
                 self.info.common.insert(peer, list);
             }
+            Answer::Voters {
+                of,
+                more,
+                list,
+                total,
+                next,
+            } => {
+                list.iter().for_each(|(c, _)| self.know_chat(c));
+                let voters = self.info.voters.entry(of).or_default();
+                if !more {
+                    voters.list.clear();
+                }
+                voters.list.extend(list);
+                voters.total = total;
+                voters.next = next;
+                voters.loading = false;
+            }
             Answer::Known(list) => list.iter().for_each(|c| self.know_chat(c)),
             Answer::Gifts {
                 peer,
@@ -898,7 +1013,7 @@ impl MainView {
                     } else {
                         gifts.list = list;
                         gifts.total = total;
-                        gifts.came = Some(Instant::now());
+                        gifts.came.get_or_insert_with(Instant::now);
                     }
                     gifts.next = next;
                     gifts.loading = false;
@@ -1094,7 +1209,11 @@ impl MainView {
             ListAct::Calendar => self.show_media_calendar(place, cx),
             ListAct::Gifts(filter) => self.show_gifts(place, filter),
             ListAct::GiftLink => {
-                let link = format!("https://t.me/nft/{}", self.info.gift_link);
+                // A username's box gives a whole link.
+                let link = match &self.info.gift_link {
+                    link if link.starts_with("https://") => link.clone(),
+                    slug => format!("https://t.me/nft/{slug}"),
+                };
                 self.copy_link(&link, cx);
             }
             ListAct::Stub => self.show_toast("This is not available yet.", None),
@@ -1226,6 +1345,11 @@ impl MainView {
         let Some(entry) = self.info.top(place) else {
             return;
         };
+        if let InfoPage::Songs(peer) = entry.page {
+            let rows = self.song_rows(peer);
+            self.info.stack_mut(place).list.set_rows(rows);
+            return;
+        }
         let InfoPage::Media(key, kind) = entry.page else {
             return;
         };
@@ -1250,10 +1374,22 @@ impl MainView {
             })
             .unwrap_or_default();
         let stack = self.info.stack_mut(place);
-        if kind == MediaKind::Poll {
-            let messages = (rows.iter().rev()).filter_map(|r| r.message.as_deref().cloned());
-            let messages = messages.collect();
-            stack.polls.get_or_insert_default().set(messages);
+        if kind.messages() {
+            let messages = rows.iter().filter_map(|r| r.message.as_deref().cloned());
+            // The polls go down from the newest, saved messages up from it.
+            let up = kind == MediaKind::Saved;
+            let messages = if up {
+                messages.rev().collect()
+            } else {
+                messages.collect()
+            };
+            let messages: Vec<_> = messages;
+            let copy = messages.clone();
+            (stack.polls.get_or_insert_with(|| polls::Polls::new(up))).set(messages);
+            self.polls_came(&copy);
+            let stack = self.info.stack_mut(place);
+            stack.list.set_rows(rows);
+            return;
         }
         stack.list.set_rows(rows);
     }
@@ -1300,7 +1436,12 @@ impl MainView {
         };
         if entry.search_row && section {
             self.close_info_search(Place::Layer, window, cx);
-        } else if !section && !entry.search_row && self.page_searches(entry) {
+        } else if !section
+            && !entry.search_row
+            && self.page_searches(entry)
+            // Polls and saved messages have a button for it.
+            && !matches!(entry.page, InfoPage::Media(_, kind) if kind.messages())
+        {
             if entry.search.is_none() {
                 self.open_info_search(Place::Layer, window, cx);
             }
@@ -1374,7 +1515,7 @@ impl MainView {
         let full = match &entry.page {
             InfoPage::Profile(key) => {
                 if key.topic.is_none() && self.has_actions(place, *key) {
-                    lg(COVER_MAX)
+                    lg(COVER_MAX) + self.pills_reserve(*key)
                 } else {
                     lg(COVER_NO_ACTIONS)
                 }
@@ -1608,9 +1749,9 @@ impl MainView {
             InfoPage::Media(key, kind) => {
                 let id = (*key, entry.filter(*kind), entry.query.clone());
                 let loaded = self.info.media.get(&id).is_some_and(|p| p.loaded);
-                if *kind == MediaKind::Poll {
+                if kind.messages() {
                     let size = (width, viewport.1);
-                    self.polls_page(place, key.peer, loaded && live, size, window, cx)
+                    self.polls_page(place, (key.peer, *kind), loaded && live, size, window, cx)
                 } else if loaded && live {
                     self.render_media_list(
                         ListId::Profile(place),
@@ -1630,6 +1771,14 @@ impl MainView {
             }
             InfoPage::Gifts(peer) => {
                 self.gifts_page(place, *peer, entry.gifts, width, viewport, window, cx)
+            }
+            InfoPage::Songs(peer) => {
+                self.songs_page(place, *peer, width, viewport, live, window, cx)
+            }
+            InfoPage::PollResults(peer, id, poll) => {
+                let since = entry.since;
+                let of = (*peer, *id, *poll);
+                self.poll_results_page(place, of, (width, viewport.1), since, window, cx)
             }
             InfoPage::Posts(peer) => self.posts_page(place, *peer, width, viewport, window, cx),
             InfoPage::Common(peer) => self.chats_page(
@@ -1711,6 +1860,12 @@ impl MainView {
             cx,
         );
         let mut parts = vec![body.into_any_element(), header];
+        if let InfoPage::Posts(peer) = &entry.page
+            && let Some(date) = self.posts_date(*peer, width, viewport.0, window)
+        {
+            let date = date.top(gpui::px(bar + lg(posts::DATE_TOP)));
+            parts.push(date.into_any_element());
+        }
         // The scrollbar is over the header's lower part.
         if live && let Some(scrollbar) = self.render_scrollbar(area, cx) {
             parts.push(

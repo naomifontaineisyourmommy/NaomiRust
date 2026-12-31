@@ -1048,6 +1048,39 @@ pub fn paint_frame(
     )
 }
 
+/// The frame `id` is at now (it plays on) and its pixels (straight BGRA), for
+/// drawings made of it. `None` while it is not ready.
+pub fn pixels(id: i64, side: u32) -> Option<(usize, impl FnOnce() -> Vec<u8>)> {
+    let paused = crate::repaint::paused();
+    timeline(id, side)?;
+    let frame = with(|s| {
+        let counter = s.counter;
+        let i = s.instances.get_mut(&(id, side))?;
+        let now = Instant::now();
+        if !paused {
+            i.advance(now, counter);
+        }
+        if let Some(due) = i.next_due() {
+            crate::repaint::at(due.max(now + Duration::from_millis(8)));
+        }
+        Some(i.frame)
+    })?;
+    let read = move || {
+        with(|s| {
+            let i = s.instances.get_mut(&(id, side))?;
+            let alpha_only = i.alpha_only;
+            let raw = i.unpack(frame)?;
+            Some(if alpha_only {
+                raw.iter().flat_map(|a| [255, 255, 255, *a]).collect()
+            } else {
+                raw.to_vec()
+            })
+        })
+        .unwrap_or_default()
+    };
+    Some((frame, read))
+}
+
 /// The durations of `id`'s frames at `side` once all are rendered (asked for
 /// otherwise): one-shot animations play them on their own clock.
 pub fn timeline(id: i64, side: u32) -> Option<Vec<u16>> {

@@ -121,7 +121,7 @@ impl GiftBox {
         self.photos.insert(peer, photos);
     }
 
-    fn unique(&self) -> Option<&Unique> {
+    pub(super) fn unique(&self) -> Option<&Unique> {
         self.gift.as_ref()?.unique.as_ref()
     }
 }
@@ -152,7 +152,7 @@ fn pick<T>(list: &[T], chosen: impl Fn(&T) -> bool, turn: usize) -> Option<&T> {
 impl MainView {
     // ----- Parts -----
 
-    fn gift_frame(&self, width: f32, window: &Window) -> gpui::Stateful<Div> {
+    pub(super) fn gift_frame(&self, width: f32, window: &Window) -> gpui::Stateful<Div> {
         let room = f32::from(window.viewport_size().height) - lg(crate::ui::TITLE_HEIGHT);
         div()
             .id("layer-box")
@@ -171,9 +171,26 @@ impl MainView {
     }
 
     /// The wide "OK" (`giftBox.button`).
-    fn gift_ok(&self, width: f32, cx: &mut Context<Self>) -> Div {
+    fn gift_ok(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> Div {
+        self.box_wide_button("gift-ok", "OK", None, width, window, cx, |this, _, _| {
+            this.info.gift_box.hint = None;
+            this.layers.hide_layer();
+        })
+    }
+
+    /// The only button of a box, as wide as it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn box_wide_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        glyph: Option<Icon>,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Div {
         let p = self.palette();
-        let id = "gift-ok";
         let over = self.hovered_button(id);
         let (w, h) = (width - 2. * lg(BUTTON_SIDE), lg(BUTTON_H));
         let font = scale::font(13.);
@@ -209,7 +226,9 @@ impl MainView {
                             .text_size(font.size)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(p.active_button_fg))
-                            .child("OK"),
+                            .gap(px(4.))
+                            .children(glyph.map(|g| icon(g, p.active_button_fg, window)))
+                            .child(label),
                     )
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         this.set_button_hover(id, *hovered);
@@ -229,17 +248,16 @@ impl MainView {
                             cx.notify();
                         }),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.release_buttons();
-                        this.info.gift_box.hint = None;
-                        this.layers.hide_layer();
+                        on_click(this, window, cx);
                         cx.notify();
                     })),
             )
     }
 
     /// `TableLayout`: labels and values with lines between them.
-    fn gift_table(
+    pub(super) fn gift_table(
         &self,
         width: f32,
         rows: Vec<(&'static str, AnyElement)>,
@@ -353,7 +371,7 @@ impl MainView {
         }
     }
 
-    fn person_value(
+    pub(super) fn person_value(
         &self,
         id: &'static str,
         peer: PeerKey,
@@ -544,7 +562,7 @@ impl MainView {
                     .track_scroll(&self.info.gift_box.scroll)
                     .child(body),
             )
-            .child(self.gift_ok(width, cx))
+            .child(self.gift_ok(width, window, cx))
             .children(self.gift_hint(window))
             .into_any_element()
     }
@@ -606,16 +624,28 @@ impl MainView {
 
         let mut rows: Vec<(&'static str, AnyElement)> = Vec::new();
         let name_w = lg(150.);
-        let owner = u.owner.or(self.info.gift_box.owner);
+        // A gift in a wallet isn't owned by the profile it is shown in.
+        let in_wallet = !u.owner_name.is_empty() || !u.owner_address.is_empty();
+        let shown_in = self.info.gift_box.owner.filter(|_| !in_wallet);
+        let owner = u.owner.or(shown_in);
         if let Some(value) = owner.and_then(|o| self.person_value("gift-owner", o, name_w, cx)) {
             rows.push(("Owner", value));
         } else if !u.owner_name.is_empty() {
-            rows.push(("Owner", one_line(u.owner_name.clone()).into_any_element()));
+            rows.push((
+                "Owner",
+                self.wallet_owner(&u.owner_name, &u.owner_name, name_w, cx),
+            ));
         } else if !u.owner_address.is_empty() {
             rows.push((
                 "Owner",
-                one_line(u.owner_address.clone()).into_any_element(),
+                self.wallet_owner(&u.owner_address, &u.owner_address, name_w, cx),
             ));
+        }
+        if owner.is_none()
+            && let Some(host) = u.host
+            && let Some(value) = self.person_value("gift-host", host, name_w, cx)
+        {
+            rows.push(("Telegram", value));
         }
         let mut attribute = |label, id, name: &str, rarity: String, tab| {
             let pill = self.small_pill(
@@ -704,11 +734,65 @@ impl MainView {
             let room = width - 2. * lg(TABLE_SIDE + CELL.0) - 4.;
             centered_words(&parts, TABLE_FONT, 17., room, window).into_any_element()
         });
+        // `AddUniqueGiftCover`'s last line: where the chain shows it.
+        let on_chain = if u.address.is_empty() {
+            &u.owner_address
+        } else {
+            &u.address
+        };
+        let chain = (!on_chain.is_empty()).then(|| {
+            let url = format!("{}/{on_chain}", self.info.ton.explorer);
+            div()
+                .flex()
+                .justify_center()
+                .pb(px(8.))
+                .text_size(sub.size)
+                .line_height(sub.line_height())
+                .text_color(c(p.window_sub_text_fg))
+                .whitespace_nowrap()
+                .child("This gift is on the TON blockchain.\u{a0}")
+                .child(
+                    div()
+                        .id("gift-on-chain")
+                        .cursor_pointer()
+                        .text_color(c(p.window_active_text_fg))
+                        .child("View \u{203a}")
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_web(&url, cx))),
+                )
+        });
         div()
             .flex()
             .flex_col()
             .child(cover)
             .child(self.gift_table(width, rows, note, window))
+            .children(chain)
+    }
+
+    /// An owner on the chain: a click copies the address.
+    fn wallet_owner(
+        &self,
+        shown: &str,
+        copied: &str,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette();
+        let colors = (c(p.window_active_text_fg), c(p.window_sub_text_fg));
+        let is_address = shown.len() >= 48;
+        let copied = copied.to_string();
+        div()
+            .id("gift-owner-address")
+            .w(gpui::px(width))
+            .cursor_pointer()
+            .text_color(colors.0)
+            // A name ("name.t.me") stays whole, an address is split into groups.
+            .child(if is_address && !shown.contains('.') {
+                super::nft::address_text(shown, 4, colors).into_any_element()
+            } else {
+                one_line(shown.to_string()).into_any_element()
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.copy_address(&copied, cx)))
+            .into_any_element()
     }
 
     fn plain_gift_box(
@@ -833,7 +917,7 @@ impl MainView {
                         .text_color(c(p.window_sub_text_fg))
                         .child(text),
                 )
-                .child(self.gift_ok(width, cx))
+                .child(self.gift_ok(width, window, cx))
                 .into_any_element();
         };
         let price = |amount: i64| crate::currency::format(amount, &value.currency);
@@ -1017,7 +1101,7 @@ impl MainView {
                     .overflow_y_scroll()
                     .child(body),
             )
-            .child(self.gift_ok(width, cx))
+            .child(self.gift_ok(width, window, cx))
             .child(div().absolute().top_0().right_0().child(close))
             .children(self.gift_hint(window))
             .into_any_element()

@@ -3,7 +3,7 @@
 use tdr_storage::{MessageRow, PeerKey, PeerRow};
 use tdr_tl::{Serializable, enums, types};
 
-pub(crate) fn raw(object: &impl Serializable) -> Option<(i32, Vec<u8>)> {
+pub fn raw(object: &impl Serializable) -> Option<(i32, Vec<u8>)> {
     Some((tdr_tl::LAYER, object.to_bytes()))
 }
 

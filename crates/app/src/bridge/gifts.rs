@@ -54,14 +54,21 @@ const MODELS: [&str; 6] = [
 const SYMBOLS: [&str; 4] = ["Wave", "Candle", "Gem", "Gear"];
 
 fn unique(owner: PeerKey, i: usize) -> Unique {
+    // One of them lives on the blockchain, in a wallet.
+    let chain = i == 4;
     Unique {
         id: 700 + i as i64,
         title: "Demo Diamond".into(),
         slug: format!("DemoDiamond-{}", 1200 + i),
         num: 1200 + i as i32,
-        owner: Some(owner),
+        owner: (!chain).then_some(owner),
         owner_name: String::new(),
-        owner_address: String::new(),
+        owner_address: if chain {
+            DEMO_ADDRESS.into()
+        } else {
+            String::new()
+        },
+        host: chain.then_some(owner),
         model: picture(MODELS[i % 6], i + 2, 20),
         symbol: picture(SYMBOLS[i % 4], i, 7),
         backdrop: backdrop(i),
@@ -77,7 +84,67 @@ fn unique(owner: PeerKey, i: usize) -> Unique {
         value_usd: 4_210,
         value_week_ago_usd: 4_100,
         on_sale: false,
+        address: if chain {
+            DEMO_ADDRESS.into()
+        } else {
+            String::new()
+        },
+        offers: i.is_multiple_of(2),
     }
+}
+
+pub const DEMO_ADDRESS: &str = "UQDemoDemoDemoDemoDemoDemoDemoDemoDemoDemoDemo01";
+
+/// What Alice wears beside her name.
+pub fn demo_collectible() -> tdr_data::profile::Collectible {
+    let u = unique(PeerKey::user(1), 0);
+    tdr_data::profile::Collectible {
+        id: u.id,
+        doc: u.model.doc,
+        pattern: u.symbol.doc,
+        title: format!("{} #{}", u.title, u.num),
+        slug: u.slug,
+        center: u.backdrop.center,
+        edge: u.backdrop.edge,
+        pattern_color: u.backdrop.pattern,
+        text: u.backdrop.text,
+    }
+}
+
+pub fn demo_wallet() -> tdr_data::profile::WalletCard {
+    use tdr_data::profile::CardSticker;
+    let sticker = |x: f64, y: f64, rotation: f64, i: usize| CardSticker {
+        x,
+        y,
+        w: 22.,
+        h: 36.,
+        rotation,
+        doc: DEMO_CUSTOM_EMOJI[i % DEMO_CUSTOM_EMOJI.len()].0,
+    };
+    tdr_data::profile::WalletCard {
+        address: DEMO_ADDRESS.into(),
+        balance: 6_695_840_000_000,
+        stickers: vec![
+            sticker(20., 18., -12., 0),
+            sticker(48., 12., 8., 1),
+            sticker(76., 24., 18., 2),
+            sticker(66., 78., -8., 3),
+        ],
+        look: Some(Box::new(unique(PeerKey::user(1), 1))),
+        ..Default::default()
+    }
+}
+
+pub fn demo_collections(peer: PeerKey) -> Vec<tdr_data::gifts::Collection> {
+    let names = ["Diamonds", "Birthday", "From friends", "Rare", "For sale"];
+    let of = |(i, name): (usize, &&str)| tdr_data::gifts::Collection {
+        id: i as i32 + 1,
+        title: name.to_string(),
+        icon: Some(DEMO_CUSTOM_EMOJI[i % DEMO_CUSTOM_EMOJI.len()].0),
+        count: 4,
+    };
+    let count = if peer.id == 1 { names.len() } else { 0 };
+    names[..count].iter().enumerate().map(of).collect()
 }
 
 pub fn demo_gifts(peer: PeerKey, filter: GiftsFilter) -> Vec<Gift> {
@@ -176,9 +243,12 @@ pub fn demo_posts<'a>(peer: PeerKey, sent: impl Iterator<Item = &'a MessageItem>
         })
         .take(11)
         .collect();
+    // Enough of them to scroll.
+    list = list.iter().cycle().take(4 * list.len()).cloned().collect();
     let count = list.len() as i32;
     for (i, post) in list.iter_mut().enumerate() {
         post.id = count - i as i32;
+        post.date -= 5 * 86_400 * i as i32;
         post.pinned = i == 0;
     }
     list

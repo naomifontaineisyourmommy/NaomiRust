@@ -7,6 +7,7 @@
 use std::sync::OnceLock;
 
 use tdr_api::Client;
+use tdr_storage::PeerKey;
 use tdr_tl::{enums, functions, types};
 
 use crate::{Error, Result};
@@ -216,18 +217,28 @@ pub struct WebPageView {
     pub emoji_set: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PollAnswerView {
+    pub option: Vec<u8>,
     pub text: String,
+    pub entities: Vec<crate::describe::Entity>,
     pub voters: i32,
     pub chosen: bool,
     pub correct: bool,
+    /// Whose userpics stand beside the count.
+    pub recent: Vec<PeerKey>,
+    /// Its picture.
+    pub photo: Option<PhotoRef>,
+    pub document: Option<DocRef>,
 }
 
 /// A poll (`poll` with `pollResults`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PollView {
+    pub id: i64,
+    pub hash: i64,
     pub question: String,
+    pub entities: Vec<crate::describe::Entity>,
     pub answers: Vec<PollAnswerView>,
     pub total_voters: i32,
     pub closed: bool,
@@ -236,6 +247,37 @@ pub struct PollView {
     pub multiple: bool,
     /// We voted (some answer is `chosen`).
     pub voted: bool,
+    /// It is our poll.
+    pub creator: bool,
+    /// Results only show when it ends.
+    pub hide_results: bool,
+    /// The vote can't be taken back.
+    pub no_revote: bool,
+    /// Everyone sees the answers in their own order.
+    pub shuffled: bool,
+    /// Others may add answers.
+    pub open: bool,
+    pub subscribers_only: bool,
+    /// Only from these countries.
+    pub countries: Vec<String>,
+    pub close_date: Option<i32>,
+    pub recent: Vec<PeerKey>,
+    /// A quiz's explanation.
+    pub solution: Option<(String, Vec<crate::describe::Entity>)>,
+    /// The picture over the question.
+    pub photo: Option<PhotoRef>,
+    pub document: Option<DocRef>,
+}
+
+impl PollView {
+    /// The answers in the order they are shown to `user`.
+    pub fn sort_for(&mut self, user: i64) {
+        if self.shuffled && !self.creator {
+            let id = self.id;
+            self.answers
+                .sort_by_cached_key(|a| crate::polls::shuffle_value(user, id, &a.option));
+        }
+    }
 }
 
 /// A place (`messageMediaGeo`, `messageMediaVenue`, `messageMediaGeoLive`).
@@ -548,6 +590,11 @@ fn text_of(t: &enums::TextWithEntities) -> String {
     t.text.clone()
 }
 
+fn entities_of(t: &enums::TextWithEntities) -> Vec<crate::describe::Entity> {
+    let enums::TextWithEntities::TextWithEntities(t) = t;
+    crate::describe::entities(&t.entities)
+}
+
 fn geo_of(geo: &enums::GeoPoint) -> Option<(f64, f64, i64)> {
     match geo {
         enums::GeoPoint::GeoPoint(g) => Some((g.lat, g.long, g.access_hash)),
@@ -628,6 +675,20 @@ pub fn media_view(media: &enums::MessageMedia) -> Option<MediaView> {
             let enums::Poll::Poll(poll) = &p.poll;
             let enums::PollResults::PollResults(results) = &p.results;
             let voters = results.results.as_deref().unwrap_or(&[]);
+            let peers = |list: Option<&Vec<enums::Peer>>| -> Vec<PeerKey> {
+                let list = list.into_iter().flatten();
+                list.map(crate::convert::peer_key).collect()
+            };
+            // A photo, or a video, sticker or file.
+            let pictures = |media: Option<&M>| match media {
+                Some(M::Photo(p)) => (p.photo.as_ref().and_then(photo_ref), None),
+                Some(M::Document(d)) => {
+                    let doc = d.document.as_ref();
+                    let doc = doc.and_then(|x| doc_ref(x, d.voice, d.round, d.video));
+                    (None, doc)
+                }
+                _ => (None, None),
+            };
             let answers: Vec<PollAnswerView> = poll
                 .answers
                 .iter()
@@ -640,8 +701,14 @@ pub fn media_view(media: &enums::MessageMedia) -> Option<MediaView> {
                         let enums::PollAnswerVoters::PollAnswerVoters(v) = v;
                         (v.option == a.option).then_some(v)
                     });
+                    let (photo, document) = pictures(a.media.as_ref());
                     PollAnswerView {
+                        option: a.option.to_vec(),
                         text: text_of(&a.text),
+                        entities: entities_of(&a.text),
+                        recent: peers(result.and_then(|r| r.recent_voters.as_ref())),
+                        photo,
+                        document,
                         voters: result.and_then(|r| r.voters).unwrap_or(0),
                         chosen: result.is_some_and(|r| r.chosen),
                         correct: result.is_some_and(|r| r.correct),
@@ -649,8 +716,27 @@ pub fn media_view(media: &enums::MessageMedia) -> Option<MediaView> {
                 })
                 .collect();
             let voted = answers.iter().any(|a| a.chosen);
+            let (photo, document) = pictures(p.attached_media.as_ref());
             MediaView::Poll(PollView {
+                id: poll.id,
+                hash: poll.hash,
                 question: text_of(&poll.question),
+                entities: entities_of(&poll.question),
+                creator: poll.creator,
+                hide_results: poll.hide_results_until_close,
+                no_revote: poll.revoting_disabled,
+                shuffled: poll.shuffle_answers,
+                open: poll.open_answers,
+                subscribers_only: poll.subscribers_only,
+                countries: poll.countries_iso2.clone().unwrap_or_default(),
+                close_date: poll.close_date,
+                recent: peers(results.recent_voters.as_ref()),
+                solution: results.solution.clone().filter(|s| !s.is_empty()).map(|s| {
+                    let entities = results.solution_entities.as_deref().unwrap_or(&[]);
+                    (s, crate::describe::entities(entities))
+                }),
+                photo,
+                document,
                 total_voters: results.total_voters.unwrap_or(0),
                 closed: poll.closed,
                 quiz: poll.quiz,

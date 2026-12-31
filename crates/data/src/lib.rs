@@ -22,6 +22,7 @@ pub mod gifts;
 pub mod login;
 pub mod media;
 pub mod message_actions;
+pub mod polls;
 pub mod premium;
 pub mod profile;
 pub mod reactions;
@@ -167,6 +168,14 @@ pub async fn fetch_message_views(
         .await?)
 }
 
+/// `updateMessagePoll`: the poll may be in several messages.
+#[derive(Debug, Clone)]
+pub struct PollUpdate {
+    pub id: i64,
+    poll: Option<enums::Poll>,
+    results: enums::PollResults,
+}
+
 /// What a sync step changed.
 #[derive(Debug, Default)]
 pub struct Applied {
@@ -207,6 +216,8 @@ pub struct Applied {
     /// Server transcriptions that changed (`updateTranscribedAudio`): its
     /// id, still pending, the text so far.
     pub transcriptions: Vec<(i64, bool, String)>,
+    /// Polls that changed ([`Sync::apply_poll`] for all their messages).
+    pub polls: Vec<PollUpdate>,
     /// Cloud drafts seen while applying; turned into `draft_changes` by `Sync`.
     cloud_drafts: Vec<(PeerKey, drafts::CloudDraft, bool)>,
     /// What users do in chats now (`updateUserTyping` and the like).
@@ -221,6 +232,7 @@ impl Applied {
         self.edited += other.edited;
         self.lost_tops.extend(other.lost_tops);
         self.transcriptions.extend(other.transcriptions);
+        self.polls.extend(other.polls);
         self.deleted += other.deleted;
         self.deleted_channel_messages
             .extend(other.deleted_channel_messages);
@@ -1550,10 +1562,7 @@ impl Sync {
 
     /// The `InputPeer` of a cached chat (needs its access hash).
     pub fn input_peer(&self, peer: PeerKey) -> Option<enums::InputPeer> {
-        let hash = self.store.access_hash(peer).ok().flatten();
-        // The made-up "Telegram" account has no access hash: tdesktop sends 0.
-        let hash = hash.or((peer == PeerKey::user(SERVICE_NOTIFICATIONS_ID)).then_some(0));
-        convert::input_peer(peer, hash)
+        profile::input_peer(&self.store, peer)
     }
 
     /// Marks incoming messages up to `max_id` as read (the user saw them), as tdesktop's
@@ -2657,6 +2666,18 @@ fn read_contents(
     Ok(())
 }
 
+fn patch_poll(
+    w: &tdr_storage::Writer<'_>,
+    peer: PeerKey,
+    id: i32,
+    poll: Option<&enums::Poll>,
+    results: &enums::PollResults,
+) -> tdr_storage::Result<bool> {
+    patch_message(w, peer, id, |m| {
+        polls::media_of(m).is_some_and(|m| polls::merge(m, poll, results))
+    })
+}
+
 fn clear_media_unread(m: &mut enums::Message) -> bool {
     let flag = match m {
         enums::Message::Message(m) => &mut m.media_unread,
@@ -2801,6 +2822,19 @@ fn apply_update(
             applied
                 .transcriptions
                 .push((x.transcription_id, x.pending, x.text.clone()));
+        }
+        U::MessagePoll(x) => {
+            if let Some((peer, id)) = x.peer.as_ref().zip(x.msg_id) {
+                let peer = convert::peer_key(peer);
+                if patch_poll(w, peer, id, x.poll.as_ref(), &x.results)? {
+                    applied.edited += 1;
+                }
+            }
+            applied.polls.push(PollUpdate {
+                id: x.poll_id,
+                poll: x.poll.clone(),
+                results: x.results.clone(),
+            });
         }
         U::ChannelMessageForwards(x) => {
             let peer = PeerKey::channel(x.channel_id);
@@ -3488,6 +3522,17 @@ impl Sync {
             .filter(|t| *t > 0)
             .map_or(WAIT, |t| Duration::from_secs(t as u64));
         Ok((applied, wait))
+    }
+
+    /// A poll's new results for the messages it is in. `true`: something changed.
+    pub fn apply_poll(&mut self, update: &PollUpdate, at: &[(PeerKey, i32)]) -> Result<bool> {
+        Ok(self.store.write(|w| {
+            let mut changed = false;
+            for (peer, id) in at {
+                changed |= patch_poll(w, *peer, *id, update.poll.as_ref(), &update.results)?;
+            }
+            Ok(changed)
+        })?)
     }
 
     /// `account.updateStatus`: online while a window is active and the user

@@ -130,6 +130,8 @@ async fn main() -> Result<()> {
         ["probe", "stories"] => probe_stories().await,
         ["probe", "gifts"] => probe_gifts(None).await,
         ["probe", "gifts", username] => probe_gifts(Some(username)).await,
+        ["probe", "profile", username] => probe_profile(username).await,
+        ["probe", "polls"] => probe_polls().await,
         ["probe", "members"] => probe_members().await,
         ["probe", "post", channel, from, to] => probe_post(
             channel.parse().context("channel id")?,
@@ -1906,6 +1908,166 @@ async fn probe_gifts(username: Option<&str>) -> Result<()> {
         }
     }
     println!("asked {asked} chats: {with_gifts} with gifts, {with_posts} with posts");
+    Ok(())
+}
+
+/// What a profile has and how long its parts take to load (counts only).
+async fn probe_profile(username: &str) -> Result<()> {
+    use tdr_data::{gifts, profile};
+    let client = logged_in()?;
+    let mut sync = Sync::new(client.clone(), open_cache()?)?;
+    let peer = (sync.resolve_username(username).await?).context("no such username")?;
+    let input = sync.input_peer(peer).context("no such peer")?;
+    let user = sync.input_user(peer).context("not a person")?;
+    let t = Instant::now();
+    let full = profile::full_user(&client, user.clone()).await?;
+    println!("full info: {}", ms(t.elapsed()));
+    sync.keep_full_user(peer, &full)?;
+    let row = sync.store().peer(peer)?.context("no row")?;
+    let info = profile::profile(&row, &sync.store().peer_full(peer)?);
+    println!(
+        "rating {:?}, collectible status {}, verified by {}, song {}, usernames {} ({} bought)",
+        info.rating.map(|r| r.level),
+        info.collectible.is_some(),
+        info.verified_by.is_some(),
+        info.music.is_some(),
+        info.usernames.len(),
+        info.collectible_names.len(),
+    );
+    if let Some(card) = &info.wallet {
+        println!(
+            "wallet: balance {}, staked {}, {} stickers, own colors {}, {} documents",
+            card.balance > 0,
+            card.staked > 0,
+            card.stickers.len(),
+            card.look.is_some(),
+            info.docs.len()
+        );
+    }
+    let t = Instant::now();
+    let (list, docs) = gifts::collections(&client, input.clone()).await?;
+    println!(
+        "collections: {} with {} icons, {}",
+        list.len(),
+        docs.len(),
+        ms(t.elapsed())
+    );
+    if let Some(first) = list.first() {
+        let filter = gifts::GiftsFilter {
+            collection: first.id,
+            ..Default::default()
+        };
+        let page = gifts::saved(&client, input.clone(), filter, "").await?;
+        println!("  the first: {} told, {} found", first.count, page.total);
+    }
+    let t = Instant::now();
+    let (songs, total) = profile::music(&client, user, 0).await?;
+    println!("songs: {} of {total}, {}", songs.len(), ms(t.elapsed()));
+    if let Some(name) = info.collectible_names.first() {
+        let item = profile::BoughtItem::Username(name.clone());
+        match profile::bought_info(&client, &item).await {
+            Ok((b, peers)) => println!(
+                "bought username: owner {}, address {}, price {}, colors {}, {} peers",
+                b.owner.is_some(),
+                !b.owner_address.is_empty(),
+                b.crypto_amount > 0,
+                b.backdrop.is_some(),
+                peers.len()
+            ),
+            Err(e) => println!("bought username: {e}"),
+        }
+    }
+    let phone = tdr_data::describe::peer_info(&row).phone;
+    if let Some(phone) = phone.filter(|p| p.starts_with("888")) {
+        let item = profile::BoughtItem::Phone(phone);
+        println!(
+            "bought phone: {}",
+            profile::bought_info(&client, &item).await.is_ok()
+        );
+    }
+    let t = Instant::now();
+    let counts = profile::counts(&client, input.clone(), None).await?;
+    println!("counters {counts:?}: {}", ms(t.elapsed()));
+    let saved = profile::saved_from(&client, input, "", 0).await?;
+    println!("saved from them: {} of {}", saved.rows.len(), saved.total);
+    Ok(())
+}
+
+/// Polls of the chats that have them: the counter, the search's count and how many
+/// there are.
+async fn probe_polls() -> Result<()> {
+    use tdr_data::media::{self, MediaView};
+    use tdr_data::search::{MediaFilter, PageAt};
+    use tdr_data::{polls, profile};
+    let client = logged_in()?;
+    let sync = Sync::new(client.clone(), open_cache()?)?;
+    let (mut with, mut results, mut voters) = (0, 0, 0);
+    for dialog in sync.store().dialogs(0, 40)? {
+        let Some(input) = sync.input_peer(dialog.dialog.peer) else {
+            continue;
+        };
+        let counts = profile::counts(&client, input.clone(), None).await?;
+        if counts.polls == 0 {
+            continue;
+        }
+        let mut found = 0;
+        let mut told = None;
+        let mut at = 0;
+        for _ in 0..4 {
+            let page = profile::media(
+                &client,
+                input.clone(),
+                None,
+                MediaFilter::Poll,
+                "",
+                PageAt::Older(at),
+            )
+            .await?;
+            found += page.rows.len();
+            told.get_or_insert(page.total);
+            for row in &page.rows {
+                let Some(MediaView::Poll(poll)) = media::of_message(&row.raw) else {
+                    continue;
+                };
+                // Only read: how it goes, who voted where that is public.
+                if results < 3 && !poll.closed {
+                    let got = polls::results(&client, input.clone(), row.id, poll.hash).await;
+                    println!(
+                        "  results: {}",
+                        got.map_or_else(|e| e.to_string(), |_| "read".into())
+                    );
+                    results += 1;
+                }
+                let voted = poll.public && (poll.voted || poll.closed);
+                if let Some(a) = (poll.answers.iter()).find(|a| voted && a.voters > 0)
+                    && voters < 3
+                {
+                    let got =
+                        polls::voters(&client, input.clone(), row.id, &a.option, None).await?;
+                    println!(
+                        "  voters: {} of {}, told {}",
+                        got.list.len(),
+                        got.total,
+                        a.voters
+                    );
+                    voters += 1;
+                }
+            }
+            match page.next {
+                Some(next) => at = next.id,
+                None => break,
+            }
+        }
+        println!(
+            "counter {}, search says {}, loaded {found}",
+            counts.polls,
+            told.unwrap_or(0)
+        );
+        with += 1;
+        if with >= 6 {
+            break;
+        }
+    }
     Ok(())
 }
 

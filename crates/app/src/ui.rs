@@ -70,6 +70,7 @@ mod menus;
 mod message_actions;
 mod message_text;
 mod pinned_bar;
+mod polls;
 mod premium;
 mod premium_fx;
 mod reactions;
@@ -239,6 +240,15 @@ fn chat_type_icon(item: &DialogItem) -> Option<(Icon, f32)> {
         ChatKind::Bot => Some((Icon::ChatBot, 1.)),
         ChatKind::User => None,
     }
+}
+
+/// The colors of what stands by a name: the verified star and its check, the
+/// Premium star, one-colored statuses and the verifications.
+#[derive(Clone, Copy)]
+struct BadgeColors {
+    star: tdr_theme::Color,
+    check: tdr_theme::Color,
+    status: tdr_theme::Color,
 }
 
 /// The verification's icon in its square, `shift` to the side, and the width
@@ -1128,6 +1138,7 @@ pub struct MainView {
     share_bar: Scrollbar,
     info_bar: Scrollbar,
     info: info::InfoUi,
+    polls: polls::PollsUi,
     /// The userpic beside the messages the mouse went down on.
     userpic_pressed: Option<PeerKey>,
     /// The middle button's scrolling.
@@ -1591,6 +1602,7 @@ impl MainView {
             search_bar: Default::default(),
             share_bar: Default::default(),
             info_bar: Default::default(),
+            polls: Default::default(),
             info: info::InfoUi::new(accounts.read(cx).is_demo()),
             userpic_pressed: None,
             autoscroll: None,
@@ -2732,6 +2744,7 @@ impl MainView {
                 self.search_answered(answer);
                 cx.notify();
             }
+            Update::Poll(answer) => self.poll_answered(answer),
             Update::Profile(answer) => self.profile_answered(answer, cx),
             Update::Community(view) => {
                 self.community_came(*view, cx);
@@ -2986,6 +2999,7 @@ impl MainView {
                             self.show_toast("Message doesn't exist.", None);
                         }
                     }
+                    self.polls_came(&messages);
                     let mut messages = self.merge_pending(peer, messages);
                     self.apply_transcripts(&mut messages, true);
                     self.set_messages(messages);
@@ -3246,6 +3260,7 @@ impl MainView {
         let mut views = Vec::new();
         let mut reactions_seen = Vec::new();
         let mut bottom_id = None;
+        let mut polls = Vec::new();
         for ix in first..len {
             let Some(bounds) = self.messages_state.bounds_for_item(ix) else {
                 break;
@@ -3258,6 +3273,11 @@ impl MainView {
                 continue;
             }
             bottom_id = Some(m.id);
+            if self.window_active
+                && let Some(tdr_data::media::MediaView::Poll(p)) = m.media_view.as_deref()
+            {
+                polls.push((m.id, p.id));
+            }
             // `withReaction`: read once the reactions (at the bubble's
             // bottom) are on screen.
             if self.window_active
@@ -3272,6 +3292,9 @@ impl MainView {
             if has_views && self.window_active && self.viewed.insert((peer, m.id)) {
                 views.push(m.id);
             }
+        }
+        for (id, poll) in polls {
+            self.refresh_poll(peer, id, poll);
         }
         if !views.is_empty() {
             let _ = self
@@ -4160,13 +4183,16 @@ impl MainView {
         active: bool,
         skip: f32,
     ) -> Option<(gpui::Div, f32)> {
+        self.verification_in(id, self.badge_colors(active).star, skip)
+    }
+
+    fn verification_in(
+        &self,
+        id: Option<i64>,
+        color: tdr_theme::Color,
+        skip: f32,
+    ) -> Option<(gpui::Div, f32)> {
         let id = id.filter(|_| !crate::app_settings::hide_third_party_verification())?;
-        let p = self.palette();
-        let color = if active {
-            p.dialogs_verified_icon_bg_active
-        } else {
-            p.dialogs_verified_icon_bg
-        };
         Some(verification_icon(id, color, -lg(1.), skip))
     }
 
@@ -4239,36 +4265,55 @@ impl MainView {
         self.name_line(
             (name, badge, verification),
             size,
-            active,
+            self.badge_colors(active),
             skip,
             false,
             window,
         )
     }
 
-    /// The same, but a name that doesn't fit runs (`Ui::MarqueeLabel`).
+    /// The same, but a name that doesn't fit runs (`Ui::MarqueeLabel`), and the
+    /// badges may have the colors of what is under them.
     fn name_running(
         &self,
         name: (&str, crate::bridge::PeerBadge, Option<i64>),
         size: f32,
-        active: bool,
+        colors: Option<BadgeColors>,
         skip: f32,
         window: &Window,
     ) -> AnyElement {
-        self.name_line(name, size, active, skip, true, window)
+        let colors = colors.unwrap_or_else(|| self.badge_colors(false));
+        self.name_line(name, size, colors, skip, true, window)
+    }
+
+    fn badge_colors(&self, active: bool) -> BadgeColors {
+        let p = self.palette();
+        let (star, check) = if active {
+            (
+                p.dialogs_verified_icon_bg_active,
+                p.dialogs_verified_icon_fg_active,
+            )
+        } else {
+            (p.dialogs_verified_icon_bg, p.dialogs_verified_icon_fg)
+        };
+        BadgeColors {
+            star,
+            check,
+            status: star,
+        }
     }
 
     fn name_line(
         &self,
         (name, badge, verification): (&str, crate::bridge::PeerBadge, Option<i64>),
         size: f32,
-        active: bool,
+        colors: BadgeColors,
         skip: f32,
         running: bool,
         window: &Window,
     ) -> AnyElement {
-        let name = self.badge_after(name, badge, size, active, running, window);
-        match self.verification(verification, active, skip) {
+        let name = self.badge_after(name, badge, size, colors, running, window);
+        match self.verification_in(verification, colors.status, skip) {
             Some((icon, _)) => div()
                 .w_full()
                 .flex()
@@ -4288,7 +4333,14 @@ impl MainView {
         active: bool,
         window: &Window,
     ) -> AnyElement {
-        self.badge_after(name, badge, FONT_SIZE, active, false, window)
+        self.badge_after(
+            name,
+            badge,
+            FONT_SIZE,
+            self.badge_colors(active),
+            false,
+            window,
+        )
     }
 
     fn badge_after(
@@ -4296,7 +4348,7 @@ impl MainView {
         name: &str,
         badge: crate::bridge::PeerBadge,
         size: f32,
-        active: bool,
+        colors: BadgeColors,
         running: bool,
         window: &Window,
     ) -> AnyElement {
@@ -4304,15 +4356,7 @@ impl MainView {
             let line = one_line(name.to_string());
             if running { line.running() } else { line }
         };
-        let p = self.palette();
-        let (bg, fg) = if active {
-            (
-                p.dialogs_verified_icon_bg_active,
-                p.dialogs_verified_icon_fg_active,
-            )
-        } else {
-            (p.dialogs_verified_icon_bg, p.dialogs_verified_icon_fg)
-        };
+        let (bg, fg) = (colors.star, colors.check);
         let icon_el = match badge {
             crate::bridge::PeerBadge::None => return line(name).into_any_element(),
             crate::bridge::PeerBadge::Verified => div()
@@ -4323,14 +4367,16 @@ impl MainView {
                     fg,
                     window,
                 ))),
-            crate::bridge::PeerBadge::Premium => div().child(icon(Icon::PremiumStar, bg, window)),
+            crate::bridge::PeerBadge::Premium => {
+                div().child(icon(Icon::PremiumStar, colors.status, window))
+            }
             crate::bridge::PeerBadge::Status { id, verified } => {
                 // The status's custom emoji in the star's place; text colored
                 // ones take the star's color (`premiumFg`).
                 let side = crate::custom_emoji::size_normal();
                 let side_l = side as f32 / scale::get();
                 let line_h = f32::from(scale::font(size).line_height());
-                let color: gpui::Hsla = c(bg).into();
+                let color: gpui::Hsla = c(colors.status).into();
                 let status = div()
                     .w(gpui::px(side_l + lg(4.)))
                     .h(gpui::px(line_h))

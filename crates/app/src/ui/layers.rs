@@ -75,6 +75,17 @@ pub(super) enum Special {
 /// A box over everything.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum LayerBox {
+    /// An answer of ours for a poll (`ui/polls.rs`).
+    PollOption,
+    StopPoll,
+    /// A phone number or a username bought on Fragment (`info/nft.rs`).
+    Bought,
+    /// What a rating is made of.
+    Rating(tdr_data::tdr_storage::PeerKey),
+    /// A person's public wallet.
+    WalletCard(tdr_data::tdr_storage::PeerKey),
+    /// The QR code of a profile.
+    Qr(tdr_data::tdr_storage::PeerKey),
     /// "Open this link?" (`Layers::open_link`).
     OpenLink,
     About,
@@ -1449,6 +1460,12 @@ impl MainView {
                 LayerBox::InfoBlock => self.render_info_question(true, window, cx),
                 LayerBox::InfoDeleteContact => self.render_info_question(false, window, cx),
                 LayerBox::Gift => self.render_gift_box(window, cx),
+                LayerBox::Bought => self.render_bought(window, cx),
+                LayerBox::Rating(peer) => self.render_rating_box(peer, window, cx),
+                LayerBox::WalletCard(peer) => self.render_wallet_card(peer, window, cx),
+                LayerBox::PollOption => self.render_poll_option(window, cx),
+                LayerBox::StopPoll => self.render_stop_poll(window, cx),
+                LayerBox::Qr(peer) => self.render_qr_box(peer, window, cx),
                 LayerBox::GiftValue => self.render_gift_value(window, cx),
                 LayerBox::GiftTraits => self.render_gift_traits(window, cx),
                 LayerBox::ShortInfo => self.render_short_info(window, cx),

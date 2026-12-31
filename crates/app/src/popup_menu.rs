@@ -113,6 +113,9 @@ pub enum MenuAction {
     Edit(i32),
     /// Pin (or with `true` unpin) a message (`PinMessageBox`).
     PinMessage(PeerKey, i32, bool),
+    /// Of a message, its poll.
+    RetractVote(PeerKey, i32, i64),
+    StopPoll(PeerKey, i32, i64),
     Forward(i32),
     Delete(i32),
     Select(i32),

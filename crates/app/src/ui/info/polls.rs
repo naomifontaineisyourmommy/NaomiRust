@@ -1,5 +1,5 @@
-//! A chat's polls (`Info::Polls::ListWidget`): its messages as in the chat, the newest
-//! at the bottom, and the "New poll" button over them.
+//! A chat's polls (`Info::Polls::ListWidget`) and what was saved from it: messages as
+//! in the chat, and a button over them ("New poll", "Open Chat").
 
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState,
@@ -9,7 +9,7 @@ use gpui::{
 use tdr_data::describe::{PeerKind as ChatKind, SendKind};
 use tdr_data::tdr_storage::PeerKey;
 
-use super::{ListId, Place};
+use super::{ListId, MediaKind, Place};
 use crate::anim::{self, Simple};
 use crate::bridge::MessageItem;
 use crate::scale::{self, lg, px};
@@ -27,44 +27,69 @@ const BUTTON_MS: f32 = 150.;
 const BEFORE: usize = 8;
 const BOTTOM: f32 = 6.;
 
-/// The page's messages, the oldest first.
+/// The page's messages in the order they are drawn.
 pub(in crate::ui) struct Polls {
     messages: Vec<MessageItem>,
+    /// The oldest is at the top, the list stands at its end.
+    up: bool,
     pub(in crate::ui) list: ListState,
     button: Simple,
 }
 
-impl Default for Polls {
-    fn default() -> Self {
+impl Polls {
+    pub(super) fn new(up: bool) -> Self {
+        let from = if up {
+            ListAlignment::Bottom
+        } else {
+            ListAlignment::Top
+        };
         Self {
             messages: Vec::new(),
-            list: ListState::new(0, ListAlignment::Bottom, gpui::px(400.)),
-            button: Simple::new(0., 0., 0., anim::linear),
+            up,
+            list: ListState::new(0, from, gpui::px(400.)),
+            button: Simple::new(1., 1., 0., anim::linear),
         }
     }
-}
 
-impl Polls {
-    /// Older ones come over those there, which stay in place.
+    /// Older ones come at one end, those there stay in place.
     pub(super) fn set(&mut self, messages: Vec<MessageItem>) {
-        let same = |a: &MessageItem, b: &MessageItem| a.id == b.id;
-        let more = messages.len().checked_sub(self.messages.len());
+        let same = |(a, b): (&MessageItem, &MessageItem)| a.id == b.id;
+        let (now, was) = (messages.len(), self.messages.len());
+        let more = now.checked_sub(was).filter(|_| was > 0);
         match more {
-            Some(more)
-                if !self.messages.is_empty()
-                    && (messages[more..].iter().zip(&self.messages)).all(|(a, b)| same(a, b)) =>
-            {
+            Some(more) if self.up && messages[more..].iter().zip(&self.messages).all(same) => {
                 self.list.splice(0..0, more);
             }
-            _ => self.list.reset(messages.len()),
+            Some(more) if !self.up && messages.iter().zip(&self.messages).all(same) => {
+                self.list.splice(was..was, more);
+            }
+            _ => self.list.reset(now),
+        }
+        // Their heights may have changed (a vote).
+        for (i, (a, b)) in messages.iter().zip(&self.messages).enumerate() {
+            if now == was && a != b {
+                self.list.splice(i..i + 1, 1);
+            }
         }
         self.messages = messages;
     }
 
-    /// The first ones are close: it is time for more.
+    /// A poll's height may be another one.
+    pub(super) fn resized(&self, poll: i64) {
+        for (i, m) in self.messages.iter().enumerate() {
+            if crate::ui::polls::poll_id(m) == Some(poll) {
+                self.list.splice(i..i + 1, 1);
+            }
+        }
+    }
+
+    /// The end is close: it is time for more.
     pub(super) fn wants_more(&self) -> bool {
         let count = self.messages.len();
         let top = self.list.logical_scroll_top().item_ix;
+        if !self.up {
+            return top + BEFORE + 4 >= count;
+        }
         let top = if top >= count {
             count.saturating_sub(4)
         } else {
@@ -85,9 +110,10 @@ impl Polls {
     /// `updateNewPollButtonVisibility`. `true`: it moves.
     pub(super) fn step(&mut self) -> bool {
         let (_, max, offset) = self.metrics();
-        let shown = if offset + lg(BUTTON_AFTER) >= max {
+        let shown = if !self.up && offset > lg(BUTTON_AFTER) {
             0.
         } else {
+            let _ = max;
             1.
         };
         if self.button.to() != shown {
@@ -123,7 +149,7 @@ impl MainView {
     pub(super) fn polls_page(
         &self,
         place: Place,
-        peer: PeerKey,
+        (peer, kind): (PeerKey, MediaKind),
         loaded: bool,
         (width, height): (f32, f32),
         window: &Window,
@@ -145,7 +171,11 @@ impl MainView {
             return page;
         };
         if polls.messages.is_empty() {
-            let text = "No polls found";
+            let text = if kind == MediaKind::Saved {
+                "No messages found"
+            } else {
+                "No polls found"
+            };
             let w = text_width(window, text, FONT_SIZE, FontWeight::SEMIBOLD).ceil() + 1.;
             return page.child(
                 div()
@@ -167,8 +197,19 @@ impl MainView {
                 .render_poll_message(place, peer, i, width, window, &weak)
         })
         .size_full()
-        .pb(px(BOTTOM));
-        let button = self.can_create_polls(peer).then(|| {
+        .pb(px(if kind == MediaKind::Saved {
+            BUTTON + 2. * BUTTON_BOTTOM
+        } else {
+            BOTTOM
+        }));
+        let saved = kind == MediaKind::Saved;
+        let label = match self.chat_item(peer).map(|c| c.kind) {
+            _ if !saved => "New poll",
+            Some(ChatKind::Channel) => "Open Channel",
+            Some(ChatKind::Group) => "Open Group",
+            _ => "Open Chat",
+        };
+        let button = (saved || self.can_create_polls(peer)).then(|| {
             let shown = polls.button.value();
             let font = scale::font(FONT_SIZE);
             let bottom = anim::mix(-lg(BUTTON), lg(BUTTON_BOTTOM), shown);
@@ -198,8 +239,12 @@ impl MainView {
                         .line_height(font.line_height())
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c(p.active_button_fg))
-                        .child("New poll")
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if saved {
+                                this.open_from_info(peer, None, window, cx);
+                                return;
+                            }
                             this.show_toast("Creating polls is not available yet.", None);
                             cx.notify();
                         })),
@@ -230,7 +275,8 @@ impl MainView {
             live: false,
             thread_root: None,
         };
-        let key = (peer, polls.messages[i].id);
+        let item = polls.messages[i].clone();
+        let key = (peer, item.id);
         let row = self.render_message_wide(pane, i, width, window, view);
         let view = view.clone();
         div()
@@ -238,7 +284,7 @@ impl MainView {
             .on_mouse_down(MouseButton::Right, move |e, _, cx| {
                 cx.stop_propagation();
                 let _ = view.update(cx, |this, cx| {
-                    this.open_media_row_menu(ListId::Profile(place), key, e.position);
+                    this.open_media_message_menu(ListId::Profile(place), key, &item, e.position);
                     cx.notify();
                 });
             })

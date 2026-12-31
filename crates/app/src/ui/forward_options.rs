@@ -831,13 +831,8 @@ mod tests {
             media: Some("Poll".into()),
             media_view: Some(Arc::new(MediaView::Poll(tdr_data::media::PollView {
                 question: "?".into(),
-                answers: Vec::new(),
-                total_voters: 0,
-                closed: false,
-                quiz: false,
                 public,
-                multiple: false,
-                voted: false,
+                ..Default::default()
             }))),
             ..message(8, "about")
         }

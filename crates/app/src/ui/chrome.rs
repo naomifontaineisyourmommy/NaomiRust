@@ -169,7 +169,7 @@ fn sine_in_out(t: f32) -> f32 {
 
 /// `InfiniteRadialAnimation::computeState` with `defaultInfiniteRadialAnimation`: the
 /// arc's start and length in Qt's 1/16 degrees, `ms` after it started.
-fn radial_arc(ms: f32) -> (f32, f32) {
+pub(super) fn radial_arc(ms: f32) -> (f32, f32) {
     const FULL: f32 = 5760.;
     const LINEAR_PERIOD: f32 = 1000.;
     const SINE_PERIOD: f32 = 3000.;

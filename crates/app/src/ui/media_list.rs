@@ -83,6 +83,8 @@ pub(crate) enum MediaKind {
     /// Only in a chat's profile.
     Gif,
     Poll,
+    /// Messages of the chat forwarded to Saved Messages.
+    Saved,
 }
 
 impl MediaKind {
@@ -107,6 +109,7 @@ impl MediaKind {
             MediaKind::Voice => "Voice messages",
             MediaKind::Gif => "GIFs",
             MediaKind::Poll => "Polls",
+            MediaKind::Saved => "Saved Messages",
         }
     }
 
@@ -124,8 +127,14 @@ impl MediaKind {
             (MediaKind::Voice, false) => (Icon::MediaVoiceEmpty, "No voice messages here yet"),
             (MediaKind::Gif, _) => (Icon::MediaVideoEmpty, "No GIFs here yet"),
             (MediaKind::Poll, _) => (Icon::MediaFileEmpty, "No polls here yet"),
+            (MediaKind::Saved, _) => (Icon::MediaFileEmpty, "No messages here yet"),
             (MediaKind::Voice, true) => (Icon::MediaVoiceEmpty, "No voice messages found"),
         }
+    }
+
+    /// Whole messages, as in a chat.
+    pub(super) fn messages(self) -> bool {
+        matches!(self, MediaKind::Poll | MediaKind::Saved)
     }
 
     /// `GenerateSelectedText`.
@@ -139,6 +148,7 @@ impl MediaKind {
             MediaKind::Voice => ("Voice message", "Voice messages"),
             MediaKind::Gif => ("GIF", "GIFs"),
             MediaKind::Poll => ("Poll", "Polls"),
+            MediaKind::Saved => ("Message", "Messages"),
         };
         format!("{count} {}", if count == 1 { one } else { other })
     }
@@ -1626,7 +1636,9 @@ impl MainView {
         };
         let mut e = Vec::new();
         self.push_row_entries(id, &row, None, &mut e);
-        self.open_menu(e, at, super::menus::MenuTag::Other);
+        if !e.is_empty() {
+            self.open_menu(e, at, super::menus::MenuTag::Other);
+        }
     }
 
     /// The same over one of a message's links.
@@ -1642,7 +1654,38 @@ impl MainView {
         };
         let mut e = Vec::new();
         self.push_row_entries(id, &row, Some(link), &mut e);
-        self.open_menu(e, at, super::menus::MenuTag::Other);
+        if !e.is_empty() {
+            self.open_menu(e, at, super::menus::MenuTag::Other);
+        }
+    }
+
+    /// The menu of a message of a profile's list (polls, saved messages): the row's own
+    /// entries and what can be done with its poll.
+    pub(super) fn open_media_message_menu(
+        &mut self,
+        id: ListId,
+        key: RowKey,
+        item: &MessageItem,
+        at: Point<Pixels>,
+    ) {
+        let Some(row) = self.list(id).rows.iter().find(|r| r.key == key).cloned() else {
+            return;
+        };
+        let mut e = Vec::new();
+        self.push_row_entries(id, &row, None, &mut e);
+        // Under "Go To Message".
+        let mut place = usize::from(row.message.is_some()).min(e.len());
+        for entry in self.poll_entries(key, item) {
+            e.insert(place, entry);
+            place += 1;
+        }
+        if !item.text.is_empty() && !item.perms.noforwards {
+            let copy = MenuAction::Copy(item.text.to_string(), None);
+            e.insert(place, Entry::action("Copy Text", Icon::MenuCopy, copy));
+        }
+        if !e.is_empty() {
+            self.open_menu(e, at, super::menus::MenuTag::Other);
+        }
     }
 
     fn push_row_entries(
@@ -1752,11 +1795,14 @@ impl MainView {
                 ));
             }
         }
-        e.push(Entry::action(
-            "Select",
-            Icon::MenuSelect,
-            action(RowAct::Select),
-        ));
+        // A song of a profile is in no message.
+        if id == ListId::Downloads || row.message.is_some() {
+            e.push(Entry::action(
+                "Select",
+                Icon::MenuSelect,
+                action(RowAct::Select),
+            ));
+        }
     }
 
     /// The chosen item of a row's menu.
@@ -2010,7 +2056,7 @@ pub(super) fn message_row(
             row.spoiler = *spoiler;
         }
         // Drawn as in the chat (`ui/info/polls.rs`).
-        (MediaKind::Poll, Some(MediaView::Poll(_))) => {}
+        (MediaKind::Poll, Some(MediaView::Poll(_))) | (MediaKind::Saved, _) => {}
         _ => return None,
     }
     Some(row)

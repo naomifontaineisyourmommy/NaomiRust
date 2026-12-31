@@ -605,4 +605,13 @@
   the gift, its value, traits, the short profile of its owner; the last three go back to the gift).
   A gift's pictures are documents given to `know_document`. Nothing is ever bought.
   Demo: Alice (`--open=1`) has gifts and posts, the channel (`--open=4`) one gift.
+- Profiles are read and asked for by their own thread (`bridge/profile/reader.rs`, `takes` says which
+  requests), beside the data loop; the server's shared-media counters are wrong for polls, their
+  count comes from a search. Placeholders: `ui/info/skeleton.rs`. Bought numbers and usernames,
+  the wallet and the rating: `ui/info/nft.rs`, `wallet.rs`, `rating.rs`, `pills.rs`; QR code: `qr.rs`; songs: `music.rs`.
+- Polls: `tdr_data::polls`, `bridge/polls.rs` (a poll by its id with all its messages), `ui/polls.rs`
+  (`PollPlan`: what is shown and allowed, its layout is shared by the height and the drawing;
+  `PollsUi.now` is newer than the messages), the results page `ui/info/poll_results.rs`. Messages of a
+  profile's lists (polls, "Saved messages") are `ui/info/polls.rs`. Never vote in real polls in
+  checks. Demo: Daniel (`--open=7`) has four polls, a quiz among them.
 - Don't send a file of tens of kilobytes through a shell heredoc: it hangs. Use the Write tool.
