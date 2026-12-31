@@ -212,6 +212,8 @@ pub enum Icon {
     InfoStoriesArchive,
     ToastInfo,
     HiddenAuthor,
+    /// `dialogsMyNotesUserpic`.
+    MyNotes,
     MenuZoomOut,
     AiStyleTone,
     MenuStats,
@@ -254,6 +256,11 @@ pub enum Icon {
     RatingGifts,
     RatingUsers,
     RatingRefund,
+    /// The small star and the small Gram sign of prices (`starIconEmojiSmall`,
+    /// `starIconEmoji`, `tonIconEmoji`).
+    MiniStar,
+    PriceStar,
+    PriceGram,
     /// `collectibleUsernamePattern`.
     UsernamePattern,
     /// `messagePrivacyLock`: a radio button that needs Premium.
@@ -575,6 +582,7 @@ impl Icon {
             Icon::MenuStealthLocked => Source::Png(icon_bytes!("menu__stealth_locked")),
             Icon::GiftHidden => Source::Png(icon_bytes!("chat__mini_gift_hidden")),
             Icon::InfoMediaStories => Source::Png(icon_bytes!("info__info_media_stories")),
+            Icon::MyNotes => Source::Png(icon_bytes!("dialogs__avatar_notes")),
             Icon::HiddenAuthor => Source::Png(icon_bytes!("dialogs__avatar_hidden")),
             Icon::ToastInfo => Source::Png(icon_bytes!("toast__info")),
             Icon::InfoStoriesArchive => Source::Png(icon_bytes!("info__info_stories_archive")),
@@ -643,6 +651,9 @@ impl Icon {
             Icon::RatingGifts => svg_bytes!("menu__rating_gifts", 24, 24),
             Icon::RatingUsers => svg_bytes!("menu__users_stars", 24, 24),
             Icon::RatingRefund => svg_bytes!("menu__rating_refund", 24, 24),
+            Icon::MiniStar => Source::Png(icon_bytes!("chat__mini_stars")),
+            Icon::PriceStar => Source::Png(icon_bytes!("payments__premium_emoji")),
+            Icon::PriceGram => svg_bytes!("chat__mini_ton_bold", 16, 16),
             Icon::UsernamePattern => svg_bytes!("wallet__username_pattern", 364, 200),
             Icon::Understood => svg_bytes!("limits__filled_understood", 20, 20),
             Icon::RightsLock => Source::Png(icon_bytes!("info__info_rights_lock")),

@@ -11,7 +11,7 @@ use tdr_data::profile::{Bought, BoughtItem};
 use tdr_data::tdr_storage::PeerKey;
 
 use super::gifts::{behind, gradient};
-use super::pills::{gem, gram_parts};
+use super::pills::gram_parts;
 use super::words::{self, Lines, Run};
 use crate::bridge::profile::Request;
 use crate::icons::{Icon, icon};
@@ -35,15 +35,16 @@ const NAME_Y: f32 = 107.;
 const SUBTITLE_TOP: f32 = 134.;
 /// Center, edge, pattern, text of a name without a backdrop.
 const LOOK: [u32; 4] = [0x58b4c8, 0x538bc2, 0x07609b, 0xcde8fd];
-type Sparkle = ((f32, f32), (f32, f32), f32);
-/// The stars round the name: from which edge, the shift, when.
+/// At the name's end (or start), the shift from there, its size, its opacity.
+type Sparkle = (bool, (f32, f32), f32, f32);
+/// The stars round the name.
 const SPARKLES: [Sparkle; 6] = [
-    ((0., 1.), (-12., 15.), 0.),
-    ((1., 0.), (-31., -26.), 0.5),
-    ((0., 0.5), (-10., -7.), 1.),
-    ((1., 1.), (11., 7.), 1.5),
-    ((0., 0.), (12., -27.), 2.),
-    ((1., 0.5), (13., -12.), 2.5),
+    (false, (-12., 15.), 0.75, 0.45),
+    (true, (-31., -26.), 1., 0.45),
+    (false, (-10., -7.), 1., 0.85),
+    (true, (11., 7.), 5. / 6., 0.85),
+    (false, (12., -27.), 0.75, 0.85),
+    (true, (13., -12.), 0.75, 0.85),
 ];
 const SPARKLE: f32 = 6.;
 const SPARKLE_PERIOD: f32 = 3.;
@@ -52,10 +53,13 @@ const SPARKLE_PERIOD: f32 = 3.;
 #[derive(Default)]
 pub(in crate::ui) struct Nft {
     asked: Option<(BoughtItem, String)>,
+    /// Whose profile it is in.
+    of: Option<PeerKey>,
     shown: Option<(BoughtItem, String, Bought)>,
 }
 
-/// "UQCM Az4f …": an address in groups of four, every other one paler.
+/// "UQCM Az4f …": an address in groups of four, every other one paler
+/// (`AddAlternatingTones`).
 pub(super) fn address_text(
     address: &str,
     per_line: usize,
@@ -76,7 +80,7 @@ pub(super) fn address_text(
                 .flex()
                 .gap(px(6.))
                 .children(line.iter().enumerate().map(|(i, group)| {
-                    let strong = (row * per_line + i).is_multiple_of(2);
+                    let strong = (row + i).is_multiple_of(2);
                     div()
                         .flex_none()
                         .text_color(if strong { colors.0 } else { colors.1 })
@@ -88,7 +92,8 @@ pub(super) fn address_text(
 impl MainView {
     /// `AddPhoneMenu`, `UsernamesLinkHandler`: what is bought tells of itself, else
     /// (or when the server is silent) it is copied.
-    pub(super) fn open_bought(&mut self, item: BoughtItem, shown: String) {
+    pub(super) fn open_bought(&mut self, item: BoughtItem, shown: String, of: PeerKey) {
+        self.info.nft.of = Some(of);
         self.info.nft.asked = Some((item.clone(), shown));
         self.send_profile(Request::Bought(item));
     }
@@ -165,7 +170,7 @@ impl MainView {
             .mt(px(24. + 32. - 24.))
             .size(px(CIRCLE))
             .rounded_full()
-            .bg(c(p.window_bg_active))
+            .bg(c(p.active_button_bg))
             .flex()
             .items_center()
             .justify_center()
@@ -183,35 +188,37 @@ impl MainView {
             Run::new(" is a collectible phone number that belongs to").bold(),
         ];
         let title_lines = Lines {
-            size: 17.,
-            height: 24.,
+            size: 16.,
+            height: 21.,
             room,
             centered: true,
             similar: true,
         };
-        let owner = info.owner.and_then(|peer| self.owner_pill(peer, room, cx));
+        let owner =
+            (info.owner.or(self.info.nft.of)).and_then(|peer| self.owner_pill(peer, room, cx));
         let (whole, fraction) = gram_parts(info.crypto_amount, true);
         let crypto = if fraction.is_empty() {
             whole + ".00"
         } else {
             whole + &fraction
         };
-        let mut price = format!("\u{25c6}{crypto}");
-        if info.amount > 0 {
-            let money = crate::currency::format(info.amount, &info.currency);
-            price.push_str(&format!(" ({money})"));
-        }
         // `lng_collectible_phone_info`.
         let date = date_text(info.date, "%b %-d, %Y at %H:%M");
-        let words = [
+        let mut words = vec![
             Run::new("This phone number was bought on "),
             Run::new("Fragment").bold(),
             Run::new(format!(" on {date} for ")),
-            Run::new(price).bold().gem(c(p.currency_fg)),
+            Run::new(format!("\u{25c6}{crypto}"))
+                .bold()
+                .gem(p.window_fg),
         ];
+        if info.amount > 0 {
+            let money = crate::currency::format(info.amount, &info.currency);
+            words.push(Run::new(format!(" ({money})")));
+        }
         let lines = Lines {
-            size: 14.,
-            height: 20.,
+            size: 13.,
+            height: 18.,
             room,
             centered: true,
             similar: true,
@@ -358,7 +365,8 @@ impl MainView {
     /// `MakeOwnerCell`.
     fn owner_pill(&self, peer: PeerKey, room: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.palette();
-        let item = self.chat_item(peer)?;
+        let profile = || self.info.views.values().find(|v| v.key.peer == peer);
+        let item = (self.chat_item(peer)).or_else(|| profile().map(|v| &v.item))?;
         let font = scale::font(13.);
         Some(
             div()
@@ -395,7 +403,7 @@ impl MainView {
     ) -> AnyElement {
         let p = self.palette();
         let width = lg(WIDTH);
-        let [center, edge, _, text] = info.backdrop.unwrap_or(LOOK);
+        let [center, edge, pattern, text] = info.backdrop.unwrap_or(LOOK);
         let title = format!("@{name}");
         let mut size = NAME_FONT;
         let room = width - 2. * lg(NAME_SIDE);
@@ -420,13 +428,10 @@ impl MainView {
             )))
             .child(div().absolute().top_0().left_0().child(icon(
                 Icon::UsernamePattern,
-                p.window_fg_active,
+                tdr_theme::Color(pattern << 8 | 0xff),
                 window,
             )))
-            .child(sparkles(
-                ((width - name_w) / 2., lg(NAME_Y) - lg(size) * 0.4),
-                (name_w, lg(size) * 0.8),
-            ))
+            .child(sparkles((width - name_w) / 2., name_w, lg(NAME_Y)))
             .child(
                 div()
                     .absolute()
@@ -460,7 +465,7 @@ impl MainView {
         let mut rows: Vec<(&'static str, AnyElement)> = Vec::new();
         if !info.owner_address.is_empty() {
             let address = info.owner_address.clone();
-            let colors = (c(p.window_active_text_fg), c(p.window_sub_text_fg));
+            let colors = (c(p.window_fg), c(p.window_sub_text_fg));
             let content = if address.contains('.') {
                 div()
                     .w(gpui::px(value_w))
@@ -481,11 +486,20 @@ impl MainView {
             rows.push(("Owner", value));
         }
         if info.date > 0 {
-            let date = date_text(info.date, "%b %-d, %Y at %H:%M");
+            // `langDayOfMonthFull`.
+            let day = |date| crate::present::local(date).map(|at| at.date_naive());
+            let today = chrono::Local::now().date_naive();
+            let date = day(info.date).map(|d| crate::present::day_divider(d, today));
+            let date = date.unwrap_or_default();
             rows.push(("Purchased", div().child(date).into_any_element()));
         }
         if info.crypto_amount > 0 {
             let (whole, fraction) = gram_parts(info.crypto_amount, true);
+            let fraction = if fraction.is_empty() {
+                ".00".into()
+            } else {
+                fraction
+            };
             let money = if info.amount > 0 {
                 format!(
                     " ({})",
@@ -497,8 +511,18 @@ impl MainView {
             let value = div()
                 .flex()
                 .items_center()
-                .child(gem(lg(13.), c(p.currency_fg)).mr(px(3.)))
-                .child(format!("{whole}{fraction}{money}"));
+                .child(div().px(px(1.)).pt(px(2.)).child(icon(
+                    Icon::PriceGram,
+                    p.currency_fg,
+                    window,
+                )))
+                .child(div().font_weight(semi).child(format!("{whole}{fraction}")))
+                // The space at its start would be cut.
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .child(money.replacen(' ', "\u{a0}", 1)),
+                );
             rows.push(("Bought for", value.into_any_element()));
         }
         let link = format!("https://t.me/{name}");
@@ -632,28 +656,29 @@ fn paint_lottie(
     }
 }
 
-/// `UsernameSparkles`: small stars that come and go round the name.
-fn sparkles((left, top): (f32, f32), (w, h): (f32, f32)) -> Div {
+/// `PaintSparkles`: stars at the ends of the name, dimmer and smaller in turn.
+fn sparkles(left: f32, width: f32, middle: f32) -> Div {
     static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
     crate::repaint::after_ms(33);
-    let now = START.elapsed().as_secs_f32();
+    let phase = START.elapsed().as_secs_f32() / SPARKLE_PERIOD;
+    let stars = SPARKLES.iter().enumerate();
     div()
         .absolute()
         .top_0()
         .left_0()
         .size_full()
-        .children(SPARKLES.iter().map(|&((ax, ay), (dx, dy), delay)| {
-            let t = ((now + delay) % SPARKLE_PERIOD) / SPARKLE_PERIOD;
-            let shown = (std::f32::consts::PI * (t * 2.).min(1.)).sin();
-            let side = lg(SPARKLE) * 2. * (0.4 + 0.6 * shown);
-            let x = left + ax * w + lg(dx);
-            let y = top + ay * h + lg(dy);
+        .children(stars.map(|(i, &(end, (dx, dy), size, opacity))| {
+            let turn = (phase + i as f32 / SPARKLES.len() as f32) * std::f32::consts::TAU;
+            let dip = (1. - turn.cos()) / 2.;
+            let side = lg(SPARKLE) * size * (1. - 0.5 * dip);
+            let x = left + if end { width } else { 0. } + lg(dx);
+            let y = middle + lg(dy);
             div()
                 .absolute()
                 .left(gpui::px(x - side / 2.))
                 .top(gpui::px(y - side / 2.))
                 .size(gpui::px(side))
-                .opacity(shown)
+                .opacity(opacity * (1. - 0.7 * dip))
                 .children(behind(star_image()))
         }))
 }
@@ -663,17 +688,23 @@ fn star_image() -> Option<std::sync::Arc<gpui::RenderImage>> {
     let side = (lg(SPARKLE) * 2. * scale::get()).round().max(2.) as u32;
     crate::vector::cached_drawing(&("username-sparkle", side), || {
         let mut pixmap = resvg::tiny_skia::Pixmap::new(side, side)?;
-        let s = side as f32;
-        let (m, a) = (s / 2., s * 0.44);
+        // `SparklePath`, of the radius 1.
+        let r = side as f32 / 2.;
+        let at = |v: f32| r + r * v;
         let mut path = resvg::tiny_skia::PathBuilder::new();
-        path.move_to(m, 0.);
-        path.quad_to(s - a, a, s, m);
-        path.quad_to(s - a, s - a, m, s);
-        path.quad_to(a, s - a, 0., m);
-        path.quad_to(a, a, m, 0.);
+        path.move_to(at(0.), at(-1.));
+        let third = 2. / 3.;
+        for (ax, ay, bx, by, x, y) in [
+            (0.1, -third, third, -0.1, 1., 0.),
+            (third, 0.1, 0.1, third, 0., 1.),
+            (-0.1, third, -third, 0.1, -1., 0.),
+            (-third, -0.1, -0.1, -third, 0., -1.),
+        ] {
+            path.cubic_to(at(ax), at(ay), at(bx), at(by), at(x), at(y));
+        }
         path.close();
         let mut paint = resvg::tiny_skia::Paint::default();
-        paint.set_color_rgba8(255, 255, 255, 230);
+        paint.set_color_rgba8(255, 255, 255, 255);
         paint.anti_alias = true;
         pixmap.fill_path(
             &path.finish()?,

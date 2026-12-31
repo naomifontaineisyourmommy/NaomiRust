@@ -9,6 +9,9 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
 };
 
+use tdr_theme::Color;
+
+use crate::icons::{Icon, icon};
 use crate::one_line::one_line;
 use crate::scale::{self, lg, px};
 use crate::ui::{text_width, text_width_emoji};
@@ -17,18 +20,18 @@ type Click = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// A piece of text of one look.
 #[derive(Clone)]
-pub(super) struct Run {
+pub(in crate::ui) struct Run {
     pub text: String,
     pub bold: bool,
     pub color: Option<Rgba>,
     pub click: Option<Click>,
-    /// `\u{25c6}` in it is the sign of the gram, in this color.
-    pub gem: Option<Rgba>,
+    /// `\u{25c6}` in it is the sign of the Gram, in this color (`tonIconEmoji`).
+    pub gem: Option<Color>,
 }
 
 const GEM: char = '\u{25c6}';
-/// The sign's width by the font's size.
-const GEM_WIDTH: f32 = 1.15;
+/// The sign's width with its margins.
+const GEM_WIDTH: f32 = 18.;
 
 impl Run {
     pub fn new(text: impl Into<String>) -> Self {
@@ -46,7 +49,7 @@ impl Run {
         self
     }
 
-    pub fn gem(mut self, color: Rgba) -> Self {
+    pub fn gem(mut self, color: Color) -> Self {
         self.gem = Some(color);
         self
     }
@@ -60,7 +63,7 @@ impl Run {
 
 /// How the lines stand.
 #[derive(Clone, Copy)]
-pub(super) struct Lines {
+pub(in crate::ui) struct Lines {
     pub size: f32,
     pub height: f32,
     pub room: f32,
@@ -69,7 +72,36 @@ pub(super) struct Lines {
 }
 
 /// A word: its pieces (the run's index, the text).
-type Word = Vec<(usize, String)>;
+#[derive(Debug, Default, PartialEq)]
+struct Word {
+    pieces: Vec<(usize, String)>,
+    /// No space before it: an emoji, or what stands right after one.
+    glued: bool,
+}
+
+/// A word as the text parser sees it: lines break round every emoji, but not after
+/// an opening quote and not before what closes a phrase.
+fn split_emoji(text: &str) -> Vec<&str> {
+    if !pictured(text) {
+        return vec![text];
+    }
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut after_emoji = false;
+    for (range, emoji) in tdr_emoji::split(text) {
+        let part = &text[range.clone()];
+        let stays = match out.last() {
+            None => false,
+            Some(last) if emoji.is_some() => text[last.clone()].ends_with(['"', '(', '\u{ab}']),
+            Some(_) => after_emoji && !part.starts_with(char::is_alphanumeric),
+        };
+        match out.last_mut() {
+            Some(last) if stays => last.end = range.end,
+            _ => out.push(range),
+        }
+        after_emoji = emoji.is_some();
+    }
+    out.into_iter().map(|range| &text[range]).collect()
+}
 
 /// The words of the runs; a run that begins without a space goes on with the word
 /// before it, `\n` begins a line.
@@ -90,10 +122,18 @@ fn words(texts: &[&str]) -> Vec<Vec<Word>> {
                     continue;
                 }
                 let line = lines.last_mut().expect("a line");
-                if open && let Some(last) = line.last_mut() {
-                    last.push((run, piece.to_string()));
-                } else {
-                    line.push(vec![(run, piece.to_string())]);
+                for (i, part) in split_emoji(piece).into_iter().enumerate() {
+                    if i == 0
+                        && open
+                        && let Some(last) = line.last_mut()
+                    {
+                        last.pieces.push((run, part.to_string()));
+                    } else {
+                        line.push(Word {
+                            pieces: vec![(run, part.to_string())],
+                            glued: i > 0,
+                        });
+                    }
                 }
                 open = true;
             }
@@ -102,11 +142,12 @@ fn words(texts: &[&str]) -> Vec<Vec<Word>> {
     lines
 }
 
-/// Fills lines of `room` with words of `widths`: how many go to each.
-fn fill(widths: &[f32], space: f32, room: f32) -> Vec<usize> {
+/// Fills lines of `room` with words, each its width and the space before it: how
+/// many go to each.
+fn fill(widths: &[(f32, f32)], room: f32) -> Vec<usize> {
     let mut out: Vec<usize> = Vec::new();
     let mut used = 0.;
-    for own in widths {
+    for (own, space) in widths {
         match out.last_mut() {
             Some(count) if used + space + own <= room => {
                 used += space + own;
@@ -122,15 +163,15 @@ fn fill(widths: &[f32], space: f32, room: f32) -> Vec<usize> {
 }
 
 /// The least room that still takes as many lines as `room` does.
-fn similar_room(widths: &[f32], space: f32, room: f32) -> f32 {
-    let count = fill(widths, space, room).len();
-    let (mut from, mut till) = (widths.iter().copied().fold(0f32, f32::max), room);
+fn similar_room(widths: &[(f32, f32)], room: f32) -> f32 {
+    let count = fill(widths, room).len();
+    let (mut from, mut till) = (widths.iter().fold(0f32, |a, w| a.max(w.0)), room);
     if count < 2 || from >= till {
         return room;
     }
     while till - from > 0.5 {
         let middle = (from + till) / 2.;
-        if fill(widths, space, middle).len() > count {
+        if fill(widths, middle).len() > count {
             from = middle;
         } else {
             till = middle;
@@ -156,7 +197,7 @@ fn piece_width(window: &Window, text: &str, size: f32, run: &Run) -> f32 {
     if run.gem.is_some()
         && let Some(rest) = text.strip_prefix(GEM)
     {
-        return lg(size * GEM_WIDTH).round() + text_width(window, rest, size, weight(run));
+        return lg(GEM_WIDTH) + text_width(window, rest, size, weight(run));
     }
     if pictured(text) {
         return text_width_emoji(window, text, size, weight(run)).ceil() + 1.;
@@ -165,27 +206,28 @@ fn piece_width(window: &Window, text: &str, size: f32, run: &Run) -> f32 {
 }
 
 /// The text as an element of the width `lines.room`.
-pub(super) fn text(id: &'static str, runs: &[Run], lines: Lines, window: &Window) -> Div {
+pub(in crate::ui) fn text(id: &'static str, runs: &[Run], lines: Lines, window: &Window) -> Div {
     let size = lines.size;
     let space = text_width(window, "a a", size, FontWeight::NORMAL)
         - text_width(window, "aa", size, FontWeight::NORMAL);
     let texts: Vec<&str> = runs.iter().map(|r| r.text.as_str()).collect();
     let mut rows: Vec<Vec<Word>> = Vec::new();
     for paragraph in words(&texts) {
-        let widths: Vec<f32> = (paragraph.iter())
+        let widths: Vec<(f32, f32)> = (paragraph.iter())
             .map(|word| {
-                (word.iter())
+                let own = (word.pieces.iter())
                     .map(|(run, t)| piece_width(window, t, size, &runs[*run]))
-                    .sum()
+                    .sum();
+                (own, if word.glued { 0. } else { space })
             })
             .collect();
         let room = if lines.similar {
-            similar_room(&widths, space, lines.room)
+            similar_room(&widths, lines.room)
         } else {
             lines.room
         };
         let mut left = paragraph.into_iter();
-        for count in fill(&widths, space, room) {
+        for count in fill(&widths, room) {
             rows.push(left.by_ref().take(count).collect());
         }
     }
@@ -201,23 +243,23 @@ pub(super) fn text(id: &'static str, runs: &[Run], lines: Lines, window: &Window
                 .w_full()
                 .flex()
                 .when(lines.centered, |d| d.justify_center())
-                .gap(gpui::px(space))
                 .children(
-                    (row.into_iter())
-                        .map(|word| {
-                            div().flex().flex_none().whitespace_nowrap().children(
-                                (word.into_iter())
+                    (row.into_iter().enumerate())
+                        .map(|(i, word)| {
+                            let before = if i == 0 || word.glued { 0. } else { space };
+                            let line = div().flex().flex_none().whitespace_nowrap();
+                            line.ml(gpui::px(before)).children(
+                                (word.pieces.into_iter())
                                     .map(|(run, text)| {
                                         at += 1;
                                         let id: SharedString = format!("{id}-{at}").into();
                                         let run = runs[run].clone();
                                         let own = piece_width(window, &text, size, &run);
                                         let sign = run.gem.filter(|_| text.starts_with(GEM));
-                                        let text = match sign {
-                                            Some(_) => text[GEM.len_utf8()..].to_string(),
-                                            None => text,
+                                        let text = match sign.is_some() {
+                                            true => text[GEM.len_utf8()..].to_string(),
+                                            false => text,
                                         };
-                                        let side = lg(size * GEM_WIDTH).round();
                                         div()
                                             .id(id)
                                             .flex_none()
@@ -229,11 +271,14 @@ pub(super) fn text(id: &'static str, runs: &[Run], lines: Lines, window: &Window
                                                 })
                                             })
                                             .map(|d| match sign {
-                                                Some(color) => d
-                                                    .flex()
-                                                    .items_center()
-                                                    .child(super::pills::gem(side, color))
-                                                    .child(text),
+                                                Some(color) => {
+                                                    d.flex()
+                                                        .items_center()
+                                                        .child(div().px(px(1.)).pt(px(2.)).child(
+                                                            icon(Icon::PriceGram, color, window),
+                                                        ))
+                                                        .child(text)
+                                                }
                                                 None if pictured(&text) => {
                                                     d.w(gpui::px(own)).child(one_line(text))
                                                 }
@@ -257,7 +302,7 @@ mod tests {
         let got = words(&["by ", "Alice", ", on\nMay 1"]);
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].len(), 3);
-        assert_eq!(got[0][1], vec![(1, "Alice".into()), (2, ",".into())]);
+        assert_eq!(got[0][1].pieces, vec![(1, "Alice".into()), (2, ",".into())]);
         assert_eq!(got[1].len(), 2);
     }
 
@@ -265,12 +310,20 @@ mod tests {
     fn lines_get_alike() {
         // Three words of ten in a room of 22: two and one; no narrower room keeps two
         // lines but one of 21.
-        let widths = [10., 10., 10.];
-        assert_eq!(fill(&widths, 1., 22.), vec![2, 1]);
-        let widths = [10.; 5];
-        assert_eq!(fill(&widths, 1., 43.), vec![4, 1]);
-        let room = similar_room(&widths, 1., 43.);
-        assert_eq!(fill(&widths, 1., room), vec![3, 2]);
-        assert_eq!(similar_room(&[5., 5.], 1., 40.), 40.);
+        let widths = [(10., 1.); 3];
+        assert_eq!(fill(&widths, 22.), vec![2, 1]);
+        let widths = [(10., 1.); 5];
+        assert_eq!(fill(&widths, 43.), vec![4, 1]);
+        let room = similar_room(&widths, 43.);
+        assert_eq!(fill(&widths, room), vec![3, 2]);
+        assert_eq!(similar_room(&[(5., 1.); 2], 40.), 40.);
+    }
+
+    #[test]
+    fn lines_break_round_emoji() {
+        tdr_emoji::init();
+        assert_eq!(split_emoji("plain"), ["plain"]);
+        let got = split_emoji("\"\u{1f914}\u{1f914}so\u{1f602}\".");
+        assert_eq!(got, ["\"\u{1f914}", "\u{1f914}", "so", "\u{1f602}\"."]);
     }
 }

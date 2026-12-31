@@ -46,6 +46,10 @@ pub(super) const COMMENTS_USERPIC: f32 = 25.;
 pub(super) const COMMENTS_USERPIC_SHIFT: f32 = 6.;
 pub(super) const COMMENTS_USERPIC_STROKE: f32 = 2.;
 
+/// `lng_saved_about_hidden`.
+pub(super) const ABOUT_HIDDEN: &str =
+    "Senders of these messages restricted to link their name when forwarding.";
+
 /// What a thread of the open chat is.
 #[derive(Clone)]
 pub(super) enum ThreadKind {
@@ -93,9 +97,13 @@ impl MainView {
                 },
             ),
             ThreadKind::Saved { from } => (
-                self.chat_item(*from)
-                    .map(|c| c.name.clone())
-                    .unwrap_or_default(),
+                match self.saved_title() {
+                    Some(title) => title.into(),
+                    None => self
+                        .chat_item(*from)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_default(),
+                },
                 match thread.count {
                     Some(n) => crate::present::count_text(n, "saved message", "saved messages"),
                     None => "Loading...".into(),
@@ -162,6 +170,16 @@ impl MainView {
         });
         let _ = self.commands.send(Command::OpenComments { channel, post });
         cx.notify();
+    }
+
+    /// Saved messages of nobody else's chat are called so.
+    pub(super) fn saved_title(&self) -> Option<&'static str> {
+        let from = self.saved_from()?;
+        if Some(from) == self.me_peer() {
+            Some("My Notes")
+        } else {
+            (from == PeerKey::user(tdr_data::saved::HIDDEN_AUTHOR_ID)).then_some("Author Hidden")
+        }
     }
 
     /// The chat whose saved messages are open.

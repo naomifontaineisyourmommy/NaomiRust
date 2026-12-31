@@ -131,6 +131,8 @@ async fn main() -> Result<()> {
         ["probe", "gifts"] => probe_gifts(None).await,
         ["probe", "gifts", username] => probe_gifts(Some(username)).await,
         ["probe", "profile", username] => probe_profile(username).await,
+        ["probe", "saved-chats"] => probe_saved_chats().await,
+        ["probe", "gift", slug] => probe_gift(slug).await,
         ["probe", "polls"] => probe_polls().await,
         ["probe", "strings", path] => probe_strings(path).await,
         ["probe", "members"] => probe_members().await,
@@ -1845,6 +1847,7 @@ async fn probe_stories() -> Result<()> {
 /// its username (counts only, nothing is sent).
 async fn probe_gifts(username: Option<&str>) -> Result<()> {
     use tdr_data::gifts;
+    use tdr_data::tdr_tl::{enums, functions};
     let client = logged_in()?;
     let mut sync = Sync::new(client.clone(), open_cache()?)?;
     let peers: Vec<_> = match username {
@@ -1891,6 +1894,24 @@ async fn probe_gifts(username: Option<&str>) -> Result<()> {
                     );
                     let value = gifts::value(&client, &unique.slug).await;
                     println!("  value: {}", value.is_ok());
+                    // What the "Value" row is made of: in the list and asked for one.
+                    for (_, u) in uniques.iter().take(4) {
+                        let request = functions::payments::GetUniqueStarGift {
+                            slug: u.slug.clone(),
+                        };
+                        let enums::payments::UniqueStarGift::UniqueStarGift(a) =
+                            client.invoke(&request).await?;
+                        let one = match &a.gift {
+                            enums::StarGift::Unique(g) => {
+                                (g.value_usd_amount, g.value_week_ago_usd_amount)
+                            }
+                            _ => (None, None),
+                        };
+                        println!(
+                            "  {}: {} and {}, alone {one:?}",
+                            u.slug, u.value_usd, u.value_week_ago_usd
+                        );
+                    }
                 }
             }
             Ok(_) => {}
@@ -2111,6 +2132,66 @@ async fn probe_polls() -> Result<()> {
         if with >= 6 {
             break;
         }
+    }
+    Ok(())
+}
+
+/// One collectible by its link's name: what its value is made of.
+async fn probe_gift(slug: &str) -> Result<()> {
+    use tdr_data::tdr_tl::{enums, functions};
+    let client = logged_in()?;
+    let request = functions::payments::GetUniqueStarGift { slug: slug.into() };
+    let enums::payments::UniqueStarGift::UniqueStarGift(a) = client.invoke(&request).await?;
+    if let enums::StarGift::Unique(g) = &a.gift {
+        println!(
+            "value {:?} {:?}, usd {:?}, a week ago {:?}, asked {:?}, released by: {}",
+            g.value_amount,
+            g.value_currency,
+            g.value_usd_amount,
+            g.value_week_ago_usd_amount,
+            g.resell_amount,
+            g.released_by.is_some()
+        );
+    }
+    println!("{:?}", tdr_data::gifts::value(&client, slug).await);
+    Ok(())
+}
+
+/// The chats of Saved Messages, their first pages: counts and times only.
+async fn probe_saved_chats() -> Result<()> {
+    use tdr_data::saved;
+    let client = logged_in()?;
+    let mut sync = Sync::new(client.clone(), open_cache()?)?;
+    let started = std::time::Instant::now();
+    let found = saved::sublists(&client).await?;
+    println!(
+        "{} chats, {} peers, {} ms",
+        found.list.len(),
+        found.peers.len(),
+        started.elapsed().as_millis()
+    );
+    let missing = |p| !found.peers.iter().any(|r| r.key == p);
+    let lost = found.list.iter().filter(|(p, _)| missing(*p)).count();
+    println!("without their peer: {lost}");
+    sync.store_peers(&found.peers)?;
+    for (peer, _) in found.list.iter().take(5) {
+        let started = std::time::Instant::now();
+        let (rows, count) = sync.saved_page(*peer, 0, 0, 50).await?;
+        let forwards: Vec<_> = (rows.iter())
+            .filter_map(|m| tdr_data::describe::message_info(m).forward)
+            .collect();
+        println!(
+            "{}{} of {count}: {} forwards, {} with an original, {} ms",
+            if peer.id == saved::HIDDEN_AUTHOR_ID {
+                "hidden: "
+            } else {
+                ""
+            },
+            rows.len(),
+            forwards.len(),
+            forwards.iter().filter(|f| f.original.is_some()).count(),
+            started.elapsed().as_millis()
+        );
     }
     Ok(())
 }

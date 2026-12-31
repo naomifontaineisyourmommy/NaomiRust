@@ -19,7 +19,7 @@ mod skeleton;
 mod tip;
 mod wallet;
 pub(super) use wallet::CLOSING as WALLET_CLOSING;
-mod words;
+pub(super) mod words;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -319,6 +319,12 @@ pub(super) struct InfoUi {
     /// there may be from the last time).
     asked_lists: HashSet<PeerKey>,
     pub(super) gift_box: gift_box::GiftBox,
+    /// Whose code is to open when the profile comes.
+    qr_for: Option<PeerKey>,
+    /// The chats of Saved Messages.
+    sublists: Option<Vec<DialogItem>>,
+    /// The gift asked for by its link, whose it may be.
+    gift_asked: Option<(String, PeerKey)>,
     nft: nft::Nft,
     ton: tdr_data::profile::TonConfig,
     ton_asked: bool,
@@ -493,6 +499,12 @@ impl MainView {
 
     /// The open chat's name in the top bar (`TopBarWidget::infoClicked`).
     pub(super) fn header_clicked(&mut self, peer: PeerKey, cx: &mut Context<Self>) {
+        // There is nobody behind it: tdesktop shows a stranger's profile here.
+        if peer == PeerKey::user(tdr_data::saved::HIDDEN_AUTHOR_ID) {
+            self.show_toast(super::threads::ABOUT_HIDDEN, None);
+            cx.notify();
+            return;
+        }
         let key = self.header_key(peer);
         // The column shows it already.
         let page = self.default_page(key);
@@ -624,7 +636,8 @@ impl MainView {
         };
         let query = entry.query.clone();
         match entry.page.clone() {
-            InfoPage::Profile(_) | InfoPage::Saved(_) => {}
+            InfoPage::Profile(_) => {}
+            InfoPage::Saved(_) => self.send_profile(Request::Sublists),
             InfoPage::Media(..) => {
                 if let Some(id) = entry.media_id()
                     && !self.info.media.contains_key(&id)
@@ -716,7 +729,11 @@ impl MainView {
                 }
             }
         }
-        if let Some(peer) = self.info.gift_box.short {
+        let code = match self.layers.current_box() {
+            Some(super::layers::LayerBox::Qr(peer)) => Some(peer),
+            _ => self.info.qr_for,
+        };
+        for peer in [self.info.gift_box.short, code].into_iter().flatten() {
             let key = ProfileKey::of(peer);
             if !wanted.contains(&key) {
                 wanted.push(key);
@@ -980,6 +997,9 @@ impl MainView {
                 let (gifts, posts) = (view.info.gifts > 0, view.info.stories);
                 let full = view.info.full;
                 self.info.views.insert(key, view);
+                if self.info.qr_for == Some(key.peer) {
+                    self.show_waiting_qr();
+                }
                 // The pinned gifts are in the header, the posts' count in its row.
                 if full
                     && (gifts || posts)
@@ -1114,6 +1134,8 @@ impl MainView {
             }
             Answer::QrBackdrops(list) => self.info.qr_backdrops = list,
             Answer::Traits(kind, traits) => self.info.gift_box.traits_came(kind, traits),
+            Answer::Sublists(list) => self.info.sublists = Some(list),
+            Answer::Gift(slug, gift) => self.gift_came(&slug, gift.map(|g| *g)),
             Answer::Value(slug, value) => self.info.gift_box.value_came(slug, value),
             Answer::Photos(peer, photos) => self.info.gift_box.photos_came(peer, photos),
             Answer::Similar { peer, list, total } => {
@@ -1180,7 +1202,7 @@ impl MainView {
         let InfoPage::Media(_, kind) = entry.page else {
             return None;
         };
-        let at = (x, y + entry.last.get());
+        let at = (x, y + entry.last.get() - self.above_media(&entry.page));
         kind.zooms().then_some(())?;
         let list = self.info.list(place);
         list.cell_at(kind, entry.width.get(), self.info.zoom(), at)
@@ -1197,6 +1219,8 @@ impl MainView {
         let list = self.info.list(place);
         let zoom = self.info.zoom();
         if let Some((top, height)) = list.cell_top(kind, entry.width.get(), zoom, kept) {
+            let above = self.above_media(&entry.page);
+            let (top, height) = (top + above, height + above);
             let most = (height - f32::from(entry.scroll.bounds().size.height)).max(0.);
             let to = (top - y).clamp(0., most);
             entry.scroll.set_offset(point(gpui::px(0.), gpui::px(-to)));
@@ -1331,7 +1355,7 @@ impl MainView {
         let view = f32::from(entry.scroll.bounds().size.height);
         let anchor = at.unwrap_or((width / 2., view / 2.));
         let kept = self.media_place(place, anchor);
-        let offset = entry.last.get();
+        let offset = entry.last.get() - self.above_media(&entry.page);
         self.info.zoom.set(Some(next));
         if !self.info.demo {
             crate::device_settings::set_pref(ZOOM_PREF, &next.to_string());
@@ -1611,6 +1635,9 @@ impl MainView {
         heights: (f32, f32),
         cx: &mut Context<Self>,
     ) {
+        if let Some(polls) = &mut self.info.stack_mut(place).polls {
+            polls.stay();
+        }
         self.scrolled(
             match place {
                 Place::Layer => Area::Settings,
@@ -1817,25 +1844,37 @@ impl MainView {
             InfoPage::Profile(key) => {
                 self.profile_body(place, entry, *key, width, viewport, window, cx)
             }
-            InfoPage::Saved(key) => self.saved_body(place, *key, width, window, cx),
+            InfoPage::Saved(key) => self.saved_body(place, *key, width, viewport, window, cx),
             InfoPage::Media(key, kind) => {
                 let id = (*key, entry.filter(*kind), entry.query.clone());
                 let loaded = self.info.media.get(&id).is_some_and(|p| p.loaded);
                 if kind.messages() {
                     let size = (width, viewport.1);
                     self.polls_page(place, (key.peer, *kind), loaded && live, size, window, cx)
-                } else if loaded && live {
-                    self.render_media_list(
-                        ListId::Profile(place),
-                        *kind,
-                        width,
-                        viewport,
-                        !entry.query.is_empty(),
-                        window,
-                        cx,
-                    )
                 } else {
-                    div().h(gpui::px((max_h - bar).max(1.)))
+                    let above = self.above_media(&entry.page);
+                    let list = if loaded && live {
+                        self.render_media_list(
+                            ListId::Profile(place),
+                            *kind,
+                            width,
+                            (viewport.0 - above, viewport.1),
+                            !entry.query.is_empty(),
+                            window,
+                            cx,
+                        )
+                    } else {
+                        div().h(gpui::px((max_h - bar - above).max(1.)))
+                    };
+                    if above > 0. {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(self.other_media(place, *key, width, window, cx))
+                            .child(list)
+                    } else {
+                        list
+                    }
                 }
             }
             InfoPage::Members { peer, admins } => {
@@ -2054,6 +2093,8 @@ impl MainView {
             .h(gpui::px(
                 lg(bar) + if entry.search_row { lg(SEARCH_ROW) } else { 0. },
             ))
+            // Nothing is clipped by a layer's round corners.
+            .when(layer, |d| d.rounded_t(px(BOX_RADIUS)))
             .bg(c(p.box_bg))
             .children(search_row)
             .children(back.then(|| self.back_button(place, section, colors, window, cx)))

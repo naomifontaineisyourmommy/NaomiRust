@@ -13,7 +13,7 @@ use tdr_data::gifts::{Post, PostsOf};
 use tdr_data::media::MediaView;
 use tdr_data::tdr_storage::PeerKey;
 
-use super::{Entry, InfoPage, ListAct, Place, words};
+use super::{Entry, InfoPage, ListAct, MediaKind, Place, words};
 use crate::bridge::profile::Request;
 use crate::icons::{Icon, icon};
 use crate::popup_menu::{Entry as MenuEntry, MenuAction, PopupMenu};
@@ -23,15 +23,14 @@ use crate::ui::{FONT_SIZE, MainView, c, service_pill, text_width};
 
 /// `kStoryRatio`: a cell's height by its width.
 const RATIO: f32 = 1.46;
-/// `infoMediaMinGridSize`, `infoMediaSkip`, `infoMediaLeft`.
-const MIN_CELL: f32 = 82.;
+/// `infoMediaSkip`.
 const SKIP: f32 = 2.;
-const LEFT: f32 = 3.;
 const FONT: f32 = 13.;
 const PILL: f32 = 5.;
 const PILL_RADIUS: f32 = 10.;
-/// `infoMediaMargin`'s top with `infoMediaSkip`.
-const MARGIN_TOP: f32 = 8.;
+/// `infoMediaMargin`, the bottom with what is under a list.
+const MARGIN_TOP: f32 = 6.;
+const MARGIN_BOTTOM: f32 = 8.;
 /// `giftListAbout`, its margin.
 const ABOUT_FONT: f32 = 14.;
 const ABOUT_SKIP: f32 = 24.;
@@ -54,16 +53,18 @@ const DATE_STAYS: f32 = 1000.;
 const DATE_MS: f32 = 200.;
 pub(super) const DATE_TOP: f32 = 8.;
 
-/// How many cells stand in a row and how wide they are.
-fn columns(width: f32) -> (usize, f32) {
-    let skip = lg(SKIP);
-    let room = width - 2. * lg(LEFT) + skip;
-    let count = ((room / (lg(MIN_CELL) + skip)).floor() as usize).max(1);
-    let side = (room / count as f32).floor() - skip;
-    (count, side)
+/// How many cells stand in a row, how wide they are, where they begin. They follow the
+/// zoom of the grids, but are a step smaller until it is made larger.
+fn post_grid(width: f32, zoom: i32) -> (usize, f32, f32) {
+    let step = if zoom > 0 { zoom } else { zoom.min(-1) };
+    crate::ui::media_list::grid(width, MediaKind::Video, step)
 }
 
 impl MainView {
+    fn post_columns(&self, width: f32) -> (usize, f32, f32) {
+        post_grid(width, self.info.zoom())
+    }
+
     pub(super) fn ask_posts(&mut self, (peer, of): (PeerKey, PostsOf), more: bool) {
         let posts = self.info.posts.entry((peer, of)).or_default();
         if posts.loading {
@@ -87,12 +88,20 @@ impl MainView {
             .then(|| self.album_tabs(place, entry, false, width, window, cx))
             .flatten();
         let about = archive.then(|| self.archive_about(width, window));
+        // `_albumsWrap` without albums is only a strip.
+        let strip = (!archive && tabs.is_none()).then(|| {
+            div()
+                .flex_none()
+                .h(px(super::body::DIVIDER))
+                .bg(c(self.palette().box_divider_bg))
+        });
         div()
             .w(gpui::px(width))
-            .min_h(gpui::px(viewport.1))
             .flex()
             .flex_col()
+            .pb(px(MARGIN_BOTTOM))
             .children(about)
+            .children(strip)
             .children(tabs)
             .child(self.posts_list(place, entry, width, viewport, window, cx))
     }
@@ -197,7 +206,7 @@ impl MainView {
                 .text_color(c(self.palette().window_sub_text_fg))
                 .children(mine.then_some("Your stories will be here."));
         }
-        let (count, side) = columns(width);
+        let (count, side, left) = self.post_columns(width);
         let skip = lg(SKIP);
         let step = (side * RATIO).floor() + skip;
         let rows = posts.list.len().div_ceil(count);
@@ -205,7 +214,6 @@ impl MainView {
         let from = ((offset / step).floor().max(1.) as usize - 1) * count;
         let till =
             ((((offset + view) / step).ceil().max(0.) as usize + 1) * count).min(posts.list.len());
-        let left = ((width - (side + skip) * count as f32 + skip) / 2.).floor();
         // Where they are in the content: known a frame later.
         let (top, scroll) = (entry.list_top.clone(), entry.scroll.clone());
         let me = cx.entity().downgrade();
@@ -266,7 +274,7 @@ impl MainView {
         let appear = (ms(shown?) / DATE_MS).min(1.);
         let leave = ((ms(stood) - DATE_STAYS) / DATE_MS).clamp(0., 1.);
         crate::repaint::after_ms(16);
-        let (count, side) = columns(width);
+        let (count, side, _) = self.post_columns(width);
         let step = (side * RATIO).floor() + lg(SKIP);
         let first = (offset.max(0.) / step).floor() as usize * count;
         let day = crate::present::day_of(posts.list.get(first)?.date)?;
@@ -401,8 +409,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn four_in_the_layer() {
-        assert_eq!(columns(lg(392.)).0, 4);
-        assert_eq!(columns(10.).0, 1);
+    fn five_in_the_layer() {
+        assert_eq!(post_grid(lg(392.), 0).0, 5);
+        assert_eq!(post_grid(10., 0).0, 1);
     }
 }

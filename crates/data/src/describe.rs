@@ -673,6 +673,8 @@ pub struct Forward {
     pub post_author: Option<String>,
     /// Who it was saved from when hidden (`saved_from_name`).
     pub saved_from_name: Option<String>,
+    /// When it was saved (`saved_date`).
+    pub saved_date: Option<i32>,
     /// The message this copy was saved from (`saved_from_peer`, `saved_from_msg_id`):
     /// the "go to original" button opens it.
     pub original: Option<(PeerKey, i32)>,
@@ -771,6 +773,7 @@ fn message_info_of(m: &tdr_tl::types::Message) -> MessageInfo {
                     from_name: f.from_name.clone(),
                     post_author: f.post_author.clone(),
                     saved_from_name: f.saved_from_name.clone(),
+                    saved_date: f.saved_date,
                     original: f
                         .saved_from_peer
                         .as_ref()

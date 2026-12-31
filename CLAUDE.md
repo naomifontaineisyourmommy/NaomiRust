@@ -630,3 +630,13 @@
   are `Toast::info`.
 - A server date on screen goes through `present::local` (the server clock's offset), never
   `Local.timestamp_opt`.
+- Saved Messages by chats: `tdr_data::saved::sublists`, the window `InfoPage::Saved` (`saved_body`,
+  rows are `RowUse::Sublist`), "My Notes" is our own key, "Author Hidden" is `HIDDEN_AUTHOR_ID` (nobody's
+  profile: its title shows a toast). `is_saved_root` tells such a thread from real ones: its messages keep
+  "Go to original". `tdr probe saved-chats` counts them.
+- Replies have no profile: their info is "Shared media" (`shared_media_page`), whose list begins
+  `above_media` under the page's top; subtract it wherever a media list meets the page's scroll.
+- A layer's round corners clip nothing in GPUI: whatever has a background at its edge is rounded by itself.
+- `PollPlan.info` is the room of the time at the bubble's corner, set by `render_message` once it is known.
+- Gifts for sale: `gifts::Resale`, prices are `gifts.rs`'s `price_text`; a gift is opened by its slug with
+  `ask_gift`. `box_divider_bg` is the gifts page's background, `box_bg` its text at the bottom.

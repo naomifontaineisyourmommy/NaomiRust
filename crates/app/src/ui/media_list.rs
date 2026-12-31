@@ -15,8 +15,8 @@ use gpui::{
 use tdr_data::media::{DocKind, DocRef, MediaView, PhotoRef, WebPageView};
 use tdr_data::tdr_storage::PeerKey;
 
-pub(super) use sections::zoomed;
 use sections::{Layout, Rect, Split};
+pub(super) use sections::{grid, zoomed};
 
 use super::media::{MediaAct, format_duration, format_size, radial_circle};
 use super::{MainView, c, px};

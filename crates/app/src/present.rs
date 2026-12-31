@@ -202,6 +202,21 @@ pub fn message_time(date: i32) -> String {
         .unwrap_or_default()
 }
 
+/// `langDateTime`, `langDateTimeFull`: "Sep 14 at 12:27" of this year, the month
+/// whole with the year for another one.
+pub fn date_and_time(date: i32) -> String {
+    let Some(t) = local(date) else {
+        return String::new();
+    };
+    let time = t.format(&FORMATS.time);
+    let day = if t.year() == Local::now().year() {
+        t.format("%b %-d")
+    } else {
+        t.format("%B %-d, %Y")
+    };
+    format!("{day} at {time}")
+}
+
 /// `FormatDateRelative`: "now", "5 minutes ago", "in 2 days".
 fn relative_date(date: i32, now: i32) -> String {
     let delta = i64::from(date) - i64::from(now);

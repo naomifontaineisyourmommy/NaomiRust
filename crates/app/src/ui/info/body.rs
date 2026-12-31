@@ -27,6 +27,8 @@ use crate::ui::{MainView, c};
 
 /// `infoProfileSkip`.
 pub(super) const SKIP: f32 = 7.;
+/// `boxDividerHeight`.
+pub(super) const DIVIDER: f32 = 8.;
 /// `infoProfileLabeledPadding`.
 const LABELED: [f32; 4] = [23., 9., 20., 7.];
 /// `infoProfileButton.padding`; a row is a 20 px line in it.
@@ -120,6 +122,11 @@ fn opens_text(minutes: i32) -> String {
     } else {
         format!("opens in {}", count_text((hours + 23) / 24, "day", "days"))
     }
+}
+
+/// Of rows with an icon.
+fn rows_height(count: usize) -> f32 {
+    count as f32 * (lg(ROW_TOP) + lg(ROW_LINE) + lg(ROW_BOTTOM))
 }
 
 impl MainView {
@@ -252,8 +259,30 @@ impl MainView {
         )
     }
 
-    /// What is kept in Saved Messages.
-    pub(super) fn saved_body(
+    /// Replies have no profile but their media: the photos with the other kinds over
+    /// them (`InnerWidget::setupOtherTypes`).
+    pub(super) fn shared_media_page(&self, page: &InfoPage) -> bool {
+        matches!(page, InfoPage::Media(key, MediaKind::Photo)
+            if self.chat_item(key.peer).is_some_and(|c| c.is_replies))
+    }
+
+    /// How much is over the list of [`Self::shared_media_page`].
+    pub(super) fn above_media(&self, page: &InfoPage) -> f32 {
+        if !self.shared_media_page(page) {
+            return 0.;
+        }
+        let Some(view) = self.info.views.get(&page.key()) else {
+            return 0.;
+        };
+        let n = &view.counts;
+        let kinds = [n.videos, n.files, n.music, n.links, n.voice, n.gifs];
+        match kinds.iter().filter(|n| **n > 0).count() {
+            0 => 0.,
+            rows => rows_height(rows) + 2. * lg(SKIP) + lg(DIVIDER),
+        }
+    }
+
+    pub(super) fn other_media(
         &self,
         place: Place,
         key: ProfileKey,
@@ -261,16 +290,74 @@ impl MainView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let rows = self.info.views.get(&key).map_or(Vec::new(), |view| {
+            self.media_buttons(place, view, Some(MediaKind::Photo), width, window, cx)
+        });
+        let divider = self.palette().box_divider_bg;
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(div().flex().flex_col().py(px(SKIP)).children(rows))
+            .child(div().flex_none().h(px(DIVIDER)).bg(c(divider)))
+    }
+
+    /// What is kept in Saved Messages and the chats it came from
+    /// (`Info::Saved::SublistsWidget`).
+    pub(super) fn saved_body(
+        &self,
+        place: Place,
+        key: ProfileKey,
+        width: f32,
+        (offset, room): (f32, f32),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let rows = match self.info.views.get(&key) {
-            Some(view) => self.media_buttons(place, view, width, window, cx),
+            Some(view) => self.media_buttons(place, view, None, width, window, cx),
             None => Vec::new(),
         };
+        let row_h = lg(crate::ui::DIALOG_ROW_HEIGHT);
+        let media = !rows.is_empty();
+        let above = if media {
+            rows_height(rows.len()) + 3. * lg(SKIP) + lg(DIVIDER)
+        } else {
+            lg(SKIP)
+        };
+        let list = self.info.sublists.as_deref().unwrap_or_default();
+        let shown = |i: usize| {
+            let top = above + i as f32 * row_h;
+            top + row_h > offset - room && top < offset + 2. * room
+        };
+        let chats = (list.iter().enumerate())
+            .filter(|(i, _)| shown(*i))
+            .map(|(i, item)| {
+                let row =
+                    self.render_dialog_row(item, false, crate::ui::RowUse::Sublist, window, cx);
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(gpui::px(i as f32 * row_h))
+                    .w(gpui::px(width))
+                    .h(gpui::px(row_h))
+                    .child(row)
+            });
+        let divider = self.palette().box_divider_bg;
         div()
             .w(gpui::px(width))
             .flex()
             .flex_col()
-            .py(px(SKIP))
-            .children(rows)
+            .children(media.then(|| div().flex().flex_col().py(px(SKIP)).children(rows)))
+            .children(media.then(|| div().flex_none().h(px(DIVIDER)).bg(c(divider))))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .mt(px(SKIP))
+                    .w_full()
+                    .h(gpui::px(list.len() as f32 * row_h))
+                    .children(chats),
+            )
     }
 
     /// `lng_unofficial_security_risk`.
@@ -705,19 +792,29 @@ impl MainView {
         for (i, name) in others.iter().enumerate() {
             let link = name.clone();
             let bought = view.info.collectible_names.contains(name);
+            let peer = view.key.peer;
+            let id: SharedString = format!("info-also-{}-{i}", place == Place::Side).into();
+            let over = self.hovered_button(&id);
+            let hover = id.clone();
             let comma = if i + 1 < others.len() { ",\u{a0}" } else { "" };
             line = line
                 .child(
                     div()
-                        .id(SharedString::from(format!(
-                            "info-also-{}-{i}",
-                            place == Place::Side
-                        )))
+                        .id(id)
                         .text_color(c(p.window_active_text_fg))
                         .cursor_pointer()
+                        .when(over, |d| d.underline())
                         .child(format!("@{name}"))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered {
+                                this.button_hovered = Some(hover.clone());
+                            } else if this.button_hovered.as_ref() == Some(&hover) {
+                                this.button_hovered = None;
+                            }
+                            cx.notify();
+                        }))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.username_clicked(&link, bought, cx);
+                            this.username_clicked(&link, bought, peer, cx);
                         })),
                 )
                 .child(comma);
@@ -726,9 +823,9 @@ impl MainView {
     }
 
     /// A bought username tells about itself, another one's link is copied.
-    fn username_clicked(&mut self, name: &str, bought: bool, cx: &mut Context<Self>) {
+    fn username_clicked(&mut self, name: &str, bought: bool, of: PeerKey, cx: &mut Context<Self>) {
         if bought {
-            self.open_bought(BoughtItem::Username(name.into()), format!("@{name}"));
+            self.open_bought(BoughtItem::Username(name.into()), format!("@{name}"), of);
         } else {
             self.copy_link(&format!("https://t.me/{name}"), cx);
         }
@@ -1125,6 +1222,7 @@ impl MainView {
         &self,
         place: Place,
         view: &ProfileView,
+        without: Option<MediaKind>,
         width: f32,
         window: &Window,
         cx: &mut Context<Self>,
@@ -1187,7 +1285,9 @@ impl MainView {
         let look = (p.window_bold_fg, ROW_LEFT, FontWeight::NORMAL);
         let mut rows = Vec::new();
         for (kind, count, glyph, one, many) in kinds {
-            if count <= 0 {
+            // Among the other kinds tdesktop has no polls.
+            let other = without.is_none_or(|own| kind != own && kind != MediaKind::Poll);
+            if count <= 0 || !other {
                 continue;
             }
             rows.push(self.info_row(
@@ -1280,7 +1380,7 @@ impl MainView {
                 move |this, window, cx| this.open_saved_from(peer, window, cx),
             ));
         }
-        rows.extend(self.media_buttons(place, view, width, window, cx));
+        rows.extend(self.media_buttons(place, view, None, width, window, cx));
         if view.key.topic.is_some() {
             return rows;
         }
@@ -1696,12 +1796,12 @@ impl MainView {
         match (slot_of(key.1), link) {
             (USERNAME, Link::Mention(name)) => {
                 let bought = view.is_some_and(|v| v.info.collectible_names.contains(name));
-                self.username_clicked(name, bought, cx);
+                self.username_clicked(name, bought, key.0, cx);
             }
             (PHONE, _) => {
                 if let Some(phone) = view.and_then(|v| v.phone) {
                     let digits: String = phone.chars().filter(char::is_ascii_digit).collect();
-                    self.open_bought(BoughtItem::Phone(digits), phone);
+                    self.open_bought(BoughtItem::Phone(digits), phone, key.0);
                 }
             }
             (LINK, _) => {

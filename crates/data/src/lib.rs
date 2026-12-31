@@ -27,6 +27,7 @@ pub mod premium;
 pub mod profile;
 pub mod reactions;
 pub mod rich;
+pub mod saved;
 pub mod search;
 pub mod speech_models;
 pub mod stories;

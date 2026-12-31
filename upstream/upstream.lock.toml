@@ -5532,3 +5532,53 @@ sha256 = "2b5f8b43f31e43485d375e09ab6796f0180a06e00a1102254b0ee61b088a47eb"
 path = "assets/tdesktop-animations/gram_white.tgs"
 upstream = "Telegram/Resources/animations/gram_white.tgs"
 sha256 = "47107877149087eaac9fe065d1bcb509c482415a47a88f6beb45b09afedce18d"
+
+[[vendored]]
+path = "assets/tdesktop-icons/chat__mini_stars.png"
+upstream = "Telegram/Resources/icons/chat/mini_stars.png"
+sha256 = "23ce96a1e7eab0f88b1d92753ea7973638706c276c0508b08c79708c49336290"
+
+[[vendored]]
+path = "assets/tdesktop-icons/chat__mini_stars@2x.png"
+upstream = "Telegram/Resources/icons/chat/mini_stars@2x.png"
+sha256 = "9ad66650f8321af58c3ff41fa655f1b6b4862fd1e7726ce2342f0fe5e7142485"
+
+[[vendored]]
+path = "assets/tdesktop-icons/chat__mini_stars@3x.png"
+upstream = "Telegram/Resources/icons/chat/mini_stars@3x.png"
+sha256 = "93cfe4a7f21b3181c8cceb7b7c7d0b377cb794e2915db9302751e37ef33c9914"
+
+[[vendored]]
+path = "assets/tdesktop-icons/payments__premium_emoji.png"
+upstream = "Telegram/Resources/icons/payments/premium_emoji.png"
+sha256 = "8dfad3a46113ba51f259a7bae9cbe9ea39d9d0164d1d5c1fe519567736c9a720"
+
+[[vendored]]
+path = "assets/tdesktop-icons/payments__premium_emoji@2x.png"
+upstream = "Telegram/Resources/icons/payments/premium_emoji@2x.png"
+sha256 = "db9f64e6db41ee579b1071a03a45155c61824c97a511931179248c7fb30a35d5"
+
+[[vendored]]
+path = "assets/tdesktop-icons/payments__premium_emoji@3x.png"
+upstream = "Telegram/Resources/icons/payments/premium_emoji@3x.png"
+sha256 = "cafd575ee22cf3f4638e80f5cfd08fed9d19fe1794d237f567564c208ddeb611"
+
+[[vendored]]
+path = "assets/tdesktop-icons/chat__mini_ton_bold.svg"
+upstream = "Telegram/Resources/icons/chat/mini_ton_bold.svg"
+sha256 = "af24fdf1cdb2081f2c8480afbd1656cd4828a7232e9623892dd04540acbe1d7e"
+
+[[vendored]]
+path = "assets/tdesktop-icons/dialogs__avatar_notes.png"
+upstream = "Telegram/Resources/icons/dialogs/avatar_notes.png"
+sha256 = "c5865fe95cdd6d0e8e42e470a3b2653816a4293fe171ea5b0bad70f4e57fb6e8"
+
+[[vendored]]
+path = "assets/tdesktop-icons/dialogs__avatar_notes@2x.png"
+upstream = "Telegram/Resources/icons/dialogs/avatar_notes@2x.png"
+sha256 = "28a847d4112f4b1df62c05d6a24ba183743f7de5d48d8a3fcc839f7e235ccde6"
+
+[[vendored]]
+path = "assets/tdesktop-icons/dialogs__avatar_notes@3x.png"
+upstream = "Telegram/Resources/icons/dialogs/avatar_notes@3x.png"
+sha256 = "12c672a0dcb796829c18c48e1ca14d1d9abad35eb40561d4694bce2370007586"

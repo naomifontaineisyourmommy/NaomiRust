@@ -998,6 +998,8 @@ enum RowUse<'a> {
     Community,
     /// A row of the community's box.
     Boxed,
+    /// Saved Messages: what was saved from the chat.
+    Sublist,
 }
 
 impl Area {
@@ -4129,31 +4131,31 @@ impl MainView {
 
     /// `EmptyUserpic::PaintHiddenAuthor`: of one who hid the name.
     pub(super) fn hidden_userpic(&self, size: f32, window: &Window) -> AnyElement {
-        /// `defaultDialogRow.photoSize`: the icon is drawn for it.
-        const FULL: f32 = 46.;
         let p = self.palette();
-        let color = p.premium_button_fg;
-        let (w, h) = crate::icons::style_size(Icon::HiddenAuthor);
-        let k = size / FULL;
-        div()
-            .flex_none()
-            .size(px(lg(size)))
-            .rounded_full()
-            .bg(gpui::linear_gradient(
-                180.,
-                gpui::linear_color_stop(c(p.premium_button_bg2), 0.),
-                gpui::linear_color_stop(c(p.premium_button_bg3), 1.),
-            ))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .w(gpui::px(lg(w * k)))
-                    .h(gpui::px(lg(h * k)))
-                    .child(crate::icons::fitted(Icon::HiddenAuthor, color, window)),
-            )
-            .into_any_element()
+        let colors = (p.premium_button_bg2, p.premium_button_bg3);
+        sign_userpic(
+            size,
+            Icon::HiddenAuthor,
+            p.premium_button_fg,
+            colors,
+            window,
+        )
+    }
+
+    /// `EmptyUserpic::PaintMyNotes`.
+    fn notes_userpic(&self, size: f32, window: &Window) -> AnyElement {
+        let p = self.palette();
+        let colors = (
+            p.history_peer_saved_messages_bg,
+            p.history_peer_saved_messages_bg2,
+        );
+        sign_userpic(
+            size,
+            Icon::MyNotes,
+            p.history_peer_userpic_fg,
+            colors,
+            window,
+        )
     }
 
     /// The same among people: ours is our own, not Saved Messages'.
@@ -4595,7 +4597,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let listed = matches!(place, RowUse::List);
-        let boxed = matches!(place, RowUse::Boxed);
+        let boxed = matches!(place, RowUse::Boxed | RowUse::Sublist);
         // A topic's search is a column of its own beside the narrow list.
         let searched = matches!(place, RowUse::Filtered(_) | RowUse::Found(_));
         let beside = !boxed && !(searched && self.searching_topic());
@@ -4620,7 +4622,9 @@ impl MainView {
         let p = self.palette();
         // Only the chat list itself gets lighter beside a forum's topics.
         let list_bg = match place {
-            RowUse::Filtered(_) | RowUse::Found(_) | RowUse::Boxed => p.dialogs_bg,
+            RowUse::Filtered(_) | RowUse::Found(_) | RowUse::Boxed | RowUse::Sublist => {
+                p.dialogs_bg
+            }
             RowUse::List | RowUse::Community => self.list_bg(),
         };
         // A found message's row may show its sender: it is told by its chat.
@@ -4638,7 +4642,7 @@ impl MainView {
                 && match place {
                     RowUse::List => true,
                     RowUse::Filtered(_) => self.search_opened().is_none(),
-                    RowUse::Found(_) | RowUse::Boxed => false,
+                    RowUse::Found(_) | RowUse::Boxed | RowUse::Sublist => false,
                     RowUse::Community => true,
                 };
         let (bg, name_fg, text_fg, date_fg, draft_fg, service_fg, icon_fg, sent_fg) = if active {
@@ -4754,6 +4758,12 @@ impl MainView {
                             active,
                             |size| match &item.extra.community {
                                 Some(_) => self.community_userpic(size, item),
+                                None if item.extra.notes => self.notes_userpic(size, window),
+                                None if peer
+                                    == PeerKey::user(tdr_data::saved::HIDDEN_AUTHOR_ID) =>
+                                {
+                                    self.hidden_userpic(size, window)
+                                }
                                 None => self.chat_userpic(size, item),
                             },
                         ),
@@ -5072,6 +5082,14 @@ impl MainView {
         let peer = item.peer;
         match place {
             RowUse::Boxed => row,
+            RowUse::Sublist => {
+                let over = self.palette().window_bg_over;
+                row.hover(move |s| s.bg(c(over))).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.open_saved_from(peer, window, cx);
+                    },
+                ))
+            }
             RowUse::Community => {
                 let menu = item.clone();
                 row.on_mouse_down(
@@ -5408,9 +5426,10 @@ impl MainView {
         // In Replies "View in chat" under the bubble does it instead.
         // (media without a bubble keeps the round button).
         let unwrapped_plan = plan.as_ref().is_some_and(|p| p.unwrapped());
-        let original = item
-            .original
-            .filter(|_| pane.thread_root.is_none() && (!is_replies || unwrapped_plan));
+        let original = item.original.filter(|_| {
+            pane.thread_root.is_none_or(crate::bridge::is_saved_root)
+                && (!is_replies || unwrapped_plan)
+        });
         let view_in_chat =
             (item.original).filter(|_| is_replies && post.is_none() && !unwrapped_plan);
         // The userpic only shifts the bubble (`contentLeft`): it takes nothing
@@ -5560,6 +5579,17 @@ impl MainView {
             };
         let skip_w = lg(MSG_DATE_SPACE) + info_w - lg(MSG_DATE_DELTA_X);
         let skip_h = date_font.height - lg(MSG_DATE_DELTA_Y);
+        // `Poll::Footer::centeredOverlapsInfo`: a poll at the bubble's bottom.
+        let plan = plan.map(|plan| match plan {
+            media::Plan::Poll(mut poll) => {
+                let pills = item.reactions.as_ref();
+                let last = pills.is_none_or(|r| r.buttons.is_empty())
+                    && (text.is_empty() || !text_item.invert_media);
+                poll.info = if last { skip_w } else { 0. };
+                media::Plan::Poll(poll)
+            }
+            plan => plan,
+        });
         // The text (`rich_text`): its natural width has the skip block at its end.
         let text_key = (pane.peer.unwrap_or(PeerKey::user(0)), text_item.id);
         let caption_only = text_item.text.is_empty() || hides_text;
@@ -5662,6 +5692,10 @@ impl MainView {
                     .map_or(0., |_| lg(FWD_USERPIC) + lg(FWD_USERPIC_SKIP))
                 + text_width(window, &f.name, FONT_SIZE, FontWeight::SEMIBOLD)
         });
+        let fwd_name = forwarded.map(|f| match via {
+            Some(v) => format!("{} via {v}", f.name),
+            None => f.name.clone(),
+        });
         let media_w =
             media_line.map_or(0., |m| text_width(window, m, FONT_SIZE, FontWeight::NORMAL));
         // `Reply`: inside a thread its reply to the root is not shown.
@@ -5716,6 +5750,34 @@ impl MainView {
                 .min(max_text),
         };
         let inner = (inner * scale::get()).ceil() / scale::get();
+        // `paintForwardedInfo`: on two lines when it does not fit on one.
+        let fwd_lines: Vec<String> = fwd_name.as_ref().map_or(Vec::new(), |name| {
+            let semibold = |t: &str| text_width(window, t, FONT_SIZE, FontWeight::SEMIBOLD);
+            let userpic = lg(FWD_USERPIC) + lg(FWD_USERPIC_SKIP);
+            let pic = forwarded
+                .and_then(|f| f.author.as_ref())
+                .map_or(0., |_| userpic);
+            let first = inner - semibold(FORWARDED_FROM) - pic + 0.5;
+            if semibold(name) <= first {
+                return vec![name.clone()];
+            }
+            let mut lines = reply_box::wrap(name, (first, inner), 2, semibold);
+            if lines
+                .last()
+                .is_some_and(|r| semibold(&name[r.clone()]) > inner)
+            {
+                // `breakEverywhere`.
+                let fits = (name.char_indices().map(|(i, ch)| i + ch.len_utf8()))
+                    .take_while(|end| semibold(&name[..*end]) <= first)
+                    .last()
+                    .unwrap_or(0);
+                lines = vec![0..fits, fits..name.len()];
+            }
+            lines
+                .into_iter()
+                .map(|r| name[r].trim_start().to_string())
+                .collect()
+        });
         // Without a bubble the media has its own size (`UnwrappedMedia`).
         let bubbleless_size = plan.as_ref().filter(|_| bubbleless).map(|p| {
             let (w, h) = self.bubbleless_size(p, chat_width - lg(reserved));
@@ -6463,13 +6525,15 @@ impl MainView {
                 } else {
                     p.msg_in_service_fg
                 };
-                div()
-                    .w(gpui::px(inner))
-                    .h(text_font.line_height())
-                    .flex()
-                    .items_center()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(fwd_fg))
+                let line = || {
+                    div()
+                        .w(gpui::px(inner))
+                        .h(text_font.line_height())
+                        .flex()
+                        .items_center()
+                };
+                let mut lines = fwd_lines.iter();
+                let first = line()
                     .child(div().flex_none().child(FORWARDED_FROM))
                     .children(f.author.as_ref().map(|a| {
                         div()
@@ -6484,21 +6548,34 @@ impl MainView {
                                 false,
                             ))
                     }))
-                    .child(div().flex_1().min_w(px(0.)).child(one_line(match via {
-                        Some(v) => format!("{} via {v}", f.name),
-                        None => f.name.clone(),
-                    })))
+                    .children(
+                        lines
+                            .next()
+                            .map(|t| div().flex_1().min_w(px(0.)).child(one_line(t.clone()))),
+                    );
+                div()
+                    .w(gpui::px(inner))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(fwd_fg))
+                    .child(first)
+                    .children(lines.map(|t| line().child(one_line(t.clone()))))
                     // The channel's post opens there (`JumpToMessageClickHandler`).
                     .id(SharedString::from(format!(
                         "fwd-{}-{}",
                         text_key.0.id, item.id
                     )))
-                    .when_some(f.opens().filter(|_| pane.live), |d, (peer, post)| {
+                    .when_some(f.opens().filter(|_| touch), |d, (peer, post)| {
                         let view = view.clone();
                         d.cursor_pointer().on_click(move |_, window, cx| {
                             let _ = view.update(cx, |this, cx| {
                                 // `JumpToMessageClickHandler`, or a name's click.
-                                if post.is_some() {
+                                if let Some(place) = page {
+                                    if post.is_some() {
+                                        this.open_from_info(peer, post, window, cx);
+                                    } else {
+                                        this.show_page_peer(place, peer, window, cx);
+                                    }
+                                } else if post.is_some() {
                                     this.go_to_original(peer, post, window, cx);
                                 } else {
                                     this.show_peer(peer, window, cx);
@@ -6611,10 +6688,17 @@ impl MainView {
             + text_h
             + reactions_h
             + text_font.height
-                * (name_line as u8 + forwarded.is_some() as u8 + media_line.is_some() as u8) as f32;
+                * (name_line as u8 + fwd_lines.len() as u8 + media_line.is_some() as u8) as f32;
         // "Go to original" (`drawRightAction`): a round button beside the bubble, at
         // its bottom (`historyFastShareBottom` up, centered on short bubbles).
         // `displayFastShare`: channel posts get the round "share" button there.
+        // They go away while messages are selected.
+        let action_opacity = if pane.live {
+            1. - self.selection_bar_shown()
+        } else {
+            1.
+        };
+        let acts = action_opacity > 0.;
         let side_panel = surrounding.as_ref().map(|s| {
             let left = if s.on_top {
                 0.
@@ -6728,7 +6812,7 @@ impl MainView {
             };
             button.child(self.render_round_transcribe(window))
         });
-        let right_comments_button = right_comments.map(|small| {
+        let right_comments_button = right_comments.filter(|_| acts).map(|small| {
             let size = lg(FAST_SHARE_SIZE);
             let font = scale::font(FONT_SIZE);
             let small_w = small.as_ref().map_or(0., |t| {
@@ -6750,6 +6834,7 @@ impl MainView {
             let view = view.clone();
             div()
                 .id(SharedString::from(format!("fast-comments-{}", item.id)))
+                .opacity(action_opacity)
                 .absolute()
                 .bottom(gpui::px(round_lift + skip))
                 .when(right_side, |d| d.left(side))
@@ -6806,13 +6891,14 @@ impl MainView {
                 },
                 _ => false,
             };
-        let share =
-            (original.is_none() && fast_share && right_comments_button.is_none()).then(|| {
+        let share = (acts && original.is_none() && fast_share && right_comments_button.is_none())
+            .then(|| {
                 let size = lg(FAST_SHARE_SIZE);
                 let skip = ((bubble_h - size) / 2.).clamp(0., lg(FAST_SHARE_BOTTOM));
                 let side = gpui::px(-(size + lg(FAST_SHARE_LEFT)));
                 div()
                     .id(SharedString::from(format!("fast-share-{}", item.id)))
+                    .opacity(action_opacity)
                     .absolute()
                     .bottom(gpui::px(round_lift + skip))
                     .when(right_side, |d| d.left(side))
@@ -6838,7 +6924,7 @@ impl MainView {
                         }
                     })
             });
-        let go_to = original.map(|(peer, msg_id)| {
+        let go_to = original.filter(|_| acts).map(|(peer, msg_id)| {
             let size = lg(FAST_SHARE_SIZE);
             let skip = ((bubble_h - size) / 2.).clamp(0., lg(FAST_SHARE_BOTTOM));
             let side = gpui::px(-(size + lg(FAST_SHARE_LEFT)));
@@ -6846,6 +6932,7 @@ impl MainView {
             let live = pane.live;
             div()
                 .id(SharedString::from(format!("go-to-original-{}", item.id)))
+                .opacity(action_opacity)
                 .absolute()
                 .bottom(gpui::px(round_lift + skip))
                 .when(right_side, |d| d.left(side))
@@ -6876,7 +6963,7 @@ impl MainView {
                 let text_top = pad_y
                     + reply_h
                     + text_font.height
-                        * (name_line as u8 + forwarded.is_some() as u8 + media_line.is_some() as u8)
+                        * (name_line as u8 + fwd_lines.len() as u8 + media_line.is_some() as u8)
                             as f32;
                 let gap = lg(FAST_SHARE_LEFT)
                     + if original.is_some() || post.is_some() {
@@ -7996,7 +8083,8 @@ impl MainView {
         // Saved Messages from a chat stand under its name.
         let saved = self.saved_from();
         let info_peer = saved.unwrap_or(chat.peer);
-        let named = saved.and_then(|p| self.chat_item(p));
+        let named =
+            (saved.filter(|_| self.saved_title().is_none())).and_then(|p| self.chat_item(p));
         let status = match (&thread_header, chat.lastseen) {
             (Some((_, status)), _) => status.clone(),
             (None, Some(lastseen)) => present::lastseen_text(lastseen, chrono::Local::now()),
@@ -8095,6 +8183,39 @@ impl MainView {
             .when(shown < 1., |d| d.child(contents))
             .children(selection)
     }
+}
+
+/// A userpic with a sign in place of a photo.
+fn sign_userpic(
+    size: f32,
+    sign: Icon,
+    fg: Color,
+    (top, bottom): (Color, Color),
+    window: &Window,
+) -> AnyElement {
+    /// `defaultDialogRow.photoSize`: the icon is drawn for it.
+    const FULL: f32 = 46.;
+    let (w, h) = crate::icons::style_size(sign);
+    let k = size / FULL;
+    div()
+        .flex_none()
+        .size(px(size))
+        .rounded_full()
+        .bg(gpui::linear_gradient(
+            180.,
+            gpui::linear_color_stop(c(top), 0.),
+            gpui::linear_color_stop(c(bottom), 1.),
+        ))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .w(gpui::px(lg(w * k)))
+                .h(gpui::px(lg(h * k)))
+                .child(crate::icons::fitted(sign, fg, window)),
+        )
+        .into_any_element()
 }
 
 impl MainView {

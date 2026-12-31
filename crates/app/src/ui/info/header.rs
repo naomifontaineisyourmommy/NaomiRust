@@ -540,12 +540,21 @@ impl MainView {
                 let of = (*key, acts);
                 return self.info_cover(place, section, of, (width, height), heights, window, cx);
             }
-            InfoPage::Saved(_) => {
-                self.plain_bar(place, section, entry, "Saved Messages".into(), window, cx)
-            }
-            InfoPage::Media(key, MediaKind::Saved) => {
-                let found = self.chat_item(key.peer).map(|c| c.name.clone());
-                let count = self.info.views.get(key).map_or(0, |v| v.counts.saved);
+            InfoPage::Saved(key) | InfoPage::Media(key, MediaKind::Saved) => {
+                let text = present::count_text;
+                let (found, count) = if matches!(entry.page, InfoPage::Saved(_)) {
+                    let count = match &self.info.sublists {
+                        Some(list) => text(list.len() as i32, "chat", "chats"),
+                        None => "Loading...".into(),
+                    };
+                    (Some("Saved Messages".into()), count)
+                } else {
+                    let count = self.info.views.get(key).map_or(0, |v| v.counts.saved);
+                    (
+                        self.chat_item(key.peer).map(|c| c.name.clone()),
+                        text(count, "saved message", "saved messages"),
+                    )
+                };
                 let titled = entry.search.is_none() || entry.search_row;
                 let layer = place == Place::Layer && !section;
                 let (bar, name_font) = if layer {
@@ -560,8 +569,6 @@ impl MainView {
                     (true, true) => 60.,
                     (true, false) => 54.,
                 };
-                let what = if count == 1 { "message" } else { "messages" };
-                let count = format!("{} saved {what}", crate::present::count_decimal(count));
                 let p = self.palette();
                 let lines = div()
                     .absolute()
@@ -596,7 +603,11 @@ impl MainView {
                 } else {
                     LAYER_BAR
                 };
-                let title = kind.title();
+                let title = if self.shared_media_page(&entry.page) {
+                    "Shared media"
+                } else {
+                    kind.title()
+                };
                 let selection = self.render_media_selection(
                     super::ListId::Profile(place),
                     *kind,
@@ -923,6 +934,30 @@ impl MainView {
                     .top(px(TITLE_TOP))
                     .w(gpui::px(text_w + 2.))
                     .child(self.selectable_label(key, &name, look, text_w + 2., label, window, cx)),
+            );
+        }
+        // The gift worn beside it opens.
+        let worn = (view.and_then(|v| v.info.collectible.as_ref()))
+            .filter(|_| matches!(badge, crate::bridge::PeerBadge::Status { .. }));
+        if let Some(worn) = worn {
+            let slug = worn.slug.clone();
+            let side = crate::custom_emoji::size_normal() as f32 / scale::get();
+            let badge_w = self.badge_width(badge, window);
+            cover = cover.child(
+                div()
+                    .id(gpui::SharedString::from(format!(
+                        "worn-{}",
+                        place == Place::Side
+                    )))
+                    .absolute()
+                    .left(gpui::px(left + own - badge_w))
+                    .top(gpui::px(mix(lg(TITLE_MIN.1), lg(TITLE_TOP), t).round()))
+                    .w(gpui::px(side + lg(4.)))
+                    .h(gpui::px(side.max(f32::from(font.line_height()))))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.ask_gift(slug.clone(), key.peer);
+                    })),
             );
         }
         let (status, members) = self.info_status(key, &item);
@@ -1290,7 +1325,7 @@ impl MainView {
     }
 
     /// A chat opens in place of the profile.
-    pub(super) fn open_from_info(
+    pub(in crate::ui) fn open_from_info(
         &mut self,
         peer: PeerKey,
         msg_id: Option<i32>,

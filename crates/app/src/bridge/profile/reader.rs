@@ -43,6 +43,8 @@ pub fn takes(request: &Request) -> bool {
             | Request::Traits(_)
             | Request::QrBackdrops
             | Request::Value(_)
+            | Request::Gift(_)
+            | Request::Sublists
             | Request::Photos(_)
             | Request::Common(_)
             | Request::Voters { .. }
@@ -245,6 +247,13 @@ impl Reader {
                 let found = gifts::traits(&client, kind).await;
                 let (traits, docs) = or_log("gift traits", found)?;
                 Some(Got::Traits(kind, traits, docs))
+            }),
+            Request::Sublists => self.spawn(back, async move {
+                or_log("sublists", tdr_data::saved::sublists(&client).await).map(Got::Sublists)
+            }),
+            Request::Gift(slug) => self.spawn(back, async move {
+                let found = gifts::by_slug(&client, &slug).await;
+                Some(Got::Gift(slug, or_log("gift", found)))
             }),
             Request::Value(slug) => self.spawn(back, async move {
                 let found = gifts::value(&client, &slug).await;
@@ -555,6 +564,26 @@ impl Reader {
             Got::Traits(kind, traits, docs) => {
                 docs.iter().for_each(crate::bridge::know_document);
                 self.answer(Answer::Traits(kind, Arc::new(traits)));
+            }
+            Got::Sublists(found) => {
+                let ctx = Context::load(store);
+                let list = (found.list.iter())
+                    .filter_map(|(peer, top)| {
+                        let row = found.peers.iter().find(|p| p.key == *peer)?;
+                        Some(crate::bridge::sublist_item(store, &ctx, row, top))
+                    })
+                    .collect();
+                self.answer(Answer::Sublists(list));
+                self.keep(Got::Peers(found.peers));
+            }
+            Got::Gift(slug, found) => {
+                let gift = found.and_then(|mut found| {
+                    found.docs.iter().for_each(crate::bridge::know_document);
+                    self.answer(Answer::Known(items_of(store, &found.peers)));
+                    self.keep(Got::Peers(found.peers));
+                    found.gifts.pop().map(Box::new)
+                });
+                self.answer(Answer::Gift(slug, gift));
             }
             Got::Value(slug, value) => self.answer(Answer::Value(slug, value)),
             Got::Photos(peer, photos) => self.answer(Answer::Photos(peer, photos)),

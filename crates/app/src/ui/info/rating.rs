@@ -157,12 +157,12 @@ impl MainView {
         } else {
             let font = scale::font(FONT);
             let level = present::count_decimal(rating.level);
-            // `Qt::AlignCenter`, in whole pixels.
+            // In the middle of the shape, in whole pixels.
             let k = scale::get();
             let wide = text_width(window, &level, FONT, FontWeight::SEMIBOLD) * k;
             let high = f32::from(font.line_height()) * k;
-            let left = ((side * k - wide) / 2. + 0.75).ceil() / k;
-            let top = (((side * k - high) / 2.).floor() - 1.) / k;
+            let left = ((side * k - wide) / 2.).round() / k;
+            let top = ((side * k - high) / 2.).round() / k;
             div()
                 .absolute()
                 .top_0()

@@ -685,7 +685,7 @@ impl MainView {
                 (p.window_active_text_fg, p.window_active_text_fg),
                 window,
                 cx,
-                |_, _, _| {},
+                |this, _, _| this.open_my_qr(),
             ));
         // `Cover`: the name and the phone are selectable labels with "Copy Name" /
         // "Copy Phone Number" in their menus; the username is a link copying the

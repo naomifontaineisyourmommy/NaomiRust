@@ -262,6 +262,39 @@ impl MainView {
     ) -> Option<AnyElement> {
         use crate::bridge::Compose;
         let saved = self.saved_from();
+        if saved
+            == Some(tdr_data::tdr_storage::PeerKey::user(
+                tdr_data::saved::HIDDEN_AUTHOR_ID,
+            ))
+        {
+            // `AboutHiddenAuthor`, in lines alike in width.
+            let p = self.palette();
+            let about = super::info::words::text(
+                "about-hidden",
+                &[super::info::words::Run::new(super::threads::ABOUT_HIDDEN)],
+                super::info::words::Lines {
+                    size: 13.,
+                    height: 18.,
+                    room: (width - 2. * lg(16.)).max(lg(40.)),
+                    centered: true,
+                    similar: false,
+                },
+                window,
+            );
+            return Some(
+                div()
+                    .w(gpui::px(width))
+                    .min_h(px(COMPOSE_BUTTON_HEIGHT))
+                    .py(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(c(p.history_compose_area_bg))
+                    .text_color(c(p.window_sub_text_fg))
+                    .child(about)
+                    .into_any_element(),
+            );
+        }
         let (label, direct, gift) = match chat.compose {
             _ if let Some(from) = saved => {
                 use tdr_data::describe::PeerKind;
@@ -393,7 +426,7 @@ impl MainView {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.release_buttons();
                 if let Some(from) = saved {
-                    this.go_to_original(from, None, window, cx);
+                    this.open_place(from, None, None, window, cx);
                 } else if join {
                     let _ = this.commands.send(Command::Join(peer));
                 } else {
@@ -1973,6 +2006,10 @@ impl MainView {
             cx,
             |this, window, cx| this.search_in_open_chat(window, cx),
         )));
+        // Saved Messages of one chat only have the search.
+        if self.saved_from().is_some() {
+            return row;
+        }
         row = row.child(div().w(px(TOP_BAR_CALL_SKIP)));
         if calls {
             row = row.child(self.icon_button(

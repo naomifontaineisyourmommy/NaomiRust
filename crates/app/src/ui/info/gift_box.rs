@@ -11,11 +11,11 @@ use gpui::{
     ParentElement, Pixels, Point, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     Window, div, prelude::FluentBuilder,
 };
-use tdr_data::gifts::{Backdrop, Gift, Trait, Traits, Unique, Value};
+use tdr_data::gifts::{Backdrop, Gift, Resale, Trait, Traits, Unique, Value};
 use tdr_data::media::PhotoRef;
 use tdr_data::tdr_storage::{PeerKey, PeerKind};
 
-use super::gifts::{CARD_RADIUS, behind, centered_words, gradient, pattern, sticker};
+use super::gifts::{CARD_RADIUS, behind, centered_words, gradient, pattern, price_text, sticker};
 use super::words::{self, Lines, Run};
 use super::{Area, MainView, Place};
 use crate::bridge::profile::{ProfileKey, Request};
@@ -58,6 +58,8 @@ const TRAIT_STICKER: f32 = 64.;
 const TRAIT_NAME_TOP: f32 = 84.;
 const TRAIT_SKIP: f32 = 10.;
 const TRAIT_ROW_SKIP: f32 = 8.;
+/// `giftBoxReleasedByMargin`.
+const PILL_MARGIN: (f32, f32, f32) = (6., 1., 2.);
 const HIDDEN: &str = "Hidden User";
 const TAB_H: f32 = 34.;
 const TRAITS_LIST: f32 = 460.;
@@ -181,6 +183,52 @@ impl MainView {
         })
     }
 
+    /// "Buy for ★5,555": nothing is bought here yet.
+    fn gift_buy(
+        &self,
+        price: Resale,
+        in_grams: bool,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let fg = self.palette().active_button_fg;
+        let title = div()
+            .flex()
+            .items_center()
+            .whitespace_nowrap()
+            .child("Buy for\u{a0}")
+            .child(price_text(price, in_grams, fg, window));
+        let font = scale::font(12.);
+        // `SetButtonTwoLabels`: what the same is in Stars.
+        let equals = (in_grams && price.stars > 0).then(|| {
+            let stars = present::count_decimal(price.stars.min(i32::MAX.into()) as i32);
+            div()
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .text_size(font.size)
+                .line_height(font.line_height())
+                .child("Equals to\u{a0}")
+                .child(div().pt(px(3.)).child(icon(Icon::MiniStar, fg, window)))
+                .child(stars)
+        });
+        let two = equals.is_some();
+        let title = title.when(two, |d| {
+            let font = scale::font(13.);
+            d.line_height(font.line_height())
+        });
+        let label = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(title)
+            .children(equals);
+        self.box_wide_button_with("gift-buy", label, width, cx, |this, _, _| {
+            this.show_toast("Buying gifts is not supported yet.", None);
+        })
+    }
+
     /// The only button of a box, as wide as it.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn box_wide_button(
@@ -190,6 +238,24 @@ impl MainView {
         glyph: Option<Icon>,
         width: f32,
         window: &Window,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Div {
+        let fg = self.palette().active_button_fg;
+        let label = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .children(glyph.map(|g| icon(g, fg, window)))
+            .child(label);
+        self.box_wide_button_with(id, label, width, cx, on_click)
+    }
+
+    fn box_wide_button_with(
+        &self,
+        id: &'static str,
+        label: impl IntoElement,
+        width: f32,
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Div {
@@ -229,8 +295,6 @@ impl MainView {
                             .text_size(font.size)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(p.active_button_fg))
-                            .gap(px(4.))
-                            .children(glyph.map(|g| icon(g, p.active_button_fg, window)))
                             .child(label),
                     )
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -568,9 +632,87 @@ impl MainView {
                     .track_scroll(&self.info.gift_box.scroll)
                     .child(body),
             )
-            .child(self.gift_ok(width, window, cx))
+            .child(match self.gift_price(gift) {
+                Some((price, in_grams)) => self.gift_buy(price, in_grams, width, window, cx),
+                None => self.gift_ok(width, window, cx),
+            })
             .children(self.gift_hint(window))
             .into_any_element()
+    }
+
+    /// `canBuyResold`: another's gift that is for sale, whether for Grams.
+    fn gift_price(&self, gift: &Gift) -> Option<(Resale, bool)> {
+        let unique = gift.unique.as_ref()?;
+        let price = unique.resale?;
+        let owner = unique.owner.or(self.info.gift_box.owner);
+        (owner.is_none() || owner != self.me_peer()).then_some(())?;
+        Some((price, price.button_in_grams()?))
+    }
+
+    /// What stands under a gift's name: the price, who released it, or the model
+    /// (`released.subtitle`), and how high it is.
+    fn cover_subtitle(&self, u: &Unique, window: &Window, cx: &mut Context<Self>) -> (Div, f32) {
+        let white = self.palette().video_play_icon_fg;
+        let font = scale::font(10.);
+        let line = f32::from(font.line_height());
+        let own = c(tdr_theme::Color(u.backdrop.pattern << 8 | 0xff));
+        let (above, under) = (PILL_MARGIN.1, PILL_MARGIN.2);
+        let pill = div()
+            .px(px(PILL_MARGIN.0))
+            .pt(px(above))
+            .pb(px(under))
+            .rounded(gpui::px((line + lg(above) + lg(under)) / 2.))
+            .bg(gpui::Rgba { a: 0.5, ..own })
+            .flex()
+            .items_center()
+            .text_size(font.size)
+            .line_height(font.line_height());
+        let row = self.cover_line(SUBTITLE_TOP - above, 10., FontWeight::NORMAL);
+        if let Some(price) = u.resale {
+            let grams = price.asked_in_grams();
+            let sign = if grams {
+                Icon::PriceGram
+            } else {
+                Icon::MiniStar
+            };
+            let text = if grams {
+                super::gifts::grams(price.nanos)
+            } else {
+                present::count_decimal(price.stars.min(i32::MAX.into()) as i32)
+            };
+            let pill = pill
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c(white))
+                .child("On sale for\u{a0}")
+                .child(
+                    div()
+                        .h(gpui::px(line))
+                        .flex()
+                        .items_center()
+                        .when(grams, |d| d.pt(px(2.)))
+                        .child(icon(sign, white, window)),
+                )
+                .child(text);
+            return (row.child(pill), line);
+        }
+        if let Some((peer, name)) = u.released_by.clone() {
+            let pill = pill
+                .id("gift-released-by")
+                .cursor_pointer()
+                .text_color(gpui::rgb(u.backdrop.text))
+                .child("released by\u{a0}")
+                .child(div().text_color(c(white)).child(format!("@{name}")))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.layers.hide_all();
+                    this.go_to_original(peer, None, window, cx);
+                }));
+            return (row.child(pill), line);
+        }
+        let model = self
+            .cover_line(SUBTITLE_TOP, 13., FontWeight::NORMAL)
+            .text_color(gpui::rgb(u.backdrop.text))
+            .child(u.model.name.clone());
+        (model, f32::from(scale::font(13.).line_height()))
     }
 
     fn unique_box(
@@ -584,7 +726,8 @@ impl MainView {
         let p = self.palette();
         let white = c(p.video_play_icon_fg);
         let sub = scale::font(13.);
-        let height = lg(SUBTITLE_TOP) + f32::from(sub.line_height()) + lg(COVER_BOTTOM);
+        let (subtitle, subtitle_h) = self.cover_subtitle(u, window, cx);
+        let height = lg(SUBTITLE_TOP) + subtitle_h + lg(COVER_BOTTOM);
         let slug = u.slug.clone();
         let cover = self
             .unique_cover(width, height, &u.backdrop, u.model.doc, u.symbol.doc)
@@ -600,11 +743,7 @@ impl MainView {
                             .child(format!("#{}", present::count_decimal(u.num))),
                     ),
             )
-            .child(
-                self.cover_line(SUBTITLE_TOP, 13., FontWeight::NORMAL)
-                    .text_color(gpui::rgb(u.backdrop.text))
-                    .child(u.model.name.clone()),
-            )
+            .child(subtitle)
             .child(
                 div()
                     .absolute()
@@ -796,7 +935,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette();
-        let colors = (c(p.window_active_text_fg), c(p.window_sub_text_fg));
+        let colors = (c(p.window_fg), c(p.window_sub_text_fg));
         let is_address = shown.len() >= 48;
         let copied = copied.to_string();
         div()
@@ -1977,8 +2116,8 @@ fn short_date(date: i32) -> String {
 /// A text in the table under its rows.
 fn note_lines(width: f32) -> Lines {
     Lines {
-        size: 13.,
-        height: 17.,
+        size: TABLE_FONT,
+        height: 16.,
         room: width - 2. * lg(TABLE_SIDE + CELL.0) - 4.,
         centered: false,
         similar: false,

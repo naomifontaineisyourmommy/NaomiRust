@@ -81,6 +81,53 @@ pub struct Details {
     pub message: String,
 }
 
+/// The price of a collectible for sale (`resell_amount`); 0: not in this currency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Resale {
+    pub stars: i64,
+    /// Billionths of a Gram.
+    pub nanos: i64,
+    pub grams_only: bool,
+    /// Sold on the blockchain, at a fixed price.
+    pub on_chain: bool,
+    pub fixed: bool,
+}
+
+impl Resale {
+    fn of(g: &tdr_tl::types::StarGiftUnique) -> Option<Self> {
+        let mut out = Self {
+            grams_only: g.resale_ton_only,
+            on_chain: g.onchain_sale,
+            fixed: g.fixed_sale,
+            ..Default::default()
+        };
+        for amount in g.resell_amount.iter().flatten() {
+            match amount {
+                enums::StarsAmount::StarsAmount(a) => out.stars = a.amount,
+                enums::StarsAmount::StarsTonAmount(a) => out.nanos = a.amount,
+            }
+        }
+        (out.stars > 0 || out.nanos > 0).then_some(out)
+    }
+
+    /// `UniqueGiftResaleBuyTon`: it is paid for in Grams.
+    fn paid_in_grams(self, prefer: bool) -> bool {
+        self.nanos > 0 && (self.grams_only || prefer || self.stars <= 0)
+    }
+
+    /// `UniqueGiftResaleAsked`: the price told of is in Grams.
+    pub fn asked_in_grams(self) -> bool {
+        self.paid_in_grams(self.on_chain || self.fixed)
+    }
+
+    /// `canBuyResold`; `Some(true)`: for Grams. What is sold on the blockchain is
+    /// bought from a wallet.
+    pub fn button_in_grams(self) -> Option<bool> {
+        let chain = self.on_chain && self.nanos > 0;
+        (!chain && (!self.fixed || self.on_chain)).then(|| self.paid_in_grams(false))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unique {
     pub id: i64,
@@ -102,7 +149,10 @@ pub struct Unique {
     pub value: Option<(i64, String)>,
     pub value_usd: i64,
     pub value_week_ago_usd: i64,
-    pub on_sale: bool,
+    /// What the owner asks for it.
+    pub resale: Option<Resale>,
+    /// Who made this kind of gifts, with the username.
+    pub released_by: Option<(PeerKey, String)>,
     /// Its own address on the blockchain.
     pub address: String,
     /// The owner takes offers (`starsMinOffer`, not at a fixed price).
@@ -336,7 +386,8 @@ pub(crate) fn unique(
         value_week_ago_usd: g.value_week_ago_usd_amount.unwrap_or(0),
         address: g.gift_address.clone().unwrap_or_default(),
         offers: g.offer_min_stars.is_some_and(|m| m >= 0) && !g.fixed_sale,
-        on_sale: g.resell_amount.as_ref().is_some_and(|a| !a.is_empty()),
+        resale: Resale::of(g),
+        released_by: g.released_by.as_ref().map(|p| (peer_key(p), String::new())),
     })
 }
 
@@ -426,6 +477,57 @@ pub async fn saved(
     out.gifts = (a.gifts.iter())
         .filter_map(|g| gift(g, &mut out.docs))
         .collect();
+    for gift in &mut out.gifts {
+        name_maker(gift, &out.peers);
+    }
+    Ok(out)
+}
+
+/// Who released it comes with the answer; one without a username isn't told of.
+fn name_maker(gift: &mut Gift, peers: &[PeerRow]) {
+    let Some(unique) = &mut gift.unique else {
+        return;
+    };
+    unique.released_by = unique.released_by.take().and_then(|(peer, _)| {
+        let row = peers.iter().find(|r| r.key == peer)?;
+        Some((peer, crate::describe::username(row)?))
+    });
+}
+
+/// A collectible by the name in its link (`payments.getUniqueStarGift`).
+pub async fn by_slug(client: &Client, slug: &str) -> Result<Gifts> {
+    let request = functions::payments::GetUniqueStarGift {
+        slug: slug.to_string(),
+    };
+    let enums::payments::UniqueStarGift::UniqueStarGift(a) = client.invoke(&request).await?;
+    let mut out = Gifts {
+        peers: peers_of(&a.chats, &a.users),
+        ..Default::default()
+    };
+    if let enums::StarGift::Unique(g) = &a.gift
+        && let Some(u) = unique(g, &mut out.docs)
+    {
+        let mut gift = Gift {
+            key: g.id,
+            from: None,
+            date: 0,
+            message: String::new(),
+            pinned: false,
+            hidden: false,
+            kind: g.gift_id,
+            doc: u.model.doc,
+            stars: 0,
+            left: 0,
+            total: 0,
+            upgradable: false,
+            title: String::new(),
+            num: 0,
+            auction: false,
+            unique: Some(u),
+        };
+        name_maker(&mut gift, &out.peers);
+        out.gifts.push(gift);
+    }
     Ok(out)
 }
 

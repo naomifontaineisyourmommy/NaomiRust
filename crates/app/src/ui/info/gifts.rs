@@ -12,7 +12,7 @@ use gpui::{
 use resvg::tiny_skia::{
     Color as SkColor, FillRule, Paint, PathBuilder, Pixmap, PremultipliedColorU8, Rect, Transform,
 };
-use tdr_data::gifts::{Backdrop, Gift, GiftKind, GiftsFilter, Unique};
+use tdr_data::gifts::{Backdrop, Gift, GiftKind, GiftsFilter, Resale, Unique};
 use tdr_data::tdr_storage::PeerKey;
 
 use super::{InfoPage, ListAct, Place};
@@ -40,6 +40,8 @@ const BADGE_SIDE: f32 = 24.;
 const BADGE_SKIP: f32 = 2.;
 const BADGE_FONT: f32 = 10.;
 /// `giftListAboutMargin`.
+const PRICE: (f32, f32) = (8., 4.);
+const PRICE_BOTTOM: f32 = 4.;
 const ABOUT_MARGIN: f32 = 24.;
 const ABOUT_SIDE: f32 = 12.;
 const ABOUT_FONT: f32 = 14.;
@@ -203,6 +205,53 @@ struct Ribbon {
     /// Drawn over the first at half strength.
     second: Option<u32>,
     fg: u32,
+    /// A white line round it.
+    border: bool,
+}
+
+/// "118.3", "0.05": an amount in billionths of a Gram (`FormatGiftGramAmount`).
+pub(super) fn grams(nanos: i64) -> String {
+    let whole = present::count_decimal((nanos / 1_000_000_000).clamp(0, i32::MAX.into()) as i32);
+    // A tail too small beside the rest isn't told.
+    let rest = nanos % 1_000_000_000;
+    let rest = if nanos >= 1_000_000_000 {
+        rest - rest % 100_000
+    } else {
+        rest
+    };
+    match format!("{rest:09}").trim_end_matches('0') {
+        "" => whole,
+        tail => format!("{whole}.{tail}"),
+    }
+}
+
+/// The price with its sign (`FormatGiftResaleStars`, `FormatGiftResaleTon`).
+pub(super) fn price_text(
+    price: Resale,
+    in_grams: bool,
+    color: tdr_theme::Color,
+    window: &Window,
+) -> Div {
+    let line = div().flex().items_center();
+    if in_grams {
+        line.child(
+            div()
+                .px(px(1.))
+                .pt(px(2.))
+                .child(icon(Icon::PriceGram, color, window)),
+        )
+        .child(grams(price.nanos))
+    } else {
+        line.child(
+            div()
+                .px(px(4.))
+                .pt(px(1.))
+                .child(icon(Icon::PriceStar, color, window)),
+        )
+        .child(present::count_decimal(
+            price.stars.min(i32::MAX.into()) as i32
+        ))
+    }
 }
 
 /// `ValidateRotatedBadge`: the ribbon over a card's top right corner, and how wide
@@ -236,6 +285,13 @@ fn ribbon(ribbon: &Ribbon, corner: f32, window: &Window) -> Option<(Arc<RenderIm
         pixmap.fill_path(&band, &fill(ribbon.bg, 1.), FillRule::Winding, turned, None);
         if let Some(second) = ribbon.second {
             pixmap.fill_path(&band, &fill(second, 0.5), FillRule::Winding, turned, None);
+        }
+        if ribbon.border {
+            let stroke = resvg::tiny_skia::Stroke {
+                width: 1.,
+                ..Default::default()
+            };
+            pixmap.stroke_path(&band, &fill(0xff_ffff, 1.), &stroke, turned, None);
         }
         let ascent = line * 0.78;
         crate::round_overlay::draw_text(
@@ -337,7 +393,7 @@ impl MainView {
             .when(fill || !loaded, |d| d.min_h(gpui::px(least)))
             .flex()
             .flex_col()
-            .bg(c(p.box_bg))
+            .bg(c(p.box_divider_bg))
             .children(self.collection_tabs(place, peer, filter, width, window, cx));
         let Some(gifts) = self.info.gifts.get(&(peer, filter)).filter(|g| g.loaded) else {
             return page;
@@ -366,7 +422,7 @@ impl MainView {
                     top + (i / per_row) as f32 * step,
                 );
                 let size = (one, lg(CARD_H));
-                self.gift_card((place, i), (peer, filter), gift, at, size, window, cx)
+                self.gift_card((place, i), peer, gift, at, size, window, cx)
             });
         page.child(
             div()
@@ -402,7 +458,7 @@ impl MainView {
             .w_full()
             .py(px(ABOUT_MARGIN))
             .px(px(ABOUT_SIDE))
-            .bg(c(self.palette().box_divider_bg))
+            .bg(c(self.palette().box_bg))
             .text_color(c(self.palette().window_sub_text_fg))
             .child(centered_words(
                 &parts,
@@ -428,7 +484,7 @@ impl MainView {
         let tabs = std::iter::once(all)
             .chain(list.iter().map(|c| (c.id, c.icon, c.title.clone())))
             .collect();
-        let bg = self.palette().box_bg;
+        let bg = self.palette().box_divider_bg;
         Some(self.sub_tabs(
             ("gifts", place, bg),
             tabs,
@@ -571,7 +627,7 @@ impl MainView {
     fn gift_card(
         &self,
         (place, index): (Place, usize),
-        (owner, filter): (PeerKey, GiftsFilter),
+        owner: PeerKey,
         gift: &Gift,
         (x, y): (f32, f32),
         (w, h): (f32, f32),
@@ -651,39 +707,80 @@ impl MainView {
         }
         let white = 0xff_ffff;
         let rgb = |color: tdr_theme::Color| color.rgba() >> 8;
+        // `lng_gift_limited_of_count`.
+        let limited = |count: i32| match count {
+            1 => "unique".into(),
+            n if n % 1000 != 0 && n < 10_000 => format!("1 of {}", present::count_decimal(n)),
+            n => format!("1 of {}", present::count_short(n)),
+        };
+        let numbered = gift.pinned || self.me_peer() == Some(owner);
         let look = match unique {
-            Some(u) if u.on_sale => Some(Ribbon {
-                text: "sale".into(),
+            Some(u) if u.resale.is_some() => Some(Ribbon {
+                text: "on sale".into(),
                 bg: rgb(p.box_text_fg_good),
                 second: None,
                 fg: rgb(p.window_bg),
+                border: true,
             }),
-            Some(u) => Some(Ribbon {
-                // In a collection: how many there are.
-                text: if filter.collection != 0 && u.total > 0 {
-                    format!("1 of {}", present::count_short(u.total))
-                } else {
+            Some(u) if numbered || u.total > 0 => Some(Ribbon {
+                text: if numbered {
                     format!("#{}", present::count_decimal(u.num))
+                } else {
+                    limited(u.total)
                 },
                 bg: u.backdrop.edge,
                 second: Some(u.backdrop.pattern),
                 fg: white,
+                border: false,
             }),
             None if gift.total > 0 || gift.auction => Some(Ribbon {
-                text: match gift.total {
-                    _ if gift.auction => "auction".into(),
-                    1 => "unique".into(),
-                    n if n % 1000 != 0 && n < 10_000 => {
-                        format!("1 of {}", present::count_decimal(n))
-                    }
-                    n => format!("1 of {}", present::count_short(n)),
+                text: if gift.auction {
+                    "auction".into()
+                } else {
+                    limited(gift.total)
                 },
                 bg: rgb(p.window_active_text_fg),
                 second: None,
                 fg: rgb(p.window_bg),
+                border: false,
             }),
-            None => None,
+            _ => None,
         };
+        // What it is sold for, at the bottom.
+        if let Some((u, price)) = unique.and_then(|u| Some((u, u.resale?))) {
+            let font = scale::font(13.);
+            let height = f32::from(font.line_height()) + 2. * lg(PRICE.1);
+            let pattern = c(tdr_theme::Color(u.backdrop.pattern << 8 | 0xff));
+            card = card.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .w_full()
+                    .bottom(px(PRICE_BOTTOM))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .h(gpui::px(height))
+                            .px(px(PRICE.0))
+                            .rounded(gpui::px(height / 2.))
+                            .bg(gpui::Rgba { a: 0.8, ..pattern })
+                            .flex()
+                            .items_center()
+                            .text_size(font.size)
+                            .line_height(font.line_height())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(gpui::white())
+                            .whitespace_nowrap()
+                            .child(price_text(
+                                price,
+                                price.asked_in_grams(),
+                                p.premium_button_fg,
+                                window,
+                            )),
+                    ),
+            );
+        }
         if let Some((image, side)) = look.and_then(|look| ribbon(&look, lg(CARD_RADIUS), window)) {
             card = card.children(behind(Some(image)).map(|picture| {
                 div()
@@ -807,6 +904,22 @@ impl MainView {
     pub(super) fn open_gift(&mut self, owner: PeerKey, gift: Gift) {
         self.info.gift_box.open(owner, gift);
         self.layers.show_layer(LayerBox::Gift);
+    }
+
+    /// A gift known by its link alone; `of`: whose it is thought to be.
+    pub(super) fn ask_gift(&mut self, slug: String, of: PeerKey) {
+        self.info.gift_asked = Some((slug.clone(), of));
+        self.send_profile(Request::Gift(slug));
+    }
+
+    pub(super) fn gift_came(&mut self, slug: &str, gift: Option<Gift>) {
+        let asked = self.info.gift_asked.take_if(|(asked, _)| asked == slug);
+        let (Some((_, of)), Some(gift)) = (asked, gift) else {
+            return;
+        };
+        let unique = gift.unique.as_ref();
+        let owner = unique.and_then(|u| u.owner.or(u.host)).unwrap_or(of);
+        self.open_gift(owner, gift);
     }
 
     pub(super) fn open_gifts(&mut self, place: Place, peer: PeerKey, cx: &mut Context<Self>) {

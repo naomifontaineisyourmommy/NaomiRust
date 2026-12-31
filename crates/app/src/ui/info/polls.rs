@@ -3,7 +3,7 @@
 
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState,
-    MouseButton, ParentElement, StatefulInteractiveElement, Styled, WeakEntity, Window, div,
+    MouseButton, ParentElement, StatefulInteractiveElement, Styled, WeakEntity, Window, div, point,
     prelude::FluentBuilder,
 };
 use tdr_data::describe::{PeerKind as ChatKind, SendKind};
@@ -12,8 +12,11 @@ use tdr_data::tdr_storage::PeerKey;
 use super::{InfoPage, ListId, MediaKind, Place, ProfileKey};
 use crate::anim::{self, Simple};
 use crate::bridge::MessageItem;
+use crate::icons::Icon;
 use crate::scale::{self, lg, px};
-use crate::ui::{Area, FONT_SIZE, MainView, PaneRef, c, service_pill, text_width};
+use crate::ui::{
+    Area, FONT_SIZE, MainView, PaneRef, TO_DOWN_BOTTOM, TO_DOWN_HEIGHT, c, service_pill, text_width,
+};
 
 /// `defaultActiveButton`: its height, the text's padding; `infoPollsNewButtonBottom`.
 const BUTTON: f32 = 34.;
@@ -23,6 +26,8 @@ const BUTTON_BOTTOM: f32 = 19.;
 const BUTTON_AFTER: f32 = 240.;
 /// `historyToDownDuration`.
 const BUTTON_MS: f32 = 150.;
+/// `slideDuration`.
+const RISE_MS: f32 = 240.;
 /// More polls are asked for with this many over the view.
 const BEFORE: usize = 8;
 const BOTTOM: f32 = 6.;
@@ -34,6 +39,9 @@ pub(in crate::ui) struct Polls {
     up: bool,
     pub(in crate::ui) list: ListState,
     button: Simple,
+    /// The round button back to the newest poll, and its scroll.
+    to_up: Simple,
+    rise: Option<Simple>,
 }
 
 impl Polls {
@@ -48,6 +56,8 @@ impl Polls {
             up,
             list: ListState::new(0, from, gpui::px(400.)),
             button: Simple::new(1., 1., 0., anim::linear),
+            to_up: Simple::new(0., 0., 0., anim::linear),
+            rise: None,
         }
     }
 
@@ -119,7 +129,35 @@ impl Polls {
         if self.button.to() != shown {
             self.button = Simple::new(self.button.value(), shown, BUTTON_MS, anim::linear);
         }
-        self.button.animating()
+        let shown = if !self.up && offset > lg(BUTTON_AFTER) {
+            1.
+        } else {
+            0.
+        };
+        if self.to_up.to() != shown {
+            self.to_up = Simple::new(self.to_up.value(), shown, BUTTON_MS, anim::linear);
+        }
+        if let Some(rise) = &self.rise {
+            let at = point(gpui::px(0.), gpui::px(-rise.value()));
+            self.list.set_offset_from_scrollbar(at);
+            if !rise.animating() {
+                self.rise = None;
+                return true;
+            }
+        }
+        self.button.animating() || self.to_up.animating() || self.rise.is_some()
+    }
+
+    /// Back to the newest: from no farther than a few screens.
+    fn rise(&mut self) {
+        let (view, _, offset) = self.metrics();
+        let from = offset.min(3. * view);
+        self.rise = Some(Simple::new(from, 0., RISE_MS, anim::ease_out_cubic));
+    }
+
+    /// The wheel or the scrollbar is stronger.
+    pub(super) fn stay(&mut self) {
+        self.rise = None;
     }
 }
 
@@ -242,6 +280,9 @@ impl MainView {
             .w(gpui::px(width))
             .h(gpui::px(height))
             .overflow_hidden()
+            .when(place == Place::Layer && !self.one_column(), |d| {
+                d.rounded_b(px(crate::ui::layers::BOX_RADIUS))
+            })
             .bg(c(tdr_theme::NIGHT_CHAT_BACKGROUND))
             .when(!self.dark, |d| {
                 d.child(crate::wallpaper::default_gradient())
@@ -331,8 +372,26 @@ impl MainView {
                         })),
                 )
         });
+        // tdesktop shows an arrow down here, though the newest are at the top.
+        let up = polls.to_up.value();
+        let to_up = (up > 0.).then(|| {
+            let slide = (lg(TO_DOWN_HEIGHT) + lg(TO_DOWN_BOTTOM)) * up;
+            let id = match place {
+                Place::Layer => "info-polls-up",
+                Place::Side => "info-side-polls-up",
+            };
+            self.render_jump_button(id, Icon::UpArrow, 1., window, cx)
+                .bottom(gpui::px(slide - lg(TO_DOWN_HEIGHT)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(polls) = &mut this.info.stack_mut(place).polls {
+                        polls.rise();
+                    }
+                    cx.notify();
+                }))
+        });
         page.child(div().absolute().top_0().left_0().size_full().child(list))
             .children(button)
+            .children(to_up)
     }
 
     fn render_poll_message(

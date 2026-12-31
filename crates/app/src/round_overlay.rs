@@ -249,6 +249,41 @@ pub fn draw_text_in(
     }
 }
 
+/// A line of semibold capitals as a hinted font draws them: every letter's left side,
+/// the baseline and the letters' tops stand on whole pixels.
+pub fn draw_text_sharp(
+    pixmap: &mut Pixmap,
+    text: &str,
+    size: f32,
+    paint: &Paint,
+    (left, baseline): (f32, f32),
+) {
+    let faces = faces(Face::Semibold);
+    let mut x = left;
+    for ch in text.chars() {
+        let Some((face, glyph)) = faces.iter().find_map(|f| Some((f, f.glyph_index(ch)?))) else {
+            continue;
+        };
+        let units = size / f32::from(face.units_per_em());
+        let capital = face.capital_height().map_or(0., f32::from) * units;
+        let tall = if capital > 1. {
+            units * capital.round() / capital
+        } else {
+            units
+        };
+        let mut outline = Outline(PathBuilder::new());
+        if let Some(around) = face.outline_glyph(glyph, &mut outline)
+            && let Some(path) = outline.0.finish()
+        {
+            let side = f32::from(around.x_min) * units;
+            let at = Transform::from_translate((x + side).round() - side, baseline.round())
+                .pre_scale(units, -tall);
+            pixmap.fill_path(&path, paint, FillRule::Winding, at, None);
+        }
+        x += face.glyph_hor_advance(glyph).map_or(0., f32::from) * units;
+    }
+}
+
 /// A line's width, its ascent and its height (`QFontMetricsF`).
 pub fn text_metrics_in(face: Face, text: &str, size: f32) -> (f32, f32, f32) {
     let faces = faces(face);

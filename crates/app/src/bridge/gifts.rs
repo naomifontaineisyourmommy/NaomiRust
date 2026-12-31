@@ -1,8 +1,8 @@
 //! A profile's gifts and posted stories: the demo's (the real ones are asked for in
 //! `bridge/profile.rs`).
 
-use tdr_data::gifts::Value;
 use tdr_data::gifts::{Backdrop, Details, Gift, GiftsFilter, Post, Rarity, Trait, Traits, Unique};
+use tdr_data::gifts::{Resale, Value};
 use tdr_data::media::{DocKind, MediaView};
 use tdr_data::tdr_storage::PeerKey;
 
@@ -83,7 +83,22 @@ fn unique(owner: PeerKey, i: usize) -> Unique {
         value: Some((4_210 + 100 * i as i64, "USD".into())),
         value_usd: 4_210,
         value_week_ago_usd: 4_100,
-        on_sale: false,
+        // One for sale for Stars, one for Grams.
+        resale: match i {
+            2 => Some(Resale {
+                stars: 5_555,
+                nanos: 118_300_000_000,
+                ..Default::default()
+            }),
+            5 => Some(Resale {
+                stars: 5_555,
+                nanos: 118_300_000_000,
+                grams_only: true,
+                ..Default::default()
+            }),
+            _ => None,
+        },
+        released_by: (i == 3).then(|| (PeerKey::user(4), "telegramtips".into())),
         address: if chain {
             DEMO_ADDRESS.into()
         } else {

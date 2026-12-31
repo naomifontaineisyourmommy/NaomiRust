@@ -118,7 +118,7 @@ fn min_side(kind: MediaKind, step: i32) -> f32 {
 }
 
 /// Where a grid's cells go: columns, a cell's side, the left edge.
-pub(super) fn grid(width: f32, kind: MediaKind, step: i32) -> (usize, f32, f32) {
+pub(in crate::ui) fn grid(width: f32, kind: MediaKind, step: i32) -> (usize, f32, f32) {
     let (skip, left, min) = (lg(GRID_SKIP), lg(GRID_LEFT), lg(min_side(kind, step)));
     let columns = (((width - 2. * left + skip) / (min + skip)).floor() as usize).max(1);
     let side = ((width - 2. * left + skip) / columns as f32).floor() - skip;

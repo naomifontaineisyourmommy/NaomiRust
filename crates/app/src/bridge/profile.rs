@@ -91,10 +91,14 @@ pub enum Request {
     QrBackdrops,
     /// What a collectible costs, by its slug.
     Value(String),
+    /// A collectible itself, by its slug.
+    Gift(String),
     /// A person's photos.
     Photos(PeerKey),
     /// Groups in common with a person.
     Common(PeerKey),
+    /// The chats something was saved from.
+    Sublists,
     /// Who chose an answer of a poll.
     Voters {
         peer: PeerKey,
@@ -176,6 +180,8 @@ pub enum Got {
     },
     Albums(PeerKey, Vec<Album>),
     Traits(i64, Traits, Vec<enums::Document>),
+    Gift(String, Option<gifts::Gifts>),
+    Sublists(tdr_data::saved::Sublists),
     QrBackdrops(Vec<(i32, u32, u32)>),
     Value(String, Option<Value>),
     Photos(PeerKey, Vec<PhotoRef>),
@@ -286,6 +292,9 @@ pub enum Answer {
         next: bool,
     },
     Traits(i64, Arc<Traits>),
+    /// `None`: there is none, or it did not load.
+    Gift(String, Option<Box<Gift>>),
+    Sublists(Vec<DialogItem>),
     /// The id, the middle's color, the edge's.
     QrBackdrops(Vec<(i32, u32, u32)>),
     /// `None`: it is not known.
@@ -818,6 +827,8 @@ async fn received(
         | Got::Posts { .. }
         | Got::Albums(..)
         | Got::Traits(..)
+        | Got::Gift(..)
+        | Got::Sublists(..)
         | Got::QrBackdrops(..)
         | Got::Value(..)
         | Got::Photos(..)
@@ -1123,6 +1134,41 @@ pub(super) fn demo(
         Request::Traits(kind) => {
             let traits = Arc::new(super::gifts::demo_traits());
             let _ = tx.send(Update::Profile(Answer::Traits(kind, traits)));
+        }
+        Request::Sublists => {
+            let hidden = PeerKey::user(tdr_data::saved::HIDDEN_AUTHOR_ID);
+            let list = (all().filter(|d| d.kind != ChatKind::Group))
+                .take(24)
+                .enumerate()
+                .map(|(i, d)| {
+                    let mut item = d.clone();
+                    item.unread = 0;
+                    item.draft = None;
+                    item.pinned = false;
+                    item.last_read = None;
+                    item.unread_reactions = 0;
+                    item.lastseen = None;
+                    item.extra = Default::default();
+                    if item.is_saved {
+                        item.name = "My Notes".into();
+                        item.extra.notes = true;
+                    } else if i == 2 {
+                        item.peer = hidden;
+                        item.name = "Author Hidden".into();
+                        item.badge = Default::default();
+                    } else {
+                        item.last.prefix = Some("You".into());
+                    }
+                    item
+                })
+                .collect();
+            let _ = tx.send(Update::Profile(Answer::Sublists(list)));
+        }
+        Request::Gift(slug) => {
+            let list = super::gifts::demo_gifts(PeerKey::user(1), GiftsFilter::default());
+            let of = |g: &Gift| g.unique.as_ref().is_some_and(|u| u.slug == slug);
+            let found = list.into_iter().find(of).map(Box::new);
+            let _ = tx.send(Update::Profile(Answer::Gift(slug, found)));
         }
         Request::Value(slug) => {
             let value = Some(super::gifts::demo_value());

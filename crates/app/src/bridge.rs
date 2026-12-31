@@ -839,6 +839,8 @@ pub struct RowExtra {
     pub contact: bool,
     /// Marked as unread by hand.
     pub marked: bool,
+    /// "My Notes": what we wrote to Saved Messages ourselves.
+    pub notes: bool,
 }
 
 /// The second line of a community's row (`ComposeCommunityListEntryText`).
@@ -3404,6 +3406,7 @@ fn row_extra(
         archived: d.dialog.folder_id == tdr_data::ARCHIVE_FOLDER,
         contact: info.contact,
         marked: d.dialog.unread_mark,
+        notes: false,
     }
 }
 
@@ -3684,7 +3687,14 @@ pub(crate) fn message_items(
                 } else {
                     (m.out && !is_channel).then_some(m.id <= read_outbox)
                 },
-                time: present::message_time(m.date),
+                time: match fwd {
+                    // `FillDates`: a forward tells when it was sent there.
+                    Some(f) if f.original.is_some() && f.saved_date.is_some() => {
+                        present::date_and_time(f.saved_date.unwrap_or(f.date))
+                    }
+                    Some(f) if is_saved && f.date > 0 => present::date_and_time(f.date),
+                    _ => present::message_time(m.date),
+                },
                 sender,
                 author,
                 forwarded,
@@ -5320,6 +5330,55 @@ fn chat_info(store: &Storage, peer: PeerKey) -> Option<DialogItem> {
     Some(dialog_item(store, &view, &Context::load(store)))
 }
 
+/// A row of Saved Messages' chats: whom from, under it the last saved message
+/// (`Dialogs::InnerWidget::showSavedSublists`).
+fn sublist_item(
+    store: &Storage,
+    ctx: &Context,
+    row: &tdr_data::tdr_storage::PeerRow,
+    top: &MessageRow,
+) -> DialogItem {
+    let me = PeerKey::user(ctx.self_id);
+    let mut item = dialog_item(store, &community::empty_view(row.key, row.clone()), ctx);
+    let info = describe::message_info(top);
+    let forward = info.forward.as_ref();
+    let mut line = last_line_of(store, top, false);
+    line.forwarded = forward.is_some_and(|f| f.forward_of_forward);
+    let own = row.key == me;
+    line.prefix = forward.filter(|_| !own).map(|f| {
+        if f.outgoing_in_saved(me) {
+            return "You".to_string();
+        }
+        let (from, name) = if f.forward_of_forward {
+            (f.saved_from, &f.saved_from_name)
+        } else {
+            (f.from, &f.from_name)
+        };
+        match from {
+            Some(from) => short_name(store, from, ctx.self_id),
+            None => name.clone().unwrap_or_default(),
+        }
+    });
+    line.prefix.take_if(|name| name.is_empty());
+    item.last = line;
+    item.last_read = None;
+    item.time = present::dialogs_date(top.date, chrono::Local::now());
+    item.draft = None;
+    item.unread = 0;
+    item.pinned = false;
+    item.lastseen = None;
+    item.unread_reactions = 0;
+    item.extra = RowExtra::default();
+    if own {
+        item.name = "My Notes".into();
+        item.extra.notes = true;
+    } else if row.key == PeerKey::user(tdr_data::saved::HIDDEN_AUTHOR_ID) {
+        item.name = "Author Hidden".into();
+        item.badge = PeerBadge::None;
+    }
+    item
+}
+
 /// `ChooseRecipientBoxController`'s list: every chat we can write to, Saved
 /// Messages first.
 fn forward_targets(store: &Storage, folders: &Folders) -> anyhow::Result<ForwardTargets> {
@@ -5395,6 +5454,11 @@ enum Shown {
 /// The "root" of what was saved from a chat: there is no message for it.
 pub fn saved_root(from: PeerKey) -> i32 {
     -1000 - (from.id.unsigned_abs() % 1_000_000_000) as i32
+}
+
+/// A thread's root that is no message: it stands for a chat ([`saved_root`]).
+pub fn is_saved_root(root: i32) -> bool {
+    root <= -1000
 }
 
 /// A page of a thread.
@@ -10385,8 +10449,14 @@ pub fn start_demo(
                 Command::OpenSaved { from } => {
                     let me = PeerKey::user(3);
                     let root = saved_root(from);
-                    let messages: Vec<MessageItem> =
+                    let mut messages: Vec<MessageItem> =
                         history.iter().rev().take(4).rev().cloned().collect();
+                    // From others they are forwards with their own time.
+                    for (i, m) in messages.iter_mut().enumerate().filter(|_| from != me) {
+                        m.original = Some((from, m.id));
+                        let ago = [500, 30, 12, 3][i % 4] * 86_400;
+                        m.time = present::date_and_time(present::server_now() as i32 - ago);
+                    }
                     let count = messages.len() as i32;
                     let _ = up_tx.send(Update::ThreadCount {
                         peer: me,

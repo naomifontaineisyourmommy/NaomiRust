@@ -17,10 +17,9 @@ use resvg::tiny_skia::{
 use tdr_data::profile::ShareEmoji;
 use tdr_data::tdr_storage::PeerKey;
 
-use super::gifts::behind;
 use crate::bridge::profile::{ProfileKey, Request};
 use crate::icons::Icon;
-use crate::round_overlay::{draw_text, text_metrics};
+use crate::round_overlay::{draw_text_sharp, text_metrics};
 use crate::scale::{self, lg, px};
 use crate::toast::ToastIcon;
 use crate::ui::MainView;
@@ -253,8 +252,8 @@ fn paint_name(out: &mut Pixmap, look: &Look, l: &Layout, ink: u32, k: f32) {
     let mut line_top = from + (band - lines.len() as f32 * height) / 2.;
     for line in &lines {
         let wide = text_metrics(line, size).0;
-        let at = Transform::from_translate(left + (w - wide) / 2., line_top + ascent);
-        draw_text(out, line, size, &fill(ink, 1.), at);
+        let at = (left + (w - wide) / 2., line_top + ascent);
+        draw_text_sharp(out, line, size, &fill(ink, 1.), at);
         line_top += height;
     }
 }
@@ -638,6 +637,28 @@ impl MainView {
         self.layers.show_layer(LayerBox::Qr(peer));
     }
 
+    /// Our own code, from Settings: the profile may not be known yet.
+    pub(in crate::ui) fn open_my_qr(&mut self) {
+        let Some(me) = self.me_peer() else { return };
+        self.info.qr_for = Some(me);
+        self.watch_profiles();
+        self.show_waiting_qr();
+    }
+
+    /// The profile a code waits for is here.
+    pub(super) fn show_waiting_qr(&mut self) {
+        let Some(peer) = self.info.qr_for else { return };
+        if let Some(view) = self.info.views.get(&ProfileKey::of(peer)) {
+            let named = !view.info.usernames.is_empty();
+            self.info.qr_for = None;
+            if named {
+                self.open_qr(peer);
+            } else {
+                self.show_toast("Set a username to have a QR code.", None);
+            }
+        }
+    }
+
     /// The link, the name and the theme of a profile's code.
     fn qr_look(&self, peer: PeerKey) -> Option<(Look, Around)> {
         let view = self.info.views.get(&ProfileKey::of(peer))?;
@@ -753,7 +774,17 @@ impl MainView {
             )
         };
         let whole = |d: gpui::Canvas<()>| d.absolute().top_0().left_0().size_full();
-        let picture = |image: Option<Arc<RenderImage>>| behind(image);
+        // On whole pixels, or its text is blurred.
+        let picture = |image: Option<Arc<RenderImage>>| {
+            whole(canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    if let Some(image) = image {
+                        crate::vector::paint_whole(image, device_origin(bounds), window);
+                    }
+                },
+            ))
+        };
 
         let button =
             |id: &'static str,
@@ -808,7 +839,7 @@ impl MainView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::qr_released))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::qr_released))
             .child(whole(field))
-            .children(picture(card))
+            .child(picture(card))
             .child(whole(code))
             .child(close.top(px(BUTTON_SKIP)).right(px(BUTTON_SKIP)))
             .child(copy.bottom(px(BUTTON_SKIP)).left(px(BUTTON_SKIP)))

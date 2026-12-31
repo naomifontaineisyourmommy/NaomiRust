@@ -73,8 +73,6 @@ const EXPLANATION_TITLE_SKIP: f32 = 4.;
 const EXPLANATION_CLOSE: f32 = 20.;
 /// `historyPagePreview.padding`.
 const PAGE_PADDING: [f32; 4] = [10., 5., 7., 7.];
-/// The time and the ticks at the bubble's corner (`skipBlockWidth`).
-const INFO_WIDTH: f32 = 80.;
 /// `kRollDuration`, the segments and amplitudes of a wrong answer.
 const ROLL_MS: f32 = 400.;
 /// `pollOptionsLimit`.
@@ -155,6 +153,9 @@ pub(super) struct PollPlan {
     has_selected: bool,
     explained: bool,
     can_add: bool,
+    /// The room of the time at the bubble's corner (`skipBlockWidth`), when the poll
+    /// is at its bottom.
+    pub(super) info: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -272,7 +273,7 @@ impl PollPlan {
         let line = line_height();
         let votes = votes_text(poll, poll.total_voters, false);
         let width = |t: &str, bold: FontWeight| text_width(window, t, FONT, bold).ceil();
-        let overlaps = |w: f32| (inner + w) / 2. > inner - lg(INFO_WIDTH);
+        let overlaps = |w: f32| self.info > 0. && (inner + w) / 2. > inner - self.info;
         let kind = if compact {
             Kind::Passive
         } else if self.waits && !self.admin && !self.can_send() {
@@ -481,7 +482,7 @@ impl PollPlan {
     }
 
     fn votes_width(&self, a: &PollAnswerView, window: &Window) -> f32 {
-        let n = a.recent.len().min(VOTERS);
+        let n = a.recent.len();
         let pics = if n > 0 {
             lg(VOTERS_SKIP) + lg(ANSWER_VOTER) + (n - 1) as f32 * lg(ANSWER_VOTER_STEP)
         } else {
@@ -610,6 +611,7 @@ impl MainView {
                 && !poll.closed
                 && !forwarded
                 && poll.answers.len() < MAX_ANSWERS,
+            info: 0.,
             poll: Rc::new(poll.clone()),
         }
     }
@@ -766,7 +768,7 @@ impl MainView {
         let bubble = if out { p.msg_out_bg } else { p.msg_in_bg };
         let y = lay.subtitle + ((line - lg(VOTER)) / 2.).round();
         root = root.children(self.voter_pictures(
-            &poll.recent,
+            &poll.recent[..poll.recent.len().min(VOTERS)],
             (left + sub_w + lg(VOTERS_SKIP), y),
             (VOTER, VOTER_STEP),
             bubble,
@@ -1173,7 +1175,6 @@ impl MainView {
         (size, step): (f32, f32),
         bubble: Color,
     ) -> Vec<AnyElement> {
-        let peers = &peers[..peers.len().min(VOTERS)];
         let unknown: Vec<PeerKey> = (peers.iter().copied())
             .filter(|p| self.chat_item(*p).is_none() && self.polls.known.borrow_mut().insert(*p))
             .collect();
@@ -1927,6 +1928,7 @@ mod tests {
             has_selected: false,
             explained: false,
             can_add: false,
+            info: 80.,
             poll: Rc::new(poll),
         }
     }
