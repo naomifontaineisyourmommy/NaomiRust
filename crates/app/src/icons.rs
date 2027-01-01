@@ -252,6 +252,8 @@ pub enum Icon {
     /// The rating (`level*`, `infoRating*`): a level's shape, by its place.
     Level(u8),
     LevelWarning,
+    /// `levelNegativeBubble`.
+    LevelWarningLarge,
     RatingCrown,
     RatingGifts,
     RatingUsers,
@@ -649,6 +651,7 @@ impl Icon {
                 _ => svg_bytes!("levels__level90_inner", 26, 26),
             },
             Icon::LevelWarning => svg_bytes!("levels__level_warning", 18, 18),
+            Icon::LevelWarningLarge => svg_bytes!("levels__level_warning", 28, 28),
             Icon::RatingCrown => svg_bytes!("limits__filled_rating_crown", 24, 24),
             Icon::RatingGifts => svg_bytes!("menu__rating_gifts", 24, 24),
             Icon::RatingUsers => svg_bytes!("menu__users_stars", 24, 24),

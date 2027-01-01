@@ -593,6 +593,20 @@ impl MainView {
                 div()
                     .id("menu-set-status")
                     .cursor_pointer()
+                    .when(
+                        self.button_hovered.as_ref().map(|id| id.as_ref())
+                            == Some("menu-set-status"),
+                        |d| d.underline(),
+                    )
+                    .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                        const ID: &str = "menu-set-status";
+                        if *over {
+                            this.button_hovered = Some(ID.into());
+                        } else if this.button_hovered.as_ref().map(|id| id.as_ref()) == Some(ID) {
+                            this.button_hovered = None;
+                        }
+                        cx.notify();
+                    }))
                     .on_click(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
                         this.change_status(super::status_panel::StatusSpot::Menu, window, cx);

@@ -60,8 +60,13 @@ pub(super) struct TextPress {
     hit: Hit,
 }
 
+/// The text, from which to which width, and what it came to.
+type Narrow = (Rc<Measured>, (u32, u32), f32);
+
 #[derive(Default)]
 pub(super) struct TextUi {
+    /// How wide texts beside media that narrows them are (`narrow_width`).
+    narrow: std::cell::RefCell<HashMap<TextKey, Narrow>>,
     pub(super) cache: std::cell::RefCell<HashMap<TextKey, RichEntry>>,
     selection: Option<TextSelection>,
     hover: Option<(TextKey, u16)>,
@@ -122,16 +127,24 @@ enum LocalLink {
     EmojiSet(String),
     /// `t.me/addstyle/<slug>`: an AI style's preview (`PreviewAiToneBox`).
     AiStyle(String),
+    /// `t.me/nft/<slug>`: a collectible gift (`ResolveUniqueGift`).
+    Gift(String),
 }
 
-/// `addstyle`'s slug in its original case (`[a-zA-Z0-9._]+`).
-fn style_slug(url: &str) -> Option<String> {
+/// `addstyle`'s or `nft`'s slug in its original case (`[a-zA-Z0-9._-]+`).
+fn slug_of(url: &str, what: &str) -> Option<String> {
     let lower = url.to_ascii_lowercase();
-    let at = if let Some(query) = lower.strip_prefix("tg://addstyle?") {
+    let at = if let Some(query) = lower
+        .strip_prefix("tg://")
+        .and_then(|rest| rest.strip_prefix(what))
+        .and_then(|rest| rest.strip_prefix('/').unwrap_or(rest).strip_prefix('?'))
+    {
         let offset = url.len() - query.len();
-        query.find("slug=")? + offset + "slug=".len()
+        let start = (query.match_indices("slug=").map(|(i, _)| i))
+            .find(|i| *i == 0 || query.as_bytes()[i - 1] == b'&')?;
+        start + offset + "slug=".len()
     } else {
-        let marker = "/addstyle/";
+        let marker = &format!("/{what}/");
         let rest = lower
             .strip_prefix("https://")
             .or_else(|| lower.strip_prefix("http://"))
@@ -147,7 +160,7 @@ fn style_slug(url: &str) -> Option<String> {
     };
     let slug: String = url[at..]
         .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_')
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
         .collect();
     (!slug.is_empty()).then_some(slug)
 }
@@ -159,8 +172,11 @@ fn is_username(s: &str) -> bool {
 }
 
 fn local_link(url: &str) -> Option<LocalLink> {
-    if let Some(slug) = style_slug(url) {
+    if let Some(slug) = slug_of(url, "addstyle") {
         return Some(LocalLink::AiStyle(slug));
+    }
+    if let Some(slug) = slug_of(url, "nft") {
+        return Some(LocalLink::Gift(slug));
     }
     let lower = url.to_ascii_lowercase();
     if let Some(query) = lower.strip_prefix("tg://addemoji?") {
@@ -219,6 +235,7 @@ const RESERVED: &[&str] = &[
     "addstickers",
     "addemoji",
     "addstyle",
+    "nft",
     "addtheme",
     "addlist",
     "share",
@@ -373,6 +390,49 @@ impl MainView {
 
     /// [`Self::rich_layout`] of a message: `flush_top` when nothing in the
     /// bubble is over the text (`Measured::layout_flush`).
+    /// `Message::bubbleTextualWidth`: from `least` up to `full`, the narrowest the text
+    /// can be with no more than six lines; `full` when it is a longer one.
+    pub(super) fn narrow_width(
+        &self,
+        key: TextKey,
+        measured: &Rc<Measured>,
+        (least, full): (f32, f32),
+    ) -> f32 {
+        if least >= full {
+            return full;
+        }
+        let mut cache = self.text_ui.narrow.borrow_mut();
+        let size = (least.to_bits(), full.to_bits());
+        if let Some((m, s, width)) = cache.get(&key)
+            && Rc::ptr_eq(m, measured)
+            && *s == size
+        {
+            return *width;
+        }
+        let view = View::default();
+        let most = 6. * crate::scale::font(super::FONT_SIZE).height + 0.5;
+        let fits = |w: f32| measured.layout_flush(w, (0., 0.), true, &view).height <= most;
+        let width = if !fits(full) {
+            full
+        } else {
+            let (mut left, mut right) = (least.ceil() as i32, full.ceil() as i32);
+            while left < right {
+                let middle = left + (right - left) / 2;
+                if fits(middle as f32) {
+                    right = middle;
+                } else {
+                    left = middle + 1;
+                }
+            }
+            (right as f32).min(full)
+        };
+        if cache.len() > 200 {
+            cache.clear();
+        }
+        cache.insert(key, (measured.clone(), size, width));
+        width
+    }
+
     pub(super) fn rich_layout_flush(
         &self,
         key: TextKey,
@@ -947,6 +1007,10 @@ impl MainView {
                 self.open_emoji_set_box(tdr_data::emoji_sets::SetRef::ShortName(name));
             }
             Some(LocalLink::AiStyle(slug)) => self.open_ai_tone_preview(slug),
+            Some(LocalLink::Gift(slug)) => {
+                let chat = self.selected.unwrap_or(PeerKey::user(0));
+                self.ask_gift(slug, chat);
+            }
             None if !crate::links::allowed(url) => {
                 self.show_toast("Telegram can't open this link.", None);
                 cx.notify();
@@ -973,6 +1037,13 @@ mod tests {
             Some(LocalLink::AiStyle("Zen.2".into()))
         );
         assert_eq!(local_link("https://example.com/addstyle/x"), None);
+        for url in [
+            "https://t.me/nft/SwagBag-12?x",
+            "tg://nft?slug=SwagBag-12&y=1",
+        ] {
+            assert_eq!(local_link(url), Some(LocalLink::Gift("SwagBag-12".into())));
+        }
+        assert_eq!(local_link("https://t.me/nft/"), None);
     }
 
     #[test]

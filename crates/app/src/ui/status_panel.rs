@@ -17,24 +17,22 @@ use gpui::{
 use tdr_data::emoji_sets::{SetRef, StatusChoice, StatusLists};
 use tdr_data::tdr_storage::PeerKey;
 
+use super::emoji_panel::{self as panel, ListLayout};
 use super::info::words::{self, Lines, Run};
 use super::layers::LayerBox;
-use super::{MainView, c, text_width_emoji};
+use super::{Area, MainView, c, text_width_emoji};
 use crate::bridge::{Command, EmojiSet, PeerBadge};
 use crate::icons::{Icon, icon};
 use crate::popup_menu::{Entry as MenuEntry, MenuAction, PopupMenu};
 use crate::scale::{self, lg, px};
 
-/// `emojiPanWidth`, `emojiPanMinHeight`, `emojiPanRadius`.
-const WIDTH: f32 = 345.;
-const HEIGHT: f32 = 405.;
-const MIN_HEIGHT: f32 = 278.;
-const RADIUS: f32 = 8.;
-const CELL: f32 = 40.;
-const COLUMNS: usize = 8;
-const HEADER: f32 = 33.;
-const SEARCH: f32 = 33.;
-const SEARCH_TOP: f32 = 8.;
+/// `emojiPanMinHeight` with the footer over the list and the round corners under it;
+/// half of it at least.
+const HEIGHT: f32 = panel::FOOTER + panel::PAN_MIN_HEIGHT + RADIUS;
+const MIN_HEIGHT: f32 = panel::FOOTER + panel::PAN_MIN_HEIGHT / 2. + RADIUS;
+const RADIUS: f32 = panel::PAN_RADIUS;
+/// `kLimitFirstRow`.
+const FIRST_ROW: usize = 8;
 const MARGIN: f32 = 8.;
 const SHOW_MS: f32 = 200.;
 const HIDE_MS: f32 = 120.;
@@ -81,11 +79,67 @@ pub(super) struct StatusUi {
     flight: Option<Flight>,
     spots: Spots,
     cells: Rc<RefCell<HashMap<Option<i64>, Bounds<Pixels>>>>,
-    scroll: ScrollHandle,
+    pub(super) scroll: ScrollHandle,
     search: Option<Entity<crate::text_input::TextInput>>,
     query: String,
     over: StdCell<Option<usize>>,
     about: Option<StatusBox>,
+    tabs: RefCell<Tabs>,
+}
+
+/// The footer (`StickersListFooter`), which stands over the list here.
+#[derive(Default)]
+struct Tabs {
+    /// The section shown, and where its mark slides from.
+    shown: usize,
+    from: Option<(f32, Instant)>,
+    scroll: f32,
+    /// The icons go so that the shown one is in the middle.
+    moving: Option<(f32, f32, Instant)>,
+}
+
+impl Tabs {
+    fn left(section: usize) -> f32 {
+        lg(panel::ICON_SKIP) + section as f32 * lg(panel::ICON_WIDTH)
+    }
+
+    fn part(at: Instant, ms: f32) -> f32 {
+        (at.elapsed().as_secs_f32() * 1000. / ms).min(1.)
+    }
+
+    /// Where the mark is now, before the icons' own shift.
+    fn mark(&self) -> f32 {
+        let to = Self::left(self.shown);
+        let Some((from, at)) = self.from else {
+            return to;
+        };
+        let t = Self::part(at, panel::SELECTION_MS);
+        if t < 1. {
+            crate::repaint::after_ms(8);
+        }
+        crate::anim::mix(from, to, crate::anim::ease_out_circ(t))
+    }
+
+    /// The list shows `section` of `count` in a panel `width` wide.
+    fn follow(&mut self, section: usize, count: usize, width: f32) {
+        let most = (Self::left(count) + lg(panel::ICON_SKIP) - width).max(0.);
+        if section != self.shown {
+            self.from = Some((self.mark(), Instant::now()));
+            self.shown = section;
+            let middle = Self::left(section) + lg(panel::ICON_WIDTH) / 2. - width / 2.;
+            self.moving = Some((self.scroll, middle.clamp(0., most), Instant::now()));
+        }
+        if let Some((from, to, at)) = self.moving {
+            let t = Self::part(at, panel::ICON_MOVE_MS);
+            self.scroll = crate::anim::mix(from, to, t);
+            if t < 1. {
+                crate::repaint::after_ms(8);
+            } else {
+                self.moving = None;
+            }
+        }
+        self.scroll = self.scroll.clamp(0., most);
+    }
 }
 
 impl StatusUi {
@@ -100,7 +154,17 @@ impl StatusUi {
     }
 }
 
+/// What a tab shows.
+#[derive(Clone, Copy)]
+enum Tab {
+    Recent,
+    Collectibles,
+    /// A set's emoji.
+    Set(i64),
+}
+
 struct Section {
+    tab: Tab,
     title: Option<String>,
     cells: Vec<Option<i64>>,
 }
@@ -109,14 +173,11 @@ struct Section {
 /// recent and the usual, each once.
 fn first_section(lists: &StatusLists, current: Option<i64>) -> Vec<Option<i64>> {
     let mut seen = HashSet::new();
-    let colored = lists.colored.iter().take(COLUMNS - 1);
+    let colored = lists.colored.iter().take(FIRST_ROW - 1);
     let mut list: Vec<i64> = (colored.chain(&lists.recent).chain(&lists.defaults).copied())
         .filter(|id| seen.insert(*id))
         .collect();
-    let owned = |id: i64| lists.collectibles.iter().any(|c| c.document() == id);
-    if let Some(id) = current.filter(|id| !seen.contains(id) && !owned(*id)) {
-        list.insert(0, id);
-    }
+    list.extend(current.filter(|id| !seen.contains(id)));
     std::iter::once(None)
         .chain(list.into_iter().map(Some))
         .collect()
@@ -194,6 +255,7 @@ impl MainView {
         self.status
             .scroll
             .set_offset(point(gpui::px(0.), gpui::px(0.)));
+        *self.status.tabs.borrow_mut() = Tabs::default();
         let field = match &self.status.search {
             Some(field) => field.clone(),
             None => {
@@ -268,11 +330,13 @@ impl MainView {
         let lists = &self.status.lists;
         let first = first_section(lists, current);
         let mut sections = vec![Section {
+            tab: Tab::Recent,
             title: None,
             cells: first,
         }];
         if !lists.collectibles.is_empty() {
             sections.push(Section {
+                tab: Tab::Collectibles,
                 title: Some("Collectibles".into()),
                 cells: (lists.collectibles.iter())
                     .map(|c| Some(c.document()))
@@ -281,6 +345,7 @@ impl MainView {
         }
         let sets = self.emoji_panel.sets.iter().filter(|s| s.installed);
         sections.extend(sets.map(|s| Section {
+            tab: Tab::Set(s.icon()),
             title: Some(s.title().to_string()),
             cells: s.emoji.iter().copied().map(Some).collect(),
         }));
@@ -301,7 +366,11 @@ impl MainView {
             .take(FOUND_LIMIT)
             .copied()
             .collect();
-        vec![Section { title: None, cells }]
+        vec![Section {
+            tab: Tab::Recent,
+            title: None,
+            cells,
+        }]
     }
 
     /// The panel, over everything but the menus.
@@ -343,14 +412,14 @@ impl MainView {
         let p = self.palette();
         let view = window.viewport_size();
         let (vw, vh) = (f32::from(view.width), f32::from(view.height));
-        let w = lg(WIDTH).min(vw - 2. * lg(MARGIN));
+        let w = lg(panel::PAN_WIDTH).min(vw - 2. * lg(MARGIN));
         // `EmojiStatusPanel::show`: under the status, a little to its right.
         let badge_w = f32::from(spot.size.width);
         let right = f32::from(spot.left()) + 3. * badge_w;
         let left = (right - w).clamp(lg(MARGIN), (vw - w - lg(MARGIN)).max(lg(MARGIN)));
         let line = f32::from(scale::font(13.).line_height());
-        let top = f32::from(spot.bottom()) - (line / 2.).floor() + lg(MARGIN);
-        let h = (vh - top - lg(MARGIN)).clamp(lg(MIN_HEIGHT) / 2., lg(HEIGHT));
+        let top = f32::from(spot.bottom()) - (line / 2.).floor() + lg(panel::PAN_MARGIN);
+        let h = (vh - top - lg(MARGIN)).clamp(lg(MIN_HEIGHT), lg(HEIGHT));
         let top = top.min(vh - h - lg(MARGIN)).max(lg(MARGIN));
         let grown = crate::anim::ease_out_circ(shown);
         let shown_h = match open.hiding {
@@ -359,67 +428,75 @@ impl MainView {
         };
 
         let sections = self.status_sections(cx);
-        let size_cell = ((w - 2. * lg(MARGIN)) / COLUMNS as f32)
-            .floor()
-            .min(lg(CELL));
-        let pad = ((w - size_cell * COLUMNS as f32) / 2.).floor();
-        let head = lg(SEARCH_TOP) + lg(SEARCH) + lg(6.);
+        let searching = !self.status.query.trim().is_empty();
+        let list_w = Self::emoji_list_width(w);
+        let head = lg(panel::FOOTER);
+        let list_h = (h - head - lg(RADIUS)).max(0.);
+        let counts: Vec<(usize, bool)> = sections.iter().map(|s| (s.cells.len(), false)).collect();
+        let layout = ListLayout::new(list_w, &counts, list_h);
         let scrolled = -f32::from(self.status.scroll.offset().y);
         let (from, to) = (scrolled - h, scrolled + 2. * h);
-        let mut content = div().relative().w(gpui::px(w));
-        let mut y = 0.;
-        let current = match self.own_status(cx) {
-            PeerBadge::Status { id, .. } => Some(id),
-            _ => None,
-        };
+        let mut content = div()
+            .relative()
+            .w(gpui::px(list_w))
+            .h(gpui::px(layout.height));
         let status_fg: gpui::Hsla = c(self.badge_colors(false).status).into();
         let mut number = 0;
         for (s, section) in sections.iter().enumerate() {
-            if let Some(title) = &section.title {
-                if y + lg(HEADER) > from && y < to {
-                    content = content.child(
-                        div()
-                            .absolute()
-                            .left(px(14.))
-                            .top(gpui::px(y + lg(10.)))
-                            .w(gpui::px(w - lg(28.)))
-                            .text_size(scale::font(13.).size)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c(p.emoji_pan_header_fg))
-                            .child(crate::one_line::one_line(title.clone())),
-                    );
-                }
-                y += lg(HEADER);
+            let top = layout.sections[s].top;
+            if let Some(title) = &section.title
+                && top + lg(panel::HEADER) > from
+                && top < to
+            {
+                content = content.child(
+                    div()
+                        .absolute()
+                        .left(gpui::px(lg(panel::HEADER_LEFT) - lg(RADIUS)))
+                        .top(gpui::px(top + lg(panel::HEADER_TOP)))
+                        .w(gpui::px(list_w - lg(panel::HEADER_LEFT)))
+                        .text_size(scale::font(13.).size)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(p.emoji_pan_header_fg))
+                        .child(crate::one_line::one_line(title.clone())),
+                );
             }
             for (i, cell) in section.cells.iter().enumerate() {
                 number += 1;
-                let cell_top = y + (i / COLUMNS) as f32 * size_cell;
-                if cell_top + size_cell < from || cell_top > to {
+                let rect = layout.emoji_rect(s, i);
+                let (cell_top, side) = (f32::from(rect.top()), f32::from(rect.size.height));
+                if cell_top + side < from || cell_top > to {
                     continue;
                 }
-                let cell_left = pad + (i % COLUMNS) as f32 * size_cell;
-                content = content.child(self.status_cell(
-                    (number, *cell),
-                    (cell_left, cell_top, size_cell),
-                    s == 0 && *cell == current,
-                    status_fg,
-                    window,
-                    cx,
-                ));
+                content =
+                    content.child(self.status_cell((number, *cell), rect, status_fg, window, cx));
             }
-            y += section.cells.len().div_ceil(COLUMNS) as f32 * size_cell;
         }
-        let content = content.h(gpui::px(y + lg(MARGIN)));
+        let shown_section = layout.section_at(scrolled);
+        let footer = {
+            let mut tabs = self.status.tabs.borrow_mut();
+            if !searching {
+                tabs.follow(shown_section, sections.len(), w);
+            }
+            let tops: Vec<f32> = layout.sections.iter().map(|s| s.top).collect();
+            let list = if searching {
+                Vec::new()
+            } else {
+                sections.iter().map(|s| s.tab).zip(tops).collect()
+            };
+            self.status_tabs(&tabs, list, w, window, cx)
+        };
         let search = self.status.search.clone().map(|field| {
             let focus = field.clone();
             div()
                 .id("status-search")
                 .absolute()
-                .left(px(MARGIN))
-                .right(px(MARGIN))
-                .top(px(SEARCH_TOP))
-                .h(px(SEARCH))
-                .rounded(px(SEARCH / 2.))
+                .left(px(panel::SEARCH_MARGIN[0]))
+                .w(gpui::px(
+                    list_w - lg(panel::SEARCH_MARGIN[0]) - lg(panel::SEARCH_MARGIN[2]),
+                ))
+                .top(px(panel::SEARCH_MARGIN[1]))
+                .h(px(panel::SEARCH_HEIGHT))
+                .rounded(px(panel::SEARCH_HEIGHT / 2.))
                 .bg(c(p.window_bg_over))
                 .flex()
                 .items_center()
@@ -431,7 +508,7 @@ impl MainView {
                 .child(
                     div()
                         .flex_none()
-                        .size(px(SEARCH))
+                        .size(px(panel::SEARCH_HEIGHT))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -461,17 +538,38 @@ impl MainView {
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .id("status-scroll")
+                    .id("status-scroll-area")
+                    .absolute()
+                    .left(px(RADIUS))
+                    .top(gpui::px(head))
+                    .w(gpui::px(w - lg(RADIUS)))
+                    .h(gpui::px(list_h))
+                    .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                        this.area_hovered(Area::Status, *over, cx);
+                    }))
+                    .on_scroll_wheel(cx.listener(|this, _, _, cx| {
+                        this.scrolled(Area::Status, cx);
+                    }))
+                    .child(
+                        div()
+                            .id("status-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.status.scroll)
+                            .child(content.children(search)),
+                    )
+                    .children(self.render_scrollbar(Area::Status, cx)),
+            )
+            .child(footer)
+            .children([head, head + list_h - lg(1.)].map(|top| {
+                div()
                     .absolute()
                     .left_0()
-                    .top(gpui::px(head))
+                    .top(gpui::px(top))
                     .w_full()
-                    .h(gpui::px((shown_h - head).max(0.)))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.status.scroll)
-                    .child(content),
-            )
-            .children(search);
+                    .h(px(1.))
+                    .bg(c(p.shadow_fg))
+            }));
         Some(
             div()
                 .absolute()
@@ -492,11 +590,98 @@ impl MainView {
         )
     }
 
+    /// The icons of the sections: a click shows its section.
+    fn status_tabs(
+        &self,
+        tabs: &Tabs,
+        list: Vec<(Tab, f32)>,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette();
+        let (single, high) = (lg(panel::ICON_WIDTH), lg(panel::FOOTER));
+        let area = lg(panel::ICON_AREA);
+        let count = list.len();
+        let mark = (count > 0).then(|| {
+            div()
+                .absolute()
+                .left(gpui::px(
+                    tabs.mark() - tabs.scroll + ((single - area) / 2.).floor(),
+                ))
+                .top(gpui::px(((high - area) / 2.).floor()))
+                .size(gpui::px(area))
+                .rounded(px(RADIUS))
+                .bg(c(p.window_bg_over))
+        });
+        let text_fg: gpui::Hsla = c(p.window_fg).into();
+        let icons = list.into_iter().enumerate().map(|(i, (tab, top))| {
+            let color = if i == tabs.shown {
+                p.emoji_sub_icon_fg_active
+            } else {
+                p.emoji_icon_fg
+            };
+            let glyph = match tab {
+                Tab::Recent => icon(Icon::EmojiRecent, color, window).into_any_element(),
+                Tab::Collectibles => icon(Icon::MenuUnique, color, window).into_any_element(),
+                Tab::Set(id) => {
+                    let device = crate::custom_emoji::size_large();
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            crate::custom_emoji::paint(id, bounds.origin, device, text_fg, window);
+                        },
+                    )
+                    .size(gpui::px(device as f32 / scale::get()))
+                    .into_any_element()
+                }
+            };
+            div()
+                .id(("status-tab", i))
+                .absolute()
+                .left(gpui::px(Tabs::left(i) - tabs.scroll))
+                .top_0()
+                .w(gpui::px(single))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .child(glyph)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let to = point(gpui::px(0.), gpui::px(-top));
+                    this.status.scroll.set_offset(to);
+                    this.scrolled(Area::Status, cx);
+                    cx.notify();
+                }))
+        });
+        div()
+            .id("status-tabs")
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(gpui::px(width))
+            .h(gpui::px(high))
+            .rounded_t(px(RADIUS))
+            .overflow_hidden()
+            .children(mark)
+            .children(icons)
+            .on_scroll_wheel(cx.listener(|this, e: &gpui::ScrollWheelEvent, window, cx| {
+                cx.stop_propagation();
+                let d = e.delta.pixel_delta(window.line_height());
+                let by = if d.x.abs() > d.y.abs() { d.x } else { d.y };
+                let mut tabs = this.status.tabs.borrow_mut();
+                tabs.moving = None;
+                tabs.scroll = (tabs.scroll - f32::from(by)).max(0.);
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
     fn status_cell(
         &self,
         (number, cell): (usize, Option<i64>),
-        (left, top, side): (f32, f32, f32),
-        chosen: bool,
+        rect: Bounds<Pixels>,
         color: gpui::Hsla,
         window: &Window,
         cx: &mut Context<Self>,
@@ -523,11 +708,10 @@ impl MainView {
         div()
             .id(("status-cell", number))
             .absolute()
-            .left(gpui::px(left))
-            .top(gpui::px(top))
-            .size(gpui::px(side))
-            .rounded(px(RADIUS))
-            .when(over || chosen, |d| d.bg(c(p.window_bg_over)))
+            .left(rect.left())
+            .top(rect.top())
+            .w(rect.size.width)
+            .h(rect.size.height)
             .flex()
             .items_center()
             .justify_center()
@@ -544,7 +728,21 @@ impl MainView {
                 .left_0()
                 .size_full(),
             )
-            .child(picture)
+            .when(over, |d| {
+                let (w, h) = (lg(panel::AREA.0), lg(panel::AREA.1));
+                let middle = |all: Pixels, own: f32| ((f32::from(all) - own) / 2.).floor();
+                d.child(
+                    div()
+                        .absolute()
+                        .left(gpui::px(middle(rect.size.width, w)))
+                        .top(gpui::px(middle(rect.size.height, h)))
+                        .w(gpui::px(w))
+                        .h(gpui::px(h))
+                        .rounded(px(RADIUS))
+                        .bg(c(p.window_bg_over)),
+                )
+            })
+            .child(div().relative().child(picture))
             .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                 if *over {
                     this.status.over.set(Some(number));
@@ -896,6 +1094,6 @@ mod tests {
         let ids = |current| first_section(&lists, current);
         assert_eq!(ids(None), [None, Some(1), Some(2), Some(3), Some(4)]);
         assert_eq!(ids(Some(3)), ids(None));
-        assert_eq!(ids(Some(9))[..2], [None, Some(9)]);
+        assert_eq!(ids(Some(9)).last(), Some(&Some(9)));
     }
 }

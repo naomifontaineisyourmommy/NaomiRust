@@ -29,7 +29,6 @@ const SHIFT: (f32, f32) = (-4., -4.);
 /// The box: `boxWideWidth`, its bubble, its bar, its features.
 const BOX: f32 = 364.;
 const SIDE: f32 = 24.;
-const BUBBLE_TOP: f32 = 40.;
 const BUBBLE_H: f32 = 32.;
 /// `starRatingBubble`: the tail with its round tip, the paddings, the skips before the
 /// number and after it, the fonts.
@@ -49,11 +48,19 @@ const TILT: f32 = 150.;
 const BOUNCE: f32 = 200.;
 const SETTLE: f32 = 150.;
 const BOUNCE_ANGLE: f32 = 0.04;
-const BAR_TOP: f32 = 119.;
 const BAR_H: f32 = 28.;
 const BAR_RADIUS: f32 = 5.;
 const BAR_TEXT: f32 = 11.;
-const TITLE_TOP: f32 = 162.;
+/// What the box leaves over the bubble's row, how much the bubble leans at most
+/// (`kNarrowTilt`), the skips round it (`boostBubble.skip`, `premiumLineTextSkip`).
+const TOP: f32 = 8.;
+const LEAN: f32 = 0.26;
+const SKIP: f32 = 5.;
+const LINE_SKIP: f32 = 11.;
+/// `boostTextSkip`, `boostBottomSkip`, half of `boostTitleSkip`.
+const TEXT_SKIP: f32 = 5.;
+const BOTTOM_SKIP: f32 = 6.;
+const TITLE_SKIP: f32 = 15.;
 const FEATURE_LEFT: f32 = 46.;
 
 /// `SelectShape`: the last of the thresholds the level has reached.
@@ -135,6 +142,23 @@ fn rotation(ms: f32, tilt: f32) -> f32 {
     }
 }
 
+/// `BubbleWidget::resizeToBubble`: where a bubble `width` wide and the bar under it
+/// stand: the row has room for the bubble that leans.
+fn tops(width: f32) -> (f32, f32) {
+    let height = BUBBLE_H + TAIL.1;
+    let radius = width.min(BUBBLE_H) / 2.;
+    let travel = (width - radius) * LEAN.sin();
+    let above = (travel - (height - radius) * (1. - LEAN.cos())).ceil();
+    let under = (travel + radius - (radius + TAIL.1) * LEAN.cos()).ceil();
+    let bubble = TOP + above.max(SKIP);
+    (bubble, bubble + height + under.max(SKIP) + LINE_SKIP)
+}
+
+/// "in 2 days": when the points are counted, at least a day.
+fn days_left(date: i32, now: i32) -> i32 {
+    (date.saturating_sub(now).saturating_add(43_200) / 86_400).max(1)
+}
+
 impl MainView {
     /// The badge, standing at the start of the status line.
     pub(super) fn rating_badge(
@@ -195,6 +219,7 @@ impl MainView {
                 cx.listener(|_, _, _, cx| cx.stop_propagation()),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
+                this.info.rating_ahead = None;
                 this.layers.show_layer(LayerBox::Rating(peer));
                 cx.notify();
             }))
@@ -212,10 +237,19 @@ impl MainView {
         let width = lg(BOX);
         let frame = self.gift_frame(width, window);
         let view = self.info.views.get(&ProfileKey::of(peer));
-        let Some((view, rating)) = view.and_then(|v| Some((v, v.info.rating?))) else {
+        let Some((view, own)) = view.and_then(|v| Some((v, v.info.rating?))) else {
             return frame.into_any_element();
         };
-        let minus = rating.level < 0;
+        let pending = view.info.pending_rating.filter(|_| view.me);
+        // "Preview" shows the rating that comes, "Back" ours again.
+        let ahead = self.info.rating_ahead.filter(|_| pending.is_some());
+        let (rating, before) = match (ahead, pending) {
+            (Some((true, _)), Some((next, _))) => (next, Some(own)),
+            (Some((false, _)), Some((next, _))) => (own, Some(next)),
+            _ => (own, None),
+        };
+        // The box is about what we have now.
+        let minus = own.level < 0;
         let accent = if minus {
             p.attention_button_fg
         } else {
@@ -223,28 +257,36 @@ impl MainView {
         };
         let bar_w = width - 2. * lg(SIDE);
         let semi = FontWeight::SEMIBOLD;
-        let (level, min, stars, max) = reached(&rating);
-        let labels = if minus {
-            (String::new(), "Negative Rating".to_string())
-        } else {
-            (format!("Level {level}"), format!("Level {}", level + 1))
+        let names_of = |rating: &Rating| {
+            let level = reached(rating).0;
+            if minus {
+                (String::new(), "Negative Rating".to_string())
+            } else {
+                (format!("Level {level}"), format!("Level {}", level + 1))
+            }
         };
+        let labels = names_of(&rating);
         let label_w =
             |t: &str| text_width(window, t, 13., FontWeight::NORMAL).round() + 2. * lg(BAR_TEXT);
-        let target = if minus {
-            0.5
-        } else {
-            ratio(
-                (min, stars, max),
-                bar_w,
-                (label_w(&labels.0), label_w(&labels.1)),
-            )
+        let ratio_of = |rating: &Rating| {
+            if minus {
+                return 0.5;
+            }
+            let (_, min, stars, max) = reached(rating);
+            let names = names_of(rating);
+            let names = (label_w(&names.0), label_w(&names.1));
+            ratio((min, stars, max), bar_w, names)
         };
-        let ms = self.layers.layer_time();
+        let target = ratio_of(&rating);
+        let from = before.map(|r| ratio_of(&r));
+        let ms = match ahead {
+            Some((_, at)) => at.elapsed().as_secs_f32() * 1000.,
+            None => self.layers.layer_time(),
+        };
         let bar_ratio = if minus {
             target
         } else {
-            target * slide(ms / SLIDE)
+            crate::anim::mix(from.unwrap_or(0.), target, slide(ms / SLIDE))
         };
         if ms < SLIDE + BOUNCE + SETTLE {
             crate::repaint::soon();
@@ -268,10 +310,45 @@ impl MainView {
                 .child(labels.0.clone())
                 .child(labels.1.clone())
         };
+        // The bubble with the points stands over the end of the filled part.
+        // Another person's debt isn't told.
+        let empty = minus && (rating.stars == 0 || !view.me);
+        let scale_of = rating.stars.abs();
+        let own_text = match (empty, rating.stars < 0) {
+            (true, _) => String::new(),
+            (_, true) => format!("-{}", short(scale_of, scale_of)),
+            (_, false) => short(scale_of, scale_of),
+        };
+        let next = (rating.next_level.filter(|_| !minus))
+            .map(|n| format!("/{}", short(n, rating.stars)))
+            .unwrap_or_default();
+        let bubble = Bubble {
+            icon: if minus {
+                Icon::LevelWarningLarge
+            } else {
+                Icon::RatingCrown
+            },
+            own_w: text_width(window, &own_text, NUMBER_FONT, semi).ceil(),
+            next_w: text_width(window, &next, NEXT_FONT, semi).ceil(),
+            own: own_text,
+            next,
+            ratio: target,
+            from,
+            bg: accent,
+            fg: p.window_fg_active,
+        };
+        let (_, bar_top) = tops(bubble.width(1.));
+        let bubble = bubble.element(bar_w, ms);
+        // A debt fills the bar's right half.
+        let (fill_left, fill_w) = if minus {
+            (bar_w - filled, filled)
+        } else {
+            (0., filled)
+        };
         let bar = div()
             .absolute()
             .left(px(SIDE))
-            .top(px(BAR_TOP))
+            .top(px(bar_top))
             .w(gpui::px(bar_w))
             .h(px(BAR_H))
             .rounded(px(BAR_RADIUS))
@@ -284,41 +361,16 @@ impl MainView {
                 div()
                     .absolute()
                     .top_0()
-                    .left_0()
+                    .left(gpui::px(fill_left))
                     .h_full()
-                    .w(gpui::px(filled))
+                    .w(gpui::px(fill_w))
                     .overflow_hidden()
-                    .rounded_l(px(BAR_RADIUS))
+                    .when(minus, |d| d.rounded_r(px(BAR_RADIUS)))
+                    .when(!minus, |d| d.rounded_l(px(BAR_RADIUS)))
                     .when(filled >= bar_w, |d| d.rounded(px(BAR_RADIUS)))
                     .bg(c(accent))
-                    .child(names(p.window_fg_active)),
+                    .child(names(p.window_fg_active).left(gpui::px(-fill_left))),
             );
-        // The bubble with the points stands over the end of the filled part.
-        let empty = minus && rating.stars == 0;
-        let own = if empty {
-            String::new()
-        } else {
-            short(rating.stars.abs(), rating.stars)
-        };
-        let next = (rating.next_level.filter(|_| !minus))
-            .map(|n| format!("/{}", short(n, rating.stars)))
-            .unwrap_or_default();
-        let bubble = Bubble {
-            icon: if minus {
-                Icon::LevelWarning
-            } else {
-                Icon::RatingCrown
-            },
-            own_w: text_width(window, &own, NUMBER_FONT, semi).ceil(),
-            next_w: text_width(window, &next, NEXT_FONT, semi).ceil(),
-            own,
-            next,
-            ratio: target,
-            bg: accent,
-            fg: p.window_fg_active,
-        }
-        .element(bar_w, ms);
-
         let name = view.item.name.clone();
         let title = scale::font(17.);
         let room = width - 2. * lg(SIDE);
@@ -341,8 +393,8 @@ impl MainView {
             similar: true,
         };
         let warning = minus.then(|| {
-            let runs = if rating.stars < 0 {
-                let count = -rating.stars;
+            let runs = if view.me && own.stars < 0 {
+                let count = -own.stars;
                 let stars = if count == 1 { "Star" } else { "Stars" };
                 vec![
                     Run::new(
@@ -355,6 +407,10 @@ impl MainView {
                     .bold(),
                     Run::new(" to fix this issue."),
                 ]
+            } else if view.me {
+                vec![Run::new(
+                    "A negative rating indicates that your payments are unreliable.",
+                )]
             } else {
                 vec![
                     Run::new("A negative rating indicates that "),
@@ -364,9 +420,46 @@ impl MainView {
             };
             div()
                 .px(px(SIDE))
-                .pb(px(12.))
+                .pt(px(TEXT_SKIP))
+                .pb(px(BOTTOM_SKIP))
                 .text_color(c(p.attention_button_fg))
                 .child(words::text("rating-minus", &runs, lines, window))
+        });
+        let forward = matches!(ahead, Some((true, _)));
+        let soon = pending.map(|(next, date)| {
+            let days = days_left(date, present::server_now() as i32);
+            let days = format!("{days} {}", if days == 1 { "day" } else { "days" });
+            let points = next.stars - own.stars;
+            let count = present::count_decimal(points.unsigned_abs().min(i32::MAX as u64) as i32);
+            let sign = if points < 0 { "-" } else { "" };
+            let what = if points == 1 {
+                "point is"
+            } else {
+                "points are"
+            };
+            let link = if forward {
+                "Back \u{203a}"
+            } else {
+                "Preview \u{203a}"
+            };
+            let me = cx.weak_entity();
+            let runs = [
+                Run::new(format!(
+                    "The rating will update in {days}.\n{sign}{count} {what} pending. "
+                )),
+                Run::new(link).link(c(p.window_active_text_fg), move |_, cx| {
+                    let _ = me.update(cx, |this, cx| {
+                        this.info.rating_ahead = Some((!forward, std::time::Instant::now()));
+                        cx.notify();
+                    });
+                }),
+            ];
+            div()
+                .px(px(SIDE))
+                .pt(px(TEXT_SKIP))
+                .pb(px(BOTTOM_SKIP))
+                .text_color(c(p.window_sub_text_fg))
+                .child(words::text("rating-pending", &runs, lines, window))
         });
         let feature = |glyph, title: &str, added: bool, text: &str| {
             self.rating_feature(glyph, title, added, text, room, window)
@@ -383,20 +476,22 @@ impl MainView {
                             .w_full()
                             .flex()
                             .flex_col()
-                            .pt(px(TITLE_TOP))
+                            .pt(px(bar_top + BAR_H))
                             .child(bubble)
                             .child(bar)
                             .children(warning)
                             .child(
                                 div()
+                                    .mt(px(TITLE_SKIP))
                                     .flex()
                                     .justify_center()
                                     .text_size(title.size)
                                     .line_height(title.line_height())
                                     .font_weight(semi)
                                     .text_color(c(p.window_bold_fg))
-                                    .child("Rating"),
+                                    .child(if forward { "Future Rating" } else { "Rating" }),
                             )
+                            .children(soon)
                             .child(
                                 div()
                                     .px(px(SIDE))
@@ -431,7 +526,7 @@ impl MainView {
                 "rating-ok",
                 "Understood",
                 Some(Icon::Understood),
-                width,
+                (width, (16., 12., 12.)),
                 window,
                 cx,
                 |this, _, _| this.layers.hide_layer(),
@@ -455,7 +550,7 @@ impl MainView {
         let badge_font = scale::font(10.);
         let badge_w = text_width(window, badge, 10., FontWeight::SEMIBOLD).ceil() + 2. * lg(4.);
         // The first line is shorter by the badge.
-        let own = room - lg(FEATURE_LEFT) + lg(8.);
+        let own = room - lg(FEATURE_LEFT) + lg(2.);
         let mut lines: Vec<String> = vec![String::new()];
         for word in text.split(' ') {
             let taken = if lines.len() == 1 {
@@ -516,7 +611,7 @@ impl MainView {
                             .mr(px(5.))
                             .rounded(px(3.))
                             .bg(c(if added {
-                                p.window_bg_active
+                                p.active_button_bg
                             } else {
                                 p.window_sub_text_fg
                             }))
@@ -541,6 +636,8 @@ struct Bubble {
     own_w: f32,
     next_w: f32,
     ratio: f32,
+    /// Where it goes from; `None`: it appears.
+    from: Option<f32>,
     bg: Color,
     fg: Color,
 }
@@ -645,16 +742,42 @@ fn bubble_path(width: f32, k: f32, position: f32) -> Option<resvg::tiny_skia::Pa
 }
 
 impl Bubble {
+    /// Its width with the number shown by `run`, without the pixel ratio.
+    fn width(&self, run: f32) -> f32 {
+        let text = !self.own.is_empty();
+        let next_w = if self.next.is_empty() {
+            0.
+        } else {
+            self.next_w + lg(BUBBLE_SKIP)
+        };
+        let pad_right = if text { BUBBLE_PAD.1 } else { BUBBLE_PAD.0 };
+        let skip = if text { lg(BUBBLE_SKIP) } else { 0. };
+        lg(BUBBLE_PAD.0) + skip + self.own_w * run + next_w + lg(pad_right) + self.mark_width()
+    }
+
+    fn mark_width(&self) -> f32 {
+        lg(if self.icon == Icon::RatingCrown {
+            24.
+        } else {
+            28.
+        })
+    }
+
     /// The bubble over a bar of `room`, `ms` after the box has opened.
     fn element(self, room: f32, ms: f32) -> AnyElement {
-        let still = ms >= SLIDE + BOUNCE + SETTLE || self.ratio < 0.1;
+        let stays = match self.from {
+            Some(from) => from == self.ratio,
+            None => self.ratio < 0.1,
+        };
+        let still = ms >= SLIDE + BOUNCE + SETTLE || stays;
+        let (_, bar_top) = tops(self.width(1.));
         // Room for the bubble that leans.
         let place = div()
             .absolute()
             .top_0()
             .left_0()
             .w(gpui::px(room + 2. * lg(SIDE)))
-            .h(px(BAR_TOP));
+            .h(px(bar_top));
         place
             .child(
                 canvas(
@@ -699,40 +822,35 @@ impl Bubble {
     fn draw(&self, room: f32, k: f32, ms: f32) -> Option<resvg::tiny_skia::Pixmap> {
         use resvg::tiny_skia::{FillRule, Paint, Pixmap, PixmapPaint, Transform};
         let size = |v: f32| (v * k).round().max(1.) as u32;
-        let mut out = Pixmap::new(size(room + 2. * lg(SIDE)), size(lg(BAR_TOP)))?;
+        let (bubble_top, bar_top) = tops(self.width(1.));
+        let mut out = Pixmap::new(size(room + 2. * lg(SIDE)), size(lg(bar_top)))?;
         let mark = crate::icons::tinted_pixmap(self.icon, self.fg, k);
-        let mark_w = lg(if self.icon == Icon::RatingCrown {
-            24.
-        } else {
-            28.
-        }) * k;
+        let mark_w = self.mark_width() * k;
         let text = !self.own.is_empty();
-        // The number runs: the new one comes from below while the bubble goes.
-        let run = slide(ms / SLIDE);
-        let next_w = if self.next.is_empty() {
-            0.
-        } else {
-            self.next_w + lg(BUBBLE_SKIP)
-        };
-        let pad_right = if text { BUBBLE_PAD.1 } else { BUBBLE_PAD.0 };
         let skip = if text { lg(BUBBLE_SKIP) } else { 0. };
-        let width =
-            (lg(BUBBLE_PAD.0) + skip + self.own_w * run + next_w + lg(pad_right)) * k + mark_w;
+        let gone = slide(ms / SLIDE);
+        // The number runs: the new one comes from below while the bubble goes.
+        let run = if self.from.is_some() { 1. } else { gone };
+        let width = self.width(run) * k;
         let room = room * k;
         let anchor = {
             let x = room * self.ratio;
             let left = (x - width / 2.).clamp(0., (room - width).max(0.));
             ((x - left) / width).clamp(0., 1.)
         };
-        let ratio = self.ratio * run;
+        let ratio = crate::anim::mix(self.from.unwrap_or(0.), self.ratio, gone);
         let tilt = if width > lg(WIDE) * k { -0.20 } else { -0.26 };
-        let angle = rotation(ms, tilt);
-        let grown = 0.1 + 0.9 * slide(ms / SCALE);
-        let opacity = slide(ms / FADE);
+        // It leans back from where it goes.
+        let back = self.from.is_some_and(|from| from > self.ratio);
+        let angle = rotation(ms, tilt) * if back { -1. } else { 1. };
+        let (grown, opacity) = match self.from {
+            Some(_) => (1., 1.),
+            None => (0.1 + 0.9 * slide(ms / SCALE), slide(ms / FADE)),
+        };
         let height = (lg(BUBBLE_H) + lg(TAIL.1)) * k;
         let tip = (
             lg(SIDE) * k + room * ratio,
-            (lg(BUBBLE_TOP) + lg(BUBBLE_H) + lg(TAIL.1)) * k,
+            (lg(bubble_top) + lg(BUBBLE_H) + lg(TAIL.1)) * k,
         );
         let place = Transform::from_translate(tip.0, tip.1)
             .pre_rotate(angle.to_degrees())
@@ -816,6 +934,16 @@ mod tests {
         assert_eq!(shape(84), 17);
         assert_eq!(shape(90), 18);
         assert_eq!(shape(250), 18);
+    }
+
+    #[test]
+    fn rows_have_room_for_the_bubble() {
+        // An icon alone, a short number, a long one.
+        assert_eq!(tops(42.), (14., 68.));
+        assert!((tops(75.).1 - 82.).abs() <= 1.);
+        assert!(tops(148.).1 > 110.);
+        assert_eq!(days_left(100, 90), 1);
+        assert_eq!(days_left(172_800, 0), 2);
     }
 
     #[test]

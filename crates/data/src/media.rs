@@ -215,6 +215,10 @@ pub struct WebPageView {
     /// whether it is an emoji set.
     pub set_stickers: Vec<enums::Document>,
     pub emoji_set: bool,
+    /// A collectible's link (`webPageAttributeUniqueStarGift`): the gift shown, and
+    /// the documents its pictures are.
+    pub gift: Option<Box<crate::gifts::Unique>>,
+    pub gift_docs: Vec<enums::Document>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -653,7 +657,16 @@ pub fn media_view(media: &enums::MessageMedia) -> Option<MediaView> {
                     enums::WebPageAttribute::StickerSet(s) => Some(s),
                     _ => None,
                 });
+            let mut gift_docs = Vec::new();
+            let gift = (page.attributes.iter().flatten()).find_map(|a| match a {
+                enums::WebPageAttribute::UniqueStarGift(g) => {
+                    crate::gifts::of_kind(&g.gift, &mut gift_docs)?.unique
+                }
+                _ => None,
+            });
             MediaView::WebPage(WebPageView {
+                gift: gift.map(Box::new),
+                gift_docs,
                 iv: page.cached_page.is_some(),
                 set_stickers: set
                     .map(|s| s.stickers.iter().take(4).cloned().collect())

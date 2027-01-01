@@ -952,7 +952,7 @@ impl MainView {
     }
 
     /// A gift known by its link alone; `of`: whose it is thought to be.
-    pub(super) fn ask_gift(&mut self, slug: String, of: PeerKey) {
+    pub(in crate::ui) fn ask_gift(&mut self, slug: String, of: PeerKey) {
         self.info.gift_told = None;
         self.info.gift_asked = Some((slug.clone(), of));
         self.send_profile(Request::Gift(slug));
@@ -977,7 +977,11 @@ impl MainView {
         let asked = self.info.gift_asked.take_if(|(asked, _)| asked == slug);
         let told = (self.info.gift_told).take_if(|_| asked.is_some());
         let gift = gift.or(told);
-        let (Some((_, of)), Some(gift)) = (asked, gift) else {
+        let Some((_, of)) = asked else {
+            return;
+        };
+        let Some(gift) = gift else {
+            self.show_toast("This gift can't be opened.", None);
             return;
         };
         let unique = gift.unique.as_ref();

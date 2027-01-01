@@ -1477,11 +1477,32 @@ fn demo_view(
         add_members: item.kind == ChatKind::Group,
         view_members: item.kind == ChatKind::Group,
         color: user.then_some(1),
-        rating: alice.then_some(profile::Rating {
-            level: 24,
-            this_level: 3_200_000,
-            stars: 4_155_000,
-            next_level: Some(5_379_000),
+        rating: if alice {
+            Some(profile::Rating {
+                level: 24,
+                this_level: 3_200_000,
+                stars: 4_155_000,
+                next_level: Some(5_379_000),
+            })
+        } else if me || item.name.starts_with("Daniel") {
+            Some(profile::Rating {
+                level: -1,
+                this_level: 0,
+                stars: if me { -43 } else { -1 },
+                next_level: Some(1),
+            })
+        } else {
+            None
+        },
+        pending_rating: me.then(|| {
+            let rating = profile::Rating {
+                level: 2,
+                this_level: 50,
+                stars: 80,
+                next_level: Some(200),
+            };
+            let now = chrono::Utc::now().timestamp() as i32;
+            (rating, now + 2 * 24 * 3600)
         }),
         collectible: alice.then(super::gifts::demo_collectible),
         share_theme: if alice {

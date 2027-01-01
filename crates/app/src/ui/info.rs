@@ -337,6 +337,8 @@ pub(super) struct InfoUi {
     tip: std::cell::Cell<Option<(ProfileKey, i64, Instant)>>,
     /// The collectible whose menu is open.
     gift_link: String,
+    /// The rating's box shows the one that comes (or ours again), since when.
+    rating_ahead: Option<(bool, Instant)>,
     /// The profiles the data side keeps us told about.
     watched: Vec<ProfileKey>,
     /// How large the cells of photos and videos are.

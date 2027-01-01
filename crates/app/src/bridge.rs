@@ -1147,8 +1147,26 @@ pub fn remove_account_files(paths: &Paths) {
     let _ = std::fs::remove_dir_all(&paths.files);
 }
 
+/// What the window knows about each account's own user.
+static ME_SENT: std::sync::LazyLock<std::sync::Mutex<HashMap<PeerKey, MeInfo>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Tells the window about our own user when it has changed: a name, a photo or an
+/// emoji status set on another device.
+fn send_changed_me(store: &Storage, tx: &mpsc::UnboundedSender<Update>) {
+    let Some(me) = me_info(store) else {
+        return;
+    };
+    let mut sent = ME_SENT.lock().unwrap();
+    if sent.get(&me.peer) != Some(&me) {
+        sent.insert(me.peer, me.clone());
+        let _ = tx.send(Update::Me(me));
+    }
+}
+
 fn send_me(store: &Storage, tx: &mpsc::UnboundedSender<Update>) {
     if let Some(me) = me_info(store) {
+        ME_SENT.lock().unwrap().insert(me.peer, me.clone());
         let _ = tx.send(Update::Me(me));
     }
     // The transcription lock known from before (it outlives restarts).
@@ -1725,6 +1743,8 @@ pub struct MessagePerms {
     /// Its text or caption can be changed (`Media::allowsEditCaption`; not a
     /// forward, not a bot's).
     pub editable: bool,
+    /// A service message that takes no reactions (`HistoryItem::canReact`).
+    pub no_reactions: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3650,6 +3670,7 @@ pub(crate) fn message_items(
                         && info.rich_text.is_none()
                         && info.service.is_none()
                         && editable_media(tdr_data::media::of_message(&m.raw).as_ref()),
+                    no_reactions: info.service.is_some() && !info.reactions_possible,
                 },
                 post: post.then(|| Post {
                     views: info.views.map(present::count_short),
@@ -3706,7 +3727,7 @@ pub(crate) fn message_items(
                                 }
                             }
                             tdr_data::media::MediaView::WebPage(w) => {
-                                for raw in &w.set_stickers {
+                                for raw in w.set_stickers.iter().chain(&w.gift_docs) {
                                     know(raw);
                                 }
                             }
@@ -6017,6 +6038,7 @@ async fn after_applied(
             let _ = tx.send(Update::Poll(polls::Answer::Changed(Box::new(view))));
         }
     }
+    send_changed_me(sync.store(), tx);
     if !changed(applied) && !applied.filters_changed {
         return Ok(());
     }
@@ -9231,6 +9253,8 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
             iv: true,
             set_stickers: Vec::new(),
             emoji_set: false,
+            gift: None,
+            gift_docs: Vec::new(),
         })),
         None,
     );
@@ -9251,6 +9275,8 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
             iv: false,
             set_stickers: Vec::new(),
             emoji_set: false,
+            gift: None,
+            gift_docs: Vec::new(),
         })),
         None,
     );
@@ -9292,6 +9318,34 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
         None,
     );
     push(false, "", Some(V::Unsupported), None);
+    let gift = gifts::demo_gifts(PeerKey::user(1), Default::default())
+        .into_iter()
+        .next();
+    push(
+        true,
+        "https://t.me/nft/DemoDiamond-1200",
+        gift.map(|gift| {
+            let u = gift.unique.expect("a collectible");
+            V::WebPage(WebPageView {
+                url: format!("https://t.me/nft/{}", u.slug),
+                kind: "telegram_nft".into(),
+                site_name: "Telegram".into(),
+                title: format!("{} #{}", u.title, u.num),
+                description: format!("Model: {}\nSymbol: {}", u.model.name, u.symbol.name),
+                author: String::new(),
+                photo: None,
+                document: None,
+                large_media: false,
+                duration: None,
+                iv: false,
+                set_stickers: Vec::new(),
+                emoji_set: false,
+                gift: Some(Box::new(u)),
+                gift_docs: Vec::new(),
+            })
+        }),
+        None,
+    );
     push(
         true,
         "https://t.me/durov",
@@ -9309,6 +9363,8 @@ fn demo_media_history(start: i32) -> Vec<MessageItem> {
             iv: false,
             set_stickers: Vec::new(),
             emoji_set: false,
+            gift: None,
+            gift_docs: Vec::new(),
         })),
         None,
     );
@@ -11202,11 +11258,12 @@ pub fn start_demo(
                 }
                 Command::LoadStatuses => {
                     let ids: Vec<i64> = DEMO_CUSTOM_EMOJI.iter().map(|e| e.0).collect();
+                    let own = tdr_data::emoji_sets::StatusChoice::custom;
                     let _ = up_tx.send(Update::Statuses(tdr_data::emoji_sets::StatusLists {
                         colored: ids.iter().take(2).copied().collect(),
                         recent: ids.iter().rev().take(4).copied().collect(),
+                        collectibles: ids.iter().skip(3).take(2).copied().map(own).collect(),
                         defaults: ids,
-                        collectibles: Vec::new(),
                     }));
                 }
                 Command::SetEmojiStatus { choice, .. } => {

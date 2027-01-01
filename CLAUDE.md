@@ -645,3 +645,6 @@
 - Emoji statuses: `ui/status_panel.rs` (`status_spot` over our own status, the panel, the box about
   another's). Never change the status on the real account in checks. Demo: `--accounts` (the second has
   Premium).
+- The color given to `custom_emoji::paint_still_in` loses its alpha: use `with_element_opacity`.
+- `render_service_reactions` draws reactions under service messages; whether one takes them is
+  `MessagePerms.no_reactions`. Text beside a gift link's picture is narrowed by `narrow_width`.

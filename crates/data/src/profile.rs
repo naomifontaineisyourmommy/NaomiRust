@@ -318,6 +318,8 @@ pub struct Profile {
     pub color: Option<u8>,
     pub pattern: Option<i64>,
     pub rating: Option<Rating>,
+    /// Ours as it will be, and when.
+    pub pending_rating: Option<(Rating, i32)>,
     pub collectible: Option<Collectible>,
     /// How its QR code looks; `None`: as all do.
     pub share_theme: Option<ShareTheme>,
@@ -601,12 +603,16 @@ fn user_details(out: &mut Profile, f: &types::UserFull) {
     out.stories = f.stories_pinned_available;
     out.invite.group_admin = f.bot_group_admin_rights.is_some();
     out.invite.channel_admin = f.bot_broadcast_admin_rights.is_some();
-    out.rating = (f.stars_rating.as_ref()).map(|enums::StarsRating::StarsRating(r)| Rating {
+    let rating = |enums::StarsRating::StarsRating(r): &enums::StarsRating| Rating {
         level: r.level,
         this_level: r.current_level_stars,
         stars: r.stars,
         next_level: r.next_level_stars,
-    });
+    };
+    out.rating = f.stars_rating.as_ref().map(rating);
+    out.pending_rating = (f.stars_my_pending_rating.as_ref())
+        .map(rating)
+        .zip(f.stars_my_pending_rating_date);
     out.verified_by = verified_by(f.bot_verification.as_ref());
     out.wallet = (f.wallet_card.as_ref()).map(|c| wallet_card(c, &mut out.docs));
     out.music = f.saved_music.as_ref().and_then(song).map(Box::new);

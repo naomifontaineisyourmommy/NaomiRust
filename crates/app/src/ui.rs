@@ -980,6 +980,8 @@ enum Area {
     Settings,
     /// The emoji panel's list.
     Emoji,
+    /// The emoji statuses' list.
+    Status,
     /// The search over the chat list.
     Search,
     /// The chats of "Share to".
@@ -1014,6 +1016,7 @@ impl Area {
             Area::Dialogs
             | Area::Settings
             | Area::Emoji
+            | Area::Status
             | Area::Search
             | Area::Share
             | Area::Info => (10., 2.),
@@ -1079,6 +1082,7 @@ pub struct MainView {
     dialogs_bar: Scrollbar,
     settings_bar: Scrollbar,
     emoji_bar: Scrollbar,
+    status_bar: Scrollbar,
     /// The emoji panel or the docked selector.
     emoji_panel: emoji_panel::EmojiPanel,
     /// The open emoji set box.
@@ -1567,6 +1571,7 @@ impl MainView {
             dialogs_bar: Scrollbar::default(),
             settings_bar: Scrollbar::default(),
             emoji_bar: Scrollbar::default(),
+            status_bar: Scrollbar::default(),
             emoji_panel: emoji_panel::EmojiPanel::new(accounts.read(cx).emoji_settings_path()),
             emoji_set_box: None,
             emoji_suggest,
@@ -2240,6 +2245,7 @@ impl MainView {
             || self.dialogs_bar.drag.is_some()
             || self.settings_bar.drag.is_some()
             || self.emoji_bar.drag.is_some()
+            || self.status_bar.drag.is_some()
             || self.search_bar.drag.is_some()
             || self.share_bar.drag.is_some()
             || self.info_bar.drag.is_some()
@@ -2274,6 +2280,7 @@ impl MainView {
         self.drag_scrollbar(Area::Share, e.position.y, cx);
         self.drag_scrollbar(Area::Info, e.position.y, cx);
         self.drag_scrollbar(Area::Emoji, e.position.y, cx);
+        self.drag_scrollbar(Area::Status, e.position.y, cx);
         self.table_drag_moved(f32::from(e.position.x), cx);
         self.record_mouse_moved(e.position, cx);
         self.scale_moved(e.position.x, false, window, cx);
@@ -2299,6 +2306,7 @@ impl MainView {
         self.end_drag(Area::Share, cx);
         self.end_drag(Area::Info, cx);
         self.end_drag(Area::Emoji, cx);
+        self.end_drag(Area::Status, cx);
         self.record_released(cx);
         self.scale_released(window, cx);
     }
@@ -3578,6 +3586,7 @@ impl MainView {
             Area::Dialogs => &mut self.dialogs_bar,
             Area::Settings => &mut self.settings_bar,
             Area::Emoji => &mut self.emoji_bar,
+            Area::Status => &mut self.status_bar,
             Area::Search => &mut self.search_bar,
             Area::Share => &mut self.share_bar,
             Area::Info => &mut self.info_bar,
@@ -3590,6 +3599,7 @@ impl MainView {
             Area::Dialogs => &self.dialogs_bar,
             Area::Settings => &self.settings_bar,
             Area::Emoji => &self.emoji_bar,
+            Area::Status => &self.status_bar,
             Area::Search => &self.search_bar,
             Area::Share => &self.share_bar,
             Area::Info => &self.info_bar,
@@ -4051,8 +4061,12 @@ impl MainView {
                     -f32::from(s.offset().y),
                 )
             }
-            Area::Emoji => {
-                let s = &self.emoji_panel.scroll;
+            Area::Emoji | Area::Status => {
+                let s = if area == Area::Emoji {
+                    &self.emoji_panel.scroll
+                } else {
+                    &self.status.scroll
+                };
                 (
                     f32::from(s.bounds().size.height),
                     f32::from(s.max_offset().height),
@@ -4099,6 +4113,7 @@ impl MainView {
                     .scroll
                     .set_offset(point(px(0.), px(-target)));
             }
+            Area::Status => self.status.scroll.set_offset(point(px(0.), px(-target))),
             Area::Settings => {
                 self.layers
                     .settings_scroll
@@ -5341,7 +5356,8 @@ impl MainView {
                     .relative()
                     .w(px(column))
                     .flex()
-                    .justify_center()
+                    .flex_col()
+                    .items_center()
                     .pt(px(SERVICE_MARGIN_TOP))
                     .pb(px(SERVICE_MARGIN_BOTTOM))
                     .child(match &item.community {
@@ -5361,6 +5377,13 @@ impl MainView {
                                 .flatten(),
                         ),
                     })
+                    .children(self.render_service_reactions(
+                        (pane.peer, pane.live),
+                        item,
+                        lg(column - 2. * MSG_SIDE),
+                        window,
+                        view,
+                    ))
                     .when(pane.live, |d| {
                         d.child(self.select.track(item.id, selection::Part::Row))
                     })
@@ -5774,10 +5797,17 @@ impl MainView {
         let enforced = media_in_bubble.and_then(|p| {
             self.media_bubble_width(p, max_text + 2. * pad_x, caption_w, min_for_media)
         });
+        let narrows = !text.is_empty() && media_in_bubble.is_some_and(Self::narrows_text);
+        let least_text = if narrows {
+            let least = media_inner.max(lg(MSG_MIN_WIDTH) - 2. * pad_x);
+            self.narrow_width(measure_key, &measured, (least, text_w.min(max_text)))
+        } else {
+            text_w
+        };
         // Whole device pixels; the text is laid out at this width.
         let inner = match enforced {
             Some(w) => w - 2. * pad_x,
-            None => text_w
+            None => least_text
                 .max(if reactions_outside { 0. } else { reactions_w })
                 .max(parts_w)
                 .max(media_w)
@@ -7460,7 +7490,11 @@ impl MainView {
                 .map(|c| c.name.clone())
                 .unwrap_or_default(),
         };
-        let text = FieldLine::of(&self.own_text(item), peer);
+        let mut own = self.own_text(item);
+        if own.text.is_empty() {
+            own.text = item.service.clone().unwrap_or_default();
+        }
+        let text = FieldLine::of(&own, peer);
         self.reply_to.insert(
             peer,
             ReplyDraft {
@@ -7660,6 +7694,7 @@ impl MainView {
             Area::Dialogs
             | Area::Settings
             | Area::Emoji
+            | Area::Status
             | Area::Search
             | Area::Share
             | Area::Info => (
@@ -7688,6 +7723,7 @@ impl MainView {
             Area::Dialogs => "dialogs-scroll",
             Area::Settings => "settings-scrollbar",
             Area::Emoji => "emoji-scrollbar",
+            Area::Status => "status-scrollbar",
             Area::Search => "search-scrollbar",
             Area::Share => "share-scrollbar",
             Area::Info => "info-scrollbar",
@@ -7750,6 +7786,7 @@ impl MainView {
                                 Area::Dialogs => "dialogs-scroll-bar",
                                 Area::Settings => "settings-scroll-bar",
                                 Area::Emoji => "emoji-scroll-bar",
+                                Area::Status => "status-scroll-bar",
                                 Area::Search => "search-scroll-bar",
                                 Area::Share => "share-scroll-bar",
                                 Area::Info => "info-scroll-bar",
@@ -8041,6 +8078,7 @@ impl MainView {
             Area::Dialogs => f32::from(self.dialogs_scroll.bounds().origin.y),
             Area::Settings => f32::from(self.layers.settings_scroll.bounds().origin.y),
             Area::Emoji => f32::from(self.emoji_panel.scroll.bounds().origin.y),
+            Area::Status => f32::from(self.status.scroll.bounds().origin.y),
             Area::Search => f32::from(self.search_scroll().bounds().origin.y),
             Area::Info => f32::from(self.info.side_scroll().bounds().origin.y),
             Area::Share => f32::from(match &self.share_box {
@@ -8464,6 +8502,7 @@ impl MainView {
             Area::Dialogs,
             Area::Settings,
             Area::Emoji,
+            Area::Status,
             Area::Search,
             Area::Share,
             Area::Info,

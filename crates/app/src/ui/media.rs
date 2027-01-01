@@ -1530,6 +1530,13 @@ impl MainView {
                 .fold(0., f32::max),
             Plan::File(doc) => self.file_max_width(doc, (item, false), info_skip, window),
             Plan::Poll(poll) => poll.width(window).max(lg(FILE_MIN_WIDTH)),
+            Plan::WebPage(page, _) if page.gift.is_some() => {
+                let text = |t: &str| text_width(window, t, FONT, FontWeight::SEMIBOLD);
+                let w = text(&page.site_name)
+                    .max(text(&page.title))
+                    .max(lg(super::gift_card::PREVIEW));
+                (pads + lg(PAGE_PADDING[0]) + lg(PAGE_PADDING[2]) + w).min(lg(super::MSG_MAX_WIDTH))
+            }
             Plan::WebPage(page, _) => {
                 let texts = [
                     (&page.site_name, FontWeight::SEMIBOLD),
@@ -1616,6 +1623,12 @@ impl MainView {
                     .min(lg(super::MSG_MAX_WIDTH))
             }
         }
+    }
+
+    /// The text wraps so that the bubble is no wider than this media
+    /// (`WebPage::allowsNarrowBubble`).
+    pub(super) fn narrows_text(plan: &Plan) -> bool {
+        matches!(plan, Plan::WebPage(page, _) if page.gift.is_some())
     }
 
     /// The bubble's width for media that sets it (`enforceBubbleWidth`:
@@ -1914,7 +1927,8 @@ impl MainView {
             }
             Plan::Poll(poll) => self.render_poll(poll, key, (w, h), out, corners, window),
             Plan::WebPage(page, hidden) => {
-                self.render_webpage((page, *hidden), (w, h), (out, top, bottom), corners, window)
+                let edges = (out, top, bottom);
+                self.render_webpage(key.1, (page, *hidden), (w, h), edges, window)
             }
             Plan::Geo(geo) => self.render_geo(geo, (w, h), corners, (top, bottom), window),
             Plan::Contact(contact) => {
@@ -3194,7 +3208,8 @@ impl MainView {
         let small_photo = if !page.set_stickers.is_empty() {
             Some(STICKER_SET_LINES * line_h)
         } else {
-            (!page.large_media && page.photo.is_some()).then(|| (3. * line_h).min(lg(80.)))
+            (!page.large_media && page.photo.is_some() && page.gift.is_none())
+                .then(|| (3. * line_h).min(lg(80.)))
         };
         let text_w = inner - small_photo.map_or(0., |s| s + lg(PAGE_PHOTO_DELTA));
         let title = if page.title.is_empty() {
@@ -3209,7 +3224,7 @@ impl MainView {
             wrap(window, title, FONT, FontWeight::SEMIBOLD, text_w, 2)
         };
         let desc_max = 3 + usize::from(site.is_none()) + usize::from(title_lines.is_empty());
-        let desc_lines = if page.description.is_empty() {
+        let desc_lines = if page.description.is_empty() || page.gift.is_some() {
             Vec::new()
         } else {
             wrap(
@@ -3225,7 +3240,10 @@ impl MainView {
             (site.is_some() as u8 as f32 + (title_lines.len() + desc_lines.len()) as f32) * line_h;
         let mut box_h =
             lg(PAGE_PADDING[1]) + text_h.max(small_photo.unwrap_or(0.)) + lg(PAGE_PADDING[3]);
-        let large = page.large_media.then(|| {
+        let large = (page.large_media || page.gift.is_some()).then(|| {
+            if page.gift.is_some() {
+                return Some((inner, super::gift_card::preview_height()));
+            }
             let photo = page
                 .photo
                 .as_ref()
@@ -3257,10 +3275,10 @@ impl MainView {
 
     fn render_webpage(
         &self,
+        id: i32,
         (page, hidden): (&tdr_data::media::WebPageView, bool),
         (w, h): (f32, f32),
         (out, top, bottom): (bool, bool, bool),
-        _corners: Corners<Pixels>,
         window: &Window,
     ) -> AnyElement {
         let p = self.palette();
@@ -3389,6 +3407,10 @@ impl MainView {
             let top = y.max(lg(PAGE_PADDING[1])) + lg(MEDIA_IN_BUBBLE_SKIP);
             let corners = Corners::all(gpui::px(lg(THUMB_RADIUS)));
             let element = match (&page.photo, &page.document) {
+                _ if page.gift.is_some() => (page.gift.as_ref()).map_or_else(
+                    || div().into_any_element(),
+                    |u| self.gift_preview(id, u, (mw, mh), window),
+                ),
                 (Some(photo), _) => self.render_photo(photo, (mw, mh), corners, window),
                 (None, Some(doc)) => self.render_video(doc, (mw, mh), corners, false, window),
                 _ => div().into_any_element(),
@@ -4153,6 +4175,9 @@ struct PageLayout {
 fn page_button(page: &tdr_data::media::WebPageView) -> Option<&'static str> {
     if page.iv {
         return Some("INSTANT VIEW");
+    }
+    if page.gift.is_some() {
+        return Some("VIEW COLLECTIBLE");
     }
     Some(match page.kind.as_str() {
         "telegram_message" => "VIEW MESSAGE",

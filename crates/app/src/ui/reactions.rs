@@ -121,6 +121,21 @@ fn push_new(keys: &mut Vec<ReactionKey>, key: &ReactionKey) {
     }
 }
 
+/// Moves each row of pills to the middle of `width`.
+fn center_rows(pills: &mut [(f32, f32, f32, f32)], width: f32) {
+    let mut from = 0;
+    while from < pills.len() {
+        let y = pills[from].1;
+        let till = from + pills[from..].iter().take_while(|p| p.1 == y).count();
+        let (left, right) = (pills[from].0, pills[till - 1].0 + pills[till - 1].2);
+        let shift = ((width - (right - left)) / 2.).max(0.).floor() - left;
+        for pill in &mut pills[from..till] {
+            pill.0 += shift;
+        }
+        from = till;
+    }
+}
+
 type PillKey = (PeerKey, i32, ReactionKey);
 
 /// The reactions' animations under messages.
@@ -447,7 +462,7 @@ impl MainView {
         let Some(item) = self.message_of(peer, msg_id) else {
             return Possible::default();
         };
-        if item.service.is_some() {
+        if item.perms.no_reactions {
             return Possible::default();
         }
         let chat = self.chat_item(peer);
@@ -622,6 +637,32 @@ impl MainView {
             pills,
             height: y + h + add,
         }
+    }
+
+    /// The pills under a service message (`Service::draw`): each row in the middle.
+    pub(super) fn render_service_reactions(
+        &self,
+        (peer, live): (Option<PeerKey>, bool),
+        item: &crate::bridge::MessageItem,
+        width: f32,
+        window: &Window,
+        view: &WeakEntity<Self>,
+    ) -> Option<AnyElement> {
+        let own = (item.reactions.as_ref()).filter(|r| !r.buttons.is_empty());
+        let (r, fx) = self.shown_reactions(peer, item.id, own)?;
+        let mut layout = Self::layout_reactions(&r, width, (0., 0.), false, window);
+        center_rows(&mut layout.pills, width);
+        Some(
+            div()
+                .w(gpui::px(width))
+                .pt(px(MEDIA_IN_BUBBLE_SKIP))
+                .child(
+                    self.render_reactions(
+                        peer, item.id, &r, &fx, &layout, false, false, live, view,
+                    ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The pills of a message (`InlineList::paint` in a bubble).

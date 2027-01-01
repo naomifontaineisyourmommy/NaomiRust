@@ -33,6 +33,8 @@ use crate::scale::{self, lg, px};
 
 /// `msgServiceStarGiftBoxWidth`, `msgServiceGiftBoxRadius`, `...TopSkip`.
 const WIDTH: f32 = 224.;
+/// `chatUniqueGiftMaxWidth`.
+const MAX_WIDTH: f32 = 272.;
 const RADIUS: f32 = 20.;
 /// Between the text and the card, as they stand in the original.
 const PLAIN_SKIP: f32 = 13.6;
@@ -46,6 +48,11 @@ const TEXT_PADDING: f32 = 11.;
 /// `chatUniqueGiftBorder`, `chatIntroStickerSize`.
 const BORDER: f32 = 4.;
 const UNIQUE_STICKER: f32 = 96.;
+/// `msgServiceGiftPreview`, `chatUniquePreviewPadding` (above and under the picture),
+/// `roundRadiusLarge`.
+pub(super) const PREVIEW: f32 = 172.;
+const PREVIEW_SKIP: (f32, f32) = (30., 32.);
+const PREVIEW_RADIUS: f32 = 6.;
 const PERSON: f32 = 16.;
 /// `giftBoxReleasedByMargin`.
 const RELEASED_MARGIN: (f32, f32, f32) = (8., 2., 3.);
@@ -265,22 +272,28 @@ fn note_bubble(w: f32, h: f32) -> Option<Arc<gpui::RenderImage>> {
     })
 }
 
+/// The height of a link's picture.
+pub(super) fn preview_height() -> f32 {
+    lg(PREVIEW_SKIP.0) + lg(UNIQUE_STICKER) + lg(PREVIEW_SKIP.1)
+}
+
 /// A collectible's backdrop with its symbols, for whatever height the card has.
-fn backdrop(u: &Unique) -> AnyElement {
+/// `border`: the line round it; `radius`: of its corners.
+fn backdrop(u: &Unique, border: f32, radius: f32) -> AnyElement {
     let (center, edge) = (u.backdrop.center, u.backdrop.edge);
     let color = gpui::Hsla::from(gpui::rgb(u.backdrop.pattern));
     let symbol = u.symbol.doc;
     canvas(
         |_, _, _| {},
         move |bounds: Bounds<Pixels>, _, window, _| {
-            let border = lg(BORDER);
+            let border = lg(border);
             let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
             let (iw, ih) = (w - 2. * border, h - 2. * border);
             let inner = Bounds::new(
                 bounds.origin + point(gpui::px(border), gpui::px(border)),
                 size(gpui::px(iw), gpui::px(ih)),
             );
-            let radius = lg(RADIUS - 2. * BORDER + 2.);
+            let radius = lg(radius);
             if let Some(image) =
                 gradient_to((iw, ih), (radius, false), (0.5, ih / 2.), (center, edge))
             {
@@ -298,11 +311,9 @@ fn backdrop(u: &Unique) -> AnyElement {
                             gpui::px(y * (h + 2. * grow) - grow - side / 2.),
                         );
                     let area = Bounds::new(at, size(gpui::px(side), gpui::px(side)));
-                    let color = gpui::Hsla {
-                        a: opacity,
-                        ..color
-                    };
-                    crate::custom_emoji::paint_still_in(symbol, device, area, color, window);
+                    window.with_element_opacity(Some(opacity), |window| {
+                        crate::custom_emoji::paint_still_in(symbol, device, area, color, window);
+                    });
                 }
             });
         },
@@ -312,6 +323,20 @@ fn backdrop(u: &Unique) -> AnyElement {
     .left_0()
     .size_full()
     .into_any_element()
+}
+
+/// The ribbon over a collectible's corner.
+fn unique_ribbon(u: &Unique, text: &str, padding: (u8, u8, u8)) -> Ribbon {
+    Ribbon {
+        text: text.into(),
+        bg: u.backdrop.edge,
+        alpha: 0xff,
+        second: Some(u.backdrop.pattern),
+        fg: u.backdrop.text,
+        border: false,
+        padding,
+        font: 11,
+    }
 }
 
 fn corner(image: Option<(Arc<gpui::RenderImage>, f32)>, skip: f32) -> Option<Div> {
@@ -394,10 +419,10 @@ impl MainView {
         &self,
         card: &GiftCard,
         font_size: f32,
-        with_userpic: bool,
+        (with_userpic, width): (bool, f32),
         window: &Window,
     ) -> Div {
-        let room = lg(WIDTH - 2. * TEXT_PADDING);
+        let room = width - 2. * lg(TEXT_PADDING);
         let font = scale::font(font_size);
         let line = div()
             .max_w(gpui::px(room))
@@ -593,7 +618,7 @@ impl MainView {
                     .on_click(self.gift_click(card, view)),
             )
             .child(
-                self.gift_title(card, 13., true, window)
+                self.gift_title(card, 13., (true, lg(WIDTH)), window)
                     .mt(px(24.))
                     .mb(px(7.)),
             )
@@ -620,6 +645,53 @@ impl MainView {
             .children(corner(tag, 0.))
     }
 
+    /// The picture of a collectible in its link's preview
+    /// (`GenerateUniqueGiftPreview` over `UniqueGiftBg`), `w` x `h`.
+    pub(super) fn gift_preview(
+        &self,
+        id: i32,
+        u: &Unique,
+        (w, h): (f32, f32),
+        window: &Window,
+    ) -> AnyElement {
+        let look = unique_ribbon(u, "gift", (0, 0, 0));
+        let side = lg(UNIQUE_STICKER);
+        div()
+            .relative()
+            .w(gpui::px(w))
+            .h(gpui::px(h))
+            .child(backdrop(u, 0., PREVIEW_RADIUS))
+            .child(
+                div()
+                    .absolute()
+                    .left(gpui::px(((w - side) / 2.).floor()))
+                    .top(px(PREVIEW_SKIP.0))
+                    .child(once(
+                        u.model.doc,
+                        side,
+                        id,
+                        self.gift_cards.started.clone(),
+                        false,
+                    )),
+            )
+            .children(corner(ribbon(&look, lg(PREVIEW_RADIUS), window), 0.))
+            .into_any_element()
+    }
+
+    /// A collectible's card is as wide as its texts need (`MediaGeneric`, up to
+    /// `chatUniqueGiftMaxWidth`); `table` is the width of its traits.
+    fn unique_card_width(&self, card: &GiftCard, u: &Unique, table: f32, window: &Window) -> f32 {
+        let bold = FontWeight::SEMIBOLD;
+        let title = match &card.person {
+            Some((_, name)) => format!("{}\u{a0}{name}", card.title),
+            None => card.title.clone(),
+        };
+        let title = text_width_emoji(window, &title, 15., bold).ceil() + 2.;
+        let name = text_width_emoji(window, &unique_name(u), 12., bold).ceil();
+        let own = title.max(name).max(table) + lg(24.);
+        own.clamp(lg(WIDTH), lg(MAX_WIDTH))
+    }
+
     fn unique_gift_card(
         &self,
         id: i32,
@@ -635,16 +707,7 @@ impl MainView {
         let small = scale::font(12.);
         let started = self.gift_cards.started.clone();
         let tag = card.tag.as_ref().and_then(|tag| {
-            let look = Ribbon {
-                text: tag.clone(),
-                bg: u.backdrop.edge,
-                alpha: 0xff,
-                second: Some(u.backdrop.pattern),
-                fg: u.backdrop.text,
-                border: false,
-                padding: (12, 0, 2),
-                font: 11,
-            };
+            let look = unique_ribbon(u, tag, (12, 0, 2));
             ribbon(&look, lg(RADIUS - 2. * BORDER + 2.), window)
         });
         let rows = [
@@ -657,12 +720,13 @@ impl MainView {
             widest(&|i| super::text_width(window, rows[i].0, 12., FontWeight::NORMAL).ceil());
         let value =
             widest(&|i| text_width_emoji(window, rows[i].1, 12., FontWeight::SEMIBOLD).ceil());
-        let room = lg(WIDTH) - lg(24.) - lg(9.);
+        let width = self.unique_card_width(card, u, label + lg(9.) + value, window);
+        let room = width - lg(24.) - lg(9.);
         let labels = (label * room / (label + value)).floor();
         div()
             .relative()
             .mt(px(UNIQUE_SKIP))
-            .w(px(WIDTH))
+            .w(gpui::px(width))
             .flex_none()
             .flex()
             .flex_col()
@@ -670,7 +734,7 @@ impl MainView {
             .rounded(px(RADIUS))
             .bg(c(p.msg_service_bg))
             .text_color(c(white))
-            .child(backdrop(u))
+            .child(backdrop(u, BORDER, RADIUS - 2. * BORDER + 2.))
             .child(
                 div()
                     .id(("gift-picture", id as u32 as usize))
@@ -682,7 +746,7 @@ impl MainView {
                     .on_click(self.gift_click(card, view)),
             )
             .child(
-                self.gift_title(card, 15., false, window)
+                self.gift_title(card, 15., (false, width), window)
                     .relative()
                     .mt(px(8.)),
             )
@@ -709,7 +773,7 @@ impl MainView {
             .child(
                 div()
                     .relative()
-                    .w(gpui::px(lg(WIDTH) - lg(24.)))
+                    .w(gpui::px(width - lg(24.)))
                     .mt(px(2.))
                     .mb(px(7.))
                     .flex()

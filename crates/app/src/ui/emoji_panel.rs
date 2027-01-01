@@ -27,12 +27,12 @@ use crate::scale::{self, lg, px};
 use crate::text_input::TextInput;
 
 // chat_helpers.style
-const PAN_WIDTH: f32 = 345.;
-const PAN_MARGIN: f32 = 10.;
-const PAN_MIN_HEIGHT: f32 = 278.;
+pub(super) const PAN_WIDTH: f32 = 345.;
+pub(super) const PAN_MARGIN: f32 = 10.;
+pub(super) const PAN_MIN_HEIGHT: f32 = 278.;
 const PAN_MAX_HEIGHT: f32 = 640.;
 const PAN_HEIGHT_RATIO: f32 = 0.75;
-const PAN_RADIUS: f32 = 8.;
+pub(super) const PAN_RADIUS: f32 = 8.;
 const PAN_SHOW_MS: f32 = 200.;
 const PAN_FADE_MS: f32 = 200.;
 const HIDE_TIMEOUT: Duration = Duration::from_millis(300);
@@ -50,17 +50,17 @@ const PADDING_RIGHT: f32 = 4.;
 const PADDING_BOTTOM: f32 = 7.;
 const DESIRED_SIZE: f32 = 37.;
 const VERTICAL_SIZE_SUB: f32 = 1.;
-const HEADER: f32 = 33.;
-const HEADER_LEFT: f32 = 14.;
-const HEADER_TOP: f32 = 10.;
-const FOOTER: f32 = 36.;
-const ICON_SKIP: f32 = 3.;
-const ICON_AREA: f32 = 28.;
-const AREA: (f32, f32) = (34., 32.);
-const SCROLL_WIDTH: f32 = 7.;
+pub(super) const HEADER: f32 = 33.;
+pub(super) const HEADER_LEFT: f32 = 14.;
+pub(super) const HEADER_TOP: f32 = 10.;
+pub(super) const FOOTER: f32 = 36.;
+pub(super) const ICON_SKIP: f32 = 3.;
+pub(super) const ICON_AREA: f32 = 28.;
+pub(super) const AREA: (f32, f32) = (34., 32.);
+pub(super) const SCROLL_WIDTH: f32 = 7.;
 // defaultTabbedSearch, searchMargin
-const SEARCH_HEIGHT: f32 = 33.;
-const SEARCH_MARGIN: [f32; 4] = [1., 11., 2., 5.];
+pub(super) const SEARCH_HEIGHT: f32 = 33.;
+pub(super) const SEARCH_MARGIN: [f32; 4] = [1., 11., 2., 5.];
 // The color picker.
 const COLORS_PADDING: f32 = 8.;
 const COLORS_SEP: f32 = 1.;
@@ -69,7 +69,7 @@ const COLOR_ALL_TOP: f32 = 10.;
 const COLOR_ALL_SIZE: f32 = 24.;
 const COLOR_ALL_PADDING: [f32; 4] = [10., 6., 10., -1.];
 const PICKER_DELAY: Duration = Duration::from_millis(500);
-const SELECTION_MS: f32 = 200.;
+pub(super) const SELECTION_MS: f32 = 200.;
 
 const SECTION_TITLES: [&str; 7] = [
     "Emoji & People",
@@ -115,7 +115,7 @@ const STATIC_SECTIONS: usize = 8;
 /// `Ui::Tooltip::Show(1000, ...)`.
 const TOOLTIP_DELAY: Duration = Duration::from_millis(1000);
 /// `stickerIconMove`: the footer scrolls to a newly selected icon in this time.
-const ICON_MOVE_MS: f32 = 400.;
+pub(super) const ICON_MOVE_MS: f32 = 400.;
 /// `kCollapsedRows`.
 const COLLAPSED_ROWS: usize = 3;
 // emojiPanButton, stickerPanRemoveSet, emojiPanExpand.
@@ -129,7 +129,7 @@ const REMOVE_TOP: f32 = 10.;
 const HEADER_LOCK_LEFT: f32 = 7.;
 const HEADER_LOCKED_LEFT: f32 = 26.;
 const EXPAND_HEIGHT: f32 = 19.;
-const ICON_WIDTH: f32 = 30.;
+pub(super) const ICON_WIDTH: f32 = 30.;
 
 /// An emoji of a section: one of Telegram's or a custom one.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -152,6 +152,12 @@ pub(super) struct SetSection {
 impl SetSection {
     pub(super) fn title(&self) -> &str {
         &self.info.title
+    }
+
+    /// What stands for it in the footer: its thumbnail emoji, else the first one.
+    pub(super) fn icon(&self) -> i64 {
+        let first = self.emoji.first().copied();
+        self.info.thumb_document_id.or(first).unwrap_or(0)
     }
 
     /// The document of its icon (`thumb_document_id`).
@@ -498,30 +504,30 @@ impl EmojiPanel {
 
 /// A section's place in the list (`SectionInfo`).
 #[derive(Clone, Copy, Debug)]
-struct SectionInfo {
+pub(super) struct SectionInfo {
     section: usize,
     count: usize,
     /// Cells shown: all, or three rows of a collapsed set.
     shown: usize,
     collapsed: bool,
-    top: f32,
+    pub(super) top: f32,
     rows_top: f32,
     rows_bottom: f32,
 }
 
 /// `countDesiredHeight` at the list's width.
 #[derive(Clone, Debug)]
-struct ListLayout {
+pub(super) struct ListLayout {
     columns: usize,
     single: (f32, f32),
     rows_left: f32,
-    sections: Vec<SectionInfo>,
-    height: f32,
+    pub(super) sections: Vec<SectionInfo>,
+    pub(super) height: f32,
 }
 
 impl ListLayout {
     /// `counts`: cells of each section and whether it may be collapsed.
-    fn new(width: f32, counts: &[(usize, bool)], min_height: f32) -> Self {
+    pub(super) fn new(width: f32, counts: &[(usize, bool)], min_height: f32) -> Self {
         let full = lg(MARGIN_LEFT) + width + lg(MARGIN_RIGHT);
         let inner = full - lg(PADDING_LEFT) - lg(PADDING_RIGHT);
         let columns = ((inner / lg(DESIRED_SIZE)).floor() as usize).max(1);
@@ -563,7 +569,7 @@ impl ListLayout {
         }
     }
 
-    fn emoji_rect(&self, section: usize, index: usize) -> Bounds<Pixels> {
+    pub(super) fn emoji_rect(&self, section: usize, index: usize) -> Bounds<Pixels> {
         let info = self.sections[section];
         let x = self.rows_left + (index % self.columns) as f32 * self.single.0;
         let y = info.rows_top + (index / self.columns) as f32 * self.single.1;
@@ -596,7 +602,7 @@ impl ListLayout {
     }
 
     /// `sectionInfoByOffset`.
-    fn section_at(&self, y: f32) -> usize {
+    pub(super) fn section_at(&self, y: f32) -> usize {
         self.sections
             .iter()
             .find(|s| y < s.rows_bottom)
@@ -787,7 +793,7 @@ impl MainView {
     }
 
     /// The list's width inside the selector of `width`.
-    fn emoji_list_width(width: f32) -> f32 {
+    pub(super) fn emoji_list_width(width: f32) -> f32 {
         width - lg(PAN_RADIUS) - lg(SCROLL_WIDTH)
     }
 
@@ -2685,13 +2691,7 @@ impl MainView {
                 )
                 .into_any_element()
             } else {
-                // The set's icon: its thumbnail emoji, else the first one.
-                let set = &self.emoji_panel.sets[i - STATIC_SECTIONS];
-                let id = set
-                    .info
-                    .thumb_document_id
-                    .or(set.emoji.first().copied())
-                    .unwrap_or(0);
+                let id = self.emoji_panel.sets[i - STATIC_SECTIONS].icon();
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| {

@@ -535,7 +535,7 @@ impl MainView {
                 "nft-copy",
                 "Copy Link",
                 None,
-                width,
+                (width, super::gift_box::BUTTON_PAD),
                 window,
                 cx,
                 move |this, _, cx| {

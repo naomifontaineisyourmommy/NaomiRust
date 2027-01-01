@@ -559,7 +559,7 @@ impl MainView {
         }
         let chat = self.chat_item(key.0);
         // `canReply`: where we can write (`CanSendAnything`).
-        let can_reply = item.service.is_none()
+        let can_reply = item.id > 0
             && self.saved_from().is_none()
             && self
                 .chat_item(key.0)
@@ -722,15 +722,12 @@ impl MainView {
                 action: MenuAction::OpenEmojiSet(id, access_hash),
             });
         }
-        let service = item.service.is_some();
         self.open_menu(e, at, MenuTag::Message);
-        if !service {
-            self.attach_reactions(key);
-        }
+        self.attach_reactions(key);
     }
 
     /// `AttachSelectorToMenu`: reactions over the menu of a message that takes
-    /// them (not service messages).
+    /// them.
     pub(super) fn attach_reactions(&mut self, key: TextKey) {
         {
             let possible = self.possible_reactions(key.0, key.1);

@@ -154,6 +154,9 @@ fn pick<T>(list: &[T], chosen: impl Fn(&T) -> bool, turn: usize) -> Option<&T> {
     (list.iter().find(|t| chosen(t))).or_else(|| list.get(turn % list.len().max(1)))
 }
 
+/// `buttonPadding` of most boxes with a wide button.
+pub(super) const BUTTON_PAD: (f32, f32, f32) = (BUTTON_SIDE, BUTTON_TOP, BUTTON_BOTTOM);
+
 impl MainView {
     // ----- Parts -----
 
@@ -182,10 +185,18 @@ impl MainView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        self.box_wide_button("gift-ok", "OK", None, width, window, cx, |this, _, _| {
-            this.info.gift_box.hint = None;
-            this.layers.hide_layer();
-        })
+        self.box_wide_button(
+            "gift-ok",
+            "OK",
+            None,
+            (width, BUTTON_PAD),
+            window,
+            cx,
+            |this, _, _| {
+                this.info.gift_box.hint = None;
+                this.layers.hide_layer();
+            },
+        )
     }
 
     /// "Buy for ★5,555": nothing is bought here yet.
@@ -229,19 +240,20 @@ impl MainView {
             .items_center()
             .child(title)
             .children(equals);
-        self.box_wide_button_with("gift-buy", label, width, cx, |this, _, _| {
+        self.box_wide_button_with("gift-buy", label, (width, BUTTON_PAD), cx, |this, _, _| {
             this.show_toast("Buying gifts is not supported yet.", None);
         })
     }
 
-    /// The only button of a box, as wide as it.
+    /// The only button of a box, as wide as it; `room`: the box's width and what is left
+    /// beside, over and under the button.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn box_wide_button(
         &self,
         id: &'static str,
         label: &'static str,
         glyph: Option<Icon>,
-        width: f32,
+        room: (f32, (f32, f32, f32)),
         window: &Window,
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
@@ -253,26 +265,26 @@ impl MainView {
             .gap(px(4.))
             .children(glyph.map(|g| icon(g, fg, window)))
             .child(label);
-        self.box_wide_button_with(id, label, width, cx, on_click)
+        self.box_wide_button_with(id, label, room, cx, on_click)
     }
 
     fn box_wide_button_with(
         &self,
         id: &'static str,
         label: impl IntoElement,
-        width: f32,
+        (width, (side, above, under)): (f32, (f32, f32, f32)),
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Div {
         let p = self.palette();
         let over = self.hovered_button(id);
-        let (w, h) = (width - 2. * lg(BUTTON_SIDE), lg(BUTTON_H));
+        let (w, h) = (width - 2. * lg(side), lg(BUTTON_H));
         let font = scale::font(13.);
         div()
             .flex_none()
-            .px(px(BUTTON_SIDE))
-            .pt(px(BUTTON_TOP))
-            .pb(px(BUTTON_BOTTOM))
+            .px(px(side))
+            .pt(px(above))
+            .pb(px(under))
             .child(
                 div()
                     .id(id)

@@ -335,6 +335,8 @@ pub struct MessageInfo {
     pub entities: Vec<Entity>,
     /// Its reactions (`message.reactions`).
     pub reactions: Option<Reactions>,
+    /// It takes them (a service message only with `reactions_are_possible`).
+    pub reactions_possible: bool,
     /// The caption goes above the media (`invert_media`).
     pub invert_media: bool,
     /// Pinned in its chat (`pinned`).
@@ -732,6 +734,7 @@ pub fn message_info(row: &MessageRow) -> MessageInfo {
             // A pin names its message through the reply header.
             reply: m.reply_to.as_ref().and_then(reply_to),
             reactions: m.reactions.as_ref().and_then(reactions_of),
+            reactions_possible: m.reactions_are_possible,
             ..Default::default()
         },
         _ => MessageInfo::default(),
@@ -743,6 +746,7 @@ fn message_info_of(m: &tdr_tl::types::Message) -> MessageInfo {
         MessageInfo {
             media: m.media.as_ref().and_then(media),
             service: None,
+            reactions_possible: true,
             edited: m.edit_date.is_some() && !m.edit_hide,
             edit_date: m.edit_date.filter(|_| !m.edit_hide),
             grouped_id: m.grouped_id,
