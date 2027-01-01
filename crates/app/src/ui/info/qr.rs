@@ -797,12 +797,7 @@ impl MainView {
             |this, _, _| this.layers.hide_layer(),
             cx,
         );
-        let share = button(
-            "qr-share",
-            Icon::MenuShare,
-            |this, _, _| this.show_toast("This is not available yet.", None),
-            cx,
-        );
+        let share = button("qr-share", Icon::MenuShare, Self::share_qr, cx);
         let copy = button("qr-copy", Icon::MenuCopy, Self::copy_qr, cx);
         div()
             .id("layer-box")
@@ -886,6 +881,18 @@ impl MainView {
         match self.layers.current() {
             Some(LayerBox::Qr(peer)) => Some(peer),
             _ => None,
+        }
+    }
+
+    /// The picture with the link as its caption (`FastShareImage`).
+    fn share_qr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((look, around)) = self.qr_peer().and_then(|peer| self.qr_look(peer)) else {
+            return;
+        };
+        let offset = self.info.qr.borrow().motion.offset();
+        let screen = scale::get();
+        if let Some(png) = whole_picture(&look, &around, offset, screen, Some(window)) {
+            self.share_picture(png, look.link, window, cx);
         }
     }
 

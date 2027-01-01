@@ -481,11 +481,10 @@ pub struct EmojiGroup {
 }
 
 /// `messages.getEmojiGroups`.
-pub async fn emoji_groups(client: &Client) -> Result<Vec<EmojiGroup>> {
-    let answer = client
+pub async fn emoji_groups(client: &Client) -> Result<enums::messages::EmojiGroups> {
+    Ok(client
         .invoke(&functions::messages::GetEmojiGroups { hash: 0 })
-        .await?;
-    Ok(groups_of(answer))
+        .await?)
 }
 
 pub(crate) fn groups_of(answer: enums::messages::EmojiGroups) -> Vec<EmojiGroup> {

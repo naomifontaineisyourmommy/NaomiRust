@@ -61,6 +61,14 @@ impl Cache {
         gifs_of(self.read("gifs")?)
     }
 
+    pub fn groups(&self) -> Option<Vec<EmojiGroup>> {
+        Some(emoji_sets::groups_of(self.read("groups")?))
+    }
+
+    pub fn emoji_groups(&self) -> Option<Vec<EmojiGroup>> {
+        Some(emoji_sets::groups_of(self.read("emoji-groups")?))
+    }
+
     /// A set's stickers, if they are still the ones of `hash`.
     pub fn set(&self, info: &SetInfo) -> Option<FullSet> {
         let set: enums::messages::StickerSet = self.read(&Self::set_name(info.id))?;
@@ -172,10 +180,18 @@ pub async fn featured(client: &Client) -> Result<Vec<FeaturedSet>> {
 }
 
 /// `messages.getEmojiStickerGroups`: the groups of the stickers' search.
-pub async fn groups(client: &Client) -> Result<Vec<EmojiGroup>> {
+pub async fn groups(client: &Client, cache: &Cache) -> Result<Vec<EmojiGroup>> {
     let answer = client
         .invoke(&functions::messages::GetEmojiStickerGroups { hash: 0 })
         .await?;
+    cache.write("groups", &answer);
+    Ok(emoji_sets::groups_of(answer))
+}
+
+/// `messages.getEmojiGroups`: the groups of the emoji's (and the GIFs') search.
+pub async fn emoji_groups(client: &Client, cache: &Cache) -> Result<Vec<EmojiGroup>> {
+    let answer = emoji_sets::emoji_groups(client).await?;
+    cache.write("emoji-groups", &answer);
     Ok(emoji_sets::groups_of(answer))
 }
 

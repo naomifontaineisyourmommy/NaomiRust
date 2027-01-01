@@ -846,7 +846,7 @@ impl MainView {
         }
     }
 
-    pub(super) fn copy_link(&mut self, link: &str, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn copy_link(&mut self, link: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.to_string()));
         self.show_toast(
             "Link copied to clipboard.",

@@ -172,13 +172,15 @@ impl MainView {
         entities: &[tdr_data::OutEntity],
         view: tdr_data::media::MediaView,
         reply: Option<super::ReplyDraft>,
-    ) {
+    ) -> Option<i32> {
         if self.thread.is_some() || self.newer_available || self.selected != Some(peer) {
-            return;
+            return None;
         }
         let mut item = self.echo_item(peer, caption, entities, reply);
         item.media_view = Some(std::sync::Arc::new(view));
+        let id = item.id;
         self.push_echo(peer, item);
+        Some(id)
     }
 
     /// The cross on a local copy's upload (`cancelUpload`): the copy goes
@@ -381,6 +383,11 @@ impl MainView {
                         && f.msg_id == Some(item.id)
                     {
                         f.msg_id = Some(real);
+                    }
+                    if let Some(f) = &mut self.media_flight
+                        && f.msg_id == item.id
+                    {
+                        f.msg_id = real;
                     }
                     // Its slot keeps growing under the new id.
                     if let Some(reveal) = &mut self.item_reveal {

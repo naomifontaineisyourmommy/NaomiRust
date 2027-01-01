@@ -72,7 +72,7 @@ impl Item {
     /// (`computeDropForwardedInfo`): forwarded without a name anyway.
     fn dropped(&self, from_saved: bool) -> bool {
         match self.message.media_view.as_deref() {
-            Some(MediaView::Game { .. } | MediaView::Story) => true,
+            Some(MediaView::Game { .. } | MediaView::Story { .. }) => true,
             Some(MediaView::Dice { .. }) => false,
             _ => from_saved && self.message.forwarded.is_none(),
         }
@@ -262,6 +262,7 @@ impl Forwarding {
                             link: None,
                             name: item.name.clone(),
                             author: Some(m.author.clone()),
+                            story: false,
                         })
                     }),
                     original: None,
@@ -762,6 +763,7 @@ mod tests {
     fn message(id: i32, text: &str) -> MessageItem {
         MessageItem {
             gift: None,
+            card: None,
             id,
             out: false,
             text: text.into(),
@@ -876,6 +878,7 @@ mod tests {
                 link: None,
                 name: "Bob".into(),
                 author: None,
+                story: false,
             }),
             ..message(2, "saved")
         };

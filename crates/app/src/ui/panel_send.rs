@@ -86,15 +86,25 @@ impl MainView {
             PanelItem::Sticker(doc) => self.sticker_sent(doc),
             PanelItem::Gif(doc) | PanelItem::Found { doc, .. } => self.gifs.sent(doc),
         }
-        self.send_media(what, view, options);
+        let id = self.send_media(what, view, options);
+        // `MessageSendingAnimationFrom`: it flies from its cell.
+        self.media_flight = (self.flight_from.take().zip(id))
+            .filter(|_| !crate::profile::off("reveal"))
+            .map(|(from, id)| super::media_flight::MediaFlight::new(item, from, id));
         self.emoji_panel.hide_after_sending();
         window.focus(&self.input.focus_handle(cx));
         cx.notify();
     }
 
     /// The message shows at once with the clock, then it goes to the server.
-    pub(super) fn send_media(&mut self, what: Outgoing, view: MediaView, options: Options) {
-        let Some(peer) = self.selected else { return };
+    /// Its copy's id, if it is shown.
+    pub(super) fn send_media(
+        &mut self,
+        what: Outgoing,
+        view: MediaView,
+        options: Options,
+    ) -> Option<i32> {
+        let peer = self.selected?;
         let (caption, entities) = match &what {
             Outgoing::Document {
                 caption, entities, ..
@@ -105,7 +115,7 @@ impl MainView {
         let reply_to = self.take_reply_for_send(peer);
         self.stick_to_bottom = true;
         self.unread_bar = None;
-        self.echo_media(peer, &caption, &entities, view.clone(), reply);
+        let id = self.echo_media(peer, &caption, &entities, view.clone(), reply);
         let _ = self
             .commands
             .send(Command::Stickers(Request::Send(Box::new(Sending {
@@ -115,6 +125,7 @@ impl MainView {
                 options,
                 view,
             }))));
+        id
     }
 
     /// `FillSendMenu` and what the item has of its own.
@@ -266,7 +277,11 @@ impl MainView {
             ));
         }
         entries.extend([
-            Entry::action("Share", Icon::MenuShare, MenuAction::None),
+            Entry::action(
+                "Share",
+                Icon::MenuShare,
+                MenuAction::ShareLink(link.clone()),
+            ),
             Entry::action(
                 "Copy Link",
                 Icon::MenuLink,
@@ -330,6 +345,7 @@ impl MainView {
                     silent: true,
                     ..Default::default()
                 };
+                self.flight_from = menu.cell;
                 self.send_panel_item(item, options, window, cx);
             }
             (PanelAct::Fave, PanelItem::Sticker(doc)) => self.fave_sticker(&doc, false),

@@ -49,6 +49,8 @@ struct Preview {
     effect: Effect,
     item: PanelItem,
     center: Point<Pixels>,
+    /// Its cell in the panel: it flies from there.
+    cell: Option<Bounds<Pixels>>,
     message: Box<MessageItem>,
     shown: Instant,
     hiding: Option<Instant>,
@@ -155,6 +157,7 @@ impl MainView {
             effect,
             item: menu.item,
             center,
+            cell: menu.cell,
             message: Box::new(sample(id)),
             shown: Instant::now(),
             hiding: None,
@@ -182,6 +185,7 @@ impl MainView {
             return;
         };
         let item = p.item.clone();
+        self.flight_from = p.cell;
         let options = Options {
             silent,
             effect: Some(p.effect.id),

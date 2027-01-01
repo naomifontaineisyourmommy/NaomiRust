@@ -59,14 +59,14 @@ pub enum Price {
 }
 
 impl Price {
-    fn money(amount: i64, currency: &str) -> Self {
+    pub(crate) fn money(amount: i64, currency: &str) -> Self {
         match currency {
             "XTR" => Price::Stars(amount),
             _ => Price::Money(amount, currency.to_string()),
         }
     }
 
-    fn of(amount: &enums::StarsAmount) -> Self {
+    pub(crate) fn of(amount: &enums::StarsAmount) -> Self {
         match amount {
             enums::StarsAmount::StarsAmount(a) => Price::Stars(a.amount),
             enums::StarsAmount::StarsTonAmount(a) => Price::Grams(a.amount),

@@ -421,6 +421,9 @@ fn start_workers() {
 }
 
 /// What a worker took: the instance, its file and source, where to go on.
+/// Device pixels of the emoji that go before stickers.
+const SMALL_SIDE: u32 = 48;
+
 struct Task {
     key: Key,
     file: Option<(EmojiFormat, Arc<[u8]>)>,
@@ -453,6 +456,8 @@ fn take_task(s: &mut State) -> Option<Task> {
             let i = &s.instances[*key];
             (
                 Some(**key) != focus,
+                // Small ones (the search's groups, the footers) take no time.
+                key.1 > SMALL_SIDE,
                 std::cmp::Reverse(i.seen_frame),
                 i.seen_order,
             )
@@ -1131,6 +1136,40 @@ pub fn paint_ex(
     window: &mut Window,
 ) -> bool {
     paint_inner(id, origin, side, color, loading, None, None, window)
+}
+
+/// The biggest picture of `id` that is ready, playing, drawn into `bounds`: one
+/// rendered for another place stands in until the right size is.
+pub fn paint_any(id: i64, bounds: Bounds<Pixels>, window: &mut Window) -> bool {
+    let side = with(|s| {
+        let ready = s.instances.iter().filter(|(k, i)| k.0 == id && i.finished);
+        ready.map(|(k, _)| k.1).max()
+    });
+    side.is_some_and(|side| {
+        paint_inner(
+            id,
+            bounds.origin,
+            side,
+            gpui::Hsla::default(),
+            Loading::Silhouette,
+            None,
+            Some(bounds),
+            window,
+        )
+    })
+}
+
+/// Whether `id` is rendered at `side`; asked for otherwise, as if it was painted.
+pub fn ready(id: i64, side: u32) -> bool {
+    timeline(id, side).is_some()
+        || with(|s| {
+            let (counter, order) = (s.counter, s.paints);
+            if let Some(i) = s.instances.get_mut(&(id, side)) {
+                i.seen_frame = counter;
+                i.seen_order = order;
+            }
+            false
+        })
 }
 
 /// `frame`: a fixed frame (else the shared playback); `draw`: where to draw it

@@ -582,7 +582,7 @@ impl MainView {
     pub(super) fn ensure_stickers(&mut self) {
         if !std::mem::replace(&mut self.stickers.asked, true) {
             self.ask_stickers(Request::Load);
-            self.ask_stickers(Request::LoadGroups);
+            self.preload_panel_groups();
             self.ask_stickers(Request::LoadFeatured);
             self.ask_stickers(Request::Limits);
         }
@@ -919,7 +919,7 @@ impl MainView {
         match over {
             Over::None => {}
             Over::Sticker { delete, .. } => {
-                let Some((doc, ..)) = self.sticker_at(over) else {
+                let Some((doc, _, cell)) = self.sticker_at(over) else {
                     return;
                 };
                 if delete {
@@ -929,6 +929,7 @@ impl MainView {
                         self.open_emoji_set_box(SetRef::Id(id, hash));
                     }
                 } else {
+                    self.flight_from = Some(cell);
                     self.send_panel_item(PanelItem::Sticker(doc), Default::default(), window, cx);
                 }
             }

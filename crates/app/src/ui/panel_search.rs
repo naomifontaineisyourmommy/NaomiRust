@@ -115,9 +115,16 @@ impl MainView {
         })
         .detach();
         self.panel_search_mut(tab).field = Some(field);
-        if tab != PanelTab::Stickers && !self.emoji_panel.groups_asked {
-            self.emoji_panel.groups_asked = true;
+        self.preload_panel_groups();
+    }
+
+    /// The search's groups, asked for before the panel is opened.
+    pub(super) fn preload_panel_groups(&mut self) {
+        if !std::mem::replace(&mut self.emoji_panel.groups_asked, true) {
             let _ = self.commands.send(Command::LoadEmojiGroups);
+            let _ = (self.commands).send(Command::Stickers(
+                crate::bridge::stickers::Request::LoadGroups,
+            ));
         }
     }
 

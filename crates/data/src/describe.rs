@@ -33,7 +33,12 @@ pub enum Media {
     Game(String),
     Invoice(String),
     Story,
-    Giveaway,
+    Giveaway {
+        one: bool,
+        results: bool,
+    },
+    /// Photos and videos for Stars.
+    Paid,
     Checklist,
     /// Anything else (unsupported here).
     Other,
@@ -80,6 +85,12 @@ pub enum Service {
         missed: bool,
         duration: Option<i32>,
     },
+    /// `messageActionConferenceCall`.
+    Conference {
+        missed: bool,
+        active: bool,
+        duration: Option<i32>,
+    },
     GroupCall {
         ended: bool,
         /// How long it went (`duration`), when it ended.
@@ -118,6 +129,10 @@ pub enum Service {
     },
     ScreenshotTaken,
     ContactSignUp,
+    /// `HasStoryMention`: a story with a mention of us, or of the other side.
+    StoryMention,
+    /// Payments, giveaways, themes and the like.
+    Action(Box<crate::service_action::Action>),
     Other,
 }
 
@@ -745,7 +760,7 @@ fn message_info_of(m: &tdr_tl::types::Message) -> MessageInfo {
     {
         MessageInfo {
             media: m.media.as_ref().and_then(media),
-            service: None,
+            service: m.media.as_ref().and_then(media_as_service),
             reactions_possible: true,
             edited: m.edit_date.is_some() && !m.edit_hide,
             edit_date: m.edit_date.filter(|_| !m.edit_hide),
@@ -836,6 +851,33 @@ fn reply_to(h: &enums::MessageReplyHeader) -> Option<ReplyTo> {
     }
 }
 
+/// Media shown as a service message (`createServiceFromMtp`): a mention in a story,
+/// or what destructed itself.
+fn media_as_service(m: &enums::MessageMedia) -> Option<Service> {
+    use enums::MessageMedia as M;
+    let text = match m {
+        M::Story(s) if s.via_mention => return Some(Service::StoryMention),
+        M::Photo(p)
+            if p.ttl_seconds.is_some() && !matches!(p.photo, Some(enums::Photo::Photo(_))) =>
+        {
+            "Expired photo"
+        }
+        M::Document(d)
+            if d.ttl_seconds.is_some()
+                && !matches!(d.document, Some(enums::Document::Document(_))) =>
+        {
+            match (d.video, d.voice, d.round) {
+                (true, _, _) => "Expired video",
+                (_, true, _) => "Voice message expired",
+                (_, _, true) => "Round message expired",
+                _ => "Empty Message",
+            }
+        }
+        _ => return None,
+    };
+    Some(Service::Custom { text: text.into() })
+}
+
 fn media(m: &enums::MessageMedia) -> Option<Media> {
     use enums::MessageMedia as M;
     Some(match m {
@@ -867,7 +909,15 @@ fn media(m: &enums::MessageMedia) -> Option<Media> {
         }
         M::Invoice(i) => Media::Invoice(i.title.clone()),
         M::Story(_) => Media::Story,
-        M::Giveaway(_) | M::GiveawayResults(_) => Media::Giveaway,
+        M::Giveaway(g) => Media::Giveaway {
+            one: g.quantity == 1,
+            results: false,
+        },
+        M::GiveawayResults(g) => Media::Giveaway {
+            one: g.winners_count == 1,
+            results: true,
+        },
+        M::PaidMedia(_) => Media::Paid,
         M::ToDo(_) => Media::Checklist,
         _ => Media::Other,
     })
@@ -922,6 +972,12 @@ fn document(doc: &tdr_tl::types::Document, voice: bool, round: bool, video: bool
     } else {
         Media::File(file_name.unwrap_or_default())
     }
+}
+
+/// Whether a service message has a text or a card here (`tdr probe message-types`).
+pub fn draws_action(action: &enums::MessageAction) -> bool {
+    !matches!(service(action), Service::Other)
+        || crate::gift_message::of_action(action, 1, 0, &mut Vec::new()).is_some()
 }
 
 fn service(action: &enums::MessageAction) -> Service {
@@ -988,7 +1044,15 @@ fn service(action: &enums::MessageAction) -> Service {
         A::BoostApply(a) => Service::BoostApply { boosts: a.boosts },
         A::ScreenshotTaken => Service::ScreenshotTaken,
         A::ContactSignUp => Service::ContactSignUp,
-        _ => Service::Other,
+        A::ConferenceCall(a) => Service::Conference {
+            missed: a.missed,
+            active: a.active,
+            duration: a.duration,
+        },
+        _ => match crate::service_action::of_action(action) {
+            Some(action) => Service::Action(Box::new(action)),
+            None => Service::Other,
+        },
     }
 }
 

@@ -903,10 +903,11 @@ impl MainView {
                 let user = |o: PeerKey| o.kind == tdr_data::tdr_storage::PeerKind::User;
                 u.offers && u.owner.is_some_and(|o| user(o) && Some(o) != me)
             });
+        let link = format!("https://t.me/nft/{slug}");
         self.info.gift_link = slug;
         let mut entries = vec![
             MenuEntry::action("Copy Link", Icon::MenuCopy, act(ListAct::GiftLink)),
-            MenuEntry::action("Share", Icon::MenuShare, act(ListAct::Stub)),
+            MenuEntry::action("Share", Icon::MenuShare, MenuAction::ShareLink(link)),
         ];
         if offers {
             let offer = MenuEntry::action("Offer to Buy", Icon::MenuEarn, act(ListAct::Stub));

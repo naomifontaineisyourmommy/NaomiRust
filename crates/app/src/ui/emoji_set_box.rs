@@ -159,7 +159,11 @@ impl MainView {
         }
         let link = format!("https://t.me/addemoji/{}", set.info.short_name);
         let entries = vec![
-            Entry::action("Share Emoji", Icon::MenuForward, MenuAction::None),
+            Entry::action(
+                "Share Emoji",
+                Icon::MenuForward,
+                MenuAction::ShareLink(link.clone()),
+            ),
             Entry::action(
                 "Copy Link",
                 Icon::MenuCopy,
@@ -177,7 +181,11 @@ impl MainView {
     ) {
         let link = format!("https://t.me/addstickers/{}", info.short_name);
         let mut entries = vec![
-            Entry::action("Share Stickers", Icon::MenuShare, MenuAction::None),
+            Entry::action(
+                "Share Stickers",
+                Icon::MenuShare,
+                MenuAction::ShareLink(link.clone()),
+            ),
             Entry::action(
                 "Copy Link",
                 Icon::MenuLink,
@@ -436,13 +444,16 @@ impl MainView {
                     )
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
+                        cx.listener(move |this, e: &gpui::MouseUpEvent, window, cx| {
                             if this.preview_release(cx) {
                             } else if let Some(doc) = doc.clone().filter(|_| stickers) {
                                 // Sent to the open chat (`sendSticker`).
                                 if this.field_shown() {
                                     this.after_box_choice();
                                     let item = PanelItem::Sticker(doc);
+                                    let cell = gpui::size(px(64.), px(64.));
+                                    this.flight_from =
+                                        Some(gpui::Bounds::centered_at(e.position, cell));
                                     this.send_panel_item(item, Default::default(), window, cx);
                                 }
                             } else {

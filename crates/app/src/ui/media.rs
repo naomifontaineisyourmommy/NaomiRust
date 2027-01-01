@@ -253,6 +253,8 @@ struct Picture {
 /// The pictures of messages' media and what is asked for.
 #[derive(Default)]
 pub(super) struct MediaUi {
+    /// Messages with paid media: the price, whether it is still locked.
+    paid: RefCell<HashMap<i32, (i64, bool)>>,
     /// The message whose row the mouse is over (`Element::isUnderCursor`):
     /// stickers and large emoji show their time then.
     pub(super) hovered: Option<(PeerKey, i32)>,
@@ -414,7 +416,16 @@ pub(super) enum Plan {
     Contact(tdr_data::media::ContactView),
     /// A call (`HistoryView::Call`).
     Call(crate::bridge::CallLine),
-    /// Games, invoices, giveaways, stories, checklists, the unsupported.
+    /// A dice (`HistoryView::Dice`, `SlotMachine`).
+    Dice {
+        emoji: String,
+        value: i32,
+        forwarded: bool,
+    },
+    /// A giveaway or its winners.
+    Shown(super::cards::Shown),
+    Todo(Box<super::todo::TodoPlan>),
+    /// Games and invoices.
     Card {
         title: String,
         lines: Vec<String>,
@@ -434,7 +445,11 @@ impl Plan {
     pub(super) fn unwrapped(&self) -> bool {
         matches!(
             self,
-            Plan::Round(_) | Plan::Sticker { .. } | Plan::Large(_) | Plan::CustomEmoji { .. }
+            Plan::Round(_)
+                | Plan::Sticker { .. }
+                | Plan::Dice { .. }
+                | Plan::Large(_)
+                | Plan::CustomEmoji { .. }
         )
     }
 
@@ -939,12 +954,31 @@ impl MainView {
     /// A GIF of a profile's list playing in a `w` x `h` cell: while it downloads, a few
     /// of them at once, so that the pictures of the others aren't held up.
     pub(super) fn gif_cell(&self, doc: &DocRef, size: (f32, f32)) -> Option<AnyElement> {
-        self.gif_cell_of(doc, (doc.file(), doc.size.max(0) as usize), size)
+        let file = (doc.file(), doc.size.max(0) as usize);
+        self.gif_cell_of(doc, file, size, Corners::default())
     }
 
     /// The same with the GIF's small video, if it has one.
     pub(super) fn gif_preview_cell(&self, doc: &DocRef, size: (f32, f32)) -> Option<AnyElement> {
-        self.gif_cell_of(doc, doc.preview_video(), size)
+        self.gif_cell_of(doc, doc.preview_video(), size, Corners::default())
+    }
+
+    /// The panel's GIF on its way to the chat.
+    pub(super) fn gif_flying(
+        &self,
+        doc: &DocRef,
+        size: (f32, f32),
+        corners: Corners<Pixels>,
+    ) -> AnyElement {
+        self.gif_cell_of(doc, doc.preview_video(), size, corners)
+            .unwrap_or_else(|| {
+                let stripped =
+                    (doc.stripped.clone()).map(|b| (format!("stripped:doc:{}", doc.id), b));
+                let thumb = doc.thumb().map(|t| doc.thumb_file(t));
+                let bg = self.palette().window_bg_over;
+                self.cover_canvas(thumb, stripped, bg, corners, false, None)
+                    .into_any_element()
+            })
     }
 
     fn gif_cell_of(
@@ -952,6 +986,7 @@ impl MainView {
         doc: &DocRef,
         (file, bytes): (FileLoc, usize),
         size: (f32, f32),
+        corners: Corners<Pixels>,
     ) -> Option<AnyElement> {
         let key = file.key();
         let playing = if self.media_ui.videos_failed.borrow().contains(&key) {
@@ -969,7 +1004,7 @@ impl MainView {
             self.stream_frame(file, bytes, side)?
         };
         let (image, frame) = playing.frame?;
-        Some(frame_canvas(image, frame, Corners::default()))
+        Some(frame_canvas(image, frame, corners))
     }
 
     /// A video file playing (streamed while it downloads) at `side` device
@@ -1319,6 +1354,18 @@ impl MainView {
             return Some(Plan::Large(emoji));
         }
         let view = item.media_view.as_deref()?;
+        {
+            let mut paid = self.media_ui.paid.borrow_mut();
+            match view {
+                MediaView::Paid { stars, locked, .. } => {
+                    paid.insert(item.id, (*stars, *locked));
+                }
+                _ if !paid.is_empty() => {
+                    paid.remove(&item.id);
+                }
+                _ => {}
+            }
+        }
         Some(match view {
             // Under a spoiler only the blurred preview shows (the particles
             // and the reveal are not here yet).
@@ -1379,15 +1426,10 @@ impl MainView {
             }
             MediaView::Geo(geo) => Plan::Geo(geo.clone()),
             MediaView::Contact(contact) => Plan::Contact(contact.clone()),
-            MediaView::Dice { emoji, .. } => match tdr_emoji::find(emoji) {
-                Some((e, _)) => Plan::Large(vec![Isolated::Emoji(e)]),
-                None => Plan::Card {
-                    title: emoji.clone(),
-                    lines: Vec::new(),
-                    photo: None,
-                    boxed: true,
-                    status: None,
-                },
+            MediaView::Dice { emoji, value } => Plan::Dice {
+                emoji: emoji.clone(),
+                value: *value,
+                forwarded: item.forwarded.is_some(),
             },
             MediaView::Game {
                 title,
@@ -1430,40 +1472,25 @@ impl MainView {
                     status,
                 }
             }
-            MediaView::Giveaway {
-                quantity, months, ..
-            } => Plan::Card {
-                title: "Giveaway Prizes".into(),
-                lines: vec![match months {
-                    Some(m) => format!(
-                        "{quantity} Telegram Premium subscription{} for {m} month{}.",
-                        if *quantity == 1 { "" } else { "s" },
-                        if *m == 1 { "" } else { "s" }
-                    ),
-                    None => format!("{quantity} prize{}.", if *quantity == 1 { "" } else { "s" }),
-                }],
-                photo: None,
-                boxed: true,
-                status: None,
+            MediaView::Giveaway(_) | MediaView::Winners(_) => {
+                Plan::Shown(super::cards::shown_of(item)?)
+            }
+            MediaView::Todo(todo) => Plan::Todo(Box::new(self.todo_plan(todo, item))),
+            MediaView::Paid { items, .. } => match items.as_slice() {
+                [] => return None,
+                [MediaView::Photo { photo, spoiler }] => Plan::Photo(if *spoiler {
+                    hidden_photo(photo)
+                } else {
+                    photo.clone()
+                }),
+                [MediaView::Document { doc, .. }] => Plan::Video(doc.clone()),
+                items => Plan::Album(
+                    items.iter().cloned().map(Arc::new).collect(),
+                    vec![item.id; items.len()],
+                ),
             },
-            MediaView::Story => Plan::Card {
-                title: "Story".into(),
-                lines: vec!["This story is not shown here yet.".into()],
-                photo: None,
-                boxed: true,
-                status: None,
-            },
-            MediaView::Todo(todo) => Plan::Card {
-                title: todo.title.clone(),
-                lines: todo
-                    .items
-                    .iter()
-                    .map(|(t, done)| format!("{} {t}", if *done { "☑" } else { "☐" }))
-                    .collect(),
-                photo: None,
-                boxed: true,
-                status: None,
-            },
+            // Its picture takes its place once known (`bridge`).
+            MediaView::Story { .. } => return None,
             // `lng_message_unsupported`: plain text in the bubble.
             MediaView::Unsupported => return None,
         })
@@ -1537,13 +1564,19 @@ impl MainView {
                 w.max(lg(PHOTO_BUBBLE_MIN_WIDTH))
             }
             Plan::Album(parts, _) => album_width(parts),
-            Plan::Round(_) | Plan::Sticker { .. } | Plan::Large(_) | Plan::CustomEmoji { .. } => 0.,
+            Plan::Round(_)
+            | Plan::Sticker { .. }
+            | Plan::Dice { .. }
+            | Plan::Large(_)
+            | Plan::CustomEmoji { .. } => 0.,
             Plan::Files(docs, _) => docs
                 .iter()
                 .map(|d| self.file_max_width(d, (item, true), info_skip, window))
                 .fold(0., f32::max),
             Plan::File(doc) => self.file_max_width(doc, (item, false), info_skip, window),
             Plan::Poll(poll) => poll.width(window).max(lg(FILE_MIN_WIDTH)),
+            Plan::Shown(card) => card.width(),
+            Plan::Todo(todo) => todo.width(window),
             Plan::WebPage(page, _) if page.gift.is_some() => {
                 let text = |t: &str| text_width(window, t, FONT, FontWeight::SEMIBOLD);
                 let w = text(&page.site_name)
@@ -1715,6 +1748,8 @@ impl MainView {
     ) -> bool {
         match plan {
             Plan::Files(..) => long_info,
+            // Under the button.
+            Plan::Shown(_) => true,
             Plan::File(doc) => {
                 let layout = file_layout(doc);
                 let needed = if layout.thumb > FILE.thumb {
@@ -1756,7 +1791,11 @@ impl MainView {
                 adjust_for_less_crop((vw, vh), (w, h.max(lg(MIN_PHOTO_SIZE))))
             }
             Plan::Album(parts, _) => album_layout(parts, w).1,
-            Plan::Round(_) | Plan::Sticker { .. } | Plan::Large(_) | Plan::CustomEmoji { .. } => 0.,
+            Plan::Round(_)
+            | Plan::Sticker { .. }
+            | Plan::Dice { .. }
+            | Plan::Large(_)
+            | Plan::CustomEmoji { .. } => 0.,
             Plan::File(doc) => {
                 let layout = file_layout(doc);
                 let mut h = lg(layout.padding[1]) + lg(layout.thumb) + lg(layout.padding[3]);
@@ -1781,6 +1820,8 @@ impl MainView {
                 top_pad + parts + bottom_pad
             }
             Plan::Poll(poll) => poll.height(w, window),
+            Plan::Shown(card) => card.height(w, window),
+            Plan::Todo(todo) => todo.height(w, top, window),
             Plan::WebPage(page, _) => self.webpage_layout(page, w, (top, bottom), window).height,
             Plan::Geo(geo) => {
                 let (mw, mh) = (lg(LOCATION_SIZE.0), lg(LOCATION_SIZE.1));
@@ -1891,6 +1932,7 @@ impl MainView {
                 (s, s)
             }
             Plan::Sticker { w, h, .. } => (lg(*w), lg(*h)),
+            Plan::Dice { .. } => (lg(super::cards::DICE), lg(super::cards::DICE)),
             Plan::CustomEmoji { lines, single } => custom_emoji_size(lines, *single, max_w),
             Plan::Large(items) => {
                 let single = lg(LARGE_EMOJI) + 2. * lg(LARGE_EMOJI_OUTLINE);
@@ -1906,6 +1948,35 @@ impl MainView {
     /// (where it touches the bubble's).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_media(
+        &self,
+        plan: &Plan,
+        key: (PeerKey, i32),
+        (w, h): (f32, f32),
+        corners: Corners<Pixels>,
+        (out, top, bottom): (bool, bool, bool),
+        window: &Window,
+    ) -> AnyElement {
+        let media = self.render_plan(plan, key, (w, h), corners, (out, top, bottom), window);
+        let paid = (self.media_ui.paid.borrow().get(&key.1).copied())
+            .filter(|_| matches!(plan, Plan::Photo(_) | Plan::Video(_) | Plan::Album(..)));
+        let media = match paid {
+            Some((stars, locked)) => self.paid_over(stars, locked, key.1, media, (w, h), window),
+            None => media,
+        };
+        self.hide_flying_media(key, corners, media)
+    }
+
+    /// A photo in a circle.
+    pub(super) fn round_photo(&self, photo: &PhotoRef, side: f32, window: &Window) -> AnyElement {
+        let corners = Corners::all(gpui::px(side / 2.));
+        div()
+            .size(gpui::px(side))
+            .child(self.render_photo(photo, (side, side), corners, window))
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_plan(
         &self,
         plan: &Plan,
         key: (PeerKey, i32),
@@ -1940,6 +2011,13 @@ impl MainView {
                 self.render_files(docs, (key.0, ids), (w, h), (out, top), window)
             }
             Plan::Poll(poll) => self.render_poll(poll, key, (w, h), out, corners, window),
+            Plan::Dice {
+                emoji,
+                value,
+                forwarded,
+            } => self.render_dice(emoji, *value, *forwarded, key.1, w),
+            Plan::Shown(card) => self.render_shown_card(card, key, (w, h), out, window),
+            Plan::Todo(todo) => self.render_todo(todo, key, (w, h), (out, top), window),
             Plan::WebPage(page, hidden) => {
                 let edges = (out, top, bottom);
                 self.render_webpage(key.1, (page, *hidden), (w, h), edges, window)
@@ -2581,7 +2659,12 @@ impl MainView {
                         clip.paint(target, window);
                     }
                     None => {
-                        crate::custom_emoji::paint(id, at, side, gpui::Hsla::default(), window);
+                        use crate::custom_emoji as emoji;
+                        // Just sent: the panel's small picture until its own is ready.
+                        let own = Bounds::new(at, gpui::size(gpui::px(side_l), gpui::px(side_l)));
+                        if emoji::ready(id, side) || !emoji::paint_any(id, own, window) {
+                            emoji::paint(id, at, side, gpui::Hsla::default(), window);
+                        }
                     }
                 }
             },

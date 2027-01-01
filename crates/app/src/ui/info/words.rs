@@ -320,20 +320,10 @@ pub(in crate::ui) fn natural_width(runs: &[Run], size: f32, window: &Window) -> 
         .fold(0., f32::max)
 }
 
-/// The text as an element of the width `lines.room`. A link is underlined while the
-/// mouse is over any of its words.
-pub(in crate::ui) fn text(
-    id: impl Into<SharedString>,
-    runs: &[Run],
-    lines: Lines,
-    window: &Window,
-) -> Div {
-    let id: SharedString = id.into();
+/// The text's words, line by line.
+fn rows_of(runs: &[Run], lines: Lines, window: &Window) -> Vec<Vec<Word>> {
     let size = lines.size;
     let space = space_width(size, window);
-    let over = OVER.with_borrow(|o| o.as_ref().filter(|o| o.0 == id).map(|o| o.1));
-    // Where GPUI puts an underline.
-    let under = ((lines.height - 1.362 * size) / 2. + 1.25 * size).round();
     let texts: Vec<&str> = runs.iter().map(|r| r.text.as_str()).collect();
     let mut rows: Vec<Vec<Word>> = Vec::new();
     let measure = |run: usize, t: &str| piece_width(window, t, size, &runs[run]);
@@ -359,6 +349,29 @@ pub(in crate::ui) fn text(
             rows.push(left.by_ref().take(count).collect());
         }
     }
+    rows
+}
+
+/// How many lines the text takes.
+pub(in crate::ui) fn count(runs: &[Run], lines: Lines, window: &Window) -> usize {
+    rows_of(runs, lines, window).len()
+}
+
+/// The text as an element of the width `lines.room`. A link is underlined while the
+/// mouse is over any of its words.
+pub(in crate::ui) fn text(
+    id: impl Into<SharedString>,
+    runs: &[Run],
+    lines: Lines,
+    window: &Window,
+) -> Div {
+    let id: SharedString = id.into();
+    let size = lines.size;
+    let space = space_width(size, window);
+    let over = OVER.with_borrow(|o| o.as_ref().filter(|o| o.0 == id).map(|o| o.1));
+    // Where GPUI puts an underline.
+    let under = ((lines.height - 1.362 * size) / 2. + 1.25 * size).round();
+    let rows = rows_of(runs, lines, window);
     let mut at = 0usize;
     div()
         .w(gpui::px(lines.room))

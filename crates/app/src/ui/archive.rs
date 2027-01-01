@@ -240,7 +240,7 @@ impl MainView {
             0.
         };
         // A chat inside has reactions we have not seen (the folder's
-        // `BadgesState::reaction`).
+        // `BadgesState::reaction`), always muted (`Folder::chatListBadgesState`).
         let heart = info.reactions.then(|| {
             div()
                 .absolute()
@@ -248,7 +248,7 @@ impl MainView {
                 .top(badge_top)
                 .child(icon(
                     Icon::DialogsUnreadReaction,
-                    p.dialogs_reaction_icon_fg,
+                    p.dialogs_unread_bg_muted,
                     window,
                 ))
         });

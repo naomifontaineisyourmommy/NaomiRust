@@ -479,6 +479,7 @@ impl MainView {
                 self.ask_save_gif(Known::gif(&doc), true);
             }
             (item, _) => {
+                self.flight_from = self.gifs.bounds.borrow().get(k).copied();
                 self.send_panel_item(item, Default::default(), window, cx);
             }
         }

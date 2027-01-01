@@ -288,7 +288,7 @@ fn small_width(count: usize, mine: bool) -> f32 {
 }
 
 /// `UnreadStoryOutlineGradient`.
-fn unread_colors(p: &Palette) -> [Rgba; 2] {
+pub(super) fn unread_colors(p: &Palette) -> [Rgba; 2] {
     [c(p.group_call_live1), c(p.group_call_muted1)]
 }
 

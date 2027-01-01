@@ -253,6 +253,14 @@ impl MainView {
     /// in capitals with the "Direct Messages" button at its left and the gift button
     /// at its right (`historyDirectMessage`, `historyGiftToChannel`; both stubs).
     /// "Mute" mutes forever, "Unmute" unmutes; joining is a stub too.
+    /// A bot nobody has written to yet: it is started first.
+    fn bot_start(&self, chat: &DialogItem) -> bool {
+        chat.kind == tdr_data::describe::PeerKind::Bot
+            && chat.time.is_empty()
+            && self.thread.is_none()
+            && (self.messages.iter()).all(|m| crate::bridge::about::is_about(m.id))
+    }
+
     pub(super) fn render_compose_bar(
         &self,
         chat: &DialogItem,
@@ -305,6 +313,9 @@ impl MainView {
                 };
                 (label, false, false)
             }
+            // `HistoryWidget::isBotStart`.
+            Compose::Field if self.bot_start(chat) => ("START", false, false),
+            Compose::Blocked { bot } => (if bot { "RESTART" } else { "UNBLOCK" }, false, false),
             Compose::Field => return None,
             // `HistoryWidget` for an inaccessible user: the name, no field.
             Compose::Deleted => {
@@ -355,6 +366,8 @@ impl MainView {
         let peer = chat.peer;
         let mute = !chat.muted;
         let join = matches!(chat.compose, Compose::Join { .. });
+        let blocked = matches!(chat.compose, Compose::Blocked { .. });
+        let start = self.bot_start(chat);
         let main = div()
             .id("compose-bar")
             .absolute()
@@ -429,6 +442,10 @@ impl MainView {
                     this.open_place(from, None, None, window, cx);
                 } else if join {
                     let _ = this.commands.send(Command::Join(peer));
+                } else if blocked {
+                    this.ask_block(peer, false, window, cx);
+                } else if start {
+                    this.send_command_text(peer, "/start".into(), None);
                 } else {
                     this.set_chat_muted(peer, mute);
                     let _ = this.commands.send(Command::SetMuted { peer, mute });

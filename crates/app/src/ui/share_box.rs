@@ -19,7 +19,7 @@ use super::layers::LayerBox;
 use super::message_actions::{BOX_WIDTH, BUTTONS_HEIGHT, TITLE_AT, TITLE_HEIGHT_BOX, name_matches};
 use super::{Area, MainView, TITLE_HEIGHT, c, mix, text_width};
 use crate::anim::{Simple, linear};
-use crate::bridge::{Command, DialogItem, TopicItem};
+use crate::bridge::{Command, DialogItem, Shared, TopicItem};
 use crate::icons::{Icon, icon};
 use crate::one_line::one_line;
 use crate::scale::{self, lg, px};
@@ -81,13 +81,49 @@ struct Topics {
     opened: Instant,
 }
 
+/// What is shared: messages, a link or a picture with its caption.
+enum What {
+    Messages(Forwarding),
+    Link(String),
+    Picture { png: Vec<u8>, caption: String },
+}
+
+impl What {
+    /// Why `chat` doesn't take it.
+    fn error_for(&self, chat: &DialogItem) -> Option<String> {
+        use tdr_data::describe::SendKind;
+        let kind = match self {
+            What::Messages(pending) => return pending.error_for(chat),
+            What::Link(_) => SendKind::Other,
+            What::Picture { .. } => SendKind::Photos,
+        };
+        let ban = chat.rights.send.of(kind)?;
+        Some(super::forward_options::ban_text(kind, ban))
+    }
+
+    fn toast(&self, names: &[String]) -> String {
+        match self {
+            What::Messages(pending) => done_phrase(pending.count(), names),
+            _ => "Done!".into(),
+        }
+    }
+
+    fn shared(self) -> Shared {
+        match self {
+            What::Messages(pending) => Shared::Messages(pending.request()),
+            What::Link(link) => Shared::Link(link),
+            What::Picture { png, caption } => Shared::Picture { png, caption },
+        }
+    }
+}
+
 pub(super) struct ShareBox {
     /// `None` until the data thread answered.
     list: Option<Vec<DialogItem>>,
     /// Which chats are in which folder.
     folders: HashMap<i32, Vec<PeerKey>>,
     folder: i32,
-    pending: Forwarding,
+    what: What,
     /// The post whose link is copied.
     link: Option<(PeerKey, i32)>,
     search: Entity<TextInput>,
@@ -227,12 +263,43 @@ impl MainView {
             let toast = done_phrase(pending.count(), &["Saved Messages".into()]);
             let _ = self.commands.send(Command::Share {
                 to: vec![(me, None)],
-                forward: pending.request(),
+                what: Shared::Messages(pending.request()),
                 comment: None,
                 toast,
             });
             return;
         }
+        // `HistoryItem::hasDirectLink` (the demo's channel has a user's key).
+        let has_link = from.kind == PeerKind::Channel
+            || (self.chat_item(from))
+                .is_some_and(|c| c.kind == tdr_data::describe::PeerKind::Channel);
+        let link = has_link.then_some((from, id));
+        self.open_share_box(What::Messages(pending), link, window, cx);
+    }
+
+    /// A link to chats (`FastShareLink`).
+    pub(super) fn share_link(&mut self, link: String, window: &Window, cx: &mut Context<Self>) {
+        self.open_share_box(What::Link(link), None, window, cx);
+    }
+
+    /// A picture to chats (`FastShareImage`).
+    pub(super) fn share_picture(
+        &mut self,
+        png: Vec<u8>,
+        caption: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_share_box(What::Picture { png, caption }, None, window, cx);
+    }
+
+    fn open_share_box(
+        &mut self,
+        what: What,
+        link: Option<(PeerKey, i32)>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let palette = self.palette();
         let search = cx.new(|cx| {
             let mut field = TextInput::new("Search", palette, cx);
@@ -270,16 +337,12 @@ impl MainView {
             this.share_submit(None, cx);
         })
         .detach();
-        // `HistoryItem::hasDirectLink` (the demo's channel has a user's key).
-        let has_link = from.kind == PeerKind::Channel
-            || (self.chat_item(from))
-                .is_some_and(|c| c.kind == tdr_data::describe::PeerKind::Channel);
         self.share_box = Some(ShareBox {
             list: None,
             folders: HashMap::new(),
             folder: 0,
-            pending,
-            link: has_link.then_some((from, id)),
+            what,
+            link,
             search,
             comment,
             query: String::new(),
@@ -395,7 +458,7 @@ impl MainView {
         };
         let Some((chat, topic)) = picked else { return };
         let had = b.chosen.iter().any(|x| x.chat.peer == chat.peer);
-        if !had && let Some(error) = b.pending.error_for(&chat) {
+        if !had && let Some(error) = b.what.error_for(&chat) {
             self.show_long_toast(&error, 3000.);
             cx.notify();
             return;
@@ -449,9 +512,9 @@ impl MainView {
             to: (b.chosen.iter())
                 .map(|x| (x.chat.peer, x.topic.as_ref().map(|t| t.0)))
                 .collect(),
-            forward: b.pending.request(),
+            toast: b.what.toast(&names),
+            what: b.what.shared(),
             comment,
-            toast: done_phrase(b.pending.count(), &names),
         });
         cx.notify();
     }
@@ -909,6 +972,13 @@ impl MainView {
             } else if let Some((peer, id)) = b.link {
                 let copy = move |this: &mut Self, _: &mut Window, _: &mut Context<Self>| {
                     let _ = this.commands.send(Command::PostLink { peer, id });
+                };
+                let text = "Copy share link";
+                buttons.push(self.box_button("share-copy", text, false, window, cx, copy));
+            } else if let What::Link(link) = &b.what {
+                let link = link.clone();
+                let copy = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                    this.copy_link(&link, cx);
                 };
                 let text = "Copy share link";
                 buttons.push(self.box_button("share-copy", text, false, window, cx, copy));

@@ -58,6 +58,8 @@ const PERSON: f32 = 16.;
 const RELEASED_MARGIN: (f32, f32, f32) = (8., 2., 3.);
 const FRAME_MS: u64 = 33;
 
+pub(super) type Started = Rc<RefCell<HashMap<i32, Instant>>>;
+
 /// What the cards of the open chat remember.
 #[derive(Default)]
 pub(super) struct GiftCards {
@@ -65,18 +67,20 @@ pub(super) struct GiftCards {
     asked: Cell<bool>,
     chat: Cell<Option<PeerKey>>,
     /// When the pictures of messages began to play: they play once.
-    started: Rc<RefCell<HashMap<i32, Instant>>>,
+    started: Started,
     /// The box of Stars: how many, with whom, whether received.
     pub(super) stars: Option<(i64, Option<PeerKey>, bool)>,
 }
 
 /// A sticker that plays once; then its last frame stays, or its first.
-fn once(
+/// `after`: when it begins, in milliseconds (until then there is nothing).
+pub(super) fn once(
     doc: i64,
     side: f32,
     id: i32,
-    started: Rc<RefCell<HashMap<i32, Instant>>>,
+    started: Started,
     stays: bool,
+    after: u64,
 ) -> AnyElement {
     let device = (side * scale::get()).round().max(1.) as u32;
     canvas(
@@ -87,7 +91,11 @@ fn once(
                 return;
             };
             let began = *(started.borrow_mut().entry(id)).or_insert_with(Instant::now);
-            let mut left = began.elapsed().as_millis() as i64;
+            let mut left = began.elapsed().as_millis() as i64 - after as i64;
+            if left < 0 {
+                crate::repaint::after_ms((-left).unsigned_abs());
+                return;
+            }
             let mut frame = if stays {
                 durations.len().saturating_sub(1)
             } else {
@@ -362,8 +370,16 @@ impl MainView {
         self.gift_cards.boxes = Some(boxes);
     }
 
+    /// When the animations of the open chat's messages began.
+    pub(super) fn card_started(&self) -> Started {
+        if self.gift_cards.chat.replace(self.selected) != self.selected {
+            self.gift_cards.started.borrow_mut().clear();
+        }
+        self.gift_cards.started.clone()
+    }
+
     /// The document of a card's picture, once it is known.
-    fn gift_picture(&self, picture: Picture) -> Option<i64> {
+    pub(super) fn gift_picture(&self, picture: Picture) -> Option<i64> {
         if let Picture::Doc(doc) = picture {
             return Some(doc).filter(|d| *d != 0);
         }
@@ -492,7 +508,7 @@ impl MainView {
     }
 
     /// The button with small stars flying inside.
-    fn gift_button(
+    pub(super) fn gift_button(
         &self,
         id: i32,
         label: &'static str,
@@ -549,7 +565,7 @@ impl MainView {
         };
         let started = self.gift_cards.started.clone();
         let sticker =
-            (self.gift_picture(card.picture)).map(|doc| once(doc, lg(side), id, started, stays));
+            (self.gift_picture(card.picture)).map(|doc| once(doc, lg(side), id, started, stays, 0));
         let runs: Vec<Run> = (card.subtitle.iter())
             .map(|(text, bold)| {
                 let run = Run::new(text.clone());
@@ -664,6 +680,7 @@ impl MainView {
                         id,
                         self.gift_cards.started.clone(),
                         false,
+                        0,
                     )),
             )
             .children(corner(ribbon(&look, lg(PREVIEW_RADIUS), window), 0.))
@@ -734,7 +751,7 @@ impl MainView {
                     .cursor_pointer()
                     .mt(px(35.))
                     .mb(px(9.))
-                    .child(once(u.model.doc, lg(UNIQUE_STICKER), id, started, false))
+                    .child(once(u.model.doc, lg(UNIQUE_STICKER), id, started, false, 0))
                     .on_click(self.gift_click(card, view)),
             )
             .child(
@@ -988,6 +1005,7 @@ impl MainView {
                                     i32::MIN,
                                     started,
                                     true,
+                                    0,
                                 ))
                             })),
                     )

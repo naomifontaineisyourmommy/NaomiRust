@@ -354,7 +354,49 @@ pub struct ContactView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TodoView {
     pub title: String,
-    pub items: Vec<(String, bool)>,
+    pub items: Vec<TodoTask>,
+    /// Others may mark tasks as done.
+    pub others_complete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TodoTask {
+    pub id: i32,
+    pub text: String,
+    /// Who marked it as done.
+    pub done_by: Option<PeerKey>,
+}
+
+/// A giveaway announced (`Data::GiveawayStart`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GiveawayView {
+    pub channels: Vec<i64>,
+    /// ISO codes.
+    pub countries: Vec<String>,
+    pub prize: String,
+    pub quantity: i32,
+    /// Of Telegram Premium, or else it is for `stars`.
+    pub months: i32,
+    pub stars: i64,
+    pub until: i32,
+    pub only_new: bool,
+}
+
+/// Its winners (`Data::GiveawayResults`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WinnersView {
+    pub channel: i64,
+    pub more_channels: i32,
+    /// The message that announced it.
+    pub launch: i32,
+    pub winners: Vec<i64>,
+    pub count: i32,
+    pub unclaimed: i32,
+    pub prize: String,
+    pub months: i32,
+    pub stars: i64,
+    pub until: i32,
+    pub only_new: bool,
 }
 
 /// A message's media as the chat shows it.
@@ -394,11 +436,22 @@ pub enum MediaView {
         paid_media: bool,
         photo: Option<PhotoRef>,
     },
-    Story,
-    Giveaway {
-        quantity: i32,
-        months: Option<i32>,
-        until_date: i32,
+    /// A forwarded story.
+    Story {
+        peer: PeerKey,
+        id: i32,
+        /// What it shows, when the message says it.
+        media: Option<Box<MediaView>>,
+        gone: bool,
+    },
+    Giveaway(GiveawayView),
+    Winners(WinnersView),
+    /// Photos and videos opened for Stars; `locked` while not paid, with blurred
+    /// pictures then.
+    Paid {
+        stars: i64,
+        locked: bool,
+        items: Vec<MediaView>,
     },
     Todo(TodoView),
     /// Media this client does not show (a placeholder line).
@@ -630,6 +683,32 @@ fn geo_of(geo: &enums::GeoPoint) -> Option<(f64, f64, i64)> {
     }
 }
 
+/// Media not paid for yet: only its size and a tiny picture.
+fn preview_photo(m: &types::MessageExtendedMediaPreview) -> PhotoRef {
+    let stripped = match &m.thumb {
+        Some(enums::PhotoSize::PhotoStrippedSize(s)) => Some(s.bytes.to_vec()),
+        _ => None,
+    };
+    // Blurred pictures are kept by this id.
+    let id = (stripped.iter().flatten()).fold(1i64, |id, b| {
+        id.wrapping_mul(0x100_0000_01b3) ^ i64::from(*b)
+    });
+    PhotoRef {
+        id,
+        access_hash: 0,
+        file_reference: Vec::new(),
+        dc_id: 0,
+        sizes: vec![SizeRef {
+            kind: String::new(),
+            w: m.w.unwrap_or(0).max(1),
+            h: m.h.unwrap_or(0).max(1),
+            size: 0,
+        }],
+        stripped,
+        web: None,
+    }
+}
+
 /// The media of a message as the chat shows it.
 pub fn media_view(media: &enums::MessageMedia) -> Option<MediaView> {
     use enums::MessageMedia as M;
@@ -844,22 +923,64 @@ pub fn media_view(media: &enums::MessageMedia) -> Option<MediaView> {
             paid_media: i.extended_media.is_some(),
             photo: i.photo.as_ref().and_then(web_photo),
         },
-        M::Story(_) => MediaView::Story,
-        M::Giveaway(g) => MediaView::Giveaway {
-            quantity: g.quantity,
-            months: g.months,
-            until_date: g.until_date,
+        M::Story(s) => MediaView::Story {
+            peer: crate::convert::peer_key(&s.peer),
+            id: s.id,
+            media: match &s.story {
+                Some(enums::StoryItem::StoryItem(story)) => media_view(&story.media).map(Box::new),
+                _ => None,
+            },
+            gone: matches!(s.story, Some(enums::StoryItem::Deleted(_))),
         },
+        M::Giveaway(g) => MediaView::Giveaway(GiveawayView {
+            channels: g.channels.clone(),
+            countries: g.countries_iso2.clone().unwrap_or_default(),
+            prize: g.prize_description.clone().unwrap_or_default(),
+            quantity: g.quantity,
+            months: g.months.unwrap_or(0),
+            stars: g.stars.unwrap_or(0),
+            until: g.until_date,
+            only_new: g.only_new_subscribers,
+        }),
+        M::GiveawayResults(g) => MediaView::Winners(WinnersView {
+            channel: g.channel_id,
+            more_channels: g.additional_peers_count.unwrap_or(0),
+            launch: g.launch_msg_id,
+            winners: g.winners.clone(),
+            count: g.winners_count,
+            unclaimed: g.unclaimed_count,
+            prize: g.prize_description.clone().unwrap_or_default(),
+            months: g.months.unwrap_or(0),
+            stars: g.stars.unwrap_or(0),
+            until: g.until_date,
+            only_new: g.only_new_subscribers,
+        }),
+        M::PaidMedia(p) => {
+            let mut locked = false;
+            let items = (p.extended_media.iter())
+                .filter_map(|m| match m {
+                    enums::MessageExtendedMedia::MessageExtendedMedia(m) => media_view(&m.media),
+                    enums::MessageExtendedMedia::Preview(m) => {
+                        locked = true;
+                        Some(MediaView::Photo {
+                            photo: preview_photo(m),
+                            spoiler: true,
+                        })
+                    }
+                })
+                .collect();
+            MediaView::Paid {
+                stars: p.stars_amount,
+                locked,
+                items,
+            }
+        }
         M::ToDo(t) => {
             let enums::TodoList::TodoList(list) = &t.todo;
-            let done: Vec<i32> = t
-                .completions
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
+            let done: Vec<(i32, PeerKey)> = (t.completions.iter().flatten())
                 .map(|c| {
                     let enums::TodoCompletion::TodoCompletion(c) = c;
-                    c.id
+                    (c.id, crate::convert::peer_key(&c.completed_by))
                 })
                 .collect();
             MediaView::Todo(TodoView {
@@ -869,9 +990,14 @@ pub fn media_view(media: &enums::MessageMedia) -> Option<MediaView> {
                     .iter()
                     .map(|i| {
                         let enums::TodoItem::TodoItem(i) = i;
-                        (text_of(&i.title), done.contains(&i.id))
+                        TodoTask {
+                            id: i.id,
+                            text: text_of(&i.title),
+                            done_by: done.iter().find(|d| d.0 == i.id).map(|d| d.1),
+                        }
                     })
                     .collect(),
+                others_complete: list.others_can_complete,
             })
         }
         _ => MediaView::Unsupported,
@@ -966,6 +1092,7 @@ pub fn locations(view: &MediaView) -> Vec<FileLoc> {
             photo(p)
         }
         MediaView::Geo(g) => vec![g.map()],
+        MediaView::Paid { items, .. } => items.iter().flat_map(locations).collect(),
         _ => Vec::new(),
     }
 }

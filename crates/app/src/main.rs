@@ -30,6 +30,7 @@ mod instance;
 mod intro;
 mod links;
 mod live;
+mod local_stickers;
 mod lottie;
 mod mapped_store;
 mod markdown;

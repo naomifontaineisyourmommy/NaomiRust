@@ -78,6 +78,8 @@ pub(super) enum LayerBox {
     /// An answer of ours for a poll (`ui/polls.rs`).
     PollOption,
     StopPoll,
+    /// How a giveaway works or how it ended (`ui/cards.rs`).
+    Giveaway,
     /// A phone number or a username bought on Fragment (`info/nft.rs`).
     Bought,
     /// What a rating is made of.
@@ -216,6 +218,8 @@ pub(super) struct Layers {
     layer_since: Option<std::time::Instant>,
     /// The AI Editor is under its language, "New Style" or "Cocoon" box.
     pub ai_editor_open: bool,
+    /// The box "Share to" was opened from (`LayerOption::KeepOther`).
+    under_share: Option<LayerBox>,
     /// Still drawn while they fade out.
     special_drawn: Option<Special>,
     layer_drawn: Option<LayerBox>,
@@ -381,6 +385,11 @@ impl Layers {
             *self.apple.borrow_mut() = Default::default();
             self.about_fits.set(None);
         }
+        if layer != LayerBox::Share {
+            self.under_share = None;
+        } else if self.layer != Some(LayerBox::Share) {
+            self.under_share = self.layer;
+        }
         self.layer_since = Some(std::time::Instant::now());
         self.start(Action::ShowLayer(layer));
     }
@@ -391,14 +400,20 @@ impl Layers {
             .map_or(f32::MAX, |at| at.elapsed().as_secs_f32() * 1000.)
     }
 
-    /// Closes the box; a box shown over the Transcription box goes back to it
-    /// (the layer stack keeps one box here).
     /// The box shown now.
     pub fn current_box(&self) -> Option<LayerBox> {
         self.layer
     }
 
+    /// Closes the box; a box shown over the Transcription box goes back to it
+    /// (the layer stack keeps one box here).
     pub fn hide_layer(&mut self) {
+        if self.layer == Some(LayerBox::Share)
+            && let Some(under) = self.under_share.take()
+        {
+            self.start(Action::ShowLayer(under));
+            return;
+        }
         if matches!(
             self.layer,
             Some(LayerBox::DictationInfo | LayerBox::DeleteSpeechModels)
@@ -1512,6 +1527,7 @@ impl MainView {
                 LayerBox::WalletCard(peer) => self.render_wallet_card(peer, window, cx),
                 LayerBox::PollOption => self.render_poll_option(window, cx),
                 LayerBox::StopPoll => self.render_stop_poll(window, cx),
+                LayerBox::Giveaway => self.render_giveaway(window, cx),
                 LayerBox::Qr(peer) => self.render_qr_box(peer, window, cx),
                 LayerBox::GiftValue => self.render_gift_value(window, cx),
                 LayerBox::GiftTraits => self.render_gift_traits(window, cx),

@@ -5737,3 +5737,88 @@ sha256 = "078bb7465ef694ddab3225479acf9253eef96511ab48fa1bfe96f15b32d2ab2e"
 path = "assets/tdesktop-icons/menu__link@3x.png"
 upstream = "Telegram/Resources/icons/menu/link@3x.png"
 sha256 = "1d753a228cfe9508d248f0599d0b4b1beb2a90e064e9d023dd289d0b99634aef"
+
+[[vendored]]
+path = "assets/tdesktop-animations/greeting.tgs"
+upstream = "Telegram/Resources/animations/greeting.tgs"
+sha256 = "4f6b8b281cacc15d412a47b7291f670073602cf769b71308b13ef109470e455c"
+
+[[vendored]]
+path = "assets/tdesktop-animations/dice__winners.tgs"
+upstream = "Telegram/Resources/animations/dice/winners.tgs"
+sha256 = "bc5b17d266c7ab351e88ff2da9ab45add8f608ea85ea4ab4340bc4aa8fc7cd02"
+
+[[vendored]]
+path = "assets/tdesktop-animations/dice__dice_idle.tgs"
+upstream = "Telegram/Resources/animations/dice/dice_idle.tgs"
+sha256 = "fbff7c1cf40e93d7eacfca7905af059d4294888819e2b235388cdc728f2d00a2"
+
+[[vendored]]
+path = "assets/tdesktop-animations/dice__dart_idle.tgs"
+upstream = "Telegram/Resources/animations/dice/dart_idle.tgs"
+sha256 = "1002ad6925db1364e08c5bbd929e55cf5fc9b6cf0d2d87a94721dae68369090f"
+
+[[vendored]]
+path = "assets/tdesktop-animations/dice__bball_idle.tgs"
+upstream = "Telegram/Resources/animations/dice/bball_idle.tgs"
+sha256 = "3981a60f4d9d8ec195204cab4e3ed92321c141df2a367a0f120af570e11ddbb8"
+
+[[vendored]]
+path = "assets/tdesktop-animations/dice__fball_idle.tgs"
+upstream = "Telegram/Resources/animations/dice/fball_idle.tgs"
+sha256 = "55debab6ec5911e3567416beaab4526210e3b187100c675db482ef8c95f7a908"
+
+[[vendored]]
+path = "assets/tdesktop-animations/dice__slot_back.tgs"
+upstream = "Telegram/Resources/animations/dice/slot_back.tgs"
+sha256 = "3440113b1061dc679da5aa908ec45ca008a35fe0ab3ae180aa0cf60a97feca75"
+
+[[vendored]]
+path = "assets/tdesktop-animations/dice__slot_pull.tgs"
+upstream = "Telegram/Resources/animations/dice/slot_pull.tgs"
+sha256 = "6a90f1748a3bcd7a25039b8afa370197c0fbc3ac8bce578da1731e9811d8788c"
+
+[[vendored]]
+path = "assets/tdesktop-animations/dice__slot_0_idle.tgs"
+upstream = "Telegram/Resources/animations/dice/slot_0_idle.tgs"
+sha256 = "cb24e29c2d9e3f9be1938d1a1e25594454871c1f017df8e5eed5fb8698c02fdb"
+
+[[vendored]]
+path = "assets/tdesktop-animations/dice__slot_1_idle.tgs"
+upstream = "Telegram/Resources/animations/dice/slot_1_idle.tgs"
+sha256 = "765660b4400bed7d0048daf3e282ed3b084ca022de5b79263c5c6aed2da5b390"
+
+[[vendored]]
+path = "assets/tdesktop-animations/dice__slot_2_idle.tgs"
+upstream = "Telegram/Resources/animations/dice/slot_2_idle.tgs"
+sha256 = "2805848e1cf1f72d23d61117d8d7e79712d5335e2ee87f14aad0a7837b25fe8e"
+
+[[vendored]]
+path = "assets/tdesktop-icons/chat__large_lockedchat.png"
+upstream = "Telegram/Resources/icons/chat/large_lockedchat.png"
+sha256 = "58605293e774835281d24f721da094da4697df230c9fc1fd93d7ea5e8d7ec31f"
+
+[[vendored]]
+path = "assets/tdesktop-icons/chat__large_lockedchat@2x.png"
+upstream = "Telegram/Resources/icons/chat/large_lockedchat@2x.png"
+sha256 = "7da82bc638511765f927a77047acb7bd8e0a8dfda08efb07a8e7d817cc09c902"
+
+[[vendored]]
+path = "assets/tdesktop-icons/chat__large_lockedchat@3x.png"
+upstream = "Telegram/Resources/icons/chat/large_lockedchat@3x.png"
+sha256 = "cd0ef298195ab1bc4cc1ed384842c78d5b59e6b26659ba034c16515af567b948"
+
+[[vendored]]
+path = "assets/tdesktop-icons/chat__large_messages.png"
+upstream = "Telegram/Resources/icons/chat/large_messages.png"
+sha256 = "64a5ed2bd43455dc8e4c5b1691b47e239022cc4df34bf13486e04e41ec7918b8"
+
+[[vendored]]
+path = "assets/tdesktop-icons/chat__large_messages@2x.png"
+upstream = "Telegram/Resources/icons/chat/large_messages@2x.png"
+sha256 = "fba9af959ec8b1ca0387bae5b3c4eb9ecb16b7af844e938b487bbd81313c224d"
+
+[[vendored]]
+path = "assets/tdesktop-icons/chat__large_messages@3x.png"
+upstream = "Telegram/Resources/icons/chat/large_messages@3x.png"
+sha256 = "71cfc05fc1e0c63507aba905df63b128e6b90f7cb92e73ed4ecf557adc688ef1"

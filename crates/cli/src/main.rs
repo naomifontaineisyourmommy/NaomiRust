@@ -143,6 +143,10 @@ async fn main() -> Result<()> {
         ),
         ["probe", "emoji"] => probe_emoji().await,
         ["probe", "stickers", set] => probe_stickers(set).await,
+        ["probe", "message-types"] => probe_message_types(50).await,
+        ["probe", "message-types", seconds] => {
+            probe_message_types(seconds.parse().context("seconds")?).await
+        }
         ["probe", "emoji-speed"] => probe_emoji_speed().await,
         ["probe", "saved-emoji", dir] => probe_saved_emoji(dir).await,
         ["probe", "login"] => probe_login().await,
@@ -863,6 +867,125 @@ async fn probe_emoji() -> Result<()> {
 /// animation's whole length.
 /// Loads what the panel's "Stickers" and "GIFs" tabs show and a set by its name, and
 /// searches both: counts and times only. Changes and sends nothing.
+/// Which kinds of messages the account's chats have, and which of them the app doesn't
+/// draw: the last messages of every chat, then older ones while there is time. Only
+/// asks for histories (nothing is marked as read), prints names of types and counts.
+async fn probe_message_types(seconds: u64) -> Result<()> {
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+    use tdr_data::tdr_tl::{enums, functions};
+    let client = logged_in()?;
+    let sync = Sync::new(client.clone(), open_cache()?)?;
+    let mut peers: Vec<_> = Vec::new();
+    for folder in [0, 1] {
+        let list = sync.store().dialogs(folder, 5000)?;
+        peers.extend(list.iter().map(|d| (d.dialog.peer, 0)));
+    }
+    println!("chats: {}", peers.len());
+    let till = Instant::now() + Duration::from_secs(seconds);
+    let name = |debug: String| -> String {
+        debug
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect()
+    };
+    // Type -> messages, of them not drawn.
+    let mut found: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let (mut messages, mut pages, mut errors) = (0, 0, 0);
+    while !peers.is_empty() && Instant::now() < till {
+        let mut next = Vec::new();
+        for chunk in peers.chunks(3) {
+            if Instant::now() >= till {
+                break;
+            }
+            let asks = chunk.iter().filter_map(|&(peer, offset_id)| {
+                let input = sync.input_peer(peer)?;
+                let client = client.clone();
+                Some(tokio::spawn(async move {
+                    let ask = functions::messages::GetHistory {
+                        peer: input,
+                        offset_id,
+                        offset_date: 0,
+                        add_offset: 0,
+                        limit: 100,
+                        max_id: 0,
+                        min_id: 0,
+                        hash: 0,
+                    };
+                    (peer, client.invoke(&ask).await)
+                }))
+            });
+            for asked in asks.collect::<Vec<_>>() {
+                let (peer, answer) = asked.await?;
+                use enums::messages::Messages as M;
+                let list = match answer {
+                    Ok(M::Messages(m)) => m.messages,
+                    Ok(M::Slice(m)) => m.messages,
+                    Ok(M::ChannelMessages(m)) => m.messages,
+                    Ok(M::NotModified(_)) => Vec::new(),
+                    Err(_) => {
+                        errors += 1;
+                        continue;
+                    }
+                };
+                pages += 1;
+                messages += list.len();
+                let mut last = None;
+                for message in &list {
+                    let mut count = |kind: String, drawn: bool| {
+                        let entry = found.entry(kind).or_default();
+                        entry.0 += 1;
+                        entry.1 += usize::from(!drawn);
+                    };
+                    match message {
+                        enums::Message::Message(m) => {
+                            last = Some(m.id);
+                            if let Some(media) = &m.media {
+                                use tdr_data::media::MediaView as V;
+                                let view = tdr_data::media::media_view(media);
+                                let drawn = !matches!(view, None | Some(V::Unsupported));
+                                count(format!("media {}", name(format!("{media:?}"))), drawn);
+                            }
+                            for e in m.entities.iter().flatten() {
+                                count(format!("entity {}", name(format!("{e:?}"))), true);
+                            }
+                            if m.rich_message.is_some() {
+                                count("rich message".into(), true);
+                            }
+                            if m.suggested_post.is_some() {
+                                count("suggested post".into(), false);
+                            }
+                            if m.ttl_period.is_some() {
+                                count("self-destruct timer".into(), true);
+                            }
+                            if let Some(markup) = &m.reply_markup {
+                                count(format!("markup {}", name(format!("{markup:?}"))), true);
+                            }
+                        }
+                        enums::Message::Service(m) => {
+                            last = Some(m.id);
+                            let drawn = tdr_data::describe::draws_action(&m.action);
+                            count(format!("action {}", name(format!("{:?}", m.action))), drawn);
+                        }
+                        enums::Message::Empty(m) => last = Some(m.id),
+                    }
+                }
+                if let Some(last) = last.filter(|id| *id > 1 && list.len() > 90) {
+                    next.push((peer, last));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        peers = next;
+    }
+    println!("messages: {messages} in {pages} pages, {errors} errors");
+    for (kind, (all, missing)) in found {
+        let mark = if missing > 0 { "  NOT DRAWN" } else { "" };
+        println!("{kind}: {all}{mark}");
+    }
+    Ok(())
+}
+
 async fn probe_stickers(set: &str) -> Result<()> {
     use std::time::Instant;
     use tdr_data::emoji_sets::{self, SetRef};
@@ -888,7 +1011,7 @@ async fn probe_stickers(set: &str) -> Result<()> {
     let shown = gifs.iter().filter_map(data::gif).count();
     println!("gifs: {} ({shown} shown)", gifs.len());
     println!("featured: {}", data::featured(&client).await?.len());
-    let groups = data::groups(&client).await?;
+    let groups = data::groups(&client, &cache).await?;
     let premium = groups.iter().filter(|g| g.premium).count();
     println!("groups: {} ({premium} premium)", groups.len());
     let (effects, _) = data::effects(&client).await?;

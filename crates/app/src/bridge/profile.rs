@@ -938,6 +938,10 @@ async fn received(
         Got::Blocked(peer, on, ok) => {
             if ok {
                 sync.mark_blocked(peer, on)?;
+                super::about::note_blocked(peer, on);
+                if let Some(item) = super::chat_info(sync.store(), peer) {
+                    let _ = tx.send(Update::ChatInfo(Box::new(item)));
+                }
                 let text = match (on, sync.store().peer(peer)?) {
                     (true, Some(row)) if describe::peer_info(&row).kind == ChatKind::Bot => None,
                     (true, Some(row)) => Some(format!("{} is now blocked.", row.name)),

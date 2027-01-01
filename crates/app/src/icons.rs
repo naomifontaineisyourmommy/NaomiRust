@@ -261,6 +261,9 @@ pub enum Icon {
     /// The small star and the small Gram sign of prices (`starIconEmojiSmall`,
     /// `starIconEmoji`, `tonIconEmoji`).
     MiniStar,
+    /// `premiumRequiredIcon`, `directMessagesIcon`: of chats that can't be written to freely.
+    ChatLocked,
+    ChatMessages,
     PriceStar,
     PriceGram,
     /// `collectibleUsernamePattern`.
@@ -668,6 +671,8 @@ impl Icon {
             Icon::RatingUsers => svg_bytes!("menu__users_stars", 24, 24),
             Icon::RatingRefund => svg_bytes!("menu__rating_refund", 24, 24),
             Icon::MiniStar => Source::Png(icon_bytes!("chat__mini_stars")),
+            Icon::ChatLocked => Source::Png(icon_bytes!("chat__large_lockedchat")),
+            Icon::ChatMessages => Source::Png(icon_bytes!("chat__large_messages")),
             Icon::PriceStar => Source::Png(icon_bytes!("payments__premium_emoji")),
             Icon::PriceGram => svg_bytes!("chat__mini_ton_bold", 16, 16),
             Icon::UsernamePattern => svg_bytes!("wallet__username_pattern", 364, 200),

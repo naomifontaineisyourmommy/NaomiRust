@@ -270,15 +270,10 @@ impl MainView {
                 MenuAction::AiEditTone(key.clone()),
             ));
         }
-        // tdesktop's `FastShareLink` opens the share box (chats to send it
-        // to); until we have one, the link goes to the clipboard.
         entries.push(Entry::action(
             "Share Style",
             Icon::MenuShare,
-            MenuAction::Copy(
-                format!("https://t.me/addstyle/{}", tone.slug),
-                Some("Link copied to clipboard."),
-            ),
+            MenuAction::ShareLink(format!("https://t.me/addstyle/{}", tone.slug)),
         ));
         entries.push(Entry::attention(
             if tone.creator {

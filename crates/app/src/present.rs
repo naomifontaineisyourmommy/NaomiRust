@@ -409,7 +409,14 @@ pub fn media_label(media: &Media) -> String {
         Media::Game(title) => or(title, "Game"),
         Media::Invoice(title) => or(title, "Invoice"),
         Media::Story => "Story".into(),
-        Media::Giveaway => "Giveaway".into(),
+        Media::Giveaway { one, results } => match (results, one) {
+            (false, true) => "Giveaway Prize",
+            (false, false) => "Giveaway Prizes",
+            (true, true) => "Winner Selected!",
+            (true, false) => "Winners Selected!",
+        }
+        .into(),
+        Media::Paid => "Paid Content".into(),
         Media::Checklist => "Checklist".into(),
         Media::Other => "Unsupported message".into(),
     }
@@ -566,7 +573,9 @@ pub fn service_text(
         Service::BoostApply { boosts } => format!("{from} boosted the group {boosts} times"),
         Service::ScreenshotTaken => format!("{from} took a screenshot!"),
         Service::ContactSignUp => format!("{from} joined Telegram"),
-        Service::Gift(_) | Service::Other => "Service message".into(),
+        Service::Conference { .. } => "Group call".into(),
+        Service::StoryMention => "Story".into(),
+        Service::Gift(_) | Service::Action(_) | Service::Other => "Service message".into(),
     }
 }
 

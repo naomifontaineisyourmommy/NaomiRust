@@ -6,6 +6,7 @@
 //! live updates. Every batch is written in one transaction together with the update
 //! state it leads to, so after a crash the cache and the state always agree.
 
+pub mod about;
 pub mod ai_compose;
 pub mod auto_download;
 pub mod chat_actions;
@@ -17,6 +18,7 @@ pub mod describe;
 pub mod drafts;
 pub mod emoji_keywords;
 pub mod emoji_sets;
+pub mod extras;
 pub mod filters;
 pub mod gift_message;
 pub mod gifts;
@@ -30,6 +32,7 @@ pub mod reactions;
 pub mod rich;
 pub mod saved;
 pub mod search;
+pub mod service_action;
 pub mod speech_models;
 pub mod stickers;
 pub mod stories;
@@ -2105,6 +2108,31 @@ impl Sync {
         // Sent with `clear_draft`: the server drops the cloud draft, we drop ours. The
         // stored one waits for the server's answer: quitting meanwhile keeps the text.
         self.drafts.message_sent(peer);
+        self.send_text_with(peer, text, entities, reply_to, true)
+            .await
+    }
+
+    /// A text sent from elsewhere (`SendAction::FromOutsideChat`): what is written in
+    /// the chat's field stays.
+    pub async fn share_text(
+        &mut self,
+        peer: PeerKey,
+        text: &str,
+        entities: &[OutEntity],
+        reply_to: Option<OutReply>,
+    ) -> Result<Applied> {
+        self.send_text_with(peer, text, entities, reply_to, false)
+            .await
+    }
+
+    async fn send_text_with(
+        &mut self,
+        peer: PeerKey,
+        text: &str,
+        entities: &[OutEntity],
+        reply_to: Option<OutReply>,
+        clear_draft: bool,
+    ) -> Result<Applied> {
         let access_hash = self.store.access_hash(peer)?;
         let Some(input) = convert::input_peer(peer, access_hash) else {
             return Ok(Applied::default());
@@ -2117,7 +2145,7 @@ impl Sync {
                 no_webpage: false,
                 silent: false,
                 background: false,
-                clear_draft: true,
+                clear_draft,
                 noforwards: false,
                 update_stickersets_order: false,
                 invert_media: false,
@@ -2138,7 +2166,9 @@ impl Sync {
                 rich_message: None,
             })
             .await?;
-        self.store.write(|w| w.set_draft(peer, None))?;
+        if clear_draft {
+            self.store.write(|w| w.set_draft(peer, None))?;
+        }
         // In private chats the server answers with a compact form that has no text:
         // build the message row ourselves.
         if let enums::Updates::UpdateShortSentMessage(sent) = &updates {
@@ -2188,6 +2218,26 @@ impl Sync {
         self.send_uploaded(peer, &media, file, reply_to).await
     }
 
+    /// An uploaded picture as a photo with a caption (`FastShareImage`).
+    pub async fn send_photo(
+        &mut self,
+        peer: PeerKey,
+        file: Uploaded,
+        caption: &str,
+        reply_to: Option<OutReply>,
+    ) -> Result<Applied> {
+        let media = types::InputMediaUploadedPhoto {
+            spoiler: false,
+            live_photo: false,
+            file: file.0,
+            stickers: None,
+            ttl_seconds: None,
+            video: None,
+        };
+        self.send_media_with(peer, media.into(), caption, reply_to)
+            .await
+    }
+
     /// `messages.sendMedia` with an uploaded recording; `view_once` is
     /// `ttl_seconds = kTimeOnce`.
     pub async fn send_uploaded(
@@ -2197,10 +2247,6 @@ impl Sync {
         file: Uploaded,
         reply_to: Option<OutReply>,
     ) -> Result<Applied> {
-        let access_hash = self.store.access_hash(peer)?;
-        let Some(input) = convert::input_peer(peer, access_hash) else {
-            return Ok(Applied::default());
-        };
         let (mime, attribute, view_once) = match *media {
             OutRecorded::Voice {
                 duration_ms,
@@ -2254,6 +2300,20 @@ impl Sync {
             video_timestamp: None,
             ttl_seconds: view_once.then_some(VIEW_ONCE),
         };
+        self.send_media_with(peer, media.into(), "", reply_to).await
+    }
+
+    async fn send_media_with(
+        &mut self,
+        peer: PeerKey,
+        media: enums::InputMedia,
+        caption: &str,
+        reply_to: Option<OutReply>,
+    ) -> Result<Applied> {
+        let access_hash = self.store.access_hash(peer)?;
+        let Some(input) = convert::input_peer(peer, access_hash) else {
+            return Ok(Applied::default());
+        };
         let random_id = i64::from_le_bytes(tdr_crypto_random());
         let updates = self
             .client
@@ -2269,8 +2329,8 @@ impl Sync {
                 allow_paid_floodskip: false,
                 peer: input,
                 reply_to: reply_to.map(input_reply),
-                media: media.into(),
-                message: String::new(),
+                media,
+                message: caption.to_string(),
                 random_id,
                 reply_markup: None,
                 entities: None,

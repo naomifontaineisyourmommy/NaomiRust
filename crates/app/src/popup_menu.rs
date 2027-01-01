@@ -103,6 +103,8 @@ pub enum PanelAct {
 pub enum MenuAction {
     /// A submenu's row: opens the submenu.
     None,
+    /// "Share to" with this link.
+    ShareLink(String),
     Panel(PanelAct),
     /// The emoji panel's recent emoji: remove one, reset all (asks first).
     EmojiRemoveRecent(u16),

@@ -161,6 +161,22 @@ impl State {
         }
     }
 
+    /// The groups of the emoji's search: the kept ones, then the server's.
+    pub(super) fn emoji_groups(&self, client: &Client, tx: &mpsc::UnboundedSender<Update>) {
+        let (client, cache, tx) = (client.clone(), self.cache.clone(), tx.clone());
+        tokio::spawn(async move {
+            if let Some(kept) = cache.emoji_groups() {
+                let _ = tx.send(Update::EmojiGroups(kept));
+            }
+            match data::emoji_groups(&client, &cache).await {
+                Ok(groups) => {
+                    let _ = tx.send(Update::EmojiGroups(groups));
+                }
+                Err(e) => debug!("emoji groups: {e}"),
+            }
+        });
+    }
+
     /// Runs a request beside the data loop; `input` is the chat GIFs are searched in.
     pub(super) fn ask(
         &self,
@@ -204,7 +220,12 @@ async fn run(
                 &data::saved_gifs(client, cache).await?,
             )));
         }
-        Request::LoadGroups => send(Answer::Groups(data::groups(client).await?)),
+        Request::LoadGroups => {
+            if let Some(kept) = cache.groups() {
+                send(Answer::Groups(kept));
+            }
+            send(Answer::Groups(data::groups(client, cache).await?));
+        }
         Request::LoadFeatured => {
             let sets = data::featured(client).await?;
             send(Answer::Featured(sets.iter().map(covered).collect()));

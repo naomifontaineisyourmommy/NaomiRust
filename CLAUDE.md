@@ -660,3 +660,16 @@
 - `tdr probe stickers <set's short name>` loads and searches everything the two tabs show (counts and
   times only). Never send stickers or GIFs, or change favorites, recent ones, sets or saved GIFs on the
   real account in checks.
+- Cards put together of parts (giveaways, service messages, greetings): `bridge/card.rs` (data, tested),
+  `ui/cards.rs` (drawing, dice, the giveaway's box); `MessageItem.card`. Service actions are
+  `tdr_data::service_action` and `bridge/service_message.rs`. Our own stickers (`assets/tdesktop-animations`)
+  by name: `local_stickers`. Checklists: `ui/todo.rs`. Demo: `--cards --open=1`.
+- `.occlude()` takes the mouse wheel too: what lies over a message uses `block_mouse_except_scroll()`, or the
+  history stops scrolling under the mouse.
+- What stands over an empty chat (`AboutView`): `bridge/about.rs`, ids `about::is_about`. Demo:
+  `--greeting=0|1|2|bot --open=1`.
+- A sticker or GIF flies from the panel: `ui/media_flight.rs` (`TDR_SLOW_FLIGHT=ms` slows it down to look at). "Share" of links and pictures:
+  `share_box.rs` (`What`), the box under it comes back.
+- `tdr probe message-types [seconds]` counts kinds of messages in all chats and which are not drawn
+  (names of kinds and counts only). Never send greetings, start bots, toggle checklists or share
+  anything on the real account in checks.

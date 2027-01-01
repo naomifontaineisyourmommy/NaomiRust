@@ -38,6 +38,7 @@ mod autoscroll;
 mod bot_commands;
 mod bot_keyboard;
 mod calls_settings;
+mod cards;
 mod chat_rows;
 mod chat_switch;
 mod chrome;
@@ -68,6 +69,7 @@ mod live_effects;
 mod live_text;
 mod main_menu;
 mod media;
+mod media_flight;
 mod media_list;
 mod menus;
 mod message_actions;
@@ -96,6 +98,7 @@ mod status_panel;
 mod stickers_panel;
 mod stories;
 mod threads;
+mod todo;
 mod transcripts;
 mod userpics;
 
@@ -156,7 +159,8 @@ const SERVICE_PADDING_TOP: f32 = 3.;
 const SERVICE_PADDING_BOTTOM: f32 = 4.;
 const SERVICE_MARGIN_TOP: f32 = 10.;
 const SERVICE_MARGIN_BOTTOM: f32 = 2.;
-const SERVICE_MAX_WIDTH: f32 = 320.;
+/// `msgServiceMargin`'s sides.
+const SERVICE_MARGIN_X: f32 = 10.;
 // historyUnreadBarHeight, historyUnreadBarMargin
 const UNREAD_BAR_HEIGHT: f32 = 32.;
 const UNREAD_BAR_MARGIN: f32 = 8.;
@@ -1051,6 +1055,9 @@ pub struct MainView {
     list_wait: Instant,
     /// The sent text flying from the field into its bubble.
     send_flight: Option<send_flight::SendFlight>,
+    /// A sticker or a GIF on its way from the panel; where the next one starts.
+    media_flight: Option<media_flight::MediaFlight>,
+    flight_from: Option<gpui::Bounds<Pixels>>,
     /// Voice messages' texts asked for in this session.
     transcripts: HashMap<(PeerKey, i32), transcripts::Transcript>,
     /// Until when the week's free server transcriptions are used up, when
@@ -1163,6 +1170,7 @@ pub struct MainView {
     info: info::InfoUi,
     polls: polls::PollsUi,
     gift_cards: gift_card::GiftCards,
+    cards: cards::Cards,
     status: status_panel::StatusUi,
     /// The userpic beside the messages the mouse went down on.
     userpic_pressed: Option<PeerKey>,
@@ -1561,6 +1569,8 @@ impl MainView {
             stick_to_bottom: true,
             item_reveal: None,
             send_flight: None,
+            media_flight: None,
+            flight_from: None,
             transcripts: HashMap::new(),
             trials_over: None,
             reveal_heights: Default::default(),
@@ -1635,6 +1645,7 @@ impl MainView {
             info_bar: Default::default(),
             polls: Default::default(),
             gift_cards: Default::default(),
+            cards: Default::default(),
             status: Default::default(),
             info: info::InfoUi::new(accounts.read(cx).is_demo()),
             userpic_pressed: None,
@@ -2879,6 +2890,18 @@ impl MainView {
                 self.statuses_came(lists);
                 cx.notify();
             }
+            Update::Dice(emoji, list) => {
+                self.dice_came(emoji, list);
+                cx.notify();
+            }
+            Update::Greetings(list) => {
+                self.greetings_came(list);
+                cx.notify();
+            }
+            Update::GiveawayInfo(info) => {
+                self.giveaway_info_came(info);
+                cx.notify();
+            }
             Update::GiftBoxes(boxes) => {
                 self.gift_boxes_came(boxes);
                 cx.notify();
@@ -3878,6 +3901,7 @@ impl MainView {
 
     /// Selects a chat and asks for its history.
     fn start_opening(&mut self, peer: PeerKey) {
+        self.preload_panel_groups();
         if self.one_column() && self.selected.is_none() {
             self.column_slide = Some(ColumnSlide {
                 start: Instant::now(),
@@ -4772,7 +4796,7 @@ impl MainView {
         // A community's counter is not for the narrow list.
         let counted = item.unread > 0 && !(narrow && item.extra.community.is_some());
         let badge = counted.then(|| {
-            let badge_bg = match (active, item.muted) {
+            let badge_bg = match (active, item.muted || item.extra.archived) {
                 (true, true) => p.dialogs_unread_bg_muted_active,
                 (true, false) => p.dialogs_unread_bg_active,
                 (false, true) => p.dialogs_unread_bg_muted,
@@ -5003,7 +5027,8 @@ impl MainView {
         let heart = (item.unread_reactions > 0).then(|| {
             let color = if active {
                 p.dialogs_name_fg_active
-            } else if item.muted {
+            } else if item.muted || item.extra.archived {
+                // `adjustBadgesStateByFolder`: all of the archive is muted.
                 p.dialogs_unread_bg_muted
             } else {
                 p.dialogs_reaction_icon_fg
@@ -5257,6 +5282,9 @@ impl MainView {
         // The flying copy stands for it (`hasAnimatedMessage`).
         let element = if self.flying_id() == Some(id) {
             div().opacity(0.).child(element).into_any_element()
+        } else if let Some(f) = self.media_flight.as_ref().filter(|f| f.msg_id == id) {
+            let round = f.surrounding();
+            div().opacity(round).child(element).into_any_element()
         } else {
             element
         };
@@ -5323,6 +5351,29 @@ impl MainView {
         self.render_message_wide(pane, i, self.chat_width(window), window, view)
     }
 
+    /// Under the messages: what an empty chat shows stands in the middle of it.
+    fn about_padding(&self) -> f32 {
+        let about = (self.messages.iter()).all(|m| crate::bridge::about::is_about(m.id));
+        if self.messages.is_empty() || !about {
+            return lg(LIST_PADDING);
+        }
+        let heights: Option<f32> = (0..self.messages.len())
+            .map(|i| {
+                Some(f32::from(
+                    self.messages_state.bounds_for_item(i)?.size.height,
+                ))
+            })
+            .sum();
+        let room = f32::from(self.messages_state.viewport_bounds().size.height);
+        match heights {
+            Some(h) => ((room - h) / 2.).round().max(lg(LIST_PADDING)),
+            None => {
+                crate::repaint::after_ms(1);
+                lg(LIST_PADDING)
+            }
+        }
+    }
+
     /// The same in a list `chat_width` wide.
     fn render_message_wide(
         &self,
@@ -5337,7 +5388,8 @@ impl MainView {
         };
         let p = self.palette();
         let column = service_column(chat_width);
-        let day = present::day_of(item.date);
+        let about = crate::bridge::about::is_about(item.id);
+        let day = present::day_of(item.date).filter(|_| !about);
         let new_day = i == 0 || present::day_of(pane.messages[i - 1].date) != day;
         let today = chrono::Local::now().date_naive();
         let divider = new_day.then_some(day).flatten().map(|day| {
@@ -5376,8 +5428,7 @@ impl MainView {
         });
         let body = match &item.service {
             Some(text) => {
-                let max = SERVICE_MAX_WIDTH.min(column - 2. * MSG_SIDE - 2. * SERVICE_PADDING_X);
-                let w = max;
+                let w = column - 2. * SERVICE_MARGIN_X - 2. * SERVICE_PADDING_X;
                 div()
                     .relative()
                     .w(px(column))
@@ -5394,6 +5445,13 @@ impl MainView {
                                     item, card, text, w, pane.live, window, view,
                                 )
                             }))
+                        }
+                        // `hideServiceText`: a card has the text in it.
+                        None if let Some(crate::bridge::card::MessageCard::Parts(card)) =
+                            item.card.as_deref() =>
+                        {
+                            let key = (pane.peer.unwrap_or(PeerKey::user(0)), item.id);
+                            self.render_service_card(card, key, window, view)
                         }
                         Some(card) => self.render_community_card(item.id, card, window, view),
                         None => self.service_text(item, text, w, pane.live, window, view),
@@ -5473,7 +5531,9 @@ impl MainView {
         let wide = chat_width >= CHAT_WIDE_WIDTH;
         // `isCommentsRootView`: a post's copy over its comments is centered, as
         // wide as a message can be, without a userpic or a name.
-        let comments_root = pane.thread_root == Some(item.id) && item.original.is_some();
+        // So is a bot's description (`FakeAboutView`), without a time too.
+        let about = crate::bridge::about::is_about(item.id);
+        let comments_root = about || (pane.thread_root == Some(item.id) && item.original.is_some());
         let right_side = item.out && !wide && !comments_root;
         // `hasFromPhoto`: groups, and forwards from others in Saved Messages; posts
         // hide their author (`isPostHidingAuthor`).
@@ -5660,6 +5720,7 @@ impl MainView {
             };
         let skip_w = lg(MSG_DATE_SPACE) + info_w - lg(MSG_DATE_DELTA_X);
         let skip_h = date_font.height - lg(MSG_DATE_DELTA_Y);
+        let (skip_w, skip_h) = if about { (0., 0.) } else { (skip_w, skip_h) };
         // `Poll::Footer::centeredOverlapsInfo`: a poll at the bubble's bottom.
         let plan = plan.map(|plan| match plan {
             media::Plan::Poll(mut poll) => {
@@ -5763,11 +5824,15 @@ impl MainView {
             + via_w
             + badge_w;
         // "Forwarded from [userpic] Name" (`HistoryMessageForwarded::text`).
-        const FORWARDED_FROM: &str = "Forwarded from ";
+        // `lng_forwarded_story`: of a story, "Story from".
+        let forwarded_from = match &item.forwarded {
+            Some(f) if f.story => "Story from ",
+            _ => "Forwarded from ",
+        };
         let side_forwarded = item.forwarded.as_ref().filter(|_| unwrapped_side);
         let forwarded = item.forwarded.as_ref().filter(|_| !unwrapped_side);
         let forwarded_w = forwarded.map_or(0., |f| {
-            text_width(window, FORWARDED_FROM, FONT_SIZE, FontWeight::SEMIBOLD)
+            text_width(window, forwarded_from, FONT_SIZE, FontWeight::SEMIBOLD)
                 + f.author
                     .as_ref()
                     .map_or(0., |_| lg(FWD_USERPIC) + lg(FWD_USERPIC_SKIP))
@@ -5845,7 +5910,7 @@ impl MainView {
             let pic = forwarded
                 .and_then(|f| f.author.as_ref())
                 .map_or(0., |_| userpic);
-            let first = inner - semibold(FORWARDED_FROM) - pic + 0.5;
+            let first = inner - semibold(forwarded_from) - pic + 0.5;
             if semibold(name) <= first {
                 return vec![name.clone()];
             }
@@ -5890,7 +5955,7 @@ impl MainView {
                 let round = matches!(plan, Some(media::Plan::Round(_)));
                 let pad = lg(MSG_REPLY_PADDING_LEFT);
                 let fwd_pad = pad + lg(MSG_REPLY_PADDING_RIGHT);
-                let fwd_text = side_forwarded.map(|f| format!("{FORWARDED_FROM}{}", f.name));
+                let fwd_text = side_forwarded.map(|f| format!("{forwarded_from}{}", f.name));
                 let semibold =
                     |t: &str| text_width_emoji(window, t, FONT_SIZE, FontWeight::SEMIBOLD);
                 let additional = info_full
@@ -6625,7 +6690,7 @@ impl MainView {
                 };
                 let mut lines = fwd_lines.iter();
                 let first = line()
-                    .child(div().flex_none().child(FORWARDED_FROM))
+                    .child(div().flex_none().child(forwarded_from))
                     .children(f.author.as_ref().map(|a| {
                         div()
                             .flex_none()
@@ -8350,7 +8415,29 @@ impl MainView {
             );
             from = range.end;
         }
-        runs.push(Run::new(&text[from..]).bold());
+        let rest = &text[from..];
+        // Of a greeting somebody made: what it is a part of.
+        let how = "How?";
+        match rest
+            .strip_suffix(how)
+            .filter(|_| crate::bridge::about::is_about(item.id))
+        {
+            Some(rest) => {
+                let view = view.clone();
+                runs.push(Run::new(rest).bold());
+                runs.push(
+                    Run::new(how)
+                        .bold()
+                        .link(c(p.msg_service_fg), move |_, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.show_premium();
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+            None => runs.push(Run::new(rest).bold()),
+        }
         let natural = words::natural_width(&runs, FONT_SIZE, window);
         let room = (natural + 1.).min(most).ceil();
         let lines = Lines {
@@ -8920,7 +9007,7 @@ impl MainView {
                     view.read(cx).render_message(i, window, &weak)
                 })
                 .size_full()
-                .pb(px(LIST_PADDING));
+                .pb(gpui::px(self.about_padding()));
                 let userpics = self.render_userpics(&cx.weak_entity());
                 let dates = self.render_dates(self.chat_width(window), &cx.weak_entity());
                 let (_, max, offset) = self.scroll_metrics(Area::History);
@@ -8958,6 +9045,7 @@ impl MainView {
                 flight_el = {
                     let weak = cx.entity().downgrade();
                     self.render_send_flight(Default::default(), window, &weak)
+                        .or_else(|| self.render_media_flight(window))
                 };
                 let feed = self
                     .with_chat_background(div(), day)

@@ -42,6 +42,7 @@ pub(super) const SECTION_WIDTH: f32 = 292.;
 // defaultTabsSlider
 const TABS_HEIGHT: f32 = 43.;
 const TABS_BAR_TOP: f32 = 40.;
+const TABS_BAR_STROKE: f32 = 6.;
 const TABS_LABEL_TOP: f32 = 12.;
 // defaultEmojiPan
 const MARGIN_LEFT: f32 = 7.;
@@ -193,6 +194,8 @@ pub(super) struct EmojiPanel {
     /// Docked as the third column.
     pub(super) section: bool,
     hide_at: Option<Instant>,
+    /// The mouse is over the floating panel.
+    mouse_in: bool,
     pub(super) scroll: ScrollHandle,
     /// The recent emoji and the sections, with the chosen skin tones.
     lists: Vec<Vec<u16>>,
@@ -303,6 +306,7 @@ impl EmojiPanel {
             show: Show::Hidden,
             section: false,
             hide_at: None,
+            mouse_in: false,
             scroll: ScrollHandle::new(),
             lists: Vec::new(),
             over: Over::None,
@@ -944,7 +948,8 @@ impl MainView {
         if hovered {
             self.emoji_panel.show_animated();
             self.ensure_panel_search(self.emoji_panel.tab, cx);
-        } else if !self.emoji_panel.prevent_auto_hide() {
+        // From the button right into the panel: the panel knows it first.
+        } else if !self.emoji_panel.mouse_in && !self.emoji_panel.prevent_auto_hide() {
             if matches!(self.emoji_panel.show, Show::Fading { .. }) {
                 self.emoji_panel.hide_animated();
             } else {
@@ -961,6 +966,37 @@ impl MainView {
             let _ = this.update(cx, |_, cx| cx.notify());
         })
         .detach();
+    }
+
+    /// Whether the mouse is in the panel goes by its place only: whatever occludes it
+    /// inside (the search field, its buttons, the skin tones) takes the hover of an
+    /// element away from its parents.
+    fn panel_mouse_tracker(&self) -> impl IntoElement + use<> {
+        let me = self.me.clone();
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                window.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, _, cx| {
+                    if phase != gpui::DispatchPhase::Capture {
+                        return;
+                    }
+                    let _ = me.update(cx, |this, cx| {
+                        let covered = this.layers.any() && this.emoji_panel.boxed.is_none();
+                        let inside = bounds.contains(&e.position) && !covered;
+                        // What keeps the panel open now is asked about again later.
+                        let kept = !inside && this.emoji_panel.prevent_auto_hide();
+                        if inside != this.emoji_panel.mouse_in && !kept {
+                            this.emoji_panel.mouse_in = inside;
+                            this.emoji_panel_hovered(inside, cx);
+                        }
+                    });
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
     }
 
     fn emoji_panel_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
@@ -1514,6 +1550,7 @@ impl MainView {
             window.request_animation_frame();
         }
         if self.emoji_panel.show == Show::Hidden {
+            self.emoji_panel.mouse_in = false;
             return None;
         }
         // `updateContentHeight`: three quarters of the room above the field.
@@ -1567,10 +1604,8 @@ impl MainView {
             .overflow_hidden()
             .opacity(opacity)
             .occlude()
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                this.emoji_panel_hovered(*hovered, cx);
-            }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.panel_mouse_tracker())
             .child(
                 div()
                     .absolute()
@@ -1664,7 +1699,6 @@ impl MainView {
             .h(gpx(h))
             // A floating panel has its rounded background already.
             .when(!rounded, |d| d.bg(c(p.emoji_pan_bg)))
-            .children(tabs)
             .child(
                 div()
                     .absolute()
@@ -1695,6 +1729,8 @@ impl MainView {
                         .bg(c(p.shadow_fg)),
                 )
             })
+            // Over the line (`_tabsSlider->raise()`).
+            .children(tabs)
             .into_any_element()
     }
 
@@ -1945,6 +1981,9 @@ impl MainView {
             bar_x = x + (bar_x - x) * t;
             bar_w = w + (bar_w - w) * t;
         }
+        // `barSnapToLabel`: half of the stroke wider than the label at each side.
+        let bar_x = bar_x - lg(TABS_BAR_STROKE / 2.);
+        let bar_w = bar_w + 2. * lg(TABS_BAR_STROKE / 2.);
         let mut row = div()
             .absolute()
             .left_0()
@@ -1986,7 +2025,7 @@ impl MainView {
                 .left(gpx(bar_x))
                 .top(px(TABS_BAR_TOP))
                 .w(gpx(bar_w))
-                .h(px(6.))
+                .h(px(TABS_BAR_STROKE))
                 .rounded(px(2.))
                 .bg(c(p.active_line_fg)),
         )

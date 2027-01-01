@@ -527,6 +527,9 @@ impl MainView {
         }
         let link = format!("https://t.me/{name}");
         let menu_link = link.clone();
+        // The bought name itself: its page on Fragment (ours; tdesktop has only the
+        // link of whoever holds the name).
+        let nft_link = (info.url.starts_with("https://")).then(|| info.url.clone());
         let white = p.video_play_icon_fg;
         self.gift_frame(width, window)
             .child(cover)
@@ -559,20 +562,25 @@ impl MainView {
                         window,
                         cx,
                         move |this, window, _| {
-                            let act = |act| MenuAction::InfoList(super::Place::Layer, act);
-                            this.info.gift_link = menu_link.clone();
-                            let entries = vec![
+                            let copy = |label: &str, icon, link: &String| {
+                                let toast = Some("Link copied to clipboard.");
                                 MenuEntry::action(
-                                    "Copy Link",
-                                    Icon::MenuCopy,
-                                    act(super::ListAct::GiftLink),
-                                ),
-                                MenuEntry::action(
-                                    "Share",
-                                    Icon::MenuShare,
-                                    act(super::ListAct::Stub),
-                                ),
-                            ];
+                                    label,
+                                    icon,
+                                    MenuAction::Copy(link.clone(), toast),
+                                )
+                            };
+                            let share = |label: &str, link: &String| {
+                                let act = MenuAction::ShareLink(link.clone());
+                                MenuEntry::action(label, Icon::MenuShare, act)
+                            };
+                            let mut entries = vec![copy("Copy Link", Icon::MenuCopy, &menu_link)];
+                            entries.extend(
+                                (nft_link.as_ref())
+                                    .map(|l| copy("Copy NFT Link", Icon::MenuLink, l)),
+                            );
+                            entries.push(share("Share", &menu_link));
+                            entries.extend(nft_link.as_ref().map(|l| share("Share NFT", l)));
                             let at = window.mouse_position();
                             this.open_popup(PopupMenu::new(entries, true, at).top_right_origin());
                         },
