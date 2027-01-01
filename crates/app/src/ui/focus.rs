@@ -108,7 +108,7 @@ impl InputHandler for StrayInput {
 
 impl MainView {
     /// The message field is there to be written in.
-    fn field_shown(&self) -> bool {
+    pub(super) fn field_shown(&self) -> bool {
         self.editing.is_some()
             || self.saved_from().is_none()
                 && self

@@ -87,7 +87,9 @@ pub fn load(demo: bool) {
         let on = value.trim() != "0";
         match key.trim() {
             "highlight_mono" => HIGHLIGHT_MONO.store(on, Ordering::Relaxed),
-            "keep_local_drafts" => {
+            // Not the old "keep_local_drafts": it was on by default and every save
+            // wrote it, so an old value tells nothing about the user's choice.
+            "ignore_empty_drafts" => {
                 tdr_data::KEEP_LOCAL_DRAFTS.store(on, Ordering::Relaxed);
             }
             "transcript_glow" => TRANSCRIPT_GLOW.store(on, Ordering::Relaxed),
@@ -117,7 +119,7 @@ pub fn load(demo: bool) {
 
 fn save() {
     let text = format!(
-        "highlight_mono={}\nkeep_local_drafts={}\ntranscript_glow={}\n\
+        "highlight_mono={}\nignore_empty_drafts={}\ntranscript_glow={}\n\
          all_media_in_downloads={}\nhide_third_party_verification={}\nhide_news={}\n\
          menu_skips_muted={}\nopen_links_silently={}\nshow_download_sizes={}\nshare_files={}\n\
          interface_scale={}\nanimated_card_stickers={}\n",
@@ -149,7 +151,7 @@ pub fn set_highlight_mono(on: bool) {
 }
 
 /// "Ignore empty drafts from server": our fix for drafts
-/// (`tdr_data::drafts`, `Drafts::keep_local_on_empty_cloud`).
+/// (`tdr_data::drafts`, `Drafts::keep_local_on_empty_cloud`). Off by default.
 pub fn keep_local_drafts() -> bool {
     tdr_data::KEEP_LOCAL_DRAFTS.load(Ordering::Relaxed)
 }

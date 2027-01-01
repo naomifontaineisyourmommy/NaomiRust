@@ -35,6 +35,9 @@ const SEARCH_MARGIN: [f32; 4] = [1., 10., 2., 6.];
 const SEARCH_HEIGHT: f32 = 33.;
 const ICON_AREA: f32 = 28.;
 const ICON_WIDTH: f32 = 30.;
+/// `stickerEffectWidthMin`, `stickerPanPadding`.
+const STICKER_MIN: f32 = 48.;
+const STICKER_PADDING: f32 = 11.;
 /// `kCustomSearchLimit`.
 const SEARCH_LIMIT: usize = 256;
 
@@ -71,6 +74,14 @@ impl MainView {
                     _ => (None, None),
                 };
                 strip.cells.push(StripCell::new(appear, select));
+            }
+            if strip.effects.is_some() {
+                self.refresh_emoji_keywords();
+                self.ensure_reaction_search(cx);
+                if let Some(field) = &self.reactions_ui.search {
+                    field.update(cx, |f, cx| f.set_text(String::new(), cx));
+                    window.focus(&field.focus_handle(cx));
+                }
             }
             if strip.custom_allowed {
                 self.ensure_emoji_sets();
@@ -118,6 +129,31 @@ impl MainView {
     /// the reactions and custom emoji of the emoji found).
     fn panel_sections(&self, strip: &StripState) -> (Vec<Section>, bool) {
         let reactions: Vec<Cell> = (0..strip.keys.len()).map(Cell::Reaction).collect();
+        if let Some(own) = strip
+            .effects
+            .filter(|own| (1..reactions.len()).contains(own))
+        {
+            // `applySearchQuery`: the effects of the emoji found.
+            let query = self.reactions_ui.query.trim();
+            let found = (!query.is_empty()).then(|| crate::emoji_suggest::search_emoji(query).1);
+            let hit = |k: usize| {
+                found.as_ref().is_none_or(|found| {
+                    let emoji = self.effects.emoticon(k).and_then(tdr_emoji::find);
+                    emoji.is_some_and(|(e, _)| found.contains(&e))
+                })
+            };
+            let part = |title: Option<&str>, cells: std::ops::Range<usize>| Section {
+                title: title.map(Into::into),
+                icon: None,
+                cells: cells.filter(|k| hit(*k)).map(Cell::Reaction).collect(),
+            };
+            let mut sections = vec![part(None, 0..own)];
+            let stickers = part(Some("Effects from stickers"), own..reactions.len());
+            if !stickers.cells.is_empty() {
+                sections.push(stickers);
+            }
+            return (sections, found.is_some());
+        }
         if !strip.custom_allowed {
             return (
                 vec![Section {
@@ -217,15 +253,28 @@ impl MainView {
         let box_bottom = my - et + strip_h;
         let skip_y = (strip_h - size) / 2.;
         let custom = strip.custom_allowed;
+        let effects = strip.effects.is_some();
+        let searchable = custom || effects;
         let columns = (((w - 2. * skip) / size).floor() as usize).max(1);
         let (sections, searching) = self.panel_sections(strip);
         // The list's layout: the search, then each section's rows.
-        let search_h = if custom {
+        let search_h = if searchable {
             lg(SEARCH_MARGIN[1]) + lg(SEARCH_HEIGHT) + lg(SEARCH_MARGIN[3])
         } else {
             0.
         };
-        let rows_top = if custom { search_h } else { skip_y };
+        let rows_top = if searchable { search_h } else { skip_y };
+        // The stickers of effects are larger (`stickerEffectWidthMin`).
+        let sticker_room = w - 2. * lg(STRIP_SKIP) - lg(STICKER_PADDING);
+        let sticker_columns = ((sticker_room / lg(STICKER_MIN)).floor() as usize).max(1);
+        let sticker_size = (sticker_room / sticker_columns as f32).floor();
+        let grid = |section: usize| {
+            if effects && section > 0 {
+                (sticker_columns, sticker_size)
+            } else {
+                (columns, size)
+            }
+        };
         let mut tops = Vec::with_capacity(sections.len());
         let mut y = rows_top;
         for (i, section) in sections.iter().enumerate() {
@@ -233,6 +282,7 @@ impl MainView {
                 y += lg(HEADER);
             }
             tops.push(y);
+            let (columns, size) = grid(i);
             y += section.cells.len().div_ceil(columns) as f32 * size;
         }
         let content_h = y + lg(STRIP_SKIP);
@@ -240,6 +290,17 @@ impl MainView {
         let grid_h = sections
             .first()
             .map_or(0., |s| s.cells.len().div_ceil(columns) as f32 * size);
+        // All of the effects count, found or not: the panel keeps its height.
+        let grid_h = match strip.effects {
+            Some(own) => {
+                let stickers = strip.keys.len().saturating_sub(own);
+                search_h
+                    + own.div_ceil(columns) as f32 * size
+                    + lg(HEADER)
+                    + stickers.div_ceil(sticker_columns) as f32 * sticker_size
+            }
+            None => grid_h,
+        };
         let minimal = skip_y + grid_h.min(lg(PAN_MIN_HEIGHT)) + lg(PAN_RADIUS) + lg(STRIP_SKIP);
         // `_topAddOnExpand`: room for the categories row over the strip.
         let top_add = if custom {
@@ -281,7 +342,7 @@ impl MainView {
         let custom_side = crate::custom_emoji::size_large();
         let reaction_side = (lg(STRIP_IMAGE) * scale::get()).round() as u32;
         let mut content = div().relative().w(gpui::px(w)).h(gpui::px(content_h));
-        let cell_div = |id: usize, left: f32, top: f32| {
+        let cell_div = |id: usize, left: f32, top: f32, size: f32| {
             div()
                 .id(("panel-cell", id))
                 .absolute()
@@ -293,6 +354,13 @@ impl MainView {
         let mut index = 0;
         for (s, section) in sections.iter().enumerate() {
             let rows = tops[s];
+            let (columns, size) = grid(s);
+            let reaction_side = if effects && s > 0 {
+                let padding = lg(super::stickers_panel::CELL_PADDING);
+                ((size - 2. * padding) * scale::get()).round() as u32
+            } else {
+                reaction_side
+            };
             if let Some(title) = &section.title {
                 content = content.child(
                     div()
@@ -331,7 +399,7 @@ impl MainView {
                         let bounds_out = strip.cell_bounds.clone();
                         let paint_key = key.clone();
                         content = content.child(
-                            cell_div(index, left, top)
+                            cell_div(index, left, top, size)
                                 .child(
                                     canvas(
                                         move |bounds, _, _| {
@@ -342,6 +410,11 @@ impl MainView {
                                             all[k] = bounds;
                                         },
                                         move |bounds, _, window, _| {
+                                            // Hundreds of effects: only those in
+                                            // sight are asked for.
+                                            if !window.content_mask().bounds.intersects(&bounds) {
+                                                return;
+                                            }
                                             // On a loop (a custom emoji of its
                                             // select animation).
                                             let id = match (&paint_key, select) {
@@ -408,7 +481,7 @@ impl MainView {
                         let bounds_out = strip.custom_bounds.clone();
                         let bounds_in = strip.custom_bounds.clone();
                         content = content.child(
-                            cell_div(index, left, top)
+                            cell_div(index, left, top, size)
                                 .child(
                                     canvas(
                                         move |bounds, _, _| {
@@ -460,7 +533,7 @@ impl MainView {
             .reactions_ui
             .search
             .clone()
-            .filter(|_| custom)
+            .filter(|_| searchable)
             .map(|field| {
                 let [ml, mt, mr, _] = SEARCH_MARGIN.map(lg);
                 let left = lg(STRIP_SKIP) + ml;
@@ -574,6 +647,19 @@ impl MainView {
             }
             row
         });
+        let nothing = (effects && sections.iter().all(|s| s.cells.is_empty())).then(|| {
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(scale::font(13.).size)
+                .text_color(c(p.window_sub_text_fg))
+                .child("No effects found.")
+        });
         // `paintFadingExpandIcon`: where the strip's last cell was, shrinking.
         let fading = (full < 1.).then(|| {
             let sub = size / 3. * full;
@@ -649,6 +735,7 @@ impl MainView {
                             .track_scroll(&strip.panel_scroll)
                             .child(content.children(search)),
                     )
+                    .children(nothing)
                     .children(footer)
                     .children(shadow_line)
                     .children(about_el)

@@ -164,6 +164,23 @@ impl MainView {
         Some(key)
     }
 
+    /// A sticker or a GIF sent from the panel, in the history at once.
+    pub(super) fn echo_media(
+        &mut self,
+        peer: PeerKey,
+        caption: &str,
+        entities: &[tdr_data::OutEntity],
+        view: tdr_data::media::MediaView,
+        reply: Option<super::ReplyDraft>,
+    ) {
+        if self.thread.is_some() || self.newer_available || self.selected != Some(peer) {
+            return;
+        }
+        let mut item = self.echo_item(peer, caption, entities, reply);
+        item.media_view = Some(std::sync::Arc::new(view));
+        self.push_echo(peer, item);
+    }
+
     /// The cross on a local copy's upload (`cancelUpload`): the copy goes
     /// away and its file is never sent.
     pub(super) fn cancel_upload(&mut self, peer: PeerKey, msg_id: i32) {

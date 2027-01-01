@@ -324,7 +324,7 @@
   `layers::Page`: Main, Naomi, Calls, Premium), opened by `open_settings_page`
   and sliding in `settings_pages`. Demo: `--settings` /
   `--settings=naomi|calls|premium` open Settings / that page. The drafts fix is
-  switched through `tdr_data::KEEP_LOCAL_DRAFTS`.
+  switched through `tdr_data::KEEP_LOCAL_DRAFTS` (off by default).
 - `one_line` takes its parent's width: inside a flex row give it a width.
 - Unwrapped media (stickers, round videos) draw no name; their forward and reply
   sit in a service panel beside them (`side_panel`), the right action after the
@@ -650,3 +650,13 @@
   `MessagePerms.no_reactions`. Text beside a gift link's picture is narrowed by `narrow_width`.
 - Service messages are `MainView::service_text` (over `ui/info/words.rs`, whose links are underlined
   while the mouse is over any of their words): don't put a service text into a plain `div`.
+- Stickers and GIFs: `tdr_data::stickers` (lists kept in files and compared by `hash`, requests,
+  sending), `bridge/stickers.rs`, the panel's tabs `ui/stickers_panel.rs` and `ui/gifs_panel.rs`, the
+  search with groups of both `ui/panel_search.rs`, sending and menus `ui/panel_send.rs`
+  (`PanelAct`, `MainView::panel_menu` is what the open menu is for; messages' stickers use it too).
+  The emoji panel over a box is `EmojiPanel::boxed`. Sticker sets are shown by `ui/emoji_set_box.rs`.
+- Message effects: the strip over the panel's menu is a `StripState` with `effects`, the preview
+  `ui/send_effects.rs`. `ui/gif_caption_box.rs` is "Send GIF with caption".
+- `tdr probe stickers <set's short name>` loads and searches everything the two tabs show (counts and
+  times only). Never send stickers or GIFs, or change favorites, recent ones, sets or saved GIFs on the
+  real account in checks.

@@ -40,7 +40,7 @@ pub struct EmojiDocument {
     pub set: Option<(i64, i64)>,
     /// Drawn in the text's color (`text_color`).
     pub text_color: bool,
-    /// Usable without Premium (`free`).
+    /// Usable without Premium (`free`; a sticker without an effect).
     pub free: bool,
     /// A sticker (not an emoji): the stickers stage uses it.
     pub sticker: bool,
@@ -96,6 +96,14 @@ pub fn emoji_document(doc: &enums::Document) -> Option<EmojiDocument> {
             }
             _ => {}
         }
+    }
+    // A sticker with an effect (`isPremiumSticker`) is sent only with Premium.
+    if out.sticker {
+        out.free = !d
+            .video_thumbs
+            .iter()
+            .flatten()
+            .any(|v| matches!(v, enums::VideoSize::VideoSize(v) if v.r#type == "f"));
     }
     Some(out)
 }
@@ -290,27 +298,21 @@ pub async fn featured_emoji_sets(client: &Client) -> Result<Vec<FeaturedSet>> {
     let enums::messages::FeaturedStickers::FeaturedStickers(f) = answer else {
         return Ok(Vec::new());
     };
-    Ok(f.sets
-        .iter()
-        .map(|covered| match covered {
-            enums::StickerSetCovered::StickerSetCovered(c) => FeaturedSet {
-                info: set_info(&c.set),
-                documents: vec![c.cover.clone()],
-            },
-            enums::StickerSetCovered::StickerSetMultiCovered(c) => FeaturedSet {
-                info: set_info(&c.set),
-                documents: c.covers.clone(),
-            },
-            enums::StickerSetCovered::StickerSetFullCovered(c) => FeaturedSet {
-                info: set_info(&c.set),
-                documents: c.documents.clone(),
-            },
-            enums::StickerSetCovered::StickerSetNoCovered(c) => FeaturedSet {
-                info: set_info(&c.set),
-                documents: Vec::new(),
-            },
-        })
-        .collect())
+    Ok(f.sets.iter().map(covered).collect())
+}
+
+/// A set with the documents sent for it.
+pub fn covered(set: &enums::StickerSetCovered) -> FeaturedSet {
+    let (info, documents) = match set {
+        enums::StickerSetCovered::StickerSetCovered(c) => (&c.set, vec![c.cover.clone()]),
+        enums::StickerSetCovered::StickerSetMultiCovered(c) => (&c.set, c.covers.clone()),
+        enums::StickerSetCovered::StickerSetFullCovered(c) => (&c.set, c.documents.clone()),
+        enums::StickerSetCovered::StickerSetNoCovered(c) => (&c.set, Vec::new()),
+    };
+    FeaturedSet {
+        info: set_info(info),
+        documents,
+    }
 }
 
 /// `messages.installStickerSet`.
@@ -319,6 +321,17 @@ pub async fn install_set(client: &Client, set: &SetRef) -> Result<()> {
         .invoke(&functions::messages::InstallStickerSet {
             stickerset: set.input(),
             archived: false,
+        })
+        .await?;
+    Ok(())
+}
+
+/// The set goes to the archived ones.
+pub async fn archive_set(client: &Client, set: &SetRef) -> Result<()> {
+    client
+        .invoke(&functions::messages::InstallStickerSet {
+            stickerset: set.input(),
+            archived: true,
         })
         .await?;
     Ok(())
@@ -472,10 +485,14 @@ pub async fn emoji_groups(client: &Client) -> Result<Vec<EmojiGroup>> {
     let answer = client
         .invoke(&functions::messages::GetEmojiGroups { hash: 0 })
         .await?;
+    Ok(groups_of(answer))
+}
+
+pub(crate) fn groups_of(answer: enums::messages::EmojiGroups) -> Vec<EmojiGroup> {
     let enums::messages::EmojiGroups::EmojiGroups(g) = answer else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
-    Ok(g.groups
+    g.groups
         .into_iter()
         .map(|g| match g {
             enums::EmojiGroup::EmojiGroup(g) => EmojiGroup {
@@ -497,7 +514,7 @@ pub async fn emoji_groups(client: &Client) -> Result<Vec<EmojiGroup>> {
                 premium: true,
             },
         })
-        .collect())
+        .collect()
 }
 
 /// `messages.getStickerSet(inputStickerSetAnimatedEmoji)`: the animated

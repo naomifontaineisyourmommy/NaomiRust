@@ -123,7 +123,7 @@ enum LocalLink {
         id: i64,
         post: Option<i32>,
     },
-    /// `t.me/addemoji/<name>`: an emoji set's box.
+    /// `t.me/addemoji/<name>`, `t.me/addstickers/<name>`: a set's box.
     EmojiSet(String),
     /// `t.me/addstyle/<slug>`: an AI style's preview (`PreviewAiToneBox`).
     AiStyle(String),
@@ -179,7 +179,9 @@ fn local_link(url: &str) -> Option<LocalLink> {
         return Some(LocalLink::Gift(slug));
     }
     let lower = url.to_ascii_lowercase();
-    if let Some(query) = lower.strip_prefix("tg://addemoji?") {
+    let set =
+        (lower.strip_prefix("tg://addemoji?")).or_else(|| lower.strip_prefix("tg://addstickers?"));
+    if let Some(query) = set {
         return query
             .split('&')
             .find_map(|pair| pair.strip_prefix("set="))
@@ -214,7 +216,7 @@ fn local_link(url: &str) -> Option<LocalLink> {
     let path = path.split(['?', '#']).next().unwrap_or("");
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     match parts.as_slice() {
-        ["addemoji", name, ..] => Some(LocalLink::EmojiSet(name.to_string())),
+        ["addemoji" | "addstickers", name, ..] => Some(LocalLink::EmojiSet(name.to_string())),
         ["c", id, post, ..] => Some(LocalLink::Channel {
             id: id.parse().ok()?,
             post: post.parse().ok(),
@@ -1025,6 +1027,18 @@ impl MainView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sticker_set_links() {
+        for url in [
+            "https://t.me/addstickers/Cats_by_bot",
+            "tg://addstickers?set=Cats_by_bot",
+            "t.me/addemoji/cats_by_bot",
+        ] {
+            let set = LocalLink::EmojiSet("cats_by_bot".into());
+            assert_eq!(local_link(url), Some(set), "{url}");
+        }
+    }
 
     #[test]
     fn style_links_keep_their_case() {

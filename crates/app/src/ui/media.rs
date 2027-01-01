@@ -939,7 +939,21 @@ impl MainView {
     /// A GIF of a profile's list playing in a `w` x `h` cell: while it downloads, a few
     /// of them at once, so that the pictures of the others aren't held up.
     pub(super) fn gif_cell(&self, doc: &DocRef, size: (f32, f32)) -> Option<AnyElement> {
-        let key = doc.file().key();
+        self.gif_cell_of(doc, (doc.file(), doc.size.max(0) as usize), size)
+    }
+
+    /// The same with the GIF's small video, if it has one.
+    pub(super) fn gif_preview_cell(&self, doc: &DocRef, size: (f32, f32)) -> Option<AnyElement> {
+        self.gif_cell_of(doc, doc.preview_video(), size)
+    }
+
+    fn gif_cell_of(
+        &self,
+        doc: &DocRef,
+        (file, bytes): (FileLoc, usize),
+        size: (f32, f32),
+    ) -> Option<AnyElement> {
+        let key = file.key();
         let playing = if self.media_ui.videos_failed.borrow().contains(&key) {
             self.video_frame(doc, size)?
         } else {
@@ -952,7 +966,7 @@ impl MainView {
                 return None;
             }
             let side = ((size.0.max(size.1) * scale::get()).ceil() as u32).max(2);
-            self.stream_frame(doc.file(), doc.size.max(0) as usize, side)?
+            self.stream_frame(file, bytes, side)?
         };
         let (image, frame) = playing.frame?;
         Some(frame_canvas(image, frame, Corners::default()))
@@ -1183,7 +1197,7 @@ impl MainView {
 
     /// The animated version of an emoji (`EmojiPack::stickerForEmoji`),
     /// the set asked for once.
-    fn animated_emoji_doc(&self, emoji: u16) -> Option<i64> {
+    pub(super) fn animated_emoji_doc(&self, emoji: u16) -> Option<i64> {
         if !self.media_ui.animated_asked.replace(true) {
             let _ = self.commands.send(Command::LoadAnimatedEmoji);
         }
@@ -2545,7 +2559,7 @@ impl MainView {
                 .entry(key)
                 .or_insert_with(Instant::now)
         });
-        canvas(
+        let picture = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
                 let s = scale::get();
@@ -2573,8 +2587,30 @@ impl MainView {
             },
         )
         .w(gpui::px(w))
-        .h(gpui::px(h))
-        .into_any_element()
+        .h(gpui::px(h));
+        if emoji {
+            return picture.into_any_element();
+        }
+        let me = self.me.clone();
+        div()
+            .id(("message-sticker", key.1 as usize))
+            .cursor_pointer()
+            .child(picture)
+            .on_click(move |e, _, cx| {
+                // A drag over it selects messages.
+                if let gpui::ClickEvent::Mouse(m) = e
+                    && (m.down.position - m.up.position).magnitude() > 4.
+                {
+                    return;
+                }
+                let _ = me.update(cx, |this, cx| {
+                    if !this.select.any() {
+                        this.open_sticker(id);
+                        cx.notify();
+                    }
+                });
+            })
+            .into_any_element()
     }
 
     /// `CustomEmoji::draw`: the lines, wrapped at the width, `single` apart.
@@ -3348,8 +3384,10 @@ impl MainView {
             y += line_h;
         }
         if let (Some(side), false) = (layout.small_photo, page.set_stickers.is_empty()) {
-            // A set's first stickers, two by two (`stickerSetData`).
-            let cell = side / 2.;
+            // A set's first stickers in a square (`stickerSetData`): one fills it
+            // (a set of stickers), up to four are two by two (emoji).
+            let rows = (page.set_stickers.len() as f32).sqrt().ceil().max(1.) as usize;
+            let cell = side / rows as f32;
             let ids: Vec<i64> = page
                 .set_stickers
                 .iter()
@@ -3359,7 +3397,7 @@ impl MainView {
                 })
                 .collect();
             for (k, id) in ids.into_iter().enumerate() {
-                let (cx, cy) = ((k % 2) as f32 * cell, (k / 2) as f32 * cell);
+                let (cx, cy) = ((k % rows) as f32 * cell, (k / rows) as f32 * cell);
                 boxed = boxed.child(
                     canvas(
                         |_, _, _| {},

@@ -11,13 +11,14 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AppContext, Bounds, Context, Corners, Entity, Focusable, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, TextRun, Window, canvas, div, font, point,
+    AnyElement, Bounds, Context, Corners, Entity, Focusable, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Pixels, Point, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, TextRun, Window, canvas, div, font, point,
     prelude::FluentBuilder, px as gpx,
 };
 use tdr_emoji::Section;
 
+use super::panel_search::{PanelSearch, PanelTab};
 use super::{MainView, c, text_width};
 use crate::anim::ease_out_circ;
 use crate::bridge::Command;
@@ -202,19 +203,20 @@ pub(super) struct EmojiPanel {
     /// The footer's selected icon and where its background slides from.
     footer: usize,
     footer_from: (f32, Instant),
-    pub(super) search: Option<Entity<TextInput>>,
-    query: String,
+    pub(super) search: PanelSearch,
     results: Option<Vec<Slot>>,
     /// The recent section, custom emoji too (`_recent`).
     recent_slots: Vec<Slot>,
-    /// The mouse is over the search's cancel cross.
-    cancel_over: bool,
-    /// The search's groups (`SearchWithGroups`), asked for once; the strip's
-    /// left edge (`None`: at its start) and the chosen group.
+    /// The search's groups (`SearchWithGroups`), asked for once.
     pub(super) groups: Vec<tdr_data::emoji_sets::EmojiGroup>,
-    groups_asked: bool,
-    groups_left: Option<f32>,
-    chosen_group: Option<usize>,
+    pub(super) groups_asked: bool,
+    /// The tab shown and the one sliding away since when (`SlideAnimation`).
+    pub(super) tab: PanelTab,
+    pub(super) tab_from: Option<(PanelTab, Instant)>,
+    /// Shown for a box's field, over its button: the emoji alone.
+    boxed: Option<BoxTarget>,
+    /// An effect's preview is open: the panel stays.
+    pub(super) held: bool,
     /// The emoji under the mouse, where the mouse is (window) and since when:
     /// its short code shows after a second (`Ui::Tooltip::Show(1000, ...)`).
     tip: Option<(u16, Point<Pixels>, Instant)>,
@@ -245,7 +247,52 @@ pub(super) struct EmojiPanel {
     button_rects: std::collections::HashMap<usize, Bounds<Pixels>>,
 }
 
+/// The tab shown last (`selectorTab`).
+const TAB_PREF: &str = "panel_tab";
+/// `SelectorTab`s' slide (`slideDuration`) and the bar under their names.
+const TAB_SLIDE_MS: f32 = 200.;
+const TAB_BAR_MS: f32 = 150.;
+
+/// Whose field the panel writes to and its button's place in the window.
+struct BoxTarget {
+    field: Entity<TextInput>,
+    button: Bounds<Pixels>,
+}
+
 impl EmojiPanel {
+    pub(super) fn in_box(&self) -> bool {
+        self.boxed.is_some() && self.show != Show::Hidden
+    }
+
+    /// The box is gone, and its panel with it.
+    pub(super) fn leave_box(&mut self) {
+        if self.boxed.take().is_some() {
+            self.hide_at = None;
+            self.picker = None;
+            self.show = if self.section {
+                Show::Shown
+            } else {
+                Show::Hidden
+            };
+        }
+    }
+
+    /// `hideSelectorControlsAnimated`: after a sticker or a GIF is sent.
+    pub(super) fn hide_after_sending(&mut self) {
+        if !self.section {
+            self.hide_animated();
+        }
+    }
+
+    /// The selector's width.
+    pub(super) fn width(&self) -> f32 {
+        lg(if self.section && self.boxed.is_none() {
+            SECTION_WIDTH
+        } else {
+            PAN_WIDTH
+        })
+    }
+
     pub(super) fn new(recent_path: Option<std::path::PathBuf>) -> Self {
         let recent = recent_path
             .as_ref()
@@ -264,15 +311,19 @@ impl EmojiPanel {
             picker: None,
             footer: 0,
             footer_from: (0., Instant::now()),
-            search: None,
-            query: String::new(),
+            search: PanelSearch::default(),
             results: None,
             recent_slots: Vec::new(),
-            cancel_over: false,
             groups: Vec::new(),
             groups_asked: false,
-            groups_left: None,
-            chosen_group: None,
+            tab: match crate::device_settings::pref(TAB_PREF).as_str() {
+                "stickers" => PanelTab::Stickers,
+                "gifs" => PanelTab::Gifs,
+                _ => PanelTab::Emoji,
+            },
+            tab_from: None,
+            boxed: None,
+            held: false,
             tip: None,
             origin: Rc::new(Cell::new(Point::default())),
             recent,
@@ -449,7 +500,7 @@ impl EmojiPanel {
 
     /// `preventAutoHide`: while the skin tone picker or a menu is open.
     fn prevent_auto_hide(&self) -> bool {
-        self.menu_open || self.picker.as_ref().is_some_and(|p| p.hiding.is_none())
+        self.menu_open || self.held || self.picker.as_ref().is_some_and(|p| p.hiding.is_none())
     }
 
     /// Advances the animations; true while one runs.
@@ -757,9 +808,96 @@ impl MainView {
         self.emoji_panel.recent.increment_custom(id);
         self.emoji_panel.save_recent();
         self.emoji_panel.refresh();
-        let input = self.input.clone();
+        let input = self.emoji_target();
         input.update(cx, |i, cx| i.insert_custom_emoji(&alt, id, cx));
         window.focus(&input.focus_handle(cx));
+    }
+
+    /// The field the panel writes to.
+    fn emoji_target(&self) -> Entity<TextInput> {
+        (self.emoji_panel.boxed.as_ref())
+            .map_or(&self.input, |b| &b.field)
+            .clone()
+    }
+
+    /// The mouse over a box's emoji button (`EmojiButton` of a field's box).
+    pub(super) fn box_emoji_hovered(
+        &mut self,
+        over: bool,
+        field: Entity<TextInput>,
+        button: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if over {
+            if self.emoji_panel.boxed.is_none() {
+                self.emoji_panel.show = Show::Hidden;
+            }
+            self.emoji_panel.boxed = Some(BoxTarget { field, button });
+            self.ensure_panel_search(PanelTab::Emoji, cx);
+        }
+        self.emoji_panel_hovered(over, cx);
+    }
+
+    /// The panel over a box goes (Esc).
+    pub(super) fn hide_box_panel(&mut self) -> bool {
+        let shown = self.emoji_panel.in_box();
+        if shown {
+            self.emoji_panel.hide_animated();
+        }
+        shown
+    }
+
+    /// Esc in the panel's search hides the panel (`TabbedSelector::cancelled`).
+    pub(super) fn panel_search_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let field = self.panel_search(self.panel_tab()).field.clone();
+        let focused = field.is_some_and(|f| f.focus_handle(cx).is_focused(window));
+        if focused {
+            self.emoji_panel.hide_animated();
+            window.focus(&self.emoji_target().focus_handle(cx));
+        }
+        focused
+    }
+
+    /// The scroll of the list the panel shows.
+    pub(super) fn panel_scroll(&self) -> &ScrollHandle {
+        match self.panel_tab() {
+            PanelTab::Emoji => &self.emoji_panel.scroll,
+            PanelTab::Stickers => &self.stickers.scroll,
+            PanelTab::Gifs => &self.gifs.scroll,
+        }
+    }
+
+    fn panel_tab(&self) -> PanelTab {
+        match self.emoji_panel.boxed {
+            Some(_) => PanelTab::Emoji,
+            None => self.emoji_panel.tab,
+        }
+    }
+
+    /// A click on a tab's name: to it, or to its top.
+    fn panel_tab_clicked(&mut self, tab: PanelTab, cx: &mut Context<Self>) {
+        let old = self.emoji_panel.tab;
+        if tab == old {
+            self.panel_scroll().set_offset(point(gpx(0.), gpx(0.)));
+            return;
+        }
+        self.emoji_panel.tab = tab;
+        self.emoji_panel.tab_from = Some((old, Instant::now()));
+        self.emoji_panel.picker = None;
+        self.emoji_panel.tip = None;
+        crate::device_settings::set_pref(
+            TAB_PREF,
+            match tab {
+                PanelTab::Emoji => "emoji",
+                PanelTab::Stickers => "stickers",
+                PanelTab::Gifs => "gifs",
+            },
+        );
+        self.ensure_panel_search(tab, cx);
     }
 
     fn open_emoji_set(&mut self, section: usize) {
@@ -776,7 +914,7 @@ impl MainView {
         let r = tdr_data::emoji_sets::SetRef::Id(set.info.id, set.info.access_hash);
         match self.emoji_panel.set_button(&set) {
             SetButton::Remove => {
-                self.emoji_set_removing = Some((r, set.info.title.clone()));
+                self.emoji_set_removing = Some((r, set.info.title.clone(), false));
                 self.layers
                     .show_layer(super::layers::LayerBox::RemoveEmojiSet);
             }
@@ -805,7 +943,7 @@ impl MainView {
         }
         if hovered {
             self.emoji_panel.show_animated();
-            self.ensure_emoji_search(cx);
+            self.ensure_panel_search(self.emoji_panel.tab, cx);
         } else if !self.emoji_panel.prevent_auto_hide() {
             if matches!(self.emoji_panel.show, Show::Fading { .. }) {
                 self.emoji_panel.hide_animated();
@@ -849,7 +987,7 @@ impl MainView {
             self.emoji_panel.show = Show::Hidden;
         } else if self.emoji_panel.show == Show::Hidden {
             self.emoji_panel.show_animated();
-            self.ensure_emoji_search(cx);
+            self.ensure_panel_search(self.emoji_panel.tab, cx);
         } else if self.can_show_emoji_section(window) {
             self.emoji_panel.section = true;
             // One of them stands beside the chat.
@@ -892,159 +1030,27 @@ impl MainView {
         }
     }
 
-    fn ensure_emoji_search(&mut self, cx: &mut Context<Self>) {
-        if self.emoji_panel.search.is_some() {
-            return;
-        }
-        let palette = self.palette();
-        let field = cx.new(|cx| {
-            let mut field = TextInput::new("Search", palette, cx);
-            field.set_single_line(true);
-            field
-        });
-        cx.observe(&field, |this, field, cx| {
-            let query = field.read(cx).text();
-            if query != this.emoji_panel.query {
-                this.emoji_panel.query = query.clone();
-                if !query.is_empty() {
-                    this.emoji_panel.chosen_group = None;
-                    this.emoji_panel.groups_left = None;
-                }
-                let results = (!query.trim().is_empty()).then(|| this.search_emoji(&query, cx));
-                this.emoji_panel.results = results;
-                this.emoji_panel.over = Over::None;
-                this.emoji_panel.scroll.set_offset(point(gpx(0.), gpx(0.)));
-            }
-            cx.notify();
-        })
-        .detach();
-        self.emoji_panel.search = Some(field);
-        if !self.emoji_panel.groups_asked {
-            self.emoji_panel.groups_asked = true;
-            let _ = self.commands.send(Command::LoadEmojiGroups);
-        }
+    /// The emoji search's text changed.
+    pub(super) fn emoji_query_changed(&mut self, query: &str, cx: &mut Context<Self>) {
+        let results = (!query.trim().is_empty()).then(|| self.search_emoji(query, cx));
+        self.emoji_panel.results = results;
+        self.emoji_panel.over = Over::None;
+        self.emoji_panel.scroll.set_offset(point(gpx(0.), gpx(0.)));
     }
 
-    /// `GroupsStrip` at its place in a search pill `pill_w` wide: the groups'
-    /// icons (22 px custom emoji) 30 px apart, the chosen one on a circle, the
-    /// wheel moving them (`moveGroupsBy`); where the field goes left of them.
-    fn render_groups_strip(
-        &mut self,
-        pill_w: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> GroupsStrip {
-        let p = self.palette();
-        let single = lg(GROUP_WIDTH);
-        let skip = lg(GROUP_SKIP);
-        let fade_start = lg(33.);
-        let count = self.emoji_panel.groups.len();
-        let strip_w = count as f32 * single;
-        // `clampGroupsLeft`, inside the pill (the search button included).
-        let default_left = fade_start + lg(DEFAULT_FIELD_WIDTH);
-        let min = pill_w - strip_w;
-        let max = default_left.max(min);
-        let left = self
-            .emoji_panel
-            .groups_left
-            .unwrap_or(pill_w)
-            .clamp(min, max);
-        let placeholder_w = super::text_width(window, "Search", 13., FontWeight::NORMAL) + lg(4.);
-        let field_min = placeholder_w.min(lg(DEFAULT_FIELD_WIDTH));
-        let field_width = (left - fade_start).max(field_min);
-        let field_left = left - field_width - fade_start;
-        let height = px(SEARCH_HEIGHT);
-        let side = (lg(ICON_OVERRIDE) * scale::get()).round() as u32;
-        let chosen = self.emoji_panel.chosen_group;
-        let mut strip = div()
-            .id("emoji-groups")
-            .absolute()
-            .top_0()
-            .left(gpx(left))
-            .w(gpx(strip_w))
-            .h(height);
-        for (k, group) in self.emoji_panel.groups.iter().enumerate() {
-            let id = group.icon;
-            let active = chosen == Some(k);
-            let color: gpui::Hsla = c(if active {
-                p.emoji_sub_icon_fg_active
-            } else {
-                p.emoji_icon_fg
-            })
-            .into();
-            let circle = c(p.window_bg_ripple);
-            strip = strip.child(
-                div()
-                    .id(("emoji-group", k))
-                    .absolute()
-                    .left(gpx(k as f32 * single))
-                    .top_0()
-                    .w(gpx(single))
-                    .h_full()
-                    .cursor_pointer()
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, _, window, _| {
-                                let h = f32::from(bounds.size.height);
-                                if active {
-                                    let d = single - 2. * skip;
-                                    window.paint_quad(
-                                        gpui::fill(
-                                            Bounds::new(
-                                                point(
-                                                    bounds.origin.x + gpx(skip),
-                                                    bounds.origin.y
-                                                        + gpx(((h - single) / 2. + skip).floor()),
-                                                ),
-                                                gpui::size(gpx(d), gpx(d)),
-                                            ),
-                                            circle,
-                                        )
-                                        .corner_radii(Corners::all(gpx(d / 2.))),
-                                    );
-                                }
-                                let s = side as f32 / scale::get();
-                                let at = point(
-                                    bounds.origin.x + gpx(((single - s) / 2.).floor()),
-                                    bounds.origin.y + gpx(((h - s) / 2.).floor()),
-                                );
-                                crate::custom_emoji::paint(id, at, side, color, window);
-                            },
-                        )
-                        .size_full(),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.choose_emoji_group(k, cx);
-                    })),
-            );
-        }
-        // `moveGroupsTo`'s fade over the search button, shown once the field
-        // is pushed under it (in the pill's coordinates).
-        let field_x = fade_start + field_left;
-        let fade = (field_x < fade_start).then(|| {
-            if field_x < fade_start / 2. {
-                1.
-            } else {
-                (fade_start - field_x) / (fade_start / 2.)
-            }
-        });
-        GroupsStrip {
-            element: strip.into_any_element(),
-            field_x,
-            field_width,
-            fade,
-            range: (min, max, pill_w),
-        }
+    /// Out of a group of the emoji search.
+    pub(super) fn emoji_group_left(&mut self) {
+        self.emoji_panel.results = None;
+        self.emoji_panel.over = Over::None;
     }
 
     /// `GroupsStrip::chosen`: the group's emoji as the search's results (its
     /// emoticons, or the premium custom emoji), the strip scrolled to show it.
-    fn choose_emoji_group(&mut self, k: usize, cx: &mut Context<Self>) {
-        let Some(group) = self.emoji_panel.groups.get(k).cloned() else {
-            return;
-        };
-        self.emoji_panel.chosen_group = Some(k);
+    pub(super) fn choose_emoji_group(
+        &mut self,
+        group: &tdr_data::emoji_sets::EmojiGroup,
+        cx: &mut Context<Self>,
+    ) {
         let results = if group.premium {
             let mut out = Vec::new();
             if !self.custom_emoji_locked(cx) {
@@ -1101,7 +1107,7 @@ impl MainView {
         self.emoji_panel.recent.increment(emoji);
         self.emoji_panel.save_recent();
         let text = one.text();
-        let input = self.input.clone();
+        let input = self.emoji_target();
         input.update(cx, |i, cx| i.insert_text(&text, cx));
         window.focus(&input.focus_handle(cx));
     }
@@ -1468,9 +1474,37 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self.emoji_panel.section {
+        if self.emoji_panel.section || self.emoji_panel.boxed.is_some() {
             return None;
         }
+        self.render_floating_panel(chat_height, None, window, cx)
+    }
+
+    /// The panel over a box's field: the emoji, above the button.
+    pub(super) fn render_box_emoji_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let button = self.emoji_panel.boxed.as_ref()?.button;
+        let size = window.viewport_size();
+        // `moveBottomRight`: three buttons to the right of its left edge.
+        let right = (f32::from(size.width - button.left() - button.size.width * 3.))
+            .max(0.)
+            .min(f32::from(size.width) - lg(PAN_WIDTH + 2. * PAN_MARGIN));
+        let bottom = f32::from(size.height - button.top());
+        let room = f32::from(button.top()) - lg(super::TITLE_HEIGHT);
+        self.render_floating_panel(room, Some((right, bottom)), window, cx)
+    }
+
+    fn render_floating_panel(
+        &mut self,
+        chat_height: f32,
+        boxed: Option<(f32, f32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.emoji_panel.held = self.effects.previewing();
         self.emoji_panel.menu_open = self.text_ui.menu.as_ref().is_some_and(|m| !m.menu.gone());
         // Dragging its scrollbar may take the mouse out of the panel.
         if self.emoji_bar.drag.is_some() {
@@ -1488,7 +1522,15 @@ impl MainView {
         let available = chat_height - margins;
         let wanted = (PAN_HEIGHT_RATIO * available).round() - added;
         let content = wanted.clamp(lg(PAN_MIN_HEIGHT), lg(PAN_MAX_HEIGHT));
-        let (w, h) = (lg(PAN_WIDTH), margins + content);
+        let (right, bottom) = boxed.unwrap_or_default();
+        let (w, h) = match boxed {
+            None => (lg(PAN_WIDTH), margins + content),
+            Some(_) => {
+                let low = lg(PAN_MIN_HEIGHT);
+                let list = (chat_height - added - lg(FOOTER)).clamp((low / 2.).round(), low);
+                (lg(PAN_WIDTH), lg(FOOTER) + list)
+            }
+        };
         let selector = self.render_selector(w, h, true, window, cx);
         let p = self.palette();
 
@@ -1510,8 +1552,8 @@ impl MainView {
         let frame = div()
             .id("emoji-panel")
             .absolute()
-            .right(px(PAN_MARGIN))
-            .bottom(px(PAN_MARGIN))
+            .right(gpx(right + lg(PAN_MARGIN)))
+            .bottom(gpx(bottom + lg(PAN_MARGIN)))
             .w(gpx(fw))
             .h(gpx(fh))
             .rounded(px(PAN_RADIUS))
@@ -1552,7 +1594,7 @@ impl MainView {
         if width <= 0. {
             return None;
         }
-        self.ensure_emoji_search(cx);
+        self.ensure_panel_search(self.emoji_panel.tab, cx);
         if self.emoji_panel.lists.is_empty() {
             self.emoji_panel.refresh();
         }
@@ -1584,10 +1626,196 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette();
-        let tabs_h = lg(TABS_HEIGHT - 1.);
+        let boxed = rounded && self.emoji_panel.boxed.is_some();
+        let tabs_h = if boxed { 0. } else { lg(TABS_HEIGHT - 1.) };
+        let body_h = (h - tabs_h).max(0.);
+        let tab = if boxed {
+            PanelTab::Emoji
+        } else {
+            self.emoji_panel.tab
+        };
+        // The list and the footer slide with their tab (`paintSlideFrame`).
+        let slide = (self.emoji_panel.tab_from.filter(|_| !boxed)).map(|(from, start)| {
+            let dt = (start.elapsed().as_secs_f32() * 1000. / TAB_SLIDE_MS).min(1.);
+            (from, dt)
+        });
+        if slide.is_some_and(|(_, dt)| dt >= 1.) {
+            self.emoji_panel.tab_from = None;
+        }
+        let slide = slide.filter(|(_, dt)| *dt < 1.);
+        let mut bodies = Vec::new();
+        if let Some((from, dt)) = slide {
+            window.request_animation_frame();
+            let side = if (from as u8) < tab as u8 { 1. } else { -1. };
+            let arriving = (w * (1. - ease_out_circ(dt))).round();
+            let departing = (w * crate::anim::ease_in_circ(dt)).round();
+            let old = self.render_panel_body(from, (w, body_h), rounded, false, window, cx);
+            let new = self.render_panel_body(tab, (w, body_h), rounded, false, window, cx);
+            bodies.push((old, -side * departing, 1. - ease_out_circ(dt)));
+            bodies.push((new, side * arriving, crate::anim::ease_in_circ(dt)));
+        } else {
+            let body = self.render_panel_body(tab, (w, body_h), rounded, true, window, cx);
+            bodies.push((body, 0., 1.));
+        }
+        let tabs = (!boxed).then(|| self.render_selector_tabs(w, window, cx));
+        div()
+            .relative()
+            .w(gpx(w))
+            .h(gpx(h))
+            // A floating panel has its rounded background already.
+            .when(!rounded, |d| d.bg(c(p.emoji_pan_bg)))
+            .children(tabs)
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(gpx(tabs_h))
+                    .w(gpx(w))
+                    .h(gpx(body_h))
+                    .overflow_hidden()
+                    .children(bodies.into_iter().map(|(body, x, opacity)| {
+                        div()
+                            .absolute()
+                            .left(gpx(x))
+                            .top_0()
+                            .w(gpx(w))
+                            .h(gpx(body_h))
+                            .when(opacity < 1., |d| d.opacity(opacity))
+                            .child(body)
+                    })),
+            )
+            .when(!boxed, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(gpx(tabs_h))
+                        .w(gpx(w))
+                        .h(gpx(lg(1.)))
+                        .bg(c(p.shadow_fg)),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// A tab's list with its scrollbar (`bar`) over its footer.
+    fn render_panel_body(
+        &mut self,
+        tab: PanelTab,
+        (w, h): (f32, f32),
+        rounded: bool,
+        bar: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette();
         let footer_h = lg(FOOTER);
-        let scroll_h = (h - tabs_h - footer_h).max(0.);
+        let scroll_h = (h - footer_h).max(0.);
         let list_w = Self::emoji_list_width(w);
+        if let Some(text) = self.panel_restriction(tab, cx) {
+            let f = scale::font(13.);
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(HEADER_LEFT))
+                .text_size(f.size)
+                .line_height(f.line_height())
+                .text_color(c(p.window_sub_text_fg))
+                .text_center()
+                .child(text)
+                .into_any_element();
+        }
+        self.ensure_panel_search(tab, cx);
+        let mut picker = None;
+        let (list, footer, scroll) = match tab {
+            PanelTab::Emoji => {
+                let layout = self.step_emoji_list(w, list_w, scroll_h, cx);
+                let list = self.render_emoji_list(&layout, list_w, window, cx);
+                picker = self.render_emoji_picker(&layout, cx);
+                let footer = self.render_emoji_footer(w, window, cx);
+                (list, footer, self.emoji_panel.scroll.clone())
+            }
+            PanelTab::Stickers => {
+                let list = self.render_stickers_list(list_w, scroll_h, window, cx);
+                let footer = self.render_stickers_footer(w, window, cx);
+                (list, footer, self.stickers.scroll.clone())
+            }
+            PanelTab::Gifs => {
+                let list = self.render_gifs_list(list_w, scroll_h, window, cx);
+                let footer = self.render_gifs_footer(w, window, cx);
+                (list, footer, self.gifs.scroll.clone())
+            }
+        };
+        let bar = bar
+            .then(|| self.render_scrollbar(super::Area::Emoji, cx))
+            .flatten();
+        div()
+            .relative()
+            .size_full()
+            .child(
+                div()
+                    .id(("panel-scroll-area", tab as usize))
+                    .absolute()
+                    .left(px(PAN_RADIUS))
+                    .top_0()
+                    .w(gpx(w - lg(PAN_RADIUS)))
+                    .h(gpx(scroll_h))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.area_hovered(super::Area::Emoji, *hovered, cx);
+                        if *hovered {
+                            return;
+                        }
+                        let left = match tab {
+                            PanelTab::Emoji => {
+                                this.emoji_panel.tip = None;
+                                std::mem::replace(&mut this.emoji_panel.over, Over::None)
+                                    != Over::None
+                            }
+                            PanelTab::Stickers => this.stickers_left(),
+                            PanelTab::Gifs => this.gifs.left(),
+                        };
+                        if left {
+                            cx.notify();
+                        }
+                    }))
+                    .on_scroll_wheel(cx.listener(|this, _, _, cx| {
+                        this.scrolled(super::Area::Emoji, cx);
+                    }))
+                    .child(
+                        div()
+                            .id(("panel-scroll", tab as usize))
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll)
+                            .child(list),
+                    )
+                    .children(picker)
+                    .children(bar),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .bottom_0()
+                    .w(gpx(w))
+                    .h(gpx(footer_h))
+                    .bg(c(p.emoji_pan_categories))
+                    .when(rounded, |d| d.rounded_b(px(PAN_RADIUS)))
+                    .child(footer),
+            )
+            .into_any_element()
+    }
+
+    /// The emoji list's layout now, its footer following the scroll.
+    fn step_emoji_list(
+        &mut self,
+        w: f32,
+        list_w: f32,
+        scroll_h: f32,
+        cx: &mut Context<Self>,
+    ) -> ListLayout {
         self.emoji_panel.list_width = list_w;
         let counts = self.emoji_counts();
         let layout = ListLayout::new(list_w, &counts, scroll_h);
@@ -1602,79 +1830,19 @@ impl MainView {
         };
         self.ensure_emoji_sets();
         // `premiumMayBeBought` and `_allowWithoutPremium` (Saved Messages).
-        let premium = self
-            .accounts
-            .read(cx)
-            .active()
-            .and_then(|s| s.me.as_ref())
-            .is_some_and(|m| m.premium);
+        let premium = self.have_premium(cx);
         let saved = self
             .selected
             .and_then(|peer| self.chat_item(peer))
             .is_some_and(|c| c.is_saved);
         self.emoji_panel.locked = !premium && !saved;
         if current != self.emoji_panel.footer && current != usize::MAX {
-            let items = self.footer_items(w);
+            let items = self.footer_items(w - lg(ICON_SKIP) - lg(ICON_WIDTH));
             let from = self.footer_selection_x(&items);
             self.emoji_panel.footer = current;
             self.emoji_panel.footer_from = (from, Instant::now());
         }
-
-        let tabs = self.render_selector_tabs(w, window);
-        let list = self.render_emoji_list(&layout, list_w, window, cx);
-        let footer = self.render_emoji_footer(w, rounded, window, cx);
-        let picker = self.render_emoji_picker(&layout, cx);
-        let bar = self.render_scrollbar(super::Area::Emoji, cx);
-
-        div()
-            .relative()
-            .w(gpx(w))
-            .h(gpx(h))
-            .bg(c(p.emoji_pan_bg))
-            .child(tabs)
-            .child(
-                div()
-                    .id("emoji-scroll-area")
-                    .absolute()
-                    .left(px(PAN_RADIUS))
-                    .top(gpx(tabs_h))
-                    .w(gpx(w - lg(PAN_RADIUS)))
-                    .h(gpx(scroll_h))
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        this.area_hovered(super::Area::Emoji, *hovered, cx);
-                        if !*hovered {
-                            this.emoji_panel.tip = None;
-                        }
-                        if !*hovered && this.emoji_panel.over != Over::None {
-                            this.emoji_panel.over = Over::None;
-                            cx.notify();
-                        }
-                    }))
-                    .on_scroll_wheel(cx.listener(|this, _, _, cx| {
-                        this.scrolled(super::Area::Emoji, cx);
-                    }))
-                    .child(
-                        div()
-                            .id("emoji-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.emoji_panel.scroll)
-                            .child(list),
-                    )
-                    .children(picker)
-                    .children(bar),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(gpx(tabs_h))
-                    .w(gpx(w))
-                    .h(gpx(lg(1.)))
-                    .bg(c(p.shadow_fg)),
-            )
-            .child(footer)
-            .into_any_element()
+        layout
     }
 
     /// The footer's icons (`StickersListFooter`): without sets the recent emoji
@@ -1682,10 +1850,11 @@ impl MainView {
     /// icon that opens into seven while one of them is shown, then a set's icon
     /// each (`iconWidth`), scrolled when they do not fit.
     fn footer_items(&self, w: f32) -> Vec<FooterItem> {
-        let left = lg(ICON_SKIP);
+        // After the gear, in the row beside it.
+        let left = 0.;
         let sets = &self.emoji_panel.sets;
         if sets.is_empty() {
-            let single = ((w - 2. * left) / 8.).floor();
+            let single = ((w - lg(ICON_SKIP)) / 8.).floor();
             return (0..8)
                 .map(|k| FooterItem {
                     x: left + k as f32 * single,
@@ -1747,12 +1916,35 @@ impl MainView {
         from + (to - from) * ease_out_circ(t)
     }
 
-    /// The tabs (`SettingsSlider` with `defaultTabsSlider`): only "Emoji" works yet.
-    fn render_selector_tabs(&self, w: f32, window: &mut Window) -> AnyElement {
+    /// The tabs' names, the bar under the chosen one (`Ui::SettingsSlider`).
+    fn render_selector_tabs(
+        &self,
+        w: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = self.palette();
-        let labels = ["Emoji", "Stickers", "GIFs"];
-        let section_w = w / labels.len() as f32;
+        let tabs = [
+            (PanelTab::Emoji, "Emoji"),
+            (PanelTab::Stickers, "Stickers"),
+            (PanelTab::Gifs, "GIFs"),
+        ];
+        let section_w = w / tabs.len() as f32;
         let f = scale::font(13.);
+        let bar_of = |tab: PanelTab| {
+            let i = tab as usize;
+            let w = text_width(window, tabs[i].1, 13., FontWeight::SEMIBOLD);
+            let left = section_w * i as f32 + ((section_w - w) / 2.).floor();
+            (left, w.ceil())
+        };
+        let tab = self.emoji_panel.tab;
+        let (mut bar_x, mut bar_w) = bar_of(tab);
+        if let Some((from, start)) = self.emoji_panel.tab_from {
+            let t = (start.elapsed().as_secs_f32() * 1000. / TAB_BAR_MS).min(1.);
+            let (x, w) = bar_of(from);
+            bar_x = x + (bar_x - x) * t;
+            bar_w = w + (bar_w - w) * t;
+        }
         let mut row = div()
             .absolute()
             .left_0()
@@ -1760,58 +1952,45 @@ impl MainView {
             .w(gpx(w))
             .h(px(TABS_HEIGHT))
             .overflow_hidden();
-        for (i, label) in labels.iter().enumerate() {
-            let active = i == 0;
-            let run = TextRun {
-                len: label.len(),
-                font: gpui::Font {
-                    weight: FontWeight::SEMIBOLD,
-                    ..font("Open Sans")
-                },
-                color: gpui::black(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let label_w = f32::from(
-                window
-                    .text_system()
-                    .shape_line(SharedString::from(*label), f.size, &[run], None)
-                    .width,
-            );
-            let left = section_w * i as f32;
+        for (i, (which, label)) in tabs.into_iter().enumerate() {
             row = row.child(
                 div()
+                    .id(("panel-tab", i))
                     .absolute()
-                    .left(gpx(left))
-                    .top(px(TABS_LABEL_TOP))
+                    .left(gpx(section_w * i as f32))
+                    .top_0()
                     .w(gpx(section_w))
+                    .h_full()
+                    .pt(px(TABS_LABEL_TOP))
                     .flex()
                     .justify_center()
+                    .cursor_pointer()
                     .text_size(f.size)
                     .line_height(f.line_height())
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(if active {
+                    .text_color(c(if which == tab {
                         p.light_button_fg
                     } else {
                         p.window_sub_text_fg
                     }))
-                    .child(*label),
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.panel_tab_clicked(which, cx);
+                        cx.notify();
+                    })),
             );
-            if active {
-                row = row.child(
-                    div()
-                        .absolute()
-                        .left(gpx(left + ((section_w - label_w) / 2.).floor()))
-                        .top(px(TABS_BAR_TOP))
-                        .w(gpx(label_w.ceil()))
-                        .h(px(6.))
-                        .rounded(px(2.))
-                        .bg(c(p.active_line_fg)),
-                );
-            }
         }
-        row.into_any_element()
+        row.child(
+            div()
+                .absolute()
+                .left(gpx(bar_x))
+                .top(px(TABS_BAR_TOP))
+                .w(gpx(bar_w))
+                .h(px(6.))
+                .rounded(px(2.))
+                .bg(c(p.active_line_fg)),
+        )
+        .into_any_element()
     }
 
     /// The search field and the emoji (`EmojiListWidget::paint`).
@@ -2186,7 +2365,6 @@ impl MainView {
                     .justify_center()
                     .child(icon(Icon::EmojiSkin, skin_color, window))
             });
-        let has_query = !self.emoji_panel.query.is_empty();
         // `paintEmptySearchResults`: the icon at a third of the height, the
         // text near its bottom.
         let empty = self
@@ -2228,191 +2406,7 @@ impl MainView {
                             .child("No emoji found"),
                     )
             });
-        let cancel_color = if self.emoji_panel.cancel_over {
-            p.emoji_sub_icon_fg_active
-        } else {
-            p.emoji_icon_fg
-        };
-        let chosen_group = self.emoji_panel.chosen_group;
-        let groups_strip = (!has_query && !self.emoji_panel.groups.is_empty()).then(|| {
-            let [ml, _, mr, _] = SEARCH_MARGIN;
-            let pill_w = width - lg(ml) - lg(mr);
-            self.render_groups_strip(pill_w, window, cx)
-        });
-        let search = self.emoji_panel.search.clone().map(|field| {
-            let [ml, mt, mr, _] = SEARCH_MARGIN;
-            let pill_w = width - lg(ml) - lg(mr);
-            let pill_bg = c(p.window_bg_over);
-            let outer = c(p.emoji_pan_bg);
-            let search_button = div()
-                .id("emoji-search-icon")
-                .flex_none()
-                .w(px(33.))
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(chosen_group.is_some(), |d| d.cursor_pointer())
-                .child(if chosen_group.is_some() {
-                    icon(Icon::EmojiBack, p.menu_icon_fg, window)
-                } else {
-                    icon(Icon::EmojiSearch, p.emoji_icon_fg, window)
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        // `_back`: out of the group, the strip to its start.
-                        if this.emoji_panel.chosen_group.take().is_some() {
-                            this.emoji_panel.groups_left = None;
-                            this.emoji_panel.results = None;
-                            this.emoji_panel.over = Over::None;
-                            window.prevent_default();
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
-                    }),
-                );
-            let range = groups_strip.as_ref().map(|strip| strip.range);
-            let pill = div()
-                .absolute()
-                .left(gpx(lg(ml)))
-                .top(px(mt))
-                .w(gpx(pill_w))
-                .h(px(SEARCH_HEIGHT))
-                .rounded(px(SEARCH_HEIGHT / 2.))
-                .bg(pill_bg)
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .cursor_text()
-                .on_mouse_down(MouseButton::Left, {
-                    let field = field.clone();
-                    move |_, window, cx| {
-                        window.focus(&field.focus_handle(cx));
-                        cx.stop_propagation();
-                    }
-                })
-                // `SearchWithGroups::wheelEvent`: the wheel over the pill moves
-                // the groups and never reaches the panel.
-                .on_scroll_wheel(cx.listener(
-                    move |this, e: &gpui::ScrollWheelEvent, window, cx| {
-                        cx.stop_propagation();
-                        let Some((min, max, pill_w)) = range else {
-                            return;
-                        };
-                        let d = e.delta.pixel_delta(window.line_height());
-                        let delta = if d.x.abs() > d.y.abs() { d.x } else { d.y };
-                        let now = this
-                            .emoji_panel
-                            .groups_left
-                            .unwrap_or(pill_w)
-                            .clamp(min, max);
-                        this.emoji_panel.groups_left =
-                            Some((now + f32::from(delta)).clamp(min, max));
-                        cx.notify();
-                    },
-                ));
-            match groups_strip {
-                // Under each other: the groups, the field, the fade, the search
-                // button, the rounded right edge (`initEdges`).
-                Some(strip) => {
-                    let mut transparent = pill_bg;
-                    transparent.a = 0.;
-                    let fade_start = lg(33.);
-                    pill.child(strip.element)
-                        .child(
-                            div()
-                                .id("emoji-search-field")
-                                .absolute()
-                                .top_0()
-                                .left(gpx(strip.field_x))
-                                .w(gpx(strip.field_width))
-                                .h_full()
-                                .flex()
-                                .items_center()
-                                .occlude()
-                                .child(field.clone()),
-                        )
-                        .children(strip.fade.map(|opacity| {
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .h_full()
-                                .flex()
-                                .opacity(opacity)
-                                .child(div().w(gpx(fade_start)).h_full().bg(pill_bg))
-                                .child(div().w(gpx(lg(GROUPS_FADE_WIDTH))).h_full().bg(
-                                    gpui::linear_gradient(
-                                        90.,
-                                        gpui::linear_color_stop(pill_bg, 0.),
-                                        gpui::linear_color_stop(transparent, 1.),
-                                    ),
-                                ))
-                        }))
-                        .child(search_button.absolute().top_0().left_0().occlude())
-                        .child(
-                            canvas(
-                                |_, _, _| {},
-                                move |bounds, _, window, _| {
-                                    let scale = window.scale_factor();
-                                    let h = (f32::from(bounds.size.height) * scale).round() as u32;
-                                    let (image, pad) = crate::icons::round_edge_image(outer, h);
-                                    let pad = pad as f32 / scale;
-                                    let w = (h / 2) as f32 / scale;
-                                    let right = bounds.origin.x + bounds.size.width;
-                                    let at = Bounds::new(
-                                        point(right - gpx(w + pad), bounds.origin.y - gpx(pad)),
-                                        gpui::size(
-                                            gpx(w + 2. * pad),
-                                            bounds.size.height + gpx(2. * pad),
-                                        ),
-                                    );
-                                    let _ =
-                                        window.paint_image(at, Corners::default(), image, 0, false);
-                                },
-                            )
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full(),
-                        )
-                }
-                None => pill
-                    .child(search_button)
-                    .child(div().flex_1().min_w(px(0.)).child(field.clone()))
-                    .when(has_query, |d| {
-                        // `TabbedSearch`'s cancel: clears the query.
-                        let field = field.clone();
-                        d.child(
-                            div()
-                                .id("emoji-search-cancel")
-                                .flex_none()
-                                .size(px(SEARCH_HEIGHT))
-                                .cursor_pointer()
-                                .child(
-                                    canvas(
-                                        |_, _, _| {},
-                                        move |bounds, _, window, _| {
-                                            super::chrome::paint_cross(bounds, cancel_color, window)
-                                        },
-                                    )
-                                    .size_full(),
-                                )
-                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                    this.emoji_panel.cancel_over = *hovered;
-                                    cx.notify();
-                                }))
-                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                    field.update(cx, |f, cx| f.set_text(String::new(), cx));
-                                    window.focus(&field.focus_handle(cx));
-                                }),
-                        )
-                    }),
-            }
-        });
+        let search = self.render_panel_search(PanelTab::Emoji, width, window, cx);
         div()
             .id("emoji-list")
             .relative()
@@ -2594,11 +2588,13 @@ impl MainView {
     fn render_emoji_footer(
         &mut self,
         w: f32,
-        rounded: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette();
+        let gear_w = lg(ICON_SKIP) + lg(ICON_WIDTH);
+        let gear = self.render_panel_gear(window, cx);
+        let w = w - gear_w;
         let items = self.footer_items(w);
         let single_w = items.first().map_or(lg(ICON_WIDTH), |i| i.w);
         // A newly selected icon is centered (`setSelectedIcon`), in 400 ms; the
@@ -2649,14 +2645,10 @@ impl MainView {
         let sel_x = self.footer_selection_x(&items) - scroll;
         let mut row = div()
             .absolute()
-            .left_0()
-            .bottom_0()
+            .left(gpx(gear_w))
+            .top_0()
             .w(gpx(w))
-            .h(gpx(footer_h))
-            .bg(c(p.emoji_pan_categories))
-            .when(rounded, |d| {
-                d.rounded_bl(px(PAN_RADIUS)).rounded_br(px(PAN_RADIUS))
-            });
+            .h(gpx(footer_h));
         if !searching {
             row = row.child(
                 div()
@@ -2720,52 +2712,30 @@ impl MainView {
                     .cursor_pointer()
                     .child(glyph)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(field) = this.emoji_panel.search.clone()
-                            && this.emoji_panel.results.is_some()
-                        {
-                            field.update(cx, |f, cx| f.set_text(String::new(), cx));
-                        }
+                        this.reset_panel_search(PanelTab::Emoji, cx);
                         this.emoji_show_section(i);
                         cx.notify();
                     })),
             );
         }
-        row.overflow_hidden()
-            .on_scroll_wheel(
-                cx.listener(move |this, e: &gpui::ScrollWheelEvent, window, cx| {
-                    let d = e.delta.pixel_delta(window.line_height());
-                    let delta = if d.x.abs() > d.y.abs() { d.x } else { d.y };
-                    this.emoji_panel.footer_move = None;
-                    this.emoji_panel.footer_scroll =
-                        (this.emoji_panel.footer_scroll - f32::from(delta)).clamp(0., max_scroll);
-                    cx.notify();
-                }),
-            )
+        let row = row.overflow_hidden().on_scroll_wheel(cx.listener(
+            move |this, e: &gpui::ScrollWheelEvent, window, cx| {
+                let d = e.delta.pixel_delta(window.line_height());
+                let delta = if d.x.abs() > d.y.abs() { d.x } else { d.y };
+                this.emoji_panel.footer_move = None;
+                this.emoji_panel.footer_scroll =
+                    (this.emoji_panel.footer_scroll - f32::from(delta)).clamp(0., max_scroll);
+                cx.notify();
+            },
+        ));
+        div()
+            .relative()
+            .size_full()
+            .child(row)
+            .child(gear)
             .into_any_element()
     }
 }
-
-/// The search's groups strip and the field's place beside it.
-struct GroupsStrip {
-    element: AnyElement,
-    /// The field's left in the pill and its width.
-    field_x: f32,
-    field_width: f32,
-    /// The fade's opacity while the field is pushed under it.
-    fade: Option<f32>,
-    /// The strip's left edge limits and the pill's width (the wheel's moves).
-    range: (f32, f32, f32),
-}
-
-/// `fadeLeft`'s width (`fade_horizontal`).
-const GROUPS_FADE_WIDTH: f32 = 20.;
-
-/// `defaultTabbedSearch`: `groupWidth`, `groupSkip`, `defaultFieldWidth`, and
-/// `kCategoryIconSizeOverride`.
-const GROUP_WIDTH: f32 = 30.;
-const GROUP_SKIP: f32 = 2.;
-const DEFAULT_FIELD_WIDTH: f32 = 103.;
-const ICON_OVERRIDE: f32 = 22.;
 
 /// An icon of the footer: its place and the section it shows.
 struct FooterItem {

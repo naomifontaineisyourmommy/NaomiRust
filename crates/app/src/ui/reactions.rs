@@ -1382,6 +1382,9 @@ pub(super) struct StripState {
     /// Messages tags (the about text over the strip).
     pub(super) custom_allowed: bool,
     pub(super) tags: bool,
+    /// Message effects in place of reactions; how many have an animation of
+    /// their own (the others are "Effects from stickers").
+    pub(super) effects: Option<usize>,
     /// The expand button was pressed: the strip unrolls into the full panel
     /// (`Selector::expand`).
     pub(super) expanded: Option<std::time::Instant>,
@@ -1422,6 +1425,7 @@ impl StripState {
             keys: possible.keys,
             custom_allowed: possible.custom_allowed,
             tags: possible.tags,
+            effects: None,
             columns: 0,
             expand: false,
             cells: Vec::new(),
@@ -1826,10 +1830,15 @@ impl MainView {
         width: f32,
         window: &Window,
     ) -> Option<StripAbout> {
-        if !strip.tags {
+        if !strip.tags && strip.effects.is_none() {
             return None;
         }
-        let words: Vec<(String, bool)> = if self.reactions_ui.premium {
+        let words: Vec<(String, bool)> = if strip.effects.is_some() {
+            "Add an animated effect"
+                .split(' ')
+                .map(|w| (w.to_string(), false))
+                .collect()
+        } else if self.reactions_ui.premium {
             "Tag this message with an emoji for quick search."
                 .split(' ')
                 .map(|w| (w.to_string(), false))

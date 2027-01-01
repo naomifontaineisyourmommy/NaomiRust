@@ -103,6 +103,8 @@ pub(super) enum LayerBox {
     ResetRecentEmoji,
     /// An emoji set (`MainView::emoji_set_box`).
     EmojiSet,
+    /// "Send GIF with caption" (`MainView::gif_caption`).
+    GifCaption,
     /// "Remove "<set>"?" (`MainView::emoji_set_removing`).
     RemoveEmojiSet,
     /// "Send message as..." for a chat (`Ui::ChooseSendAsBox`).
@@ -1289,6 +1291,7 @@ impl MainView {
     ) -> Option<AnyElement> {
         self.layers.settle();
         self.ai_layers_settled();
+        self.gif_caption_settled(cx);
         if self.layers.animating() {
             window.request_animation_frame();
         }
@@ -1523,6 +1526,7 @@ impl MainView {
                 LayerBox::DiscardRecording => self.render_discard_recording(window, cx),
                 LayerBox::Countries => self.render_country_box(window, cx),
                 LayerBox::EmojiSet => self.render_emoji_set_box(window, cx),
+                LayerBox::GifCaption => self.render_gif_caption(window, cx),
                 LayerBox::RemoveEmojiSet => self.render_remove_emoji_set(window, cx),
                 LayerBox::SendAs(peer) => self.render_send_as_box(peer, window, cx),
                 LayerBox::Transcription => self.render_transcription_box(window, cx),

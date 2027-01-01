@@ -76,12 +76,34 @@ const PLAIN: Style = Style {
     scroll_padding: 8.,
 };
 
+/// What a menu of the stickers and GIFs panel does with its item
+/// (`MainView::panel_menu`) or a set (id, access hash).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PanelAct {
+    Silent,
+    Fave,
+    Unfave,
+    ForgetRecent,
+    ViewSet,
+    Caption,
+    SaveGif,
+    DeleteGif,
+    AddSet(i64, i64),
+    RemoveSet(i64),
+    ArchiveSet(i64, i64),
+    /// "Send without sound" of an effect's preview and of the caption box.
+    EffectSilent,
+    CaptionSilent,
+    CaptionSpoiler,
+}
+
 /// What an item does. Items of features that do not exist yet do nothing (they are
 /// listed in docs/ARCHITECTURE.md).
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuAction {
     /// A submenu's row: opens the submenu.
     None,
+    Panel(PanelAct),
     /// The emoji panel's recent emoji: remove one, reset all (asks first).
     EmojiRemoveRecent(u16),
     /// Our emoji status for some seconds.

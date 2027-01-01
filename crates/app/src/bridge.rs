@@ -28,6 +28,7 @@ pub mod gifts;
 pub mod polls;
 pub mod profile;
 pub mod search;
+pub mod stickers;
 pub mod stories;
 
 use crate::present;
@@ -39,6 +40,8 @@ pub enum Command {
     Search(search::Request),
     /// Votes and the like (`bridge::polls`).
     Poll(polls::Request),
+    /// The panel's stickers and GIFs.
+    Stickers(stickers::Request),
     /// The server's stories (`bridge::stories`).
     StoriesLoaded(Arc<tdr_data::stories::Loaded>),
     /// A chat's context menu: archive, pin, mark read or unread.
@@ -503,6 +506,7 @@ pub struct ArchiveInfo {
 pub enum Update {
     /// A poll's results, the end of a vote.
     Poll(polls::Answer),
+    Stickers(stickers::Answer),
     /// Someone is typing (recording, ...) in a chat or its thread `root`;
     /// `None`: not any more.
     SendAction {
@@ -6277,6 +6281,7 @@ async fn run(
     let mut remembered: HashMap<PeerKey, Shown> = HashMap::new();
     let mut search_state = search::State::default();
     let mut profile_state = profile::State::default();
+    let stickers_state = stickers::State::new(&paths);
     let _ = self_tx.send(Command::Search(search::Request::LoadChats));
     // The prices are there before anything offers Premium.
     let _ = self_tx.send(Command::LoadPremium);
@@ -6319,6 +6324,30 @@ async fn run(
                     Command::Search(request) => {
                         search::handle(request, &mut sync, &mut search_state, &self_tx, &tx)
                             .await?;
+                    }
+                    Command::Stickers(stickers::Request::Send(sending)) => {
+                        let stickers::Sending { peer, what, reply_to, options, .. } = *sending;
+                        match sync.send_from_panel(peer, &what, reply_to, &options).await {
+                            Ok(applied) => {
+                                absorb_into_thread(&mut shown, peer, &applied.new_messages);
+                                send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
+                                if open == Some(peer) {
+                                    send_history(sync.store(), peer, &shown, None, &tx)?;
+                                }
+                            }
+                            Err(e) => {
+                                error!("send from panel: {e}");
+                                let _ = tx.send(Update::Toast(format!("Not sent: {e}")));
+                                let _ = tx.send(Update::SendFailed { peer, text: None });
+                            }
+                        }
+                    }
+                    Command::Stickers(request) => {
+                        let input = match &request {
+                            stickers::Request::SearchGifs { peer, .. } => sync.input_peer(*peer),
+                            _ => None,
+                        };
+                        stickers_state.ask(&client, input, request, &tx);
                     }
                     Command::Poll(polls::Request::Got(updates, poll)) => {
                         let applied = sync.feed((*updates).clone()).await?;
@@ -7279,6 +7308,7 @@ async fn run(
                                 .await
                                 .ok()
                                 .and_then(|r| tdr_data::emoji_sets::full_set(&r))
+                                .inspect(|f| f.documents.iter().for_each(know_document))
                                 .map(|f| emoji_set_of(&f));
                             let _ = tx.send(Update::EmojiSetLoaded { set, found });
                         });
@@ -7344,7 +7374,27 @@ async fn run(
                                     let refresh = refresh.clone();
                                     tasks.push(tokio::spawn(async move {
                                         let _permit = downloads.acquire().await;
-                                        match tdr_data::emoji_sets::download_document(&client, &doc).await {
+                                        let known = KNOWN_ORIGINS.lock().unwrap().contains_key(&doc.id);
+                                        let mut blob = blob;
+                                        let mut loaded = tdr_data::emoji_sets::download_document(&client, &doc).await;
+                                        // A sticker of a kept set: a new reference comes
+                                        // from the set.
+                                        if let Err(e) = &loaded
+                                            && !known
+                                            && doc.set.is_some()
+                                            && tdr_data::media::is_file_reference_error(e)
+                                        {
+                                            let sticker = tdr_data::stickers::Known::sticker(&doc);
+                                            if let Ok(Some(raw)) =
+                                                tdr_data::stickers::refreshed(&client, &sticker).await
+                                                && let Some(doc) = tdr_data::emoji_sets::emoji_document(&raw)
+                                            {
+                                                know_document(&raw);
+                                                blob = tdr_data::emoji_sets::encode(&raw);
+                                                loaded = tdr_data::emoji_sets::download_document(&client, &doc).await;
+                                            }
+                                        }
+                                        match loaded {
                                             Ok(bytes) => {
                                                 let _ = done.send(PicJob::EmojiDownloaded { doc_blob: blob, bytes });
                                             }
@@ -8269,6 +8319,13 @@ async fn run(
                     online.update(&mut sync, true).await;
                 }
                 send_user_actions(&sync, &applied, &tx);
+                for (changed, gifs) in
+                    [(applied.stickers_changed, false), (applied.gifs_changed, true)]
+                {
+                    if changed {
+                        let _ = tx.send(Update::Stickers(stickers::Answer::Changed { gifs }));
+                    }
+                }
                 if changed(&applied) || applied.filters_changed || !applied.polls.is_empty() {
                     after_applied(&mut sync, &applied, open, &mut shown, shown_dialogs, &mut folders, &tx).await?;
                     save(&client);
@@ -8437,6 +8494,8 @@ fn demo_custom_emoji(id: i64) -> Option<Update> {
     }
     let (_, alt, bytes) = if (DEMO_STRESS_ID..DEMO_STRESS_ID + demo_stress_count()).contains(&id) {
         &DEMO_CUSTOM_EMOJI[((id - DEMO_STRESS_ID) % DEMO_CUSTOM_EMOJI.len() as i64) as usize]
+    } else if stickers::DEMO_STICKERS.contains(&id) {
+        &DEMO_CUSTOM_EMOJI[(id % DEMO_CUSTOM_EMOJI.len() as i64) as usize]
     } else {
         DEMO_CUSTOM_EMOJI.iter().find(|e| e.0 == id)?
     };
@@ -8451,8 +8510,8 @@ fn demo_custom_emoji(id: i64) -> Option<Update> {
             alt: (*alt).into(),
             set: Some((1, 0)),
             text_color: false,
-            free: false,
-            sticker: false,
+            free: stickers::DEMO_STICKERS.contains(&id) && id % 7 != 3,
+            sticker: stickers::DEMO_STICKERS.contains(&id),
             path: None,
         },
         bytes: bytes.to_vec(),
@@ -8911,6 +8970,7 @@ pub fn recorded_doc_view(
             alt: String::new(),
             thumbs: Vec::new(),
             stripped: None,
+            small_video: None,
             raw: None,
         },
         spoiler: false,
@@ -8938,6 +8998,7 @@ fn demo_document() -> tdr_data::media::DocRef {
         alt: String::new(),
         thumbs: Vec::new(),
         stripped: None,
+        small_video: None,
         raw: None,
     }
 }
@@ -10890,6 +10951,7 @@ pub fn start_demo(
                         }),
                         _ => None,
                     };
+                    let found = found.or_else(|| stickers::demo_set(&set));
                     let _ = up_tx.send(Update::EmojiSetLoaded { set, found });
                 }
                 Command::LoadEmojiSets => {
@@ -11533,6 +11595,25 @@ pub fn start_demo(
                             });
                         }
                     });
+                }
+                Command::Stickers(stickers::Request::Send(sending)) => {
+                    next_id += 1;
+                    let (caption, entities) = match &sending.what {
+                        tdr_data::stickers::Outgoing::Document {
+                            caption, entities, ..
+                        } => (caption.as_str(), entities.as_slice()),
+                        _ => ("", &[][..]),
+                    };
+                    let mut item = local_echo(next_id, caption, entities, demo_author(true), None);
+                    item.sending = false;
+                    item.media_view = Some(Arc::new(sending.view.clone()));
+                    history.push(item);
+                }
+                Command::Stickers(request) => {
+                    for answer in stickers::demo(request) {
+                        let _ = up_tx.send(Update::Stickers(answer));
+                    }
+                    continue;
                 }
                 Command::SendRecorded { media, .. } => {
                     next_id += 1;

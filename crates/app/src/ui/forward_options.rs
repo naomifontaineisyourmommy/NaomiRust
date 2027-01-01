@@ -343,7 +343,7 @@ fn send_kind(m: &MessageItem) -> SendKind {
 }
 
 /// `Data::RestrictionError` of a group.
-fn ban_text(kind: SendKind, ban: Banned) -> String {
+pub(super) fn ban_text(kind: SendKind, ban: Banned) -> String {
     let what = match kind {
         SendKind::Other => "messages",
         SendKind::Photos => "photos",

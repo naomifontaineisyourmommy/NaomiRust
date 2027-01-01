@@ -190,12 +190,6 @@ impl MainView {
         me.map(|m| m.badge).unwrap_or_default()
     }
 
-    fn have_premium(&self, cx: &gpui::App) -> bool {
-        let accounts = self.accounts.read(cx);
-        let me = accounts.active().and_then(|s| s.me.as_ref());
-        me.is_some_and(|m| m.premium)
-    }
-
     /// Over a status in a name: remembers where it is and opens the panel.
     pub(super) fn status_spot(
         &self,

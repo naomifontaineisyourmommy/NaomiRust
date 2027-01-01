@@ -142,6 +142,7 @@ async fn main() -> Result<()> {
             to.parse().context("to id")?,
         ),
         ["probe", "emoji"] => probe_emoji().await,
+        ["probe", "stickers", set] => probe_stickers(set).await,
         ["probe", "emoji-speed"] => probe_emoji_speed().await,
         ["probe", "saved-emoji", dir] => probe_saved_emoji(dir).await,
         ["probe", "login"] => probe_login().await,
@@ -860,6 +861,94 @@ async fn probe_emoji() -> Result<()> {
 /// and timings only): documents, downloads at a few concurrencies, decoding and
 /// rendering every frame at the panel's size, and whether the frames cover the
 /// animation's whole length.
+/// Loads what the panel's "Stickers" and "GIFs" tabs show and a set by its name, and
+/// searches both: counts and times only. Changes and sends nothing.
+async fn probe_stickers(set: &str) -> Result<()> {
+    use std::time::Instant;
+    use tdr_data::emoji_sets::{self, SetRef};
+    use tdr_data::stickers::{self as data, Cache};
+    let client = logged_in()?;
+    let dir = tempfile_dir("naomirust-probe-stickers")?;
+    let cache = Cache::new(dir.clone());
+    let at = Instant::now();
+    let installed = data::installed(&client, &cache).await?;
+    println!("sets: {} in {:?}", installed.len(), at.elapsed());
+    if let Some(first) = installed.first() {
+        let at = Instant::now();
+        let full = data::load_set(&client, &cache, first).await?;
+        let count = full.map_or(0, |f| f.documents.len());
+        println!("the first set: {count} stickers in {:?}", at.elapsed());
+    }
+    println!("recent: {}", data::recent(&client, &cache).await?.len());
+    println!(
+        "favorites: {}",
+        data::favorites(&client, &cache).await?.len()
+    );
+    let gifs = data::saved_gifs(&client, &cache).await?;
+    let shown = gifs.iter().filter_map(data::gif).count();
+    println!("gifs: {} ({shown} shown)", gifs.len());
+    println!("featured: {}", data::featured(&client).await?.len());
+    let groups = data::groups(&client).await?;
+    let premium = groups.iter().filter(|g| g.premium).count();
+    println!("groups: {} ({premium} premium)", groups.len());
+    let (effects, _) = data::effects(&client).await?;
+    let own = effects.iter().filter(|e| e.animation.is_some()).count();
+    println!(
+        "effects: {} ({own} with their own animation)",
+        effects.len()
+    );
+    let limits = data::limits(&client).await?;
+    println!("gif emoji: {}", limits.gif_emoji.len());
+    println!(
+        "by emoji: {}",
+        data::by_emoji(&client, "\u{1f44d}").await?.len()
+    );
+    let at = Instant::now();
+    let (found, next) = data::search(&client, "cat", vec!["en".into()], 0).await?;
+    println!(
+        "search: {} next {next:?} in {:?}",
+        found.len(),
+        at.elapsed()
+    );
+    println!(
+        "sets found: {}",
+        data::search_sets(&client, "cat").await?.len()
+    );
+    if let Some(bot) = data::gif_bot(&client).await? {
+        let at = Instant::now();
+        let found = data::search_gifs(
+            &client,
+            &bot,
+            tdr_tl::enums::InputPeer::InputPeerSelf,
+            "cat",
+            "",
+        )
+        .await?;
+        println!(
+            "gifs found: {} more {} in {:?}",
+            found.gifs.len(),
+            found.next_offset.is_some(),
+            at.elapsed()
+        );
+    }
+    let found = emoji_sets::sticker_set(&client, &SetRef::ShortName(set.into())).await?;
+    if let Some(f) = emoji_sets::full_set(&found) {
+        let stickers = f.documents.iter().filter_map(data::sticker).count();
+        println!(
+            "by name: {stickers} of {}, emojis {}",
+            f.info.count, f.info.emojis
+        );
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+fn tempfile_dir(name: &str) -> Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
 async fn probe_emoji_speed() -> Result<()> {
     use std::time::{Duration, Instant};
     use tdr_data::emoji_sets::{self, EmojiFormat, SetRef};

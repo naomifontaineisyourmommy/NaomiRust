@@ -635,6 +635,7 @@ impl MainView {
                 )
             });
         }
+        let panel_menu = self.sticker_entries(item, &mut e);
         self.document_entries(item, &mut e);
         if let Some(photo) = photo
             && !item.perms.noforwards
@@ -721,6 +722,11 @@ impl MainView {
                 text: text.into(),
                 action: MenuAction::OpenEmojiSet(id, access_hash),
             });
+        }
+        if panel_menu.is_some() {
+            // Which sets and favorites are ours, for the next time.
+            self.ensure_stickers();
+            self.panel_menu = panel_menu;
         }
         self.open_menu(e, at, MenuTag::Message);
         self.attach_reactions(key);
@@ -944,7 +950,12 @@ impl MainView {
         };
         let (peer, msg_id, tags) = (strip.peer, strip.msg_id, strip.tags);
         let shown = strip.shown_frame(&key);
+        let effects = strip.effects.is_some();
         open.menu.hide();
+        if effects {
+            self.effect_chosen(&key, from);
+            return;
+        }
         if self.react_premium_error((Some(peer), msg_id), &key, tags) {
             return;
         }
@@ -1091,6 +1102,7 @@ impl MainView {
         };
         match action {
             MenuAction::None => {}
+            MenuAction::Panel(act) => self.panel_act(act, window, cx),
             MenuAction::FieldUndo => field(window, cx).update(cx, |i, cx| i.undo(cx)),
             MenuAction::FieldRedo => field(window, cx).update(cx, |i, cx| i.redo(cx)),
             MenuAction::FieldCut => field(window, cx).update(cx, |i, cx| i.cut_selection(cx)),

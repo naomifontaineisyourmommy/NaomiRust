@@ -56,6 +56,8 @@ mod emoji_set_box;
 mod emoji_suggest_box;
 mod focus;
 mod forward_options;
+mod gif_caption_box;
+mod gifs_panel;
 mod gift_card;
 mod important_tooltip;
 mod info;
@@ -70,6 +72,8 @@ mod media_list;
 mod menus;
 mod message_actions;
 mod message_text;
+mod panel_search;
+mod panel_send;
 mod pinned_bar;
 mod polls;
 mod premium;
@@ -83,11 +87,13 @@ mod search_in;
 mod selection;
 mod send_action;
 mod send_as_box;
+mod send_effects;
 mod send_flight;
 mod settings;
 mod share_box;
 mod skeleton;
 mod status_panel;
+mod stickers_panel;
 mod stories;
 mod threads;
 mod transcripts;
@@ -1085,6 +1091,12 @@ pub struct MainView {
     status_bar: Scrollbar,
     /// The emoji panel or the docked selector.
     emoji_panel: emoji_panel::EmojiPanel,
+    stickers: stickers_panel::StickersPanel,
+    gifs: gifs_panel::GifsPanel,
+    effects: send_effects::Effects,
+    /// What the panel's open menu is for.
+    panel_menu: Option<panel_send::PanelMenu>,
+    gif_caption: Option<gif_caption_box::GifCaption>,
     /// The open emoji set box.
     emoji_set_box: Option<emoji_set_box::SetBox>,
     /// The held custom emoji's large preview.
@@ -1099,7 +1111,8 @@ pub struct MainView {
     /// Custom emoji need Premium in the open chat (the field's paste reads it).
     custom_locked: std::rc::Rc<std::cell::Cell<bool>>,
     /// The set the "Remove" box asks about.
-    emoji_set_removing: Option<(tdr_data::emoji_sets::SetRef, String)>,
+    /// The last: a set of stickers.
+    emoji_set_removing: Option<(tdr_data::emoji_sets::SetRef, String, bool)>,
     /// The chat list's share of the window (tdesktop's dialogs width ratios).
     columns: Columns,
     columns_path: Option<PathBuf>,
@@ -1573,6 +1586,11 @@ impl MainView {
             emoji_bar: Scrollbar::default(),
             status_bar: Scrollbar::default(),
             emoji_panel: emoji_panel::EmojiPanel::new(accounts.read(cx).emoji_settings_path()),
+            stickers: stickers_panel::StickersPanel::new(),
+            gifs: gifs_panel::GifsPanel::new(),
+            effects: send_effects::Effects::default(),
+            panel_menu: None,
+            gif_caption: None,
             emoji_set_box: None,
             emoji_suggest,
             custom_locked,
@@ -2888,7 +2906,11 @@ impl MainView {
                 self.emoji_panel.set_sets(installed, featured);
                 cx.notify();
             }
+            Update::Stickers(answer) => self.stickers_answer(answer, cx),
             Update::EmojiSetLoaded { set, found } => {
+                if let Some(found) = &found {
+                    self.sticker_set_loaded(found);
+                }
                 self.status_set_came(&set, found.as_ref());
                 self.emoji_set_loaded(set, found);
                 cx.notify();
@@ -3774,6 +3796,14 @@ impl MainView {
             cx.notify();
             return;
         }
+        if self.text_ui.menu.is_none() && (self.hide_effect() || self.hide_box_panel()) {
+            cx.notify();
+            return;
+        }
+        if self.text_ui.menu.is_none() && self.panel_search_escape(window, cx) {
+            cx.notify();
+            return;
+        }
         if self.text_ui.menu.is_none() && self.status.shown() {
             self.hide_status_panel(window, cx);
             return;
@@ -4063,7 +4093,7 @@ impl MainView {
             }
             Area::Emoji | Area::Status => {
                 let s = if area == Area::Emoji {
-                    &self.emoji_panel.scroll
+                    self.panel_scroll()
                 } else {
                     &self.status.scroll
                 };
@@ -4109,9 +4139,7 @@ impl MainView {
                 }
             }
             Area::Emoji => {
-                self.emoji_panel
-                    .scroll
-                    .set_offset(point(px(0.), px(-target)));
+                self.panel_scroll().set_offset(point(px(0.), px(-target)));
             }
             Area::Status => self.status.scroll.set_offset(point(px(0.), px(-target))),
             Area::Settings => {
@@ -6440,6 +6468,9 @@ impl MainView {
         let text_view = text_view.children(article);
         let unwrapped = plan.as_ref().is_some_and(|p| p.unwrapped());
         let bubble_w = bubbleless_size.map_or(inner + 2. * pad_x, |(w, _)| w);
+        if !pane.live {
+            self.effects.bubble_w.set(bubble_w);
+        }
         // The local recognizer at work: the dictation glow around the bubble.
         let glow = if pane.live {
             self.transcript_glow(item.id)
@@ -8070,7 +8101,7 @@ impl MainView {
             Area::History => f32::from(self.messages_state.viewport_bounds().origin.y),
             Area::Dialogs => f32::from(self.dialogs_scroll.bounds().origin.y),
             Area::Settings => f32::from(self.layers.settings_scroll.bounds().origin.y),
-            Area::Emoji => f32::from(self.emoji_panel.scroll.bounds().origin.y),
+            Area::Emoji => f32::from(self.panel_scroll().bounds().origin.y),
             Area::Status => f32::from(self.status.scroll.bounds().origin.y),
             Area::Search => f32::from(self.search_scroll().bounds().origin.y),
             Area::Info => f32::from(self.info.side_scroll().bounds().origin.y),
@@ -9317,6 +9348,14 @@ impl MainView {
             // Over everything painted before (images included).
             .children(
                 self.render_emoji_suggestions(window, cx)
+                    .map(|e| gpui::deferred(e).with_priority(1)),
+            )
+            .children(
+                self.render_box_emoji_panel(window, cx)
+                    .map(|e| gpui::deferred(e).with_priority(1)),
+            )
+            .children(
+                self.render_effect_preview(window, cx)
                     .map(|e| gpui::deferred(e).with_priority(1)),
             )
             .children(

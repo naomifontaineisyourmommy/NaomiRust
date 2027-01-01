@@ -134,6 +134,8 @@ pub struct DocRef {
     pub alt: String,
     pub thumbs: Vec<SizeRef>,
     pub stripped: Option<Vec<u8>>,
+    /// A GIF's small video (`videoThumbnail`): its `thumb_size` and bytes.
+    pub small_video: Option<(String, i32)>,
     /// The document as sent (stickers are downloaded like custom emoji).
     pub raw: Option<enums::Document>,
 }
@@ -178,6 +180,24 @@ impl DocRef {
             access_hash: self.access_hash,
             file_reference: self.file_reference.clone(),
             dc_id: self.dc_id,
+        }
+    }
+
+    /// What plays in the lists of GIFs: the small video when there is one, and its
+    /// size in bytes.
+    pub fn preview_video(&self) -> (FileLoc, usize) {
+        match &self.small_video {
+            Some((kind, size)) if self.dc_id != 0 => (
+                FileLoc::DocumentThumb {
+                    id: self.id,
+                    access_hash: self.access_hash,
+                    file_reference: self.file_reference.clone(),
+                    dc_id: self.dc_id,
+                    size: kind.clone(),
+                },
+                (*size).max(0) as usize,
+            ),
+            _ => (self.file(), self.size.max(0) as usize),
         }
     }
 
@@ -520,6 +540,10 @@ pub fn doc_ref(
         alt: String::new(),
         thumbs,
         stripped,
+        small_video: d.video_thumbs.iter().flatten().find_map(|v| match v {
+            enums::VideoSize::VideoSize(v) if v.r#type == "v" => Some((v.r#type.clone(), v.size)),
+            _ => None,
+        }),
         raw: None,
     };
     let (mut is_voice, mut is_round, mut is_video) = (voice, round, video);
@@ -988,6 +1012,23 @@ pub async fn download_part(client: &Client, loc: &FileLoc, offset: usize) -> Res
                 access_hash: *access_hash,
                 file_reference: tdr_tl::Bytes::copy_from_slice(file_reference),
                 thumb_size: String::new(),
+            }
+            .into(),
+            *dc_id,
+        ),
+        // A GIF's small video (`thumb_size` "v").
+        FileLoc::DocumentThumb {
+            id,
+            access_hash,
+            file_reference,
+            dc_id,
+            size,
+        } => (
+            types::InputDocumentFileLocation {
+                id: *id,
+                access_hash: *access_hash,
+                file_reference: tdr_tl::Bytes::copy_from_slice(file_reference),
+                thumb_size: size.clone(),
             }
             .into(),
             *dc_id,

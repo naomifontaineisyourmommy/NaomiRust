@@ -12,10 +12,11 @@ use gpui::{
 use tdr_data::emoji_sets::SetRef;
 
 use super::layers::{BOX_RADIUS, LayerBox, TITLE_FONT, box_shadow};
+use super::panel_send::PanelItem;
 use super::{MainView, c};
 use crate::bridge::{Command, EmojiSet};
 use crate::icons::{Icon, icon};
-use crate::popup_menu::{Entry, MenuAction, PopupMenu};
+use crate::popup_menu::{Entry, MenuAction, PanelAct, PopupMenu};
 use crate::scale::{self, lg, px};
 
 // layers.style boxWideWidth; chat_helpers.style emojiSetPadding, emojiSetSize,
@@ -26,6 +27,10 @@ const CELL: (f32, f32) = (42., 39.);
 const MAX_HEIGHT: f32 = 197.;
 const PER_ROW: usize = 8;
 const TITLE_HEIGHT: f32 = 56.;
+// stickersPadding, stickersMaxHeight, `kStickersPerRow` (the cells are the panel's).
+const STICKERS_PADDING: (f32, f32) = (19., 13.);
+const STICKERS_MAX_HEIGHT: f32 = 320.;
+const STICKERS_PER_ROW: usize = 5;
 const TITLE_LEFT: f32 = 24.;
 const BUTTON_HEIGHT: f32 = 40.;
 const BUTTON_PADDING: f32 = 22.;
@@ -63,6 +68,8 @@ fn title_link(word: &str) -> Option<(usize, String)> {
 impl MainView {
     pub(super) fn open_emoji_set_box(&mut self, set: SetRef) {
         let _ = self.commands.send(Command::LoadEmojiSet(set.clone()));
+        // Which sets are ours.
+        self.ensure_stickers();
         self.emoji_set_box = Some(SetBox {
             set,
             loaded: None,
@@ -99,7 +106,7 @@ impl MainView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some((set, title)) = self.emoji_set_removing.clone() else {
+        let Some((set, title, stickers)) = self.emoji_set_removing.clone() else {
             return div().into_any_element();
         };
         let p = self.palette();
@@ -121,6 +128,10 @@ impl MainView {
             cx,
             move |this, _, _| {
                 this.layers.hide_all();
+                if stickers {
+                    this.toggle_sticker_set(set.clone(), false);
+                    return;
+                }
                 let _ = this.commands.send(Command::ToggleEmojiSet {
                     set: set.clone(),
                     install: false,
@@ -143,6 +154,9 @@ impl MainView {
         let Some(Some(set)) = self.emoji_set_box.as_ref().and_then(|b| b.loaded.clone()) else {
             return;
         };
+        if !set.info.emojis {
+            return self.open_sticker_box_menu(&set.info, at);
+        }
         let link = format!("https://t.me/addemoji/{}", set.info.short_name);
         let entries = vec![
             Entry::action("Share Emoji", Icon::MenuForward, MenuAction::None),
@@ -152,6 +166,31 @@ impl MainView {
                 MenuAction::Copy(link, Some("Emoji set link copied to clipboard.")),
             ),
         ];
+        self.open_popup(PopupMenu::new(entries, true, at).top_right_origin());
+    }
+
+    /// The box's menu of a sticker set (`StickerSetBox::updateButtons`).
+    fn open_sticker_box_menu(
+        &mut self,
+        info: &tdr_data::emoji_sets::SetInfo,
+        at: gpui::Point<gpui::Pixels>,
+    ) {
+        let link = format!("https://t.me/addstickers/{}", info.short_name);
+        let mut entries = vec![
+            Entry::action("Share Stickers", Icon::MenuShare, MenuAction::None),
+            Entry::action(
+                "Copy Link",
+                Icon::MenuLink,
+                MenuAction::Copy(link, Some("Link copied to clipboard.")),
+            ),
+        ];
+        if self.stickers.has_installed(info.id) {
+            entries.push(Entry::action(
+                "Archive Stickers",
+                Icon::MenuArchive,
+                MenuAction::Panel(PanelAct::ArchiveSet(info.id, info.access_hash)),
+            ));
+        }
         self.open_popup(PopupMenu::new(entries, true, at).top_right_origin());
     }
 
@@ -166,10 +205,7 @@ impl MainView {
         let title_font = scale::font(TITLE_FONT);
         let (title, set) = match &loaded {
             None => ("Loading...".to_string(), None),
-            Some(None) => (
-                "Sorry, this emoji set doesn't seem to exist.".to_string(),
-                None,
-            ),
+            Some(None) => ("Sticker set not found.".to_string(), None),
             Some(Some(set)) => (set.info.title.clone(), Some(set.clone())),
         };
         // The title's mentions and links open (`TextParseMentions`), underlined
@@ -222,7 +258,8 @@ impl MainView {
         let header = div()
             .flex_none()
             .relative()
-            .h(px(TITLE_HEIGHT))
+            .min_h(px(TITLE_HEIGHT))
+            .py(px(8.))
             .flex()
             .items_center()
             .pl(px(TITLE_LEFT))
@@ -279,24 +316,47 @@ impl MainView {
             .as_ref()
             .map(|s| s.emoji.iter().map(|d| d.id).collect())
             .unwrap_or_default();
-        let rows = ids.len().div_ceil(PER_ROW);
-        let grid_h = rows as f32 * lg(CELL.1);
+        let stickers = set.as_ref().is_some_and(|s| !s.info.emojis);
+        let (per_row, cell, pad, max_h) = if stickers {
+            let cell = (super::stickers_panel::CELL, super::stickers_panel::CELL);
+            let max = STICKERS_MAX_HEIGHT;
+            (STICKERS_PER_ROW, cell, STICKERS_PADDING, max)
+        } else {
+            (PER_ROW, CELL, (PADDING, 0.), MAX_HEIGHT)
+        };
+        let rows = ids.len().div_ceil(per_row);
+        let grid_h = rows as f32 * lg(cell.1) + 2. * lg(pad.1);
+        let have_premium = self.have_premium(cx);
+        let locked: Vec<bool> = (set.iter())
+            .flat_map(|s| s.emoji.iter().map(|d| stickers && !d.free))
+            .collect();
+        let lock = crate::icons::tinted_image(
+            Icon::PremiumLock,
+            p.premium_button_fg,
+            window.scale_factor(),
+        );
+        let mark_bg = c(p.window_sub_text_fg);
         let text_fg = p.window_fg;
         // `PathShiftGradient(windowBgRipple, windowBgOver)` over loading emoji.
         let (shimmer_bg, shimmer_fg): (gpui::Rgba, gpui::Rgba) =
             (c(p.window_bg_ripple), c(p.window_bg_over));
-        let side = crate::custom_emoji::size_large();
+        let side = if stickers {
+            let inner = lg(cell.0) - 2. * lg(super::stickers_panel::CELL_PADDING);
+            (inner * scale::get()).round() as u32
+        } else {
+            crate::custom_emoji::size_large()
+        };
         let grid = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
                 let clip = window.content_mask().bounds;
                 let s = side as f32 / scale::get();
                 for (k, id) in ids.iter().enumerate() {
-                    let x = lg(PADDING) + (k % PER_ROW) as f32 * lg(CELL.0);
-                    let y = (k / PER_ROW) as f32 * lg(CELL.1);
+                    let x = lg(pad.0) + (k % per_row) as f32 * lg(cell.0);
+                    let y = lg(pad.1) + (k / per_row) as f32 * lg(cell.1);
                     let at = point(
-                        bounds.origin.x + gpui::px(x + ((lg(CELL.0) - s) / 2.).floor()),
-                        bounds.origin.y + gpui::px(y + ((lg(CELL.1) - s) / 2.).floor()),
+                        bounds.origin.x + gpui::px(x + ((lg(cell.0) - s) / 2.).floor()),
+                        bounds.origin.y + gpui::px(y + ((lg(cell.1) - s) / 2.).floor()),
                     );
                     if at.y > clip.bottom() || at.y + gpui::px(s) < clip.top() {
                         continue;
@@ -314,6 +374,19 @@ impl MainView {
                         },
                         window,
                     );
+                    if locked.get(k) == Some(&true) {
+                        super::stickers_panel::paint_premium_mark(
+                            (
+                                bounds.origin.x + gpui::px(x),
+                                bounds.origin.y + gpui::px(y),
+                                lg(cell.0),
+                            ),
+                            &lock,
+                            have_premium,
+                            mark_bg,
+                            window,
+                        );
+                    }
                 }
             },
         )
@@ -326,16 +399,18 @@ impl MainView {
         let mut cells = div().relative().w_full().h(gpui::px(grid_h));
         for k in 0..count {
             let id = set.as_ref().map_or(0, |s| s.emoji[k].id);
-            let x = lg(PADDING) + (k % PER_ROW) as f32 * lg(CELL.0);
-            let y = (k / PER_ROW) as f32 * lg(CELL.1);
+            let x = lg(pad.0) + (k % per_row) as f32 * lg(cell.0);
+            let y = lg(pad.1) + (k / per_row) as f32 * lg(cell.1);
+            let doc = (set.as_ref()).and_then(|s| s.emoji.get(k)).cloned();
+            let menu_doc = doc.clone().filter(|_| stickers);
             cells = cells.child(
                 div()
                     .id(("emoji-set-cell", k))
                     .absolute()
                     .left(gpui::px(x))
                     .top(gpui::px(y))
-                    .w(gpui::px(lg(CELL.0)))
-                    .h(gpui::px(lg(CELL.1)))
+                    .w(gpui::px(lg(cell.0)))
+                    .h(gpui::px(lg(cell.1)))
                     .rounded(px(6.))
                     .cursor_pointer()
                     .when(over == Some(k), |d| d.bg(c(p.window_bg_over)))
@@ -362,24 +437,54 @@ impl MainView {
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
-                            if !this.preview_release(cx) {
+                            if this.preview_release(cx) {
+                            } else if let Some(doc) = doc.clone().filter(|_| stickers) {
+                                // Sent to the open chat (`sendSticker`).
+                                if this.field_shown() {
+                                    this.after_box_choice();
+                                    let item = PanelItem::Sticker(doc);
+                                    this.send_panel_item(item, Default::default(), window, cx);
+                                }
+                            } else {
                                 this.choose_custom(id, window, cx);
                             }
                             cx.notify();
                         }),
-                    ),
+                    )
+                    .when_some(menu_doc, |d, doc| {
+                        d.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                                if this.field_shown() {
+                                    let item = PanelItem::Sticker(doc.clone());
+                                    let at = gpui::Bounds::centered_at(
+                                        e.position,
+                                        gpui::size(px(1.), px(1.)),
+                                    );
+                                    this.open_panel_menu(item, false, Some(at), e.position, cx);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                    }),
             );
         }
         let list = div()
             .id("emoji-set-list")
             .flex_none()
-            .h(gpui::px(grid_h.clamp(lg(CELL.1), lg(MAX_HEIGHT))))
+            .h(gpui::px(grid_h.clamp(lg(cell.1), lg(max_h))))
             .overflow_y_scroll()
             .child(cells.child(div().absolute().left_0().top_0().size_full().child(grid)));
 
         // The bottom button.
         let button = set.as_ref().map(|set| {
-            let installed = self.installed_set(set.info.id);
+            let installed = if stickers {
+                self.stickers.has_installed(set.info.id)
+            } else {
+                self.installed_set(set.info.id)
+            };
+            // Nothing to do with the official sets and our own.
+            let done = stickers && installed && (set.info.official || set.info.creator);
             let premium_set = set.emoji.iter().any(|d| !d.free);
             let premium = self
                 .accounts
@@ -390,7 +495,15 @@ impl MainView {
             let count = set.emoji.len();
             let r = SetRef::Id(set.info.id, set.info.access_hash);
             let title = set.info.title.clone();
-            let (label, badge, fg, bg) = if !installed && premium_set && !premium {
+            let premium_set = premium_set && !stickers;
+            let (label, badge, fg, bg) = if done {
+                (
+                    "Done".to_string(),
+                    None,
+                    p.active_button_fg,
+                    Some(p.active_button_bg),
+                )
+            } else if !installed && premium_set && !premium {
                 (
                     "Unlock Animated Emoji".to_string(),
                     None,
@@ -399,14 +512,24 @@ impl MainView {
                 )
             } else if !installed {
                 (
-                    "Add emoji".to_string(),
+                    if stickers {
+                        "Add stickers"
+                    } else {
+                        "Add emoji"
+                    }
+                    .to_string(),
                     Some(count),
                     p.active_button_fg,
                     Some(p.active_button_bg),
                 )
             } else {
                 (
-                    "Remove Emoji".to_string(),
+                    if stickers {
+                        "Remove Stickers"
+                    } else {
+                        "Remove Emoji"
+                    }
+                    .to_string(),
                     Some(count),
                     p.attention_button_fg,
                     None,
@@ -456,11 +579,16 @@ impl MainView {
                 );
             }
             b.on_click(cx.listener(move |this, _, _, cx| {
-                if installed {
-                    this.emoji_set_removing = Some((r.clone(), title.clone()));
+                if done {
+                    this.layers.hide_layer();
+                } else if installed {
+                    this.emoji_set_removing = Some((r.clone(), title.clone(), stickers));
                     this.layers.show_layer(LayerBox::RemoveEmojiSet);
                 } else if premium_set && !premium {
                     this.show_premium();
+                } else if stickers {
+                    this.toggle_sticker_set(r.clone(), true);
+                    this.layers.hide_layer();
                 } else {
                     let _ = this.commands.send(Command::ToggleEmojiSet {
                         set: r.clone(),
@@ -484,7 +612,14 @@ impl MainView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(header)
             .child(list)
-            .child(div().h(px(16.)))
+            .child(
+                div()
+                    .h(px(16.))
+                    // The list goes under the button.
+                    .when(stickers && grid_h > lg(max_h), |d| {
+                        d.border_t(gpui::px(lg(1.))).border_color(c(p.shadow_fg))
+                    }),
+            )
             .children(button)
             .into_any_element()
     }

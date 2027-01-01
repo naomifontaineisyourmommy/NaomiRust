@@ -31,6 +31,7 @@ pub mod rich;
 pub mod saved;
 pub mod search;
 pub mod speech_models;
+pub mod stickers;
 pub mod stories;
 
 use std::time::{Duration, Instant};
@@ -199,6 +200,10 @@ pub struct Applied {
     pub pinned_changed: bool,
     /// The folders changed (`updateDialogFilter*`): ask for them again.
     pub filters_changed: bool,
+    /// The sticker sets, the favorite or recent stickers, the saved GIFs changed on
+    /// another device.
+    pub stickers_changed: bool,
+    pub gifs_changed: bool,
     /// Users went online or offline.
     pub statuses_changed: bool,
     /// A service notification was added (`updateServiceNotification`).
@@ -242,6 +247,8 @@ impl Applied {
             .extend(other.deleted_common_messages);
         self.reloaded |= other.reloaded;
         self.marks_changed |= other.marks_changed;
+        self.stickers_changed |= other.stickers_changed;
+        self.gifs_changed |= other.gifs_changed;
         self.pinned_changed |= other.pinned_changed;
         self.statuses_changed |= other.statuses_changed;
         self.service_notification |= other.service_notification;
@@ -602,9 +609,9 @@ fn to_storage(s: State) -> UpdateState {
 }
 
 /// Our fix for drafts (`Drafts::keep_local_on_empty_cloud`), switched in
-/// NaomiRust Settings ("Ignore empty drafts from server"); on by default.
+/// NaomiRust Settings ("Ignore empty drafts from server"); off by default.
 pub static KEEP_LOCAL_DRAFTS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(true);
+    std::sync::atomic::AtomicBool::new(false);
 
 impl Sync {
     pub fn new(client: Client, store: Storage) -> Result<Self> {
@@ -3099,6 +3106,13 @@ fn apply_update(
                 applied.marks_changed = true;
             }
         }
+        U::StickerSets(_)
+        | U::StickerSetsOrder(_)
+        | U::NewStickerSet(_)
+        | U::MoveStickerSetToTop(_)
+        | U::RecentStickers
+        | U::FavedStickers => applied.stickers_changed = true,
+        U::SavedGifs => applied.gifs_changed = true,
         U::DialogFilter(_) | U::DialogFilterOrder(_) | U::DialogFilters => {
             applied.filters_changed = true;
         }
