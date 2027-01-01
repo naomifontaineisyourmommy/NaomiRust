@@ -561,15 +561,15 @@ impl MainView {
                     .children(self.render_scrollbar(Area::Status, cx)),
             )
             .child(footer)
-            .children([head, head + list_h - lg(1.)].map(|top| {
+            .child(
                 div()
                     .absolute()
                     .left_0()
-                    .top(gpui::px(top))
+                    .top(gpui::px(head))
                     .w_full()
                     .h(px(1.))
-                    .bg(c(p.shadow_fg))
-            }));
+                    .bg(c(p.shadow_fg)),
+            );
         Some(
             div()
                 .absolute()

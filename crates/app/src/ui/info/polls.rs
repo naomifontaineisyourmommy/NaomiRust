@@ -310,7 +310,7 @@ impl MainView {
                     .justify_center()
                     .text_size(scale::font(FONT_SIZE).size)
                     .line_height(scale::font(FONT_SIZE).line_height())
-                    .child(service_pill(p, text.into(), w)),
+                    .child(service_pill(p, text, w)),
             );
         }
         let (view, weak) = (cx.entity(), cx.weak_entity());

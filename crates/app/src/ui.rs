@@ -476,7 +476,7 @@ fn paint_tail(bounds: gpui::Bounds<Pixels>, right_side: bool, fill: Rgba, window
 }
 
 /// A grey rounded "service" pill (dates, service messages, `msgServiceBg`).
-fn service_pill(p: &Palette, text: String, width: f32) -> gpui::Div {
+fn service_pill(p: &Palette, text: impl IntoElement, width: f32) -> gpui::Div {
     div()
         .relative()
         .flex_none()
@@ -5349,9 +5349,7 @@ impl MainView {
         let body = match &item.service {
             Some(text) => {
                 let max = SERVICE_MAX_WIDTH.min(column - 2. * MSG_SIDE - 2. * SERVICE_PADDING_X);
-                let w = (text_width(window, text, FONT_SIZE, FontWeight::SEMIBOLD) + 1.)
-                    .min(max)
-                    .ceil();
+                let w = max;
                 div()
                     .relative()
                     .w(px(column))
@@ -5370,12 +5368,7 @@ impl MainView {
                             }))
                         }
                         Some(card) => self.render_community_card(item.id, card, window, view),
-                        None => service_pill(p, text.clone(), w).children(
-                            (pane.live && !item.service_names.is_empty())
-                                .then(|| self.service_links(item, text, w, window, view))
-                                .into_iter()
-                                .flatten(),
-                        ),
+                        None => self.service_text(item, text, w, pane.live, window, view),
                     })
                     .children(self.render_service_reactions(
                         (pane.peer, pane.live),
@@ -8295,43 +8288,49 @@ fn sign_userpic(
 }
 
 impl MainView {
-    /// The names in a service message that fits on a line: each opens its owner
-    /// (`PeerClickHandler`).
-    fn service_links(
+    /// A service message's pill, no wider than `most`: each name in it opens its
+    /// owner (`PeerClickHandler`).
+    fn service_text(
         &self,
         item: &MessageItem,
         text: &str,
-        width: f32,
+        most: f32,
+        live: bool,
         window: &Window,
         view: &WeakEntity<Self>,
-    ) -> Vec<AnyElement> {
-        let measure = |t: &str| text_width(window, t, FONT_SIZE, FontWeight::SEMIBOLD);
-        let whole = measure(text);
-        if whole > width {
-            return Vec::new();
-        }
-        let from = lg(SERVICE_PADDING_X) + (lg(width) - whole) / 2.;
-        item.service_names
-            .iter()
-            .enumerate()
-            .filter(|(_, (range, _))| text.get(range.clone()).is_some_and(|t| !t.is_empty()))
-            .map(|(i, (range, peer))| {
-                let (view, peer) = (view.clone(), *peer);
-                let left = measure(&text[..range.start]);
-                div()
-                    .id(SharedString::from(format!("service-{}-{i}", item.id)))
-                    .absolute()
-                    .top_0()
-                    .left(gpui::px(from + left))
-                    .w(gpui::px(measure(&text[range.clone()])))
-                    .h_full()
-                    .cursor_pointer()
-                    .on_click(move |_, window, cx| {
+    ) -> gpui::Div {
+        use info::words::{self, Lines, Run};
+        let p = self.palette();
+        let mut runs = Vec::new();
+        let mut from = 0;
+        for (range, peer) in item.service_names.iter().filter(|_| live) {
+            let (Some(before), Some(name)) = (text.get(from..range.start), text.get(range.clone()))
+            else {
+                continue;
+            };
+            let (view, peer) = (view.clone(), *peer);
+            runs.push(Run::new(before).bold());
+            runs.push(
+                Run::new(name)
+                    .bold()
+                    .link(c(p.msg_service_fg), move |window, cx| {
                         let _ = view.update(cx, |this, cx| this.show_peer(peer, window, cx));
-                    })
-                    .into_any_element()
-            })
-            .collect()
+                    }),
+            );
+            from = range.end;
+        }
+        runs.push(Run::new(&text[from..]).bold());
+        let natural = words::natural_width(&runs, FONT_SIZE, window);
+        let room = (natural + 1.).min(most).ceil();
+        let lines = Lines {
+            size: FONT_SIZE,
+            height: scale::font(FONT_SIZE).height,
+            room,
+            centered: true,
+            similar: false,
+        };
+        let id = format!("service-{}", item.id);
+        service_pill(p, words::text(id, &runs, lines, window), room)
     }
 }
 

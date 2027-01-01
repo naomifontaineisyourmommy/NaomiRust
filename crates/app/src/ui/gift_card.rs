@@ -24,7 +24,7 @@ use tdr_theme::Color;
 use super::info::words::{self, Lines, Run};
 use super::info::{Ribbon, gradient_to, ribbon};
 use super::layers::LayerBox;
-use super::{MainView, c, service_pill, text_width_emoji};
+use super::{MainView, c, text_width_emoji};
 use crate::bridge::gift_message::{GiftCard, Open, Picture, unique_name};
 use crate::bridge::{Command, MessageItem};
 use crate::icons;
@@ -391,7 +391,6 @@ impl MainView {
         window: &Window,
         view: &gpui::WeakEntity<Self>,
     ) -> Div {
-        let p = self.palette();
         if self.gift_cards.chat.replace(self.selected) != self.selected {
             self.gift_cards.started.borrow_mut().clear();
         }
@@ -400,14 +399,7 @@ impl MainView {
             .flex_col()
             .items_center()
             .when(card.with_text, |d| {
-                d.child(
-                    service_pill(p, text.to_string(), width).children(
-                        (live && !item.service_names.is_empty())
-                            .then(|| self.service_links(item, text, width, window, view))
-                            .into_iter()
-                            .flatten(),
-                    ),
-                )
+                d.child(self.service_text(item, text, width, live, window, view))
             })
             .child(match card.unique() {
                 Some(u) => self.unique_gift_card(item.id, card, u, window, view),
@@ -990,7 +982,7 @@ impl MainView {
                             .h(px(105.))
                             .children(sticker.map(|doc| {
                                 let started = self.gift_cards.started.clone();
-                                div().absolute().left_0().top(px(-20.)).child(once(
+                                div().absolute().left_0().top(px(-40.)).child(once(
                                     doc,
                                     lg(STICKER),
                                     i32::MIN,

@@ -173,11 +173,15 @@ impl MainView {
         let id: SharedString = format!("info-rating-{}", place == Place::Side).into();
         let side = lg(SHAPE);
         let picture = if rating.level < 0 {
-            div().absolute().left(px(6.)).top(px(5.)).child(icon(
-                Icon::LevelWarning,
-                self.palette().attention_button_fg,
-                window,
-            ))
+            // Over a colored header it is as the other shapes there (`setCustomColors`).
+            let p = self.palette();
+            let color = if fill == p.window_bg_active {
+                p.attention_button_fg
+            } else {
+                fill
+            };
+            let glyph = icon(Icon::LevelWarning, color, window);
+            div().absolute().left(px(6.)).top(px(5.)).child(glyph)
         } else {
             let font = scale::font(FONT);
             let level = present::count_decimal(rating.level);

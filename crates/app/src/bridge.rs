@@ -11707,7 +11707,12 @@ pub fn start_demo(
                         .into_iter()
                         .enumerate()
                     {
+                        // Alice's name opens the profile and has an emoji.
+                        let (own, other) = (PeerKey::user(1), "Alice Johnson\u{1f460}");
+                        let name = marked(own, other);
+                        let (text, service_names) = split_names(&text.replace("Alice", &name));
                         messages.extend(like.clone().map(|m| MessageItem {
+                            service_names,
                             id: last + 1 + n as i32,
                             text: String::new(),
                             entities: Vec::new(),

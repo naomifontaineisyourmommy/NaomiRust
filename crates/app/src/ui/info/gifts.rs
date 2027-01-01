@@ -1017,9 +1017,13 @@ impl MainView {
         let acy = top + side / 2.;
         let own = lg(PINNED);
         let glow = lg(PINNED_GLOW);
+        // The one worn as the emoji status is beside the name already (`setupNewGifts`).
+        let view = self.info.views.get(&super::ProfileKey::of(peer));
+        let worn = view.and_then(|v| v.info.collectible.as_ref());
         let pinned: Vec<(&Gift, &Unique)> = (gifts.list.iter())
             .filter(|g| g.pinned)
             .filter_map(|g| Some((g, g.unique.as_ref()?)))
+            .filter(|(_, u)| worn.is_none_or(|worn| worn.slug != u.slug))
             .take(MAX_PINNED)
             .collect();
         // They stand in a random order, the same while the profile is open.

@@ -648,3 +648,5 @@
 - The color given to `custom_emoji::paint_still_in` loses its alpha: use `with_element_opacity`.
 - `render_service_reactions` draws reactions under service messages; whether one takes them is
   `MessagePerms.no_reactions`. Text beside a gift link's picture is narrowed by `narrow_width`.
+- Service messages are `MainView::service_text` (over `ui/info/words.rs`, whose links are underlined
+  while the mouse is over any of their words): don't put a service text into a plain `div`.

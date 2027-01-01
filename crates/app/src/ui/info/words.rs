@@ -2,6 +2,7 @@
 //! wrong), with bold pieces and links, centered or not, their lines alike in width
 //! when asked (`FlatLabel::setTryMakeSimilarLines`).
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{
@@ -130,6 +131,18 @@ fn words(texts: &[&str]) -> Vec<Vec<Word>> {
                     continue;
                 }
                 let line = lines.last_mut().expect("a line");
+                // Words from right to left are shaped together, for their order.
+                if !open
+                    && crate::rich_text::bidi::has_rtl(piece)
+                    && let Some((last, before)) = line.last_mut().and_then(|w| w.pieces.last_mut())
+                    && *last == run
+                    && crate::rich_text::bidi::has_rtl(before)
+                {
+                    before.push(' ');
+                    before.push_str(piece);
+                    open = true;
+                    continue;
+                }
                 for (i, part) in split_emoji(piece).into_iter().enumerate() {
                     if i == 0
                         && open
@@ -148,6 +161,55 @@ fn words(texts: &[&str]) -> Vec<Vec<Word>> {
         }
     }
     lines
+}
+
+/// A word wider than a line goes on over the next ones, broken at a space if it has one.
+fn broken(word: Word, room: f32, measure: &dyn Fn(usize, &str) -> f32) -> Vec<Word> {
+    let own: f32 = word.pieces.iter().map(|(run, t)| measure(*run, t)).sum();
+    if own <= room {
+        return vec![word];
+    }
+    let mut out = vec![Word {
+        pieces: Vec::new(),
+        glued: word.glued,
+    }];
+    let mut used = 0.;
+    for (run, text) in word.pieces {
+        let mut rest = text.as_str();
+        while !rest.is_empty() {
+            let ends = rest.char_indices().map(|(i, ch)| i + ch.len_utf8());
+            let fits = ends
+                .take_while(|end| used + measure(run, &rest[..*end]) <= room)
+                .last();
+            let end = match fits {
+                Some(end) if end == rest.len() => end,
+                Some(end) => rest[..end].rfind(' ').map_or(end, |i| i + 1),
+                // Not even a letter: it goes to a new line, and stays there anyway.
+                None if used > 0. => 0,
+                None => rest.chars().next().map_or(0, char::len_utf8),
+            };
+            let (part, left) = rest.split_at(end);
+            if !part.is_empty() {
+                used += measure(run, part);
+                let last = out.last_mut().expect("a word");
+                last.pieces.push((run, part.trim_end().to_string()));
+            }
+            rest = left;
+            if !rest.is_empty() {
+                used = 0.;
+                out.push(Word {
+                    pieces: Vec::new(),
+                    glued: true,
+                });
+            }
+        }
+    }
+    out
+}
+
+thread_local! {
+    /// The link under the mouse: its text and its run.
+    static OVER: RefCell<Option<(SharedString, usize)>> = const { RefCell::new(None) };
 }
 
 /// Fills lines of `room` with words, each its width and the space before it: how
@@ -234,14 +296,51 @@ fn custom(id: i64, width: f32) -> Div {
         )
 }
 
-/// The text as an element of the width `lines.room`.
-pub(in crate::ui) fn text(id: &'static str, runs: &[Run], lines: Lines, window: &Window) -> Div {
+fn space_width(size: f32, window: &Window) -> f32 {
+    text_width(window, "a a", size, FontWeight::NORMAL)
+        - text_width(window, "aa", size, FontWeight::NORMAL)
+}
+
+/// How wide the text is when nothing breaks its lines.
+pub(in crate::ui) fn natural_width(runs: &[Run], size: f32, window: &Window) -> f32 {
+    let space = space_width(size, window);
+    let texts: Vec<&str> = runs.iter().map(|r| r.text.as_str()).collect();
+    let own = |word: &Word| -> f32 {
+        let pieces = word.pieces.iter();
+        pieces
+            .map(|(run, t)| piece_width(window, t, size, &runs[*run]))
+            .sum()
+    };
+    (words(&texts).iter())
+        .map(|line| {
+            let each = line.iter().enumerate();
+            each.map(|(i, w)| own(w) + if i == 0 || w.glued { 0. } else { space })
+                .sum()
+        })
+        .fold(0., f32::max)
+}
+
+/// The text as an element of the width `lines.room`. A link is underlined while the
+/// mouse is over any of its words.
+pub(in crate::ui) fn text(
+    id: impl Into<SharedString>,
+    runs: &[Run],
+    lines: Lines,
+    window: &Window,
+) -> Div {
+    let id: SharedString = id.into();
     let size = lines.size;
-    let space = text_width(window, "a a", size, FontWeight::NORMAL)
-        - text_width(window, "aa", size, FontWeight::NORMAL);
+    let space = space_width(size, window);
+    let over = OVER.with_borrow(|o| o.as_ref().filter(|o| o.0 == id).map(|o| o.1));
+    // Where GPUI puts an underline.
+    let under = ((lines.height - 1.362 * size) / 2. + 1.25 * size).round();
     let texts: Vec<&str> = runs.iter().map(|r| r.text.as_str()).collect();
     let mut rows: Vec<Vec<Word>> = Vec::new();
+    let measure = |run: usize, t: &str| piece_width(window, t, size, &runs[run]);
     for paragraph in words(&texts) {
+        let paragraph: Vec<Word> = (paragraph.into_iter())
+            .flat_map(|word| broken(word, lines.room, &measure))
+            .collect();
         let widths: Vec<(f32, f32)> = (paragraph.iter())
             .map(|word| {
                 let own = (word.pieces.iter())
@@ -272,17 +371,34 @@ pub(in crate::ui) fn text(id: &'static str, runs: &[Run], lines: Lines, window: 
                 .w_full()
                 .flex()
                 .when(lines.centered, |d| d.justify_center())
-                .children(
+                .children({
+                    // A link's line goes on under the spaces between its words.
+                    let mut last = None;
                     (row.into_iter().enumerate())
                         .map(|(i, word)| {
                             let before = if i == 0 || word.glued { 0. } else { space };
+                            let first = word.pieces.first().map(|p| p.0);
+                            let joined = if first == last { before } else { 0. };
+                            last = word.pieces.last().map(|p| p.0);
                             let line = div().flex().flex_none().whitespace_nowrap();
                             line.ml(gpui::px(before)).children(
-                                (word.pieces.into_iter())
-                                    .map(|(run, text)| {
+                                (word.pieces.into_iter().enumerate())
+                                    .map(|(piece, (number, text))| {
                                         at += 1;
+                                        let whole = id.clone();
                                         let id: SharedString = format!("{id}-{at}").into();
-                                        let run = runs[run].clone();
+                                        let run = runs[number].clone();
+                                        let line = (over == Some(number) && run.click.is_some())
+                                            .then(|| {
+                                                let left = if piece == 0 { joined } else { 0. };
+                                                div()
+                                                    .absolute()
+                                                    .left(gpui::px(-left))
+                                                    .right_0()
+                                                    .top(px(under))
+                                                    .h(px(1.))
+                                                    .when_some(run.color, |d, color| d.bg(color))
+                                            });
                                         let own = piece_width(window, &text, size, &run);
                                         let sign = run.gem.filter(|_| text.starts_with(GEM));
                                         if let Some(emoji) =
@@ -296,13 +412,27 @@ pub(in crate::ui) fn text(id: &'static str, runs: &[Run], lines: Lines, window: 
                                         };
                                         div()
                                             .id(id)
+                                            .relative()
                                             .flex_none()
+                                            .children(line)
                                             .font_weight(weight(&run))
                                             .when_some(run.color, |d, color| d.text_color(color))
                                             .when_some(run.click, |d, click| {
-                                                d.cursor_pointer().on_click(move |_, window, cx| {
-                                                    click(window, cx)
-                                                })
+                                                d.cursor_pointer()
+                                                    .on_hover(move |on, window, _| {
+                                                        let link = (whole.clone(), number);
+                                                        OVER.with_borrow_mut(|over| {
+                                                            if *on {
+                                                                *over = Some(link);
+                                                            } else if over.as_ref() == Some(&link) {
+                                                                *over = None;
+                                                            }
+                                                        });
+                                                        window.refresh();
+                                                    })
+                                                    .on_click(move |_, window, cx| {
+                                                        click(window, cx)
+                                                    })
                                             })
                                             .map(|d| match sign {
                                                 Some(color) => {
@@ -322,8 +452,8 @@ pub(in crate::ui) fn text(id: &'static str, runs: &[Run], lines: Lines, window: 
                                     .collect::<Vec<_>>(),
                             )
                         })
-                        .collect::<Vec<_>>(),
-                )
+                        .collect::<Vec<_>>()
+                })
         }))
 }
 
@@ -338,6 +468,33 @@ mod tests {
         assert_eq!(got[0].len(), 3);
         assert_eq!(got[0][1].pieces, vec![(1, "Alice".into()), (2, ",".into())]);
         assert_eq!(got[1].len(), 2);
+    }
+
+    #[test]
+    fn long_words_break() {
+        let letters = |_: usize, t: &str| t.chars().count() as f32;
+        let word = |text: &str| Word {
+            pieces: vec![(0, text.into())],
+            glued: false,
+        };
+        let texts = |got: Vec<Word>| -> Vec<String> {
+            (got.into_iter().flat_map(|w| w.pieces))
+                .map(|p| p.1)
+                .collect()
+        };
+        assert_eq!(texts(broken(word("abc"), 4., &letters)), ["abc"]);
+        assert_eq!(
+            texts(broken(word("abcdefghij"), 4., &letters)),
+            ["abcd", "efgh", "ij"]
+        );
+        // Words from right to left stay one piece until there is no room.
+        let got = words(&["by \u{5d0}\u{5d1} \u{5d2}\u{5d3}"]);
+        assert_eq!(got[0].len(), 2);
+        let pair = got[0][1].pieces[0].1.clone();
+        assert_eq!(
+            texts(broken(word(&pair), 4., &letters)),
+            ["\u{5d0}\u{5d1}", "\u{5d2}\u{5d3}"]
+        );
     }
 
     #[test]

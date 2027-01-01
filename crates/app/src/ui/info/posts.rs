@@ -2,7 +2,7 @@
 //! stories themselves can't be opened yet.
 
 use std::cell::Cell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{AnyElement, Context, FontWeight};
 use gpui::{
@@ -262,9 +262,15 @@ impl MainView {
         let posts = self.info.posts.get(&of)?;
         let now = Instant::now();
         let ms = |t: Instant| (now - t).as_secs_f32() * 1000.;
-        let (at, stood, shown) = posts.moved.get().unwrap_or((offset, now, None));
         let gone = |stood: Instant| ms(stood) >= DATE_STAYS + DATE_MS;
-        let (stood, shown) = if (at - offset).abs() > 0.5 {
+        let (at, stood, shown) = posts.moved.get().unwrap_or((offset, now, None));
+        // Only once the stories are at the top: over them it has nothing to tell, and
+        // goes at once (`ListWidget::visibleTopBottomUpdated`).
+        let (stood, shown) = if offset <= 0. {
+            let leaves = now.checked_sub(Duration::from_millis(DATE_STAYS as u64));
+            let stood = leaves.map_or(stood, |t| stood.min(t));
+            (stood, shown.filter(|_| !gone(stood)))
+        } else if (at - offset).abs() > 0.5 {
             let shown = shown.filter(|_| !gone(stood)).unwrap_or(now);
             (now, Some(shown))
         } else {
