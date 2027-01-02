@@ -316,7 +316,8 @@ impl MainView {
                     logical(placed.w),
                     logical(placed.h),
                 ))),
-                titlebar: None,
+                // (Without one GPUI keeps a strip of every side for itself.)
+                titlebar: Some(Default::default()),
                 // Shown by `put`, without taking the focus.
                 focus: false,
                 show: false,
@@ -352,7 +353,9 @@ impl MainView {
             if let Ok(Some(hwnd)) = hwnd {
                 // (Not now: Windows' messages about it come back into the app.)
                 cx.spawn(async move |cx| {
-                    put(hwnd, placed);
+                    // (The first frame may have asked for another size.)
+                    let now = handle.update(cx, |pip, _, _| pip.placed);
+                    put(hwnd, now.unwrap_or(placed));
                     let _ = handle.update(cx, |_, window, cx| window.update_scale_factor(cx));
                 })
                 .detach();
@@ -1224,7 +1227,7 @@ fn prepare(window: &Window) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_NOACTIVATE,
+        GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_CAPTION, WS_EX_NOACTIVATE,
     };
     crate::tray_menu::no_frame(window);
     let Ok(RawWindowHandle::Win32(handle)) =
@@ -1234,6 +1237,9 @@ fn prepare(window: &Window) -> Option<isize> {
     };
     let hwnd = HWND(handle.hwnd.get() as *mut _);
     unsafe {
+        // (Windows gives every window a caption: without it the window is all ours.)
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_CAPTION.0 as isize));
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE.0 as isize);
     }
@@ -1245,13 +1251,13 @@ fn prepare(window: &Window) -> Option<isize> {
 fn put(hwnd: isize, r: Rect) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        HWND_TOPMOST, IsWindow, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
+        HWND_TOPMOST, IsWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
     };
     let hwnd = HWND(hwnd as *mut _);
     unsafe {
         // (It may be closed meanwhile.)
         if IsWindow(Some(hwnd)).as_bool() {
-            let flags = SWP_SHOWWINDOW | SWP_NOACTIVATE;
+            let flags = SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_FRAMECHANGED;
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), r.x, r.y, r.w, r.h, flags);
         }
     }
