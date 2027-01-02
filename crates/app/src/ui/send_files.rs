@@ -990,7 +990,7 @@ impl MainView {
             _ => false,
         };
         if block.len() > 1 && block.clone().all(media) && (b.way.group_files || slowmode) {
-            return column.child(self.render_album(b, block, window, cx));
+            return column.child(self.render_files_album(b, block, window, cx));
         }
         for i in block.clone() {
             column = column.child(match b.pictures[i].as_ref().filter(|_| media(i)) {
@@ -998,14 +998,16 @@ impl MainView {
                     let whole = block.len() > 1;
                     self.render_single(i, &b.files[i], picture, whole, window, cx)
                 }
-                None => self.render_file_row(i, &b.files[i], b.pictures[i].as_ref(), window, cx),
+                None => {
+                    self.render_attached_file(i, &b.files[i], b.pictures[i].as_ref(), window, cx)
+                }
             });
         }
         column
     }
 
     /// `AlbumPreview`.
-    fn render_album(
+    fn render_files_album(
         &self,
         b: &SendBox,
         block: std::ops::Range<usize>,
@@ -1084,7 +1086,7 @@ impl MainView {
             .into_any_element()
     }
 
-    /// `AttachControls` over a picture: its menu and the cross.
+    /// `AttachControls` over a picture: its menu and the cross (roundedBg is radialBg).
     fn render_controls(
         &self,
         i: usize,
@@ -1122,7 +1124,7 @@ impl MainView {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .child(icon(glyph, p.rounded_fg, window))
+                .child(icon(glyph, p.radial_fg, window))
         };
         Some(
             div()
@@ -1132,7 +1134,7 @@ impl MainView {
                 .w(gpx(cw))
                 .h(gpx(ch))
                 .rounded(gpx(cw.min(ch) / 2.))
-                .bg(c(p.rounded_bg))
+                .bg(c(p.radial_bg))
                 .flex()
                 .when(vertical, |d| d.flex_col())
                 .child(
@@ -1161,7 +1163,7 @@ impl MainView {
     }
 
     /// `SingleFilePreview`, `AlbumThumbnail::paintFile`.
-    fn render_file_row(
+    fn render_attached_file(
         &self,
         i: usize,
         file: &PreparedFile,
