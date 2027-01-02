@@ -82,8 +82,15 @@ player.ended(); player.error();       // dropping the player stops it
 
 ## The bar and the music
 
-- A voice message and a song are two players: a voice started while a song plays holds the song
-  (`hold_song`, `resume_song`), and it goes on after the voice. The bar shows the voice, else the song.
+- A voice message and a song are two players (`Options::group`: they don't pause each other, a video
+  pauses both). Who sounds and which bars there are is decided by `player/both.rs`, pure and tested;
+  `MainView::turn` is the only way to start, pause or end one of them: it applies the difference.
+- Without our setting, as the original: one bar, the voice's while there is one. Starting a voice
+  pauses the song (`resume`), resuming it doesn't; a song started over a voice sounds with it at
+  0.05 of its volume (`_suppressVolumeSong`, before the cube, 500 ms). Voice messages go by the same
+  volume as the music (`ComputeVolume`).
+- With "Separate bars for music and voice messages" (`app_settings::separate_players`) the music's bar
+  is the first of `Bar::lines`, the voice's the second. Without it the first is for whatever plays.
 - `ui/player/bar.rs` is the bar, `drops.rs` what opens under its buttons by the mouse, `panel.rs` the
   songs' list (`ListId::Player` of `media_list.rs`, so its rows, menus and downloads are shared).
 - `drops_tick` runs before every frame and decides by `over_button` / `over_drop` and the time what
@@ -109,3 +116,10 @@ player.ended(); player.error();       // dropping the player stops it
   общий список.
 - 02.01.2027. Громкость, скорости, повтор и порядок песен хранятся в `devices.txt`, общие для всех
   аккаунтов, как в оригинале.
+- 02.01.2027. Настройка «Separate bars for music and voice messages» (просьба пользователя, по
+  умолчанию выключена). В оригинале панель одна: голосовое закрывает музыку, и до неё не добраться,
+  пока его не закрыть, а песня, включённая поверх голосового, звучит вместе с ним почти неслышно.
+  Правила с настройкой: музыка сверху, голосовое под ней; звучит что-то одно; включённое ставит
+  другое на паузу, и его панель остаётся на своём месте. Закрытое или дослушанное голосовое
+  возвращает музыку, только если само её остановило; закрытая музыка голосовое не возобновляет.
+  Переключение настройки ничего не включает: если звучали оба, песня встаёт на паузу.
