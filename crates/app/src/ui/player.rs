@@ -168,7 +168,12 @@ struct Playing {
 
 enum Sound {
     /// Its file was asked for.
-    Asked { from: f64, paused: bool },
+    Asked {
+        from: f64,
+        paused: bool,
+        /// `tdr_audio::lone_starts` of then: a video that began meanwhile isn't interrupted.
+        since: u64,
+    },
     Playing {
         player: Player,
         file: Arc<StreamFile>,
@@ -227,7 +232,10 @@ impl Playing {
             self.waiting = None;
         }
         match &mut self.sound {
-            Sound::Asked { paused, .. } => *paused = pause,
+            Sound::Asked { paused, since, .. } => {
+                *paused = pause;
+                *since = tdr_audio::lone_starts();
+            }
             Sound::Playing { player, .. } if pause => player.pause(),
             Sound::Playing { player, .. } => player.play(),
         }
@@ -893,6 +901,7 @@ impl MainView {
             sound: Sound::Asked {
                 from,
                 paused: false,
+                since: tdr_audio::lone_starts(),
             },
             pictures: None,
             hover: None,
@@ -1092,9 +1101,15 @@ impl MainView {
     ) {
         let (wake, beside) = (self.player.wake.clone(), self.player.beside());
         for playing in self.players_of(account, key) {
-            let Sound::Asked { from, paused } = playing.sound else {
+            let Sound::Asked {
+                from,
+                paused,
+                since,
+            } = playing.sound
+            else {
                 continue;
             };
+            let paused = paused || since != tdr_audio::lone_starts();
             let options = playing.options((from, paused), wake.clone(), beside);
             playing.show_pictures(file);
             playing.sound = Sound::Playing {
@@ -1170,6 +1185,7 @@ impl MainView {
                     playing.sound = Sound::Asked {
                         from: player.position().as_secs_f64(),
                         paused: player.paused(),
+                        since: tdr_audio::lone_starts(),
                     };
                 }
                 Some(error) if Self::round_is_silent(playing, &error).is_some() => {

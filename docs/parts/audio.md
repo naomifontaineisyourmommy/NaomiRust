@@ -133,6 +133,14 @@ player.ended(); player.error();       // dropping the player stops it
   (`data/positions.txt`: account, document, seconds). Kept at every pause, change and close, and every
   10 seconds while it plays.
 
+## A video of the viewer and the player
+
+- The viewer's film is an exclusive player without a group: its start pauses both the song and the voice
+  message, in both modes (`OverlayWidget::playbackPauseMusic`). Like the original's `Instance::pause`, this
+  leaves `resume_song` as it was: a voice message resumed and ended afterwards still brings its song back.
+  Nothing resumes by itself when the viewer is closed.
+- A track whose file is still awaited must not start over a video begun meanwhile: `tdr_audio::lone_starts`.
+
 ## Решения
 
 - 02.01.2027. Отдельный крейт, а не `tdr-devices`: ему нужны декодеры, и он собирается без GPUI.

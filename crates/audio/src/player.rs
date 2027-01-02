@@ -3,7 +3,7 @@
 //! and keeps the clock by what the device has really played.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -209,10 +209,22 @@ impl Shared {
 /// The exclusive players that sound: one, or those of one group.
 static ACTIVE: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 
+/// How many times an exclusive player outside of any group began to sound.
+static LONE_STARTS: AtomicU64 = AtomicU64::new(0);
+
+/// Changes when an exclusive player outside of any group begins to sound: whoever waits
+/// for a file to play learns by it that another sound began meanwhile.
+pub fn lone_starts() -> u64 {
+    LONE_STARTS.load(Ordering::Relaxed)
+}
+
 /// Pauses the other exclusive players.
 fn take_over(shared: &Arc<Shared>) {
     if !shared.exclusive {
         return;
+    }
+    if shared.group == 0 {
+        LONE_STARTS.fetch_add(1, Ordering::Relaxed);
     }
     let mut others = Vec::new();
     {
