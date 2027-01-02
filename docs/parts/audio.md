@@ -1,0 +1,68 @@
+# Sound: playing voice messages, music and videos
+
+`crates/audio` (`tdr-audio`): `decoder.rs`, `player.rs`, `stretch.rs`, `wasapi.rs`.
+
+## The interface
+
+```rust
+let player = tdr_audio::Player::file(source, tdr_audio::Options {
+    from, paused, volume, speed,      // volume 0..1 as the user sees it, its cube is heard
+    at_least: Some(video_length),     // the clock runs on in silence when the sound is shorter
+    exclusive: true,                  // starting it pauses the other exclusive player
+    on_change: Some(Box::new(..)),    // wakes the UI; any thread, don't call the player from it
+    ..Default::default()
+});
+player.play(); player.pause(); player.seek(to); player.set_volume(v); player.set_speed(s);
+player.position();                    // heard now, smooth: show the frame of this moment
+player.duration(); player.paused(); player.interrupted(); player.buffering();
+player.ended(); player.error();       // dropping the player stops it
+```
+
+- No call blocks: reading and decoding have a thread of their own, the device another.
+- `source: Arc<dyn tdr_audio::Source>`: `size`, `read_at(offset, buf, cancel)` and
+  `is_complete`. `Vec<u8>` is one. For a download implement it for `stream::StreamFile`
+  (in the app, not in `tdr-audio`) over `StreamFile::read`, passing `cancel` on: a seek and
+  a drop give up a waiting read by it.
+- Decoded samples of one's own: `Player::sound(impl Sound)` (`rate`, `duration`, `read` with the
+  moment of its first frame, `seek`). A video without a sound track: `Silence::new(length)`, so
+  the pictures always go by the same clock. `Player::file` fails with "no sound" for such a file.
+
+### A video by this clock
+
+- Show the picture with the latest time `<= position()`. Don't count time yourself: `position`
+  stands while paused or `buffering()`, moves by the speed, jumps at once on `seek`.
+- Pictures late (decoding, download): `pause()` and `play()` again when they are there.
+- `seek` both: the player to the moment wanted, the picture reader to the keyframe before it,
+  dropping pictures earlier than `position()`.
+- `ended()` comes at `at_least` when the sound is shorter. `play()` after the end starts anew.
+- The sound's demuxer reads the same MP4 on its own and, as packets lie in the file, its
+  pictures' bytes too: two readers of one `StreamFile`, about 1.5 s apart.
+
+## What to know
+
+- `tdr_audio::set_output(Output::Device(id))`: the choice of `device_settings`, for everybody and at
+  once for what plays. `DEFAULT_ID` follows the system's default device (looked at once a second).
+  A lost device goes on from the last heard moment on another one, or silently until there is one.
+- `Output::Silent` plays nowhere at the right pace: the demo (`device_settings` chooses it) and tests
+  (`Options::output`). Other systems than Windows have only it.
+- The stream is opened at the sound's own rate (`AUTOCONVERTPCM`): Windows resamples. Volume is the
+  stream's (`IAudioStreamVolume`), heard within 10 ms; speed within the device's 150 ms.
+- The position comes from `IAudioClock` with its `QueryPerformanceCounter` moment, mapped back
+  through the runs of frames given at each speed. Frames stay in the buffer until heard.
+- Formats: Ogg (Opus, Vorbis), MP3, MP4 (AAC, ALAC), ADTS, FLAC, WAV through symphonia; Opus
+  by `opus-rs`; AAC symphonia refuses (HE-AAC, over two channels) by Media Foundation (`aac.rs`).
+- symphonia doesn't apply MP4 edit lists (an AAC encoder's 20-50 ms of delay): `edits.rs` does.
+- An MP3 is sought exactly once it is whole, before that by its average bitrate.
+- A seek starts 0.2 s earlier (`WARM_UP`) and the player drops it: the first packets after a jump
+  decode wrongly in MP3, Opus and AAC.
+- Speed is WSOLA (`stretch.rs`), as FFmpeg's `atempo`; 0.5 to 2.5 as `Media::kSpeedMin/Max`.
+- Tests have made-up tones in `crates/audio/tests/data` (440 Hz, from the first second 880 Hz).
+  `cargo test -p tdr-audio -- --ignored speakers` measures the clock on the real speakers,
+  practically mute.
+- `tdr_devices::Player` remains for listening to a paused recording (`record.rs`).
+
+## Решения
+
+- 02.01.2027. Отдельный крейт, а не `tdr-devices`: ему нужны декодеры, и он собирается без GPUI.
+- 02.01.2027. Затухание у паузы 12 мс, нарастание после неё и после перемотки 40 мс. В оригинале по
+  500 мс: с ними звук видео отставал бы от остановленной картинки.

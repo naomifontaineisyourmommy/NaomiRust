@@ -23,6 +23,7 @@ tdr-math.workspace = true
 tdr-webm.workspace = true
 tdr-speech.workspace = true
 tdr-devices.workspace = true
+tdr-audio.workspace = true
 tdr-voice.workspace = true
 gpui = "0.2.2"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros"] }
