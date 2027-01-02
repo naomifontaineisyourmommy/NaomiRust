@@ -69,3 +69,4 @@ Read before any UI work.
 - `.occlude()` takes the mouse wheel too: what lies over a message uses `block_mouse_except_scroll()`, or the
   history stops scrolling under the mouse.
 - A `deferred` element loses the list's mask: `InList` in `ui/corner_reaction.rs` gives it back.
+  It is also drawn over the layers: what the chat defers must not be there while `layers.any()` (`tick_corner`).
