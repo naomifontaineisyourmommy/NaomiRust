@@ -1,5 +1,6 @@
 """GitHub's checks and builds of a pushed commit (`.github/workflows/ci.yml`).
 
+    python scripts/ci.py check [commit]  waits for clippy alone (the quickest), prints its errors
     python scripts/ci.py wait [commit]   waits for every job, prints the errors of failed ones
     python scripts/ci.py exe [commit]    waits for the client alone and puts it in target/release
     python scripts/ci.py pdb [commit]    the same for its symbols (names in a crash.log)
@@ -175,17 +176,17 @@ def fetch(run, what):
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    if len(sys.argv) not in (2, 3) or sys.argv[1] not in ("wait", *FILES):
+    if len(sys.argv) not in (2, 3) or sys.argv[1] not in ("check", "wait", *FILES):
         sys.exit(__doc__)
     commit = out("git", "rev-parse", sys.argv[2] if len(sys.argv) == 3 else "HEAD").strip()
-    only_client = sys.argv[1] in FILES
-    run, jobs = wait(commit, lambda name: name == "client" or not only_client)
+    only = {"check": "check", "wait": None}.get(sys.argv[1], "client")
+    run, jobs = wait(commit, lambda name: only in (None, name))
     bad = [job for job in jobs if job["conclusion"] != "success"]
     for job in bad:
         show_errors(run, job)
     if bad:
         sys.exit(1)
-    if only_client:
+    if only == "client":
         fetch(run, sys.argv[1])
 
 
