@@ -81,10 +81,9 @@ pub struct Track {
 }
 
 impl Track {
-    /// A round video, or a message to be played once, ends the row (`jumpByItem` refuses
-    /// the latter; round videos play with their sound from the next stage on).
+    /// A message to be played once ends the row (`jumpByItem` refuses it).
     fn playable(&self) -> bool {
-        self.doc.kind != DocKind::Round && !self.doc.once
+        !self.doc.once
     }
 }
 

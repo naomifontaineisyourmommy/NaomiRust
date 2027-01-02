@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Bounds, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Pixels, RenderImage, StatefulInteractiveElement, Styled, Window, canvas, div,
@@ -268,16 +269,16 @@ impl MainView {
         } else {
             (p.msg_in_bg, p.msg_in_date_fg)
         };
+        let round = doc.kind == tdr_data::media::DocKind::Round;
         let bubble = div()
             .absolute()
             .left(gpui::px(x))
             .top(gpui::px(y))
             .w(gpui::px(w))
             .h(gpui::px(h))
-            .rounded(px(RADIUS))
-            .bg(c(bubble_bg))
+            .when(!round, |d| d.rounded(px(RADIUS)).bg(c(bubble_bg)))
             .child(self.render_once_voice(doc, (place.peer, place.id), (w, h), item.out, window))
-            .child(
+            .children((!round).then(|| {
                 div()
                     .absolute()
                     .right(px(DATE_RIGHT))
@@ -285,8 +286,8 @@ impl MainView {
                     .text_size(scale::font(DATE_FONT).size)
                     .line_height(scale::font(DATE_FONT).line_height())
                     .text_color(c(date_fg))
-                    .child(item.time.clone()),
-            );
+                    .child(item.time.clone())
+            }));
 
         // The button under it, at the window's bottom.
         let label = if item.out {
@@ -324,6 +325,8 @@ impl MainView {
             let name = self.chat_item(place.peer).map_or("", |d| d.name.as_str());
             let name = name.split_whitespace().next().unwrap_or("the user");
             format!("This message will disappear after {name} plays it once.")
+        } else if round {
+            "This video message can only be played once.".to_string()
         } else {
             "This voice message can only be played once.".to_string()
         };

@@ -2,15 +2,19 @@
 //! `HistoryView::Document`): play and pause in the bubble and in the lists, the waveform
 //! with seeking by it, the blobs around the button, "listened", what plays next. A message
 //! to be played once plays in its own layer (`once`); the bar over the chat is in `bar`,
-//! what opens from it in `drops`, the songs' list in `panel`.
+//! what opens from it in `drops`, the songs' list in `panel`, round videos in `round` and
+//! `float`, their pictures in `pictures`.
 //!
 //! What plays outlives the window's view: another account's view takes it over
 //! (`player_take`, `player_adopt`), with the account it is from.
 
 mod bar;
 mod drops;
+mod float;
 mod once;
 mod panel;
+mod pictures;
+mod round;
 
 pub(super) use once::{burning, flame};
 
@@ -68,6 +72,8 @@ pub(crate) enum PlayerLayer {
     Once,
 }
 
+type Wake = Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>;
+
 #[derive(Default)]
 pub(crate) struct PlayerUi {
     /// The account of the view.
@@ -84,8 +90,10 @@ pub(crate) struct PlayerUi {
     /// The layer of a message played once stays while it fades out.
     once: Option<once::Once>,
     bar: bar::Bar,
+    rounds: round::Rounds,
+    float: float::Float,
     /// Wakes the view the player is in now.
-    wake: Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>,
+    wake: Wake,
 }
 
 impl PlayerUi {
@@ -136,6 +144,8 @@ struct Playing {
     track: Track,
     queue: Queue,
     sound: Sound,
+    /// Of a round video.
+    pictures: Option<Rc<RefCell<pictures::Pictures>>>,
     /// The place in the waveform under the mouse, and the one it holds, 0..1.
     hover: Option<f32>,
     seeking: Option<f32>,
@@ -250,6 +260,24 @@ impl Playing {
             (self.boost).unwrap_or_else(|| settings::speed(self.kind))
         } else {
             1.
+        }
+    }
+
+    /// The player's threads wake the view it is in by then.
+    fn options(&self, (from, paused): (f64, bool), wake: Wake, beside: f32) -> Options {
+        Options {
+            from: Duration::from_secs_f64(from.max(0.)),
+            paused,
+            volume: self.volume(beside),
+            group: PLAYER_GROUP,
+            speed: self.speed(),
+            on_change: Some(Box::new(move || {
+                let view = wake.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(view) = &*view {
+                    let _ = view.send(());
+                }
+            })),
+            ..Options::default()
         }
     }
 
@@ -847,6 +875,7 @@ impl MainView {
                 from: 0.,
                 paused: false,
             },
+            pictures: None,
             hover: None,
             seeking: None,
             painted: Default::default(),
@@ -1046,22 +1075,8 @@ impl MainView {
             let Sound::Asked { from, paused } = playing.sound else {
                 continue;
             };
-            // The player's threads wake the view it is in by then.
-            let wake = wake.clone();
-            let options = Options {
-                from: Duration::from_secs_f64(from.max(0.)),
-                paused,
-                volume: playing.volume(beside),
-                group: PLAYER_GROUP,
-                speed: playing.speed(),
-                on_change: Some(Box::new(move || {
-                    let view = wake.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(view) = &*view {
-                        let _ = view.send(());
-                    }
-                })),
-                ..Options::default()
-            };
+            let options = playing.options((from, paused), wake.clone(), beside);
+            playing.show_pictures(file);
             playing.sound = Sound::Playing {
                 player: Player::file(file.clone(), options),
                 file: file.clone(),
@@ -1095,6 +1110,7 @@ impl MainView {
         self.player = player;
         self.player.account = account;
         self.player.bar.moved();
+        self.rounds_moved();
         self.panel_changed();
         if let Some(open) = self.player.bar.open_message.take() {
             self.text_ui.pending_open = Some((open.0, Some(open.1)));
@@ -1111,6 +1127,7 @@ impl MainView {
 
     fn player_changed(&mut self, cx: &mut Context<Self>) {
         cx.notify();
+        let (wake, beside) = (self.player.wake.clone(), self.player.beside());
         for kind in [Kind::Voice, Kind::Song] {
             let Some(playing) = self.slot(kind) else {
                 continue;
@@ -1132,6 +1149,15 @@ impl MainView {
                     playing.sound = Sound::Asked {
                         from: player.position().as_secs_f64(),
                         paused: player.paused(),
+                    };
+                }
+                Some(error) if Self::round_is_silent(playing, &error).is_some() => {
+                    let length = Self::round_is_silent(playing, &error).unwrap_or_default();
+                    let now = (player.position().as_secs_f64(), player.paused());
+                    let options = playing.options(now, wake.clone(), beside);
+                    playing.sound = Sound::Playing {
+                        player: Player::sound(tdr_audio::Silence::new(length), options),
+                        file: file.clone(),
                     };
                 }
                 Some(error) => {
@@ -1210,6 +1236,7 @@ impl MainView {
         {
             // The mouse let it go out of sight.
             voice.hover = None;
+            self.player.rounds.press_gone();
             if voice.seeking.take().is_some() {
                 self.pause(Kind::Voice, false);
             }
@@ -1224,6 +1251,8 @@ impl MainView {
             self.player_tuned();
             crate::repaint::always_after_ms(FRAME_MS);
         }
+        self.rounds_tick(window);
+        self.float_tick(window);
         self.drops_tick(window, cx);
     }
 }

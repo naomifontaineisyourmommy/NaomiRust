@@ -828,7 +828,13 @@ impl MainView {
         });
         // Without a bubble the media has its own size (`UnwrappedMedia`).
         let bubbleless_size = plan.as_ref().filter(|_| bubbleless).map(|p| {
-            let (w, h) = self.bubbleless_size(p, chat_width - lg(reserved));
+            let (w, h) = match (p, pane.peer) {
+                (media::Plan::Round(_), Some(peer)) if pane.live => {
+                    let side = self.round_side((peer, item.id), chat_width - lg(reserved));
+                    (side, side)
+                }
+                _ => self.bubbleless_size(p, chat_width - lg(reserved)),
+            };
             // `UnwrappedMedia::countCurrentSize`: on the right side the
             // time goes under small content.
             if right_side && p.unwrapped() {
