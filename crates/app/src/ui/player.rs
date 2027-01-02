@@ -30,13 +30,14 @@ use tdr_data::tdr_storage::PeerKey;
 use tdr_theme::Color;
 use tokio::sync::mpsc;
 
-use super::MainView;
 use super::layers::LayerBox;
 use super::media_list::MediaRow;
 use super::record_bar::{Blob, Blobs, sk_color};
 use super::scrolling::Area;
+use super::{Fade, MainView};
 use crate::bridge::player::{Answer, Page, Place, Request};
 use crate::bridge::{Command, MessageItem, Update};
+use crate::player::both::{Both, State};
 use crate::player::{
     Go, Kind, Queue, Repeat, Track, document, played_text, settings, speed_changes,
 };
@@ -52,6 +53,11 @@ const BLOB_ALPHA: f32 = 0.25;
 const BLOB_MAX_SPEED: f32 = 2.5;
 const BLOB_IDLE: f32 = 0.45;
 const BLOB_MAX_RADIUS: f32 = 29.;
+/// `kSuppressRatioSong`, `kFadeDuration`.
+const BESIDE: f32 = 0.05;
+const BESIDE_FADE: Duration = Duration::from_millis(500);
+/// A song and a voice message pause what else sounds, but not each other.
+const PLAYER_GROUP: u32 = 1;
 /// `kScrollToVoiceAfterScrolledMs`.
 const AFTER_SCROLLED: Duration = Duration::from_secs(1);
 
@@ -70,11 +76,22 @@ pub(crate) struct PlayerUi {
     song: Option<Playing>,
     /// The song goes on when the voice message ends (`resumeOnVoiceEnd`).
     resume_song: bool,
+    /// The one that sounded last.
+    last: Option<Kind>,
+    /// How loud a song is beside a voice message (`_suppressVolumeSong`).
+    beside: Option<Fade>,
+    beside_heard: f32,
     /// The layer of a message played once stays while it fades out.
     once: Option<once::Once>,
     bar: bar::Bar,
     /// Wakes the view the player is in now.
     wake: Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>,
+}
+
+impl PlayerUi {
+    fn beside(&self) -> f32 {
+        self.beside.as_ref().map_or(1., Fade::value)
+    }
 }
 
 /// Where a row of songs or voice messages is.
@@ -209,11 +226,23 @@ impl Playing {
         }
     }
 
-    fn volume(&self) -> f64 {
-        match self.kind {
-            Kind::Song => f64::from(settings::volume()),
-            Kind::Voice => 1.,
+    fn state(&self) -> State {
+        if self.stopped() {
+            State::Stopped
+        } else if self.paused() {
+            State::Paused
+        } else {
+            State::Runs
         }
+    }
+
+    /// (`ComputeVolume`: voice messages go by the same volume.)
+    fn volume(&self, beside: f32) -> f64 {
+        let volume = settings::volume();
+        f64::from(match self.kind {
+            Kind::Song => volume * beside,
+            Kind::Voice => volume,
+        })
     }
 
     fn speed(&self) -> f64 {
@@ -511,11 +540,8 @@ impl MainView {
 
     /// `Instance::startSeeking`: silent while the mouse holds it.
     fn seek_start(&mut self, kind: Kind, at: f32, cx: &mut Context<Self>) {
-        if kind == Kind::Song {
-            self.player.resume_song = false;
-        }
+        self.pause(kind, true);
         if let Some(playing) = self.slot(kind) {
-            playing.set_paused(true);
             playing.seeking = Some(at);
             cx.notify();
         }
@@ -534,20 +560,54 @@ impl MainView {
         cx.notify();
     }
 
-    fn pause(&mut self, kind: Kind, pause: bool) {
-        match kind {
-            Kind::Voice if !pause => self.hold_song(),
-            Kind::Voice => {}
-            Kind::Song => {
-                self.player.resume_song = false;
-                if !pause {
-                    self.player.voice = None;
+    /// The song and the voice message as they are now.
+    fn both(&self) -> Both {
+        let state = |p: &Option<Playing>| p.as_ref().map_or(State::Gone, Playing::state);
+        Both {
+            separate: crate::app_settings::separate_players(),
+            voice: state(&self.player.voice),
+            song: state(&self.player.song),
+            resume: self.player.resume_song,
+            last: self.player.last.unwrap_or(Kind::Song),
+        }
+    }
+
+    /// Changes who sounds. What starts anew is left to `start`.
+    fn turn(&mut self, starts: Option<Kind>, change: impl FnOnce(&mut Both)) {
+        let was = self.both();
+        let mut both = was;
+        change(&mut both);
+        for kind in [Kind::Voice, Kind::Song] {
+            let (from, to) = (was.of(kind), both.of(kind));
+            if from == to || starts == Some(kind) {
+                continue;
+            }
+            let slot = self.slot(kind);
+            match to {
+                State::Gone => *slot = None,
+                State::Paused | State::Runs => {
+                    if let Some(playing) = slot {
+                        playing.set_paused(to == State::Paused);
+                    }
                 }
+                State::Stopped => {}
             }
         }
-        if let Some(playing) = self.slot(kind) {
-            playing.set_paused(pause);
+        self.player.resume_song = both.resume;
+        self.player.last = Some(both.last);
+        if was.song != State::Gone && both.song == State::Gone {
+            self.panel_changed();
         }
+    }
+
+    fn pause(&mut self, kind: Kind, pause: bool) {
+        self.turn(None, |both| {
+            if pause {
+                both.pause(kind);
+            } else {
+                both.play(kind);
+            }
+        });
     }
 
     /// `Instance::playPause(type)`.
@@ -557,35 +617,22 @@ impl MainView {
         cx.notify();
     }
 
-    /// A voice message silences the song (`pauseSongForVoice`).
-    fn hold_song(&mut self) {
-        if let Some(song) = self.player.song.as_mut().filter(|s| s.runs()) {
-            song.set_paused(true);
-            self.player.resume_song = true;
-        }
-    }
-
-    /// The voice message is over: the song goes on.
+    /// The voice message is over: the song may go on.
     fn voice_stopped(&mut self) {
-        self.player.voice = None;
-        if std::mem::take(&mut self.player.resume_song)
-            && let Some(song) = &mut self.player.song
-        {
-            song.set_paused(false);
-        }
+        self.turn(None, |both| both.over(Kind::Voice));
     }
 
-    /// `Widget::stopAndClose`: under a voice message the song may go on.
-    fn player_close(&mut self, cx: &mut Context<Self>) {
+    /// The bar with `kind` in it is closed.
+    fn player_close(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        self.turn(None, |both| both.close(kind));
         cx.notify();
-        let under = self.player.song.as_ref().is_some_and(|s| !s.stopped());
-        if self.player.voice.is_some() && under {
-            self.voice_stopped();
-        } else {
-            self.player.voice = None;
-            self.player.song = None;
-            self.player.resume_song = false;
-        }
+    }
+
+    /// Our setting was changed.
+    pub(super) fn separate_players(&mut self, separate: bool) {
+        self.turn(None, |both| both.switch(separate));
+        crate::app_settings::set_separate_players(separate);
+        self.player.bar.switched();
     }
 
     /// Whose voice message it is (`FormatVoiceName`).
@@ -767,13 +814,7 @@ impl MainView {
         let Some(kind) = Kind::of(&track.doc) else {
             return;
         };
-        match kind {
-            Kind::Voice => self.hold_song(),
-            Kind::Song => {
-                self.player.voice = None;
-                self.player.resume_song = false;
-            }
-        }
+        self.turn(Some(kind), |both| both.start(kind));
         if let List::Chat { .. } = origin.list {
             queue.merge(self.loaded_tracks(&origin, kind));
             queue.merge([track.clone()]);
@@ -912,11 +953,14 @@ impl MainView {
             self.start(playing.origin, track, playing.queue);
             return;
         }
-        let over = go == Go::End && kind == Kind::Voice && playing.stopped();
+        let over = go == Go::End && playing.stopped();
         playing.waiting = (go == Go::Wait).then_some(forward);
         *self.slot(kind) = Some(playing);
         if over {
-            self.voice_stopped();
+            self.turn(None, |both| match kind {
+                Kind::Voice => both.over(kind),
+                Kind::Song => both.songs_ended(),
+            });
         } else if go == Go::Wait {
             self.ask_more(kind);
         }
@@ -977,7 +1021,7 @@ impl MainView {
     fn player_failed(&mut self, kind: Kind) {
         match kind {
             Kind::Voice => self.voice_stopped(),
-            Kind::Song => self.player.song = None,
+            Kind::Song => self.turn(None, |both| both.over(Kind::Song)),
         }
     }
 
@@ -997,7 +1041,7 @@ impl MainView {
         file: &Arc<StreamFile>,
         cx: &mut Context<Self>,
     ) {
-        let wake = self.player.wake.clone();
+        let (wake, beside) = (self.player.wake.clone(), self.player.beside());
         for playing in self.playing_file(account, key) {
             let Sound::Asked { from, paused } = playing.sound else {
                 continue;
@@ -1007,7 +1051,8 @@ impl MainView {
             let options = Options {
                 from: Duration::from_secs_f64(from.max(0.)),
                 paused,
-                volume: playing.volume(),
+                volume: playing.volume(beside),
+                group: PLAYER_GROUP,
                 speed: playing.speed(),
                 on_change: Some(Box::new(move || {
                     let view = wake.lock().unwrap_or_else(|e| e.into_inner());
@@ -1032,7 +1077,7 @@ impl MainView {
             .flatten()
         {
             if let Sound::Playing { player, .. } = &playing.sound {
-                player.set_volume(playing.volume());
+                player.set_volume(playing.volume(self.player.beside()));
                 player.set_speed(playing.speed());
             }
         }
@@ -1104,7 +1149,7 @@ impl MainView {
         if playing.track.doc.once {
             self.voice_stopped();
         } else if settings::rules(kind).repeat == Repeat::One {
-            playing.set_paused(false);
+            self.pause(kind, false);
         } else {
             self.step(kind, true, cx);
         }
@@ -1165,8 +1210,18 @@ impl MainView {
             // The mouse let it go out of sight.
             voice.hover = None;
             if voice.seeking.take().is_some() {
-                voice.set_paused(false);
+                self.pause(Kind::Voice, false);
             }
+        }
+        // `Fader`: a song beside a voice message is hardly heard.
+        let quiet = self.both().quiet_song();
+        let to = if quiet { BESIDE } else { 1. };
+        let fade = (self.player.beside).get_or_insert_with(|| Fade::new(to, BESIDE_FADE));
+        fade.set(to);
+        let beside = fade.value();
+        if beside != std::mem::replace(&mut self.player.beside_heard, beside) {
+            self.player_tuned();
+            crate::repaint::always_after_ms(FRAME_MS);
         }
         self.drops_tick(window, cx);
     }

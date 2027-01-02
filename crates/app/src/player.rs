@@ -7,6 +7,7 @@ use tdr_data::media::{DocKind, DocRef, MediaView};
 
 use crate::bridge::MessageItem;
 
+pub mod both;
 pub mod settings;
 
 /// `Instance::validateShuffleData`: so many songs are shuffled.

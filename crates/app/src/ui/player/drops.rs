@@ -72,11 +72,32 @@ const SPEEDS: [(f64, &str, Icon); 6] = [
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Drop {
-    Volume,
+    Volume(Kind),
     Order,
-    Speed,
+    Speed(Kind),
     /// The songs, from the name of the one played.
     List,
+}
+
+impl Drop {
+    fn index(self) -> usize {
+        match self {
+            Self::List => 0,
+            Self::Order => 1,
+            Self::Volume(Kind::Song) => 2,
+            Self::Volume(Kind::Voice) => 3,
+            Self::Speed(Kind::Song) => 4,
+            Self::Speed(Kind::Voice) => 5,
+        }
+    }
+
+    /// Whose bar it is of.
+    fn kind(self) -> Kind {
+        match self {
+            Self::List | Self::Order => Kind::Song,
+            Self::Volume(kind) | Self::Speed(kind) => kind,
+        }
+    }
 }
 
 struct Open {
@@ -88,6 +109,7 @@ struct Open {
 
 /// The button of the speed is held.
 struct Hold {
+    kind: Kind,
     since: Instant,
     x: f32,
     speed: Option<f64>,
@@ -105,12 +127,14 @@ pub(super) struct Drops {
     soon: Option<Instant>,
     /// The mouse over the name.
     pub list_x: f32,
-    places: [Rc<Cell<Bounds<Pixels>>>; 4],
+    places: [Rc<Cell<Bounds<Pixels>>>; 6],
     hold: Option<Hold>,
     /// The press of the button was a hold: no click.
     held: bool,
     /// The speed under the slider and when it is taken.
     sliding: Option<(f64, Instant)>,
+    /// Whose speed that is.
+    slides: Option<Kind>,
     slider_w: Cell<f32>,
     pub panel: Panel,
 }
@@ -118,6 +142,11 @@ pub(super) struct Drops {
 impl Drops {
     pub fn open(&self) -> Option<Drop> {
         self.open.as_ref().map(|o| o.which)
+    }
+
+    /// Something is open from the bar with `kind`.
+    pub fn open_of(&self, kind: Kind) -> bool {
+        self.open().is_some_and(|which| which.kind() == kind)
     }
 
     pub fn over(&self, which: Drop) -> bool {
@@ -181,14 +210,14 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
-            .id(("player-drops-from", which as usize))
+            .id(("player-drops-from", which.index()))
             .relative()
             .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                 this.drop_hovered(which, *over, 0., cx);
             }))
             .child(button)
             .child(bounds_of(
-                self.player.bar.drops.places[which as usize].clone(),
+                self.player.bar.drops.places[which.index()].clone(),
             ))
             .into_any_element()
     }
@@ -198,28 +227,28 @@ impl MainView {
         self.boost_tick(cx);
         let now = Instant::now();
         let layer = self.layers.any();
-        let (song, speed) = self.in_bar().map_or((false, false), |p| {
-            (p.kind == Kind::Song, speed_changes(&p.track.doc))
-        });
-        let there = self.in_bar().is_some() && !layer;
+        let there = |kind: Kind| self.in_bar(kind).filter(|_| !layer);
+        let (song, voice) = (there(Kind::Song).is_some(), there(Kind::Voice).is_some());
+        let speed = |kind| there(kind).is_some_and(|p| speed_changes(&p.track.doc));
+        let (song_speed, voice_speed) = (speed(Kind::Song), speed(Kind::Voice));
         let songs = self.player.bar.drops.panel.len() > 1;
-        let can = |which: Drop| {
-            there
-                && match which {
-                    Drop::Volume => true,
-                    Drop::Order => song,
-                    Drop::Speed => speed,
-                    Drop::List => song && songs,
-                }
+        let can = |which: Drop| match which {
+            Drop::Volume(Kind::Song) | Drop::Order => song,
+            Drop::Volume(Kind::Voice) => voice,
+            Drop::Speed(Kind::Song) => song_speed,
+            Drop::Speed(Kind::Voice) => voice_speed,
+            Drop::List => song && songs,
         };
         let held = self.player.bar.held;
         let drops = &mut self.player.bar.drops;
-        if let Some((speed, at)) = drops.sliding
-            && now >= at
-        {
-            // Held still: taken already.
-            drops.sliding = Some((speed, now + SETTLE));
-            self.take_speed(speed);
+        if let (Some((speed, at)), Some(kind)) = (drops.sliding, drops.slides) {
+            if now >= at {
+                // Held still: taken already.
+                drops.sliding = Some((speed, now + SETTLE));
+                self.take_speed(kind, speed);
+            } else {
+                Self::wake_after(at - now, cx);
+            }
         }
         let drops = &mut self.player.bar.drops;
         let moving = |f: &Fade| f.animating();
@@ -314,29 +343,35 @@ impl MainView {
         cx.notify();
     }
 
-    fn take_speed(&mut self, speed: f64) {
-        if let Some(kind) = self.in_bar().map(|p| p.kind) {
-            settings::set_speed(kind, speed);
-            self.player_tuned();
-        }
+    fn take_speed(&mut self, kind: Kind, speed: f64) {
+        settings::set_speed(kind, speed);
+        self.player_tuned();
     }
 
     pub(super) fn speed_dragged(&mut self, x: f32, drag: Drag) {
-        let w = self.player.bar.drops.slider_w.get().max(lg(SLIDER_WIDTH));
+        let drops = &mut self.player.bar.drops;
+        if drag == Drag::Start {
+            drops.slides = drops.open().map(Drop::kind);
+        }
+        let Some(kind) = drops.slides else {
+            return;
+        };
+        let w = drops.slider_w.get().max(lg(SLIDER_WIDTH));
         let line = lg(SLIDER_LINE);
         let speed = slider_speed((x * w - line / 2.) / (w - line));
         if drag == Drag::End {
-            self.player.bar.drops.sliding = None;
-            self.take_speed(speed);
-        } else if (self.player.bar.drops.sliding).is_none_or(|s| s.0 != speed) {
-            self.player.bar.drops.sliding = Some((speed, Instant::now() + SETTLE));
+            drops.sliding = None;
+            self.take_speed(kind, speed);
+        } else if drops.sliding.is_none_or(|s| s.0 != speed) {
+            drops.sliding = Some((speed, Instant::now() + SETTLE));
         }
     }
 
-    pub(super) fn boost_pressed(&mut self, x: f32, cx: &mut Context<Self>) {
+    pub(super) fn boost_pressed(&mut self, kind: Kind, x: f32, cx: &mut Context<Self>) {
         let drops = &mut self.player.bar.drops;
         drops.held = false;
         drops.hold = Some(Hold {
+            kind,
             since: Instant::now(),
             x,
             speed: None,
@@ -354,19 +389,17 @@ impl MainView {
             let left = BOOST_AFTER.saturating_sub(hold.since.elapsed());
             if left.is_zero() {
                 hold.speed = Some(BOOST);
+                let kind = hold.kind;
                 drops.held = true;
-                self.boost(Some(BOOST));
+                self.boost(kind, Some(BOOST));
             } else {
                 Self::wake_after(left, cx);
             }
         }
     }
 
-    fn boost(&mut self, speed: Option<f64>) {
-        for playing in [&mut self.player.voice, &mut self.player.song]
-            .into_iter()
-            .flatten()
-        {
+    fn boost(&mut self, kind: Kind, speed: Option<f64>) {
+        if let Some(playing) = self.slot(kind) {
             playing.boost = speed;
         }
         self.player_tuned();
@@ -379,16 +412,16 @@ impl MainView {
             return;
         };
         let moved = (x - std::mem::replace(&mut hold.x, x)) / lg(BOOST_DRAG);
-        let boosted = hold.speed.is_some();
+        let (boosted, kind) = (hold.speed.is_some(), hold.kind);
         if up {
             drops.hold = None;
             if boosted {
-                self.boost(None);
+                self.boost(kind, None);
             }
         } else if let Some(speed) = &mut hold.speed {
             *speed = (*speed + f64::from(moved)).clamp(tdr_audio::SPEED_MIN, tdr_audio::SPEED_MAX);
             let speed = *speed;
-            self.boost(Some(speed));
+            self.boost(kind, Some(speed));
         }
         cx.notify();
     }
@@ -457,7 +490,7 @@ impl MainView {
     ) -> Option<AnyElement> {
         let p = self.palette();
         let drops = &self.player.bar.drops;
-        let button = drops.places[which as usize].get();
+        let button = drops.places[which.index()].get();
         let (left, top) = (f32::from(button.left()), f32::from(button.top()));
         // Under a button its right edges meet (`al_topright`).
         let menu_at = |w: f32| {
@@ -467,7 +500,7 @@ impl MainView {
             )
         };
         let ((x, y), (w, h), content) = match which {
-            Drop::Volume => {
+            Drop::Volume(_) => {
                 // It hangs from the bar: over its lowest part as well.
                 let above = lg(HEIGHT) - lg(BUTTON_HEIGHT);
                 let w = lg(VOLUME.0);
@@ -483,16 +516,16 @@ impl MainView {
                 let (size, content) = self.order_menu(window, cx);
                 (menu_at(size.0), size, content)
             }
-            Drop::Speed => {
-                let (size, content) = self.speed_menu(window, cx);
+            Drop::Speed(kind) => {
+                let (size, content) = self.speed_menu(kind, window, cx);
                 (menu_at(size.0), size, content)
             }
             Drop::List => self.render_song_list(window, cx)?,
         };
-        let hangs = matches!(which, Drop::Volume | Drop::List);
+        let hangs = matches!(which, Drop::Volume(_) | Drop::List);
         Some(
             div()
-                .id(("player-drop", which as usize))
+                .id(("player-drop", which.index()))
                 .absolute()
                 .left(gpui::px(x))
                 .top(gpui::px(y))
@@ -511,7 +544,7 @@ impl MainView {
                             cx.notify();
                         }))
                 })
-                .when(which == Drop::Volume, |d| {
+                .when(matches!(which, Drop::Volume(_)), |d| {
                     d.on_scroll_wheel(cx.listener(|this, e, window, cx| {
                         this.volume_wheel(e, window, cx);
                     }))
@@ -613,9 +646,13 @@ impl MainView {
         ((w, 2. * row_h + 2. * margin), content.into_any_element())
     }
 
-    fn speed_menu(&self, window: &Window, cx: &mut Context<Self>) -> ((f32, f32), AnyElement) {
+    fn speed_menu(
+        &self,
+        kind: Kind,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> ((f32, f32), AnyElement) {
         let p = self.palette();
-        let kind = self.in_bar().map_or(Kind::Voice, |p| p.kind);
         let now = (self.player.bar.drops.sliding).map_or(settings::speed(kind), |s| s.0);
         let [pl, pt, pr, pb] = SPEED_PADDING.map(lg);
         let font = scale::font(SPEED_FONT);
@@ -695,7 +732,7 @@ impl MainView {
                     d.cursor_pointer()
                         .hover(|s| s.bg(c(p.window_bg_over)))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.take_speed(speed);
+                            this.take_speed(kind, speed);
                             this.player.bar.drops.close();
                             this.player.bar.drops.over_button = None;
                             cx.notify();

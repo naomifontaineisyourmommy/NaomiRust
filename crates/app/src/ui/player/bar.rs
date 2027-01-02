@@ -20,6 +20,7 @@ use super::drops::{Drop, Drops};
 use super::{Kind, MainView, Playing};
 use crate::icons::{Icon, icon};
 use crate::one_line::one_line;
+use crate::player::both::State;
 use crate::player::{Order, Repeat, settings, speed_changes, voice_date};
 use crate::scale::{self, lg, px};
 use crate::ui::media_list::{document_title, semibold_part};
@@ -85,7 +86,8 @@ struct Shown {
     message: Option<(u32, PeerKey, i32)>,
 }
 
-pub(super) struct Bar {
+/// One bar: where it is and what is under the mouse.
+struct Line {
     slide: Fade,
     shown: Option<Shown>,
     /// The play button's shape: 1 is a pause.
@@ -94,13 +96,9 @@ pub(super) struct Bar {
     line: Fade,
     controls: Fade,
     over: bool,
-    pub held: Option<Held>,
-    pub drops: Drops,
-    /// The message to show once its account is.
-    pub open_message: Option<(PeerKey, i32)>,
 }
 
-impl Default for Bar {
+impl Default for Line {
     fn default() -> Self {
         Self {
             slide: Fade::new(0., SLIDE),
@@ -109,21 +107,74 @@ impl Default for Bar {
             line: Fade::new(0., SLIDE),
             controls: Fade::new(1., SLIDE),
             over: false,
-            held: None,
-            drops: Drops::default(),
-            open_message: None,
         }
     }
+}
+
+/// The bars. By default only the first is there, for whatever plays; with our setting
+/// it is the music's and the second one the voice messages'.
+#[derive(Default)]
+pub(super) struct Bar {
+    lines: [Line; 2],
+    /// The setting was changed: the bars follow at once.
+    at_once: bool,
+    pub held: Option<Held>,
+    pub drops: Drops,
+    /// The message to show once its account is.
+    pub open_message: Option<(PeerKey, i32)>,
 }
 
 impl Bar {
     /// In another view: nothing is under the mouse or held.
     pub fn moved(&mut self) {
-        self.over = false;
+        for line in &mut self.lines {
+            line.over = false;
+        }
         self.held = None;
         self.drops = Drops::default();
     }
+
+    pub fn switched(&mut self) {
+        self.moved();
+        self.at_once = true;
+    }
 }
+
+/// The ids of a bar's parts.
+#[derive(Clone, Copy)]
+struct Ids {
+    bar: &'static str,
+    labels: &'static str,
+    previous: &'static str,
+    play: &'static str,
+    next: &'static str,
+    speed: &'static str,
+    volume: &'static str,
+    close: &'static str,
+}
+
+const IDS: [Ids; 2] = [
+    Ids {
+        bar: "player-bar",
+        labels: "player-labels",
+        previous: "player-previous",
+        play: "player-play",
+        next: "player-next",
+        speed: "player-speed",
+        volume: "player-volume",
+        close: "player-close",
+    },
+    Ids {
+        bar: "player2-bar",
+        labels: "player2-labels",
+        previous: "player2-previous",
+        play: "player2-play",
+        next: "player2-next",
+        speed: "player2-speed",
+        volume: "player2-volume",
+        close: "player2-close",
+    },
+];
 
 /// `SpeedText`.
 fn speed_text(speed: f64) -> String {
@@ -178,7 +229,13 @@ fn play_shape(pause: f32) -> ([Quad; 2], f32) {
 }
 
 /// The play button's icon at the top left of `bounds`.
-fn paint_play(pause: f32, bounds: Bounds<Pixels>, color: Color, window: &mut Window) {
+fn paint_play(
+    id: &'static str,
+    pause: f32,
+    bounds: Bounds<Pixels>,
+    color: Color,
+    window: &mut Window,
+) {
     let side = scale::device(PLAY_WIDTH).max(1.) as u32;
     let Some(mut pixmap) = Pixmap::new(side, side) else {
         return;
@@ -215,20 +272,39 @@ fn paint_play(pause: f32, bounds: Bounds<Pixels>, color: Color, window: &mut Win
     let factor = window.scale_factor();
     let corner = |v: Pixels| (f32::from(v) * factor).round();
     let origin = (corner(bounds.left()), corner(bounds.top()));
-    crate::vector::paint_animated("player-play", origin, &pixmap, window);
+    crate::vector::paint_animated(id, origin, &pixmap, window);
 }
 
 impl MainView {
-    /// What the bar is about: the voice message, else the song (`Widget::setType`). Not
-    /// a message played once.
-    pub(super) fn in_bar(&self) -> Option<&Playing> {
-        let voice = self.player.voice.as_ref().filter(|v| !v.track.doc.once);
-        voice.or(self.player.song.as_ref())
+    /// What is in each of the two bars. Not a message played once.
+    fn in_bars(&self) -> [Option<&Playing>; 2] {
+        let mut both = self.both();
+        if (self.player.voice.as_ref()).is_some_and(|v| v.track.doc.once) {
+            both.voice = State::Gone;
+        }
+        let mut out = [None, None];
+        for kind in both.bars() {
+            let at = usize::from(both.separate && kind == Kind::Voice);
+            out[at] = match kind {
+                Kind::Voice => self.player.voice.as_ref(),
+                Kind::Song => self.player.song.as_ref(),
+            };
+        }
+        out
     }
 
-    /// How much of the bar is there (style pixels).
+    /// The song or the voice message, when it has a bar.
+    pub(super) fn in_bar(&self, kind: Kind) -> Option<&Playing> {
+        self.in_bars()
+            .into_iter()
+            .flatten()
+            .find(|p| p.kind == kind)
+    }
+
+    /// How much of the bars is there (style pixels).
     pub(in crate::ui) fn player_bar_height(&self) -> f32 {
-        HEIGHT * self.player.bar.slide.value()
+        let lines = &self.player.bar.lines;
+        HEIGHT * lines.iter().map(|l| l.slide.value()).sum::<f32>()
     }
 
     fn bar_shows(&self, playing: &Playing) -> Shown {
@@ -298,48 +374,82 @@ impl MainView {
             .into_any_element()
     }
 
-    /// The bar `width` wide.
+    /// The bars, `width` wide.
     pub(in crate::ui) fn render_player_bar(
         &mut self,
         width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let playing = self.in_bar();
-        let now = playing.map(|p| self.bar_shows(p));
-        if let Some(playing) = playing.filter(|p| p.runs()) {
-            let line = match playing.kind {
-                Kind::Song => width * window.scale_factor(),
-                Kind::Voice => 1.,
-            };
-            crate::repaint::always_after_ms(playing.next_change(line));
+        let now = self.in_bars().map(|playing| {
+            let playing = playing?;
+            if playing.runs() {
+                let line = match playing.kind {
+                    Kind::Song => width * window.scale_factor(),
+                    Kind::Voice => 1.,
+                };
+                crate::repaint::always_after_ms(playing.next_change(line));
+            }
+            Some(self.bar_shows(playing))
+        });
+        let at_once = std::mem::take(&mut self.player.bar.at_once);
+        let mut bars = Vec::new();
+        for (ix, now) in now.into_iter().enumerate() {
+            if at_once {
+                let there = if now.is_some() { 1. } else { 0. };
+                self.player.bar.lines[ix] = Line {
+                    slide: Fade::new(there, SLIDE),
+                    ..Line::default()
+                };
+            }
+            bars.extend(self.render_bar(ix, now, width, window, cx));
         }
+        (!bars.is_empty()).then(|| {
+            div()
+                .flex_none()
+                .w_full()
+                .flex()
+                .flex_col()
+                .children(bars)
+                .into_any_element()
+        })
+    }
+
+    fn render_bar(
+        &mut self,
+        ix: usize,
+        now: Option<Shown>,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let bar = &mut self.player.bar;
-        bar.slide.set(if now.is_some() { 1. } else { 0. });
+        let line = &mut bar.lines[ix];
+        line.slide.set(if now.is_some() { 1. } else { 0. });
         if let Some(now) = now {
             let pause = if now.pause { 1. } else { 0. };
-            if bar.shown.is_none() {
-                bar.play = Fade::new(pause, MORPH);
+            if line.shown.is_none() {
+                line.play = Fade::new(pause, MORPH);
             }
-            bar.play.set(pause);
-            bar.shown = Some(now);
-        } else if !bar.slide.animating() {
-            bar.shown = None;
+            line.play.set(pause);
+            line.shown = Some(now);
+        } else if !line.slide.animating() {
+            line.shown = None;
+            line.over = false;
         }
-        let seeking = bar.held == Some(Held::Song);
-        if !seeking && !bar.over {
-            bar.line.set(0.);
+        let shown = line.shown.clone()?;
+        if bar.held != Some(Held::Song) && !line.over {
+            line.line.set(0.);
         }
-        let over = bar.over || bar.drops.open().is_some() || bar.held.is_some();
+        let over = line.over || bar.drops.open_of(shown.kind) || bar.held.is_some();
         let wide = width >= lg(WIDE);
-        bar.controls.set(if over || wide { 1. } else { 0. });
-        let moving = [&bar.slide, &bar.play, &bar.line, &bar.controls];
+        line.controls.set(if over || wide { 1. } else { 0. });
+        let moving = [&line.slide, &line.play, &line.line, &line.controls];
         if moving.iter().any(|f| f.animating()) {
             window.request_animation_frame();
         }
-        let shown = bar.shown.clone()?;
-        let slid = (lg(HEIGHT) * bar.slide.value()).round();
-        let content = self.bar_content(&shown, width, window, cx);
+        let slid = (lg(HEIGHT) * line.slide.value()).round();
+        let content = self.render_bar_content(ix, &shown, width, window, cx);
         Some(
             div()
                 .flex_none()
@@ -358,15 +468,17 @@ impl MainView {
         )
     }
 
-    fn bar_content(
+    fn render_bar_content(
         &self,
+        ix: usize,
         shown: &Shown,
         width: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette();
-        let bar = &self.player.bar;
+        let bar = &self.player.bar.lines[ix];
+        let ids = IDS[ix];
         let kind = shown.kind;
         let active = p.media_player_active_fg;
         let font = scale::font(FONT);
@@ -380,9 +492,9 @@ impl MainView {
         };
         let step = |forward: bool, can: bool, this: &Self, cx: &mut Context<Self>| {
             let (id, glyph) = if forward {
-                ("player-next", Icon::PlayerNext)
+                (ids.next, Icon::PlayerNext)
             } else {
-                ("player-previous", Icon::PlayerPrevious)
+                (ids.previous, Icon::PlayerPrevious)
             };
             let fg = if can {
                 active
@@ -410,7 +522,7 @@ impl MainView {
         if let Some((previous, _)) = shown.steps {
             put(PLAY_WIDTH + PLAY_SKIP, step(false, previous, self, cx));
         }
-        put(PLAY_WIDTH, self.play_button(kind, cx));
+        put(PLAY_WIDTH, self.play_button(ix, kind, cx));
         if let Some((_, next)) = shown.steps {
             put(PLAY_SKIP, div().into_any_element());
             put(PLAY_WIDTH + PLAY_SKIP, step(true, next, self, cx));
@@ -433,12 +545,12 @@ impl MainView {
                     .marked(std::iter::once(0..shown.bold).collect(), p.window_fg),
             );
 
-        let (controls, controls_w, time_right) = self.bar_controls(shown, window, cx);
+        let (controls, controls_w, time_right) = self.bar_controls(ids, shown, window, cx);
         // Over the name and the time: the songs' list, or the message by a click.
         let labels_w = (width - name_left - lg(CLOSE_WIDTH) - time_right).max(0.);
         let message = shown.message;
         let labels = div()
-            .id("player-labels")
+            .id(ids.labels)
             .absolute()
             .left(gpui::px(name_left))
             .top_0()
@@ -470,7 +582,7 @@ impl MainView {
         });
         let close = self
             .icon_button(
-                "player-close",
+                ids.close,
                 Icon::PlayerClose,
                 (CLOSE_WIDTH, BUTTON_HEIGHT),
                 Some((4., 6.)),
@@ -478,20 +590,20 @@ impl MainView {
                 (p.menu_icon_fg, p.menu_icon_fg_over),
                 window,
                 cx,
-                |this, _, cx| this.player_close(cx),
+                move |this, _, cx| this.player_close(kind, cx),
             )
             .absolute()
             .top_0()
             .right_0();
 
         div()
-            .id("player-bar")
+            .id(ids.bar)
             .relative()
             .w(gpui::px(width))
             .h(px(HEIGHT))
             .bg(c(p.media_player_bg))
-            .on_hover(cx.listener(|this, over: &bool, _, cx| {
-                this.player.bar.over = *over;
+            .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                this.player.bar.lines[ix].over = *over;
                 cx.notify();
             }))
             .child(name)
@@ -508,14 +620,17 @@ impl MainView {
                     .h(px(1.))
                     .bg(c(p.shadow_fg)),
             )
-            .children((kind == Kind::Song).then(|| self.song_line(shown.progress, width, cx)))
+            .children((kind == Kind::Song).then(|| self.song_line(ix, shown.progress, width, cx)))
             .into_any_element()
     }
 
-    fn play_button(&self, kind: Kind, cx: &mut Context<Self>) -> AnyElement {
+    fn play_button(&self, ix: usize, kind: Kind, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette();
-        let id = "player-play";
-        let (pause, color) = (self.player.bar.play.value(), p.media_player_active_fg);
+        let id = IDS[ix].play;
+        let (pause, color) = (
+            self.player.bar.lines[ix].play.value(),
+            p.media_player_active_fg,
+        );
         let side = lg(PLAY_WIDTH);
         div()
             .id(id)
@@ -534,7 +649,7 @@ impl MainView {
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |bounds, _, window, _| paint_play(pause, bounds, color, window),
+                    move |bounds, _, window, _| paint_play(id, pause, bounds, color, window),
                 )
                 .absolute()
                 .left_0()
@@ -568,6 +683,7 @@ impl MainView {
     /// are, and how far the time is from their right.
     fn bar_controls(
         &self,
+        ids: Ids,
         shown: &Shown,
         window: &Window,
         cx: &mut Context<Self>,
@@ -613,7 +729,7 @@ impl MainView {
         if let Some(speed) = shown.speed {
             put(
                 BUTTON_WIDTH,
-                self.speed_button(speed, shown.kind, window, cx),
+                self.speed_button(ids.speed, speed, shown.kind, window, cx),
             );
         }
         if shown.kind == Kind::Song {
@@ -669,7 +785,7 @@ impl MainView {
         };
         let button = self
             .icon_button_rippled(
-                "player-volume",
+                ids.volume,
                 glyph,
                 (VOLUME_WIDTH, BUTTON_HEIGHT),
                 Some((5., 6.)),
@@ -685,7 +801,10 @@ impl MainView {
             .on_scroll_wheel(cx.listener(|this, e, window, cx| {
                 this.volume_wheel(e, window, cx);
             }));
-        put(VOLUME_WIDTH, self.drops_from(Drop::Volume, button, cx));
+        put(
+            VOLUME_WIDTH,
+            self.drops_from(Drop::Volume(shown.kind), button, cx),
+        );
         let font = scale::font(FONT);
         let time_right = lg(right) + lg(PADDING);
         let time_w = text_width(window, &shown.time, FONT, FontWeight::NORMAL).ceil();
@@ -708,15 +827,15 @@ impl MainView {
     /// `SpeedButton`.
     fn speed_button(
         &self,
+        id: &'static str,
         speed: f64,
         kind: Kind,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette();
-        let id = "player-speed";
         let usual = settings::same_speed(speed, 1.);
-        let over = self.player.bar.drops.over(Drop::Speed);
+        let over = self.player.bar.drops.over(Drop::Speed(kind));
         let (fg, ripple) = match (usual, over) {
             (false, _) => (p.media_player_active_fg, p.light_button_bg_over),
             (true, true) => (p.menu_icon_fg_over, p.window_bg_over),
@@ -770,7 +889,7 @@ impl MainView {
                     window.prevent_default();
                     cx.stop_propagation();
                     this.press_button(id.into(), (w / 2., h / 2.));
-                    this.boost_pressed(f32::from(e.position.x), cx);
+                    this.boost_pressed(kind, f32::from(e.position.x), cx);
                 }),
             )
             .on_mouse_up_out(
@@ -784,13 +903,19 @@ impl MainView {
                 this.release_buttons();
                 this.speed_clicked(kind, cx);
             }));
-        self.drops_from(Drop::Speed, button, cx)
+        self.drops_from(Drop::Speed(kind), button, cx)
     }
 
     /// The line of the song: wider under the mouse, a press seeks.
-    fn song_line(&self, progress: f32, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn song_line(
+        &self,
+        ix: usize,
+        progress: f32,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = self.palette();
-        let over = self.player.bar.line.value();
+        let over = self.player.bar.lines[ix].line.value();
         let high = (lg(LINE) + (lg(LINE_OVER) - lg(LINE)) * over).round();
         let played = (width * progress).round();
         let part = |left: f32, w: f32, color: Color, opacity: f32| {
@@ -810,8 +935,10 @@ impl MainView {
             .right_0()
             .bottom_0()
             .h(px(LINE_OVER))
-            .on_hover(cx.listener(|this, over: &bool, _, cx| {
-                this.player.bar.line.set(if *over { 1. } else { 0. });
+            .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                this.player.bar.lines[ix]
+                    .line
+                    .set(if *over { 1. } else { 0. });
                 cx.notify();
             }))
             .child(part(0., played, p.media_player_active_fg, 1.))
