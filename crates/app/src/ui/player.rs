@@ -1174,6 +1174,11 @@ impl MainView {
             if playing.finished || !player.ended() {
                 continue;
             }
+            if file.lost() {
+                self.show_toast(crate::stream::LOST, None);
+                self.player_failed(kind);
+                continue;
+            }
             match player.error() {
                 None => {
                     playing.finished = true;

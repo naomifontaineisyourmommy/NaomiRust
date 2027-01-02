@@ -41,6 +41,7 @@ pub struct Film {
     waits: Option<Instant>,
     /// The bridge was asked for it.
     asked: bool,
+    told: bool,
 }
 
 /// Who shows it, and how.
@@ -94,6 +95,7 @@ impl Film {
             play: None,
             waits: None,
             asked: false,
+            told: false,
         }
     }
 
@@ -120,6 +122,7 @@ impl Film {
             file: None,
             waits: None,
             asked: false,
+            told: false,
             ..self
         }
     }
@@ -147,6 +150,12 @@ impl Film {
             Play::Movie(movie) if !movie.failed() => Some(movie),
             _ => None,
         }
+    }
+
+    /// Its saved file can't be read anymore: to be told once.
+    pub fn lost(&mut self) -> bool {
+        let lost = self.failed() && self.file.as_ref().is_some_and(|f| f.lost());
+        lost && !std::mem::replace(&mut self.told, true)
     }
 
     pub fn failed(&self) -> bool {

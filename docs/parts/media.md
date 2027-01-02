@@ -28,6 +28,13 @@
   Videos and round videos stream (`stream::StreamFile`: 512 KB parts, the part a
   read waits for first; `Command::StreamVideo` -> `Update::VideoStream`, the
   download is `bridge::spawn_stream_download`); GIFs download whole first.
+  A file saved on the disk (`StreamFile::open`) is never read whole: each read goes to the
+  disk. It may be renamed or deleted while it is open. One cut short fails (`lost()`), which
+  the viewer, picture in picture and the player tell (`stream::LOST`); that version of it isn't
+  opened again (`BROKEN`), the next play downloads the file.
+  `tdr_webm::Reader` gives a phone's video upright: Media Foundation turns it by
+  `MF_MT_VIDEO_ROTATION` itself, but the output must be asked for with the sides changed,
+  else it is fitted between black stripes.
   `MediaUi::video_frame` starts players for what autoplays. Demo: Daniel's video
   streams for 7 s, its GIF downloads for 7 s.
 - Media time pills follow `needInfoDisplay` (hover via `MediaUi.hovered`, set by

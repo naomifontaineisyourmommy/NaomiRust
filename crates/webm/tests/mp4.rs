@@ -99,3 +99,61 @@ fn reads_mp4_sound_or_reports_none() {
         eprintln!("{} samples at {rate} Hz", samples.len());
     }
 }
+
+/// The clip as a phone keeps it: stored as it is, shown turned clockwise.
+#[cfg(windows)]
+fn turned(degrees: i32) -> Vec<u8> {
+    let mut bytes = include_bytes!("data/test.mp4").to_vec();
+    let at = bytes.windows(4).position(|w| w == b"tkhd").unwrap() + 4;
+    assert_eq!(bytes[at], 0, "a version with short times");
+    let matrix = at + 40;
+    let (w, h) = (320, 180);
+    let (a, b, c, d, x, y) = match degrees {
+        90 => (0, 1, -1, 0, h, 0),
+        180 => (-1, 0, 0, -1, w, h),
+        _ => (0, -1, 1, 0, 0, w),
+    };
+    for (i, v) in [a, b, 0, c, d, 0, x, y].into_iter().enumerate() {
+        let v: i32 = v << 16;
+        bytes[matrix + i * 4..][..4].copy_from_slice(&v.to_be_bytes());
+    }
+    bytes
+}
+
+#[cfg(windows)]
+#[test]
+fn a_turned_video_is_upright_and_full() {
+    let first = |bytes: &[u8]| {
+        let mut reader = tdr_webm::Reader::open(bytes, 320).expect("open");
+        reader.next_frame().expect("frame").expect("a frame")
+    };
+    let lying = first(include_bytes!("data/test.mp4"));
+    assert_eq!((lying.width, lying.height), (320, 180));
+    for degrees in [90, 180, 270] {
+        let frame = first(&turned(degrees));
+        let (w, h) = (frame.width as usize, frame.height as usize);
+        let sides = if degrees == 180 {
+            (320, 180)
+        } else {
+            (180, 320)
+        };
+        assert_eq!((w, h), sides, "{degrees}");
+        // Every picture's point is where it is stored, turned: no stripes either.
+        let (mut off, mut count) = (0u64, 0);
+        for y in 0..h {
+            for x in 0..w {
+                let (sx, sy) = match degrees {
+                    90 => (y, 179 - x),
+                    180 => (319 - x, 179 - y),
+                    _ => (319 - y, x),
+                };
+                let (a, b) = ((y * w + x) * 4, (sy * 320 + sx) * 4);
+                for i in 0..3 {
+                    off += u64::from(frame.bgra[a + i].abs_diff(lying.bgra[b + i]));
+                    count += 1;
+                }
+            }
+        }
+        assert!(off / count < 12, "{degrees}: {}", off / count);
+    }
+}

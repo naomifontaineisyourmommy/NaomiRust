@@ -476,6 +476,27 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_file_cut_short_fails() {
+        let bytes = include_bytes!("../../../../webm/tests/data/sound.mp4");
+        let name = format!("tdr-movie-{}.mp4", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let length = Duration::from_secs(20);
+        let whole = StreamFile::open(&path).unwrap();
+        let mut movie = Movie::start(whole.clone(), length, 320, Duration::ZERO, false);
+        wait_for(&mut movie, |m| m.position() > Duration::from_millis(200));
+        assert!(!whole.failed());
+        drop(movie);
+        let cut = std::fs::File::options().write(true).open(&path).unwrap();
+        cut.set_len(1000).unwrap();
+        let mut movie = Movie::start(whole.clone(), length, 320, Duration::ZERO, false);
+        wait_for(&mut movie, |m| m.failed());
+        assert!(whole.lost());
+        drop(cut);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn a_video_is_sought_and_stepped_through() {
         let bytes = include_bytes!("../../../../webm/tests/data/test.mp4").to_vec();
         let file = StreamFile::complete(bytes);

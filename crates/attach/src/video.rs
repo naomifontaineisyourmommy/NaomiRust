@@ -13,7 +13,7 @@ pub struct Video {
     pub supports_streaming: bool,
     /// As it is seen.
     pub size: (u32, u32),
-    /// The first picture, as it is seen; of a turned video a smaller one.
+    /// The first picture, as it is seen.
     pub frame: DynamicImage,
 }
 
@@ -29,8 +29,6 @@ const WEBM_HEAD: u64 = 64 * 1024;
 struct Container {
     has_audio: bool,
     supports_streaming: bool,
-    /// Clockwise degrees the picture is turned by when it is shown.
-    rotation: u32,
 }
 
 fn be(data: &[u8], at: usize, len: usize) -> Option<u64> {
@@ -59,31 +57,11 @@ fn find<'a>(data: &'a [u8], path: &[&[u8; 4]]) -> Option<&'a [u8]> {
     })
 }
 
-/// The turn in a track header's matrix: of its a, b, c, d (16.16 numbers).
-fn rotation(tkhd: &[u8]) -> u32 {
-    let at = if tkhd.first() == Some(&1) { 52 } else { 40 };
-    let value = |n: usize| be(tkhd, at + n * 4, 4).map_or(0, |v| (v as u32 as i32).signum());
-    match (value(0), value(1), value(3), value(4)) {
-        (0, 1, -1, 0) => 90,
-        (-1, 0, 0, -1) => 180,
-        (0, -1, 1, 0) => 270,
-        _ => 0,
-    }
-}
-
-fn of_moov(moov: &[u8]) -> (bool, u32) {
-    let (mut sound, mut turned) = (false, None);
-    for (_, track) in boxes(moov).filter(|(k, _)| *k == b"trak") {
-        let handler = find(track, &[b"mdia", b"hdlr"]).and_then(|h| h.get(8..12));
-        match handler {
-            Some(b"soun") => sound = true,
-            Some(b"vide") if turned.is_none() => {
-                turned = find(track, &[b"tkhd"]).map(rotation);
-            }
-            _ => {}
-        }
-    }
-    (sound, turned.unwrap_or(0))
+fn has_sound(moov: &[u8]) -> bool {
+    boxes(moov).any(|(kind, track)| {
+        let handler = || find(track, &[b"mdia", b"hdlr"])?.get(8..12);
+        kind == b"trak" && handler() == Some(b"soun")
+    })
 }
 
 /// `CheckStreamingSupport` and the tracks of an MP4. As there, the index may stand behind
@@ -111,7 +89,7 @@ fn of_mp4(file: &mut (impl Read + Seek), size: u64) -> std::io::Result<Container
                 file.seek(SeekFrom::Start(at))?;
                 file.read_exact(&mut moov)?;
                 let body = find(&moov, &[b"moov"]).unwrap_or_default();
-                (result.has_audio, result.rotation) = of_moov(body);
+                result.has_audio = has_sound(body);
             }
             break;
         }
@@ -194,38 +172,16 @@ fn first_frame(_: &Path) -> Option<(u64, DynamicImage)> {
     None
 }
 
-/// Media Foundation turns the picture itself, but keeps the sides of the stored one: a
-/// picture lying on its side comes fitted in between black stripes.
-fn without_stripes(frame: &DynamicImage) -> DynamicImage {
-    let (w, h) = (frame.width(), frame.height());
-    let fit = |side: u32, a: u32, b: u32| {
-        let side = u64::from(side) * u64::from(a) / u64::from(b);
-        (side as u32).max(1)
-    };
-    let (iw, ih) = if w > h {
-        (fit(h, h, w), h)
-    } else {
-        (w, fit(w, w, h))
-    };
-    frame.crop_imm((w - iw) / 2, (h - ih) / 2, iw, ih)
-}
-
 /// `None`: it can't be shown, the file goes as a file.
 pub fn read(path: &Path) -> Option<Video> {
     let (duration_ms, frame) = first_frame(path).filter(|(duration, _)| *duration > 0)?;
     let container = container(path).ok()?;
-    let (w, h) = (frame.width(), frame.height());
-    let on_side = container.rotation % 180 != 0;
     Some(Video {
         duration_ms,
         has_audio: container.has_audio,
         supports_streaming: container.supports_streaming,
-        size: if on_side { (h, w) } else { (w, h) },
-        frame: if on_side {
-            without_stripes(&frame)
-        } else {
-            frame
-        },
+        size: (frame.width(), frame.height()),
+        frame,
     })
 }
 
@@ -240,14 +196,10 @@ mod tests {
         out
     }
 
-    fn track(handler: &[u8; 4], matrix: [i32; 5]) -> Vec<u8> {
-        let mut tkhd = vec![0; 40];
-        for value in matrix {
-            tkhd.extend((value << 16).to_be_bytes());
-        }
+    fn track(handler: &[u8; 4]) -> Vec<u8> {
         let hdlr = [&[0; 8][..], handler].concat();
         let mdia = boxed(b"mdia", &boxed(b"hdlr", &hdlr));
-        boxed(b"trak", &[boxed(b"tkhd", &tkhd), mdia].concat())
+        boxed(b"trak", &[boxed(b"tkhd", &[0; 84]), mdia].concat())
     }
 
     fn read_mp4(bytes: &[u8]) -> Container {
@@ -255,10 +207,9 @@ mod tests {
     }
 
     #[test]
-    fn an_mp4_tells_its_sound_turn_and_streaming() {
-        let plain = track(b"vide", [1, 0, 0, 0, 1]);
-        let turned = track(b"vide", [0, 1, 0, -1, 0]);
-        let sound = track(b"soun", [1, 0, 0, 0, 1]);
+    fn an_mp4_tells_its_sound_and_streaming() {
+        let plain = track(b"vide");
+        let sound = track(b"soun");
         let ftyp = boxed(b"ftyp", b"isom");
         let silent = [ftyp.clone(), boxed(b"moov", &plain)].concat();
         assert_eq!(
@@ -266,7 +217,6 @@ mod tests {
             Container {
                 has_audio: false,
                 supports_streaming: true,
-                rotation: 0
             }
         );
         // The index behind two boxes of data.
@@ -275,7 +225,7 @@ mod tests {
             ftyp,
             data.clone(),
             data,
-            boxed(b"moov", &[turned, sound].concat()),
+            boxed(b"moov", &[plain, sound].concat()),
         ]
         .concat();
         assert_eq!(
@@ -283,7 +233,6 @@ mod tests {
             Container {
                 has_audio: true,
                 supports_streaming: false,
-                rotation: 90
             }
         );
         // Cut short, and no MP4 at all.

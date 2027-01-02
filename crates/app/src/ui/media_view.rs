@@ -202,7 +202,8 @@ struct Turned {
 
 struct Saved {
     since: Instant,
-    path: PathBuf,
+    /// None: not saved, but a file that failed (`stream::LOST`).
+    path: Option<PathBuf>,
 }
 
 pub(super) struct Viewer {
@@ -1532,7 +1533,7 @@ impl Viewer {
         });
         self.saved = (!film).then(|| Saved {
             since: Instant::now(),
-            path,
+            path: Some(path),
         });
         cx.notify();
     }

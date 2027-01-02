@@ -863,7 +863,8 @@ impl MainView {
     /// The file of a video the chat plays.
     pub(super) fn playing_file(&self, key: &str) -> Option<Arc<crate::stream::StreamFile>> {
         let streams = self.media_ui.streams.borrow();
-        streams.get(key).map(|(file, _)| file.clone())
+        let file = streams.get(key).map(|(file, _)| file.clone());
+        file.filter(|file| !file.failed())
     }
 
     pub(super) fn media_progress_came(&mut self, key: String, loaded: usize) {

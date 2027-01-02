@@ -2783,11 +2783,24 @@ pub fn start_demo(
                         let _ = up_tx.send(Update::VideoStream { key, file });
                         continue;
                     }
+                    // (One of a phone, turned, saved on the disk.)
+                    if matches!(loc, tdr_data::media::FileLoc::Demo { id: 5204, .. }) {
+                        let path = crate::data_dir().join("demo-phone.mp4");
+                        let bytes = include_bytes!("../../../webm/tests/data/phone.mp4");
+                        let saved = std::fs::write(&path, bytes);
+                        if let Ok(file) =
+                            saved.and_then(|()| crate::stream::StreamFile::open(&path))
+                        {
+                            let key = loc.key();
+                            let _ = up_tx.send(Update::VideoStream { key, file });
+                        }
+                        continue;
+                    }
                     // (Daniel's: twenty seconds with a clock and a sound.)
                     let long = matches!(
                         loc,
                         tdr_data::media::FileLoc::Demo {
-                            id: 520 | 5202 | 5203 | 5204,
+                            id: 520 | 5202 | 5203,
                             ..
                         }
                     );
