@@ -6,8 +6,11 @@
 //! be read while it is updated: its answers only store what came and ask for a repaint.
 
 mod clipboard;
+mod controls;
 mod geometry;
 mod items;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod movie;
 mod thumbs;
 mod view;
 
@@ -33,6 +36,7 @@ use crate::bridge::media_view::{self as data, Answer, Request};
 use crate::icons::Icon;
 use crate::popup_menu::{Entry, MenuAction, PopupMenu};
 use crate::scale::lg;
+use controls::{Play, Slide};
 use geometry::{Geometry, Shown};
 use items::Item;
 pub(super) use items::page_is_photo;
@@ -48,6 +52,8 @@ const OVER_MS: f32 = 150.;
 const SHOW_MS: f32 = 200.;
 const HIDE_MS: f32 = 600.;
 const WAIT_HIDE_MS: u64 = 1100;
+/// `kFrameStepThrottleMs`.
+const FRAME_STEP: Duration = Duration::from_millis(150);
 /// `widgetFadeDuration`: zooming and turning.
 const MOVE_MS: f32 = 200.;
 /// `mediaviewDeltaFromLastAction`, `QApplication::startDragDistance`.
@@ -87,6 +93,14 @@ enum Over {
     Minimize,
     Resize,
     Close,
+    /// A video's picture, and the bar under it with its parts.
+    Video,
+    Play,
+    Seek,
+    Sound,
+    Volume,
+    FullVideo,
+    Bar,
 }
 
 /// The window's state between runs (`mediaViewPosition`).
@@ -136,11 +150,13 @@ enum Feed {
     Portraits(PeerKey),
 }
 
-/// The GIF shown.
+/// The GIF or the video shown.
 struct Film {
     key: String,
     file: Option<Arc<crate::stream::StreamFile>>,
-    player: Option<crate::video::Player>,
+    play: Option<Play>,
+    /// It waits for the download since then.
+    waits: Option<Instant>,
     /// The bridge was asked for it.
     asked: bool,
 }
@@ -204,6 +220,14 @@ pub(super) struct Viewer {
     blurred: HashMap<i64, Option<Arc<RenderImage>>>,
     turned: Option<Turned>,
     film: Option<Film>,
+    /// Where the bar under a video is.
+    bar: Option<controls::Places>,
+    slide: Option<Slide>,
+    volume: f32,
+    last_volume: f32,
+    /// `_fullScreenVideo`: nothing but the video.
+    full_video: bool,
+    stepped: Option<Instant>,
     /// Images to take out of the window's atlas.
     dropped: Vec<Arc<RenderImage>>,
 
@@ -420,6 +444,15 @@ impl MainView {
                     blurred: HashMap::new(),
                     turned: None,
                     film: None,
+                    bar: None,
+                    slide: None,
+                    volume: crate::app_settings::video_volume(),
+                    last_volume: match crate::app_settings::video_volume() {
+                        0. => 0.9,
+                        volume => volume,
+                    },
+                    full_video: false,
+                    stepped: None,
                     dropped: Vec::new(),
                     rotations: HashMap::new(),
                     flip: (false, false),
@@ -586,6 +619,8 @@ impl Viewer {
         self.geometry = None;
         self.moving = None;
         self.pressed = None;
+        self.slide = None;
+        self.full_video = false;
         self.from = None;
         self.caption = view::Caption::default();
         self.thumbs_stale = true;
@@ -594,7 +629,7 @@ impl Viewer {
         self.start_film();
     }
 
-    /// The GIF shown now plays; another one is let go.
+    /// The GIF or the video shown now plays; another one is let go.
     fn start_film(&mut self) {
         let key = (self.current())
             .and_then(|i| i.film())
@@ -603,13 +638,14 @@ impl Viewer {
             return;
         }
         let shown = (self.film.take())
-            .and_then(|f| f.player)
+            .and_then(|f| f.play)
             .and_then(|p| p.shown());
         self.dropped.extend(shown.map(|s| s.0));
         self.film = key.map(|key| Film {
             key,
             file: None,
-            player: None,
+            play: None,
+            waits: None,
             asked: false,
         });
     }
@@ -841,6 +877,9 @@ impl Viewer {
     }
 
     fn zoom(&mut self, change: impl FnOnce(&mut Geometry) -> bool) {
+        if self.full_video {
+            return;
+        }
         let from = self.shown();
         if let Some(g) = &mut self.geometry
             && change(g)
@@ -903,7 +942,8 @@ impl Viewer {
                 .timer(Duration::from_millis(WAIT_HIDE_MS))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.hide_timer == timer && this.menu.is_none() && this.pressed.is_none() {
+                let held = this.pressed.is_some() || this.slide.is_some();
+                if this.hide_timer == timer && this.menu.is_none() && !held {
                     this.show_controls(false);
                     cx.notify();
                 }
@@ -920,6 +960,7 @@ impl Viewer {
             return;
         }
         self.last_mouse = Some(at);
+        self.bar_dragged(at);
         self.update_over(at);
         if self
             .last_action
@@ -945,7 +986,7 @@ impl Viewer {
     }
 
     fn update_over(&mut self, at: Point<Pixels>) {
-        if self.pressed.is_none() {
+        if self.pressed.is_none() && self.slide.is_none() {
             let over = self.places.over(at);
             let over = match over {
                 Over::Left if !self.can_step(-1) => Over::None,
@@ -957,9 +998,20 @@ impl Viewer {
         }
     }
 
-    fn mouse_pressed(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+    fn mouse_pressed(&mut self, at: Point<Pixels>, clicks: usize, cx: &mut Context<Self>) {
         self.update_over(at);
         self.down = Over::None;
+        // `handleDoubleClick`: its first click paused or resumed it.
+        let twice = clicks == 2 && self.over == Over::Video;
+        if twice {
+            self.toggle_full_video(cx);
+            self.toggle_playing(cx);
+        }
+        if twice || self.bar_pressed(self.over, at) {
+            self.activate_controls(cx);
+            cx.notify();
+            return;
+        }
         let stepped = match self.over {
             Over::Left => self.step(-1),
             Over::Right => self.step(1),
@@ -985,6 +1037,12 @@ impl Viewer {
     }
 
     fn mouse_released(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bar_released() {
+            self.update_over(at);
+            self.activate_controls(cx);
+            cx.notify();
+            return;
+        }
         let pressed = self.pressed.take();
         self.update_over(at);
         let down = std::mem::take(&mut self.down);
@@ -1006,6 +1064,13 @@ impl Viewer {
     fn control_clicked(&mut self, over: Over, window: &mut Window, cx: &mut Context<Self>) {
         match over {
             Over::None | Over::Left | Over::Right => {}
+            Over::Seek | Over::Volume | Over::Bar => {}
+            Over::Video | Over::Play => self.toggle_playing(cx),
+            Over::Sound => {
+                self.toggle_sound();
+                crate::app_settings::set_video_volume(self.volume);
+            }
+            Over::FullVideo => self.toggle_full_video(cx),
             Over::Header => self.act(ViewAct::ViewAll, window, cx),
             Over::Name => {
                 if let Some((_, Some(peer))) = self.from.clone() {
@@ -1048,7 +1113,54 @@ impl Viewer {
 
     // ----- Keys -----
 
+    /// A video's keys (`handleKeyPress`, `filterApplicationEvent`); `false`: not one.
+    fn video_key(&mut self, e: &gpui::KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        if !self.has_bar() || self.menu.is_some() {
+            return false;
+        }
+        let m = &e.keystroke.modifiers;
+        let (control, other) = (m.control, m.control || m.alt);
+        match e.keystroke.key.as_str() {
+            "enter" if other => self.toggle_full_video(cx),
+            "f" | "а" if control => self.toggle_full_video(cx),
+            "k" | "л" if !other => self.toggle_playing(cx),
+            "space" if e.is_held => {}
+            "space" if !other => self.toggle_playing(cx),
+            "j" | "о" if !other => self.seek_by(-10, cx),
+            "l" | "д" if !other => self.seek_by(10, cx),
+            key @ ("." | "ю" | "," | "б")
+                if !other && self.movie().is_some_and(|m| !m.playing()) =>
+            {
+                let soon = self.stepped.is_some_and(|t| t.elapsed() < FRAME_STEP);
+                if !(e.is_held && soon) {
+                    self.stepped = Some(Instant::now());
+                    if let Some(movie) = self.movie_mut() {
+                        movie.step(matches!(key, "." | "ю"));
+                    }
+                    self.activate_controls(cx);
+                }
+            }
+            "escape" if self.full_video => self.toggle_full_video(cx),
+            "left" if self.full_video && !control => self.seek_by(-5, cx),
+            "right" if self.full_video && !control => self.seek_by(5, cx),
+            key if self.full_video && !control => {
+                if let Ok(tenth @ 0..=9) = key.parse::<u8>() {
+                    self.seek_to(f32::from(tenth) / 10., cx);
+                }
+            }
+            _ if self.full_video => {}
+            "enter" => self.toggle_playing(cx),
+            _ => return false,
+        }
+        true
+    }
+
     fn key_pressed(&mut self, e: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.video_key(e, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let key = e.keystroke.key.as_str();
         if key == "escape" {
             match &mut self.menu {
@@ -1085,10 +1197,10 @@ impl Viewer {
 
     // ----- Actions -----
 
-    /// The picture at its full size, or the GIF's frame.
+    /// The picture at its full size, or the frame of what plays.
     fn full_picture(&self) -> Option<Arc<RenderImage>> {
         if let Some(film) = &self.film {
-            return film.player.as_ref()?.shown().map(|s| s.0);
+            return film.play.as_ref()?.shown().map(|s| s.0);
         }
         let key = self.current()?.file()?.key();
         let full = self.pictures.get(&key).filter(|p| p.full);
@@ -1107,7 +1219,7 @@ impl Viewer {
         matches!(
             self.feed,
             Some(Feed::Chat {
-                kind: Kind::Photo | Kind::PhotoVideo,
+                kind: Kind::PhotoVideo,
                 ..
             })
         )
@@ -1223,7 +1335,12 @@ impl Viewer {
             e.push(act("Save As...", Icon::MenuDownload, ViewAct::SaveAs));
         }
         if self.has_overview() {
-            e.push(act("View all photos", Icon::MenuAllMedia, ViewAct::ViewAll));
+            let label = if item.is_video() {
+                "View all files"
+            } else {
+                "View all photos"
+            };
+            e.push(act(label, Icon::MenuAllMedia, ViewAct::ViewAll));
         }
         e
     }
@@ -1257,7 +1374,7 @@ impl Viewer {
                 if self.has_overview() {
                     let close = !self.place.windowed;
                     self.leave(close, window, cx, move |main, _, cx| {
-                        main.show_photos_of(item.peer, cx);
+                        main.show_photos_of(item.peer, item.is_video(), cx);
                     });
                 }
             }

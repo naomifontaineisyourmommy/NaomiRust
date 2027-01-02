@@ -42,6 +42,8 @@ static ANIMATED_CARD_STICKERS: AtomicBool = AtomicBool::new(true);
 /// `kScaleMin`, `kScaleMax` (`MaxScaleForRatio(1)`), percent.
 pub const SCALE_MIN: u32 = 50;
 pub const SCALE_MAX: u32 = 300;
+/// `videoVolume`: of the media viewer's videos, percent (`kDefaultVolume`).
+static VIDEO_VOLUME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(90);
 /// `cConfigScale`: the interface scale in percent, 0 for the display's
 /// (`kScaleAuto`, "Default interface scale").
 static INTERFACE_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -106,6 +108,10 @@ pub fn load(demo: bool) {
             "show_download_sizes" => SHOW_DOWNLOAD_SIZES.store(on, Ordering::Relaxed),
             "share_files" => SHARE_FILES.store(on, Ordering::Relaxed),
             "animated_card_stickers" => ANIMATED_CARD_STICKERS.store(on, Ordering::Relaxed),
+            "video_volume" => {
+                let percent = value.trim().parse().unwrap_or(90).min(100);
+                VIDEO_VOLUME.store(percent, Ordering::Relaxed);
+            }
             "interface_scale" => {
                 let percent = check_scale(value.trim().parse().unwrap_or(0));
                 INTERFACE_SCALE.store(percent, Ordering::Relaxed);
@@ -126,7 +132,7 @@ fn save() {
          all_media_in_downloads={}\nhide_third_party_verification={}\nhide_news={}\n\
          menu_skips_muted={}\nopen_links_silently={}\nshow_download_sizes={}\nshare_files={}\n\
          interface_scale={}\nanimated_card_stickers={}\n\
-         hide_affiliate_programs={}\n",
+         hide_affiliate_programs={}\nvideo_volume={}\n",
         u8::from(highlight_mono()),
         u8::from(keep_local_drafts()),
         u8::from(transcript_glow()),
@@ -140,10 +146,22 @@ fn save() {
         interface_scale(),
         u8::from(animated_card_stickers()),
         u8::from(hide_affiliate()),
+        VIDEO_VOLUME.load(Ordering::Relaxed),
     );
     if let Err(e) = tdr_api::write_atomic(&path(), text.as_bytes()) {
         tracing::error!("settings: {e}");
     }
+}
+
+/// 0..1.
+pub fn video_volume() -> f32 {
+    VIDEO_VOLUME.load(Ordering::Relaxed) as f32 / 100.
+}
+
+pub fn set_video_volume(volume: f32) {
+    let percent = (volume.clamp(0., 1.) * 100.).round() as u32;
+    VIDEO_VOLUME.store(percent, Ordering::Relaxed);
+    save();
 }
 
 pub fn highlight_mono() -> bool {

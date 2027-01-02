@@ -252,7 +252,7 @@ pub fn demo(request: Request, tx: &mpsc::UnboundedSender<Update>) {
             let history = super::demo::demo_media_history(demo_morning());
             let mut all = match kind {
                 Kind::Gif => Vec::new(),
-                Kind::Photo | Kind::PhotoVideo => demo_older(&history),
+                Kind::PhotoVideo => demo_older(&history),
             };
             all.extend(
                 history
@@ -260,7 +260,6 @@ pub fn demo(request: Request, tx: &mpsc::UnboundedSender<Update>) {
                     .filter(|m| match m.media_view.as_deref() {
                         Some(MediaView::Photo { .. }) => kind != Kind::Gif,
                         Some(MediaView::Document { doc, .. }) => match kind {
-                            Kind::Photo => false,
                             Kind::PhotoVideo => doc.kind == DocKind::Video,
                             Kind::Gif => doc.kind == DocKind::Gif,
                         },
