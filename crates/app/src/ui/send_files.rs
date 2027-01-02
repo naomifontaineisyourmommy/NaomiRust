@@ -149,6 +149,9 @@ impl Pick {
 
 type Shown = (Arc<RenderImage>, (u32, u32));
 
+/// The files of GIFs, by their pictures.
+type Gifs = HashMap<gpui::ImageId, Arc<StreamFile>>;
+
 struct Chosen {
     file: PreparedFile,
     picture: Option<Shown>,
@@ -183,7 +186,7 @@ struct SendBox {
     /// Pictures hidden under spoilers, by the pictures they are made of.
     blurred: HashMap<gpui::ImageId, Arc<RenderImage>>,
     /// The files of GIFs, by their pictures.
-    gifs: HashMap<gpui::ImageId, Arc<StreamFile>>,
+    gifs: Gifs,
     dragging: Option<album::Dragging>,
     settling: Option<album::Settling>,
     emoji_at: Rc<Cell<Bounds<Pixels>>>,
@@ -561,11 +564,7 @@ impl MainView {
         &mut self,
         (serial, peer): (u64, PeerKey),
         edit: Option<Replacing>,
-        (files, pictures, gifs): (
-            Vec<PreparedFile>,
-            Vec<Option<Shown>>,
-            HashMap<gpui::ImageId, Arc<StreamFile>>,
-        ),
+        (files, pictures, gifs): (Vec<PreparedFile>, Vec<Option<Shown>>, Gifs),
         (way, waiting): (SendFilesWay, usize),
         cx: &mut Context<Self>,
     ) {
