@@ -1010,6 +1010,16 @@ pub(crate) fn demo_media_history(start: i32) -> Vec<MessageItem> {
         })),
         None,
     );
+    // One in the sent quality alone, upright: the viewer offers speeds for it.
+    push(
+        false,
+        "",
+        Some(V::Document {
+            doc: video(5204, DocKind::Video, 720, 1280, 20., 2_400_000),
+            spoiler: false,
+        }),
+        None,
+    );
     for (k, (name, size)) in [("notes.txt", 184), ("report-final.pdf", 9_830_000)]
         .into_iter()
         .enumerate()
@@ -2769,7 +2779,7 @@ pub fn start_demo(
                     let long = matches!(
                         loc,
                         tdr_data::media::FileLoc::Demo {
-                            id: 520 | 5202 | 5203,
+                            id: 520 | 5202 | 5203 | 5204,
                             ..
                         }
                     );
