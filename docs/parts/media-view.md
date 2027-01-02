@@ -56,8 +56,8 @@ Ported from `media/view/media_view_overlay_widget.cpp` and `media_view.style`.
   goes up, not down.
 - Picture in picture (`Pip`) is one more window, `MediaViewUi::pip`; `in_pip` is its
   `in_media_view`. The `Film` with its `Movie` goes there and back whole (`Opening::going`), so
-  nothing is opened anew but the clock: a sound is exclusive from its start on, so
-  `Movie::set_exclusive` opens it again at the same moment. The viewer's video and the music
+  nothing is opened anew; its clock stops being exclusive there and is again in the viewer
+  (`Movie::set_exclusive`, asked for with every frame). The viewer's video and the music
   pause each other, picture in picture plays beside them, as in the original.
   `pip::instead()` (`_showAsPip`) stays after the window is closed: every next video opens so
   until one is enlarged. The window goes with its message, with the account and when the file

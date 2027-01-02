@@ -46,7 +46,6 @@ struct Shared {
 }
 
 pub struct Movie {
-    file: Arc<StreamFile>,
     shared: Arc<Shared>,
     clock: tdr_audio::Player,
     /// Without a sound track.
@@ -94,8 +93,7 @@ impl Movie {
         };
         Movie {
             shared,
-            clock: tdr_audio::Player::file(file.clone(), options),
-            file,
+            clock: tdr_audio::Player::file(file, options),
             silent: false,
             exclusive,
             length,
@@ -113,34 +111,23 @@ impl Movie {
         if self.silent || self.length.is_zero() || self.clock.error().is_none() {
             return;
         }
-        self.silent = true;
-        self.held = true;
-        self.renew_clock();
-    }
-
-    /// Another clock goes on from the same moment: it waits for `advance`.
-    fn renew_clock(&mut self) {
         let options = tdr_audio::Options {
             from: self.clock.position(),
             paused: true,
             volume: self.clock.volume(),
             speed: self.clock.speed(),
-            at_least: Some(self.length),
             exclusive: self.exclusive,
             ..Default::default()
         };
-        self.clock = if self.silent {
-            tdr_audio::Player::sound(tdr_audio::Silence::new(self.length), options)
-        } else {
-            tdr_audio::Player::file(self.file.clone(), options)
-        };
+        self.silent = true;
+        self.held = true;
+        self.clock = tdr_audio::Player::sound(tdr_audio::Silence::new(self.length), options);
     }
 
-    /// A player is exclusive from its start on: the sound is opened anew.
     pub fn set_exclusive(&mut self, exclusive: bool) {
         if self.exclusive != exclusive {
             self.exclusive = exclusive;
-            self.renew_clock();
+            self.clock.set_exclusive(exclusive);
         }
     }
 
@@ -486,12 +473,6 @@ mod tests {
         let late = movie.position().abs_diff(shown);
         assert!(late < Duration::from_millis(400), "{late:?}");
         assert!(!movie.silent);
-        // Picture in picture is left: the same goes on by another clock.
-        let at = movie.position();
-        movie.set_exclusive(true);
-        assert!(movie.position().abs_diff(at) < Duration::from_millis(400));
-        wait_for(&mut movie, |m| m.position() > at + Duration::from_secs(1));
-        assert_eq!(movie.clock.speed(), 2.);
     }
 
     #[test]
