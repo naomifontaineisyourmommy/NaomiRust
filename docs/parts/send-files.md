@@ -27,7 +27,9 @@
 - Songs (`song.rs`, symphonia: tags, length, cover) and videos (`video.rs`) are read as
   `ReadMediaInformation` does, songs first. A video's first frame comes from `tdr-webm`, Windows
   only: elsewhere videos go as files. Whether it has sound and can be streamed is read from the
-  MP4's own boxes. What can't be read goes as a plain file.
+  MP4's own boxes. What can't be read goes as a plain file. Media Foundation turns the pictures of
+  a phone's video itself but leaves them between black stripes, in the sides of the stored ones
+  (`without_stripes`): never turn them again.
 - A GIF is a silent MP4 of up to 10 MB that isn't in an album (`PreparedFile::goes_as_gif`): it plays
   in the box and in its copy from a `StreamFile` of its own (`give_stream`).
 - The sent document is told where its file is (`PicJob::SentFile`, tdesktop's `setLocation`): it opens

@@ -11,7 +11,9 @@ pub struct Video {
     pub duration_ms: u64,
     pub has_audio: bool,
     pub supports_streaming: bool,
-    /// The first picture, as it is seen.
+    /// As it is seen.
+    pub size: (u32, u32),
+    /// The first picture, as it is seen; of a turned video a smaller one.
     pub frame: DynamicImage,
 }
 
@@ -141,7 +143,7 @@ fn container(path: &Path) -> std::io::Result<Container> {
     of_mp4(&mut file, size)
 }
 
-/// The length and the first picture as it is stored.
+/// The length and the first picture.
 #[cfg(windows)]
 fn first_frame(path: &Path) -> Option<(u64, DynamicImage)> {
     use std::sync::{Arc, Mutex};
@@ -192,19 +194,37 @@ fn first_frame(_: &Path) -> Option<(u64, DynamicImage)> {
     None
 }
 
+/// Media Foundation turns the picture itself, but keeps the sides of the stored one: a
+/// picture lying on its side comes fitted in between black stripes.
+fn without_stripes(frame: &DynamicImage) -> DynamicImage {
+    let (w, h) = (frame.width(), frame.height());
+    let fit = |side: u32, a: u32, b: u32| {
+        let side = u64::from(side) * u64::from(a) / u64::from(b);
+        (side as u32).max(1)
+    };
+    let (iw, ih) = if w > h {
+        (fit(h, h, w), h)
+    } else {
+        (w, fit(w, w, h))
+    };
+    frame.crop_imm((w - iw) / 2, (h - ih) / 2, iw, ih)
+}
+
 /// `None`: it can't be shown, the file goes as a file.
 pub fn read(path: &Path) -> Option<Video> {
     let (duration_ms, frame) = first_frame(path).filter(|(duration, _)| *duration > 0)?;
     let container = container(path).ok()?;
+    let (w, h) = (frame.width(), frame.height());
+    let on_side = container.rotation % 180 != 0;
     Some(Video {
         duration_ms,
         has_audio: container.has_audio,
         supports_streaming: container.supports_streaming,
-        frame: match container.rotation {
-            90 => frame.rotate90(),
-            180 => frame.rotate180(),
-            270 => frame.rotate270(),
-            _ => frame,
+        size: if on_side { (h, w) } else { (w, h) },
+        frame: if on_side {
+            without_stripes(&frame)
+        } else {
+            frame
         },
     })
 }

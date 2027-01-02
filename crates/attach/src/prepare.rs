@@ -171,7 +171,7 @@ fn fill_video(file: &mut PreparedFile, path: &Path, preview: u32, large: bool) {
     let Some(video) = video::read(path) else {
         return;
     };
-    let size = (video.frame.width(), video.frame.height());
+    let size = video.size;
     if !photo::valid_dimensions(size.0, size.1) {
         return;
     }
@@ -542,7 +542,11 @@ mod tests {
         assert_eq!((file.kind, file.original), (FileType::Video, (96, 128)));
         // Its left half was red: turned clockwise, the upper one is.
         let preview = file.preview.clone().unwrap();
-        let (top, bottom) = (preview.get_pixel(48, 10).0, preview.get_pixel(48, 110).0);
+        let (w, h) = preview.dimensions();
+        assert!((w * 4).abs_diff(h * 3) <= 4, "{w} {h}");
+        // No black stripes at the edges.
+        let at = |y| preview.get_pixel(w / 8, y).0;
+        let (top, bottom) = (at(h / 20), at(h - h / 20 - 1));
         assert!(top[0] > 200 && top[2] < 60, "{top:?} {bottom:?}");
         assert!(bottom[2] > 200 && bottom[0] < 60, "{top:?} {bottom:?}");
         let sent = outgoing(&file, true, false, false).unwrap();
