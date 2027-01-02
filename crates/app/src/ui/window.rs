@@ -680,7 +680,8 @@ impl MainView {
                     // `VoiceRecordBar` spans the whole width under the raised
                     // send button: while listening the button sends.
                     .children(send_button);
-                let live = div()
+                let live = Self::follow_files(div(), false, cx)
+                    .relative()
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
@@ -719,7 +720,8 @@ impl MainView {
                                     .children(reply_keyboard)
                                     .into_any_element()
                             }),
-                    );
+                    )
+                    .children(self.render_drop_areas(false, window, cx));
                 self.with_slide(live, border, window, cx)
             }
         };

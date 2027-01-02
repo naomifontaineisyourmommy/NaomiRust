@@ -31,12 +31,15 @@ pub enum Answer {
     /// Sent: the messages by their `random_id` (`None`: the server didn't tell). Comes
     /// before the history with them.
     Sent(Vec<(i64, Option<i32>)>),
-    /// Not sent: the local copies go away, the caption goes back to the field.
+    /// Not sent: the local copies stay with what they have; without them the caption
+    /// goes back to the field.
     Failed {
         peer: PeerKey,
         random_ids: Vec<i64>,
         caption: Option<FailedText>,
     },
+    /// Whether anything is uploaded or waits for it (`uploadsInProgress`).
+    Active(bool),
 }
 
 /// One message with a file, or an album.
@@ -115,6 +118,11 @@ impl State {
         self.queue
             .retain(|(_, stops)| !stops.iter().all(|(_, s)| s.stopped()));
         true
+    }
+
+    fn tell(&self, tx: &mpsc::UnboundedSender<Update>) {
+        let active = self.running.is_some() || !self.queue.is_empty();
+        let _ = tx.send(Update::SendFiles(Answer::Active(active)));
     }
 
     /// The next one to upload, if nothing is uploaded now.
@@ -276,6 +284,21 @@ pub(super) async fn handle(
     sync: &mut tdr_data::Sync,
     state: &mut State,
     back: &mpsc::UnboundedSender<Command>,
+    out: (
+        &mpsc::UnboundedSender<Update>,
+        &std::sync::mpsc::Sender<PicJob>,
+    ),
+) -> Option<(PeerKey, tdr_data::Applied)> {
+    let came = handle_request(request, sync, state, back, out).await;
+    state.tell(out.0);
+    came
+}
+
+async fn handle_request(
+    request: Request,
+    sync: &mut tdr_data::Sync,
+    state: &mut State,
+    back: &mpsc::UnboundedSender<Command>,
     (tx, pics): (
         &mpsc::UnboundedSender<Update>,
         &std::sync::mpsc::Sender<PicJob>,
@@ -371,7 +394,8 @@ pub fn local_view(id: i64, file: &PreparedFile, compress: bool, large: bool) -> 
                     h: h as i32,
                     size: 0,
                 }],
-                stripped: None,
+                // (Its blurred picture is made by the window.)
+                stripped: file.spoiler.then(Vec::new),
                 web: None,
             },
             spoiler: file.spoiler,
@@ -411,6 +435,7 @@ pub fn local_view(id: i64, file: &PreparedFile, compress: bool, large: bool) -> 
             small_video: None,
             once: false,
             raw: None,
+            qualities: Vec::new(),
         },
         spoiler: file.spoiler,
     }
@@ -440,8 +465,21 @@ pub fn picture(image: image::RgbaImage) -> (Arc<RenderImage>, (u32, u32)) {
 }
 
 /// The demo: files are encoded, their upload is made up (two seconds each), and the
-/// messages come to the open chat. Whether the history changed.
+/// messages come to the open chat (a file called "fail..." isn't sent). Whether the
+/// history changed.
 pub(super) fn demo(
+    request: Request,
+    state: &mut State,
+    out: (&mut Vec<MessageItem>, &mut i32),
+    back: &mpsc::WeakUnboundedSender<Command>,
+    tx: &mpsc::UnboundedSender<Update>,
+) -> bool {
+    let changed = demo_request(request, state, out, back, tx);
+    state.tell(tx);
+    changed
+}
+
+fn demo_request(
     request: Request,
     state: &mut State,
     (history, next_id): (&mut Vec<MessageItem>, &mut i32),
@@ -516,6 +554,10 @@ fn demo_start(
                 }
                 std::thread::sleep(Duration::from_millis(200));
                 report(&tx, &part.key, file.source.size() * step / 10);
+            }
+            if part.file.name.starts_with("fail") {
+                failed = Some("Not sent: the demo's failure".into());
+                break;
             }
             if !stop.stopped() {
                 media.push((i, OutMedia::demo(&file)));

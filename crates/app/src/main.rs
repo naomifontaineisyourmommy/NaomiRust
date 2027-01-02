@@ -171,6 +171,13 @@ fn setup_tray(window: gpui::WindowHandle<root::Root>, placement_path: PathBuf, c
     let Some(hwnd) = hwnd else { return };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let menu_events = tx.clone();
+    let quit_events = tx.clone();
+    let _ = window.update(cx, |root, _, cx| {
+        let quit = move || {
+            let _ = quit_events.send(tray::TrayEvent::Quit);
+        };
+        root.set_quit(Box::new(quit), cx);
+    });
     let Some(icon) = tray::Tray::new(hwnd, APP_NAME, tx) else {
         tracing::warn!("tray icon could not be created");
         return;
@@ -204,6 +211,11 @@ fn setup_tray(window: gpui::WindowHandle<root::Root>, placement_path: PathBuf, c
                     let _ = cx.update(|cx| tray_menu::open(cursor, work, active, events, cx));
                 }
                 tray::TrayEvent::Quit => {
+                    let asks = window.update(cx, |root, _, cx| root.prevents_quit(cx));
+                    if asks.unwrap_or(false) {
+                        tray::Tray::show_window();
+                        continue;
+                    }
                     let _ = window.update(cx, |_, window, _| {
                         placement::save(&placement_path, &window.window_bounds());
                     });

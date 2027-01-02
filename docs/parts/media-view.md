@@ -2,7 +2,9 @@
 
 `ui/media_view.rs` (state, mouse, keys, actions), `ui/media_view/view.rs` (drawing),
 `geometry.rs` (fitting, zoom, drag, turning), `thumbs.rs` (the album's row), `items.rs`
-(what is paged through), `clipboard.rs`; `bridge/media_view.rs`, `tdr_data::media_view`.
+(what is paged through), `controls.rs` (the bar under a video), `movie.rs` (the video
+itself), `speed.rs` (speed, quality menu, the held boost), `quality.rs` (which file plays),
+`clipboard.rs`; `bridge/media_view.rs`, `tdr_data::media_view`.
 Ported from `media/view/media_view_overlay_widget.cpp` and `media_view.style`.
 
 - It is a GPUI window of its own (the class `Viewer`), full screen at first, made anew each
@@ -20,7 +22,7 @@ Ported from `media/view/media_view_overlay_widget.cpp` and `media_view.style`.
   (`messages.search`, `offset_id_offset`), joined by `items::merge` only when they touch what is
   known. Photos of one message (paid media, an invoice's, a preview's) have no feed.
 - Lists (a profile's media, what was found) open through `media_row_act` -> `open_found_media`:
-  one item, its neighbours come from the server. Photos and GIFs are separate feeds
+  one item, its neighbours come from the server. Photos with videos and GIFs are separate feeds
   (`media_view::Kind`, as `sharedMediaType`).
 - Profile photos (`Feed::Portraits`, from the cover's userpic): a user's from
   `photos.getUserPhotos`, the newest first, all in the row under the shown one; a group's or a
@@ -33,6 +35,25 @@ Ported from `media/view/media_view_overlay_widget.cpp` and `media_view.style`.
 - A GIF plays through `video::Player::advance`, which neither asks the main window to repaint
   nor drops frames from its atlas (`frame` does both). Its file is the chat's stream if it plays
   there (`playing_file`), else `Command::StreamVideo`, whose answer goes to both.
+- A video (`Movie`): the pictures are decoded on a thread of its own and shown by the clock of
+  its sound, `tdr_audio::Player`; a file without a sound track gets a silent clock once the sound
+  failed to open. `playing` is what the user wants, `held` is the clock waiting for pictures
+  (a seek, the download). A seek clears the queue and sets `State::seek`; the decoder starts at
+  the keyframe before it and passes over pictures up to the last one not later than asked for.
+  A read given up for a seek spoils the Media Foundation reader: it is opened anew.
+- The bar (`Places`) is hit-tested with the rest in `view::Places`. It always shows, but over a
+  full screen video (`full_video`, `Geometry::whole`) it hides with the mouse. A video's frames
+  are turned as they are painted (`paint_image_turned`), not on the CPU.
+- A video made by the server in other qualities has them in `DocRef::qualities`. `Film::chosen`
+  is the file that plays, `Film::sent` the item's own key. `set_quality` starts another `Movie`
+  from the same place, the last frame (`Film::before`) stays until its first one. "Auto" starts
+  in 480p and is switched by `quality::switch` from the speed of the download
+  (`follow_speed`); a video that is here already plays as it was sent.
+- The speed menu is not a `PopupMenu`: it opens by hovering its button, has a line to drag and
+  is hit-tested as `Over::SpeedMenu`. It goes 300 ms after the mouse left it. Space or the mouse
+  held for 200 ms on the video plays it twice as fast (`Boost`); a short space pauses when it
+  goes up, not down.
+- A streamed file keeps its parts in the file cache by itself (`PicJob::StreamPart`).
 - Pictures: the chat's decoded one (1024 px at most), or the blurred inline thumbnail, until
   `Request::Picture` brings the full one (`PhotoRef::large`, as tdesktop shows, not the 2560 px
   size). Three neighbours on each side are kept, others are dropped.
@@ -45,7 +66,9 @@ Ported from `media/view/media_view_overlay_widget.cpp` and `media_view.style`.
 - Demo: Daniel's chat (`--open=7`); 60 older photos exist for the viewer only
   (`bridge::media_view::demo_older`: an album, long captions, small ones), photo 502 (the
   second) loads for 2 seconds. A person has eight profile photos, coming by five, a chat three
-  (`demo_portraits`); every GIF is the test pattern. In `scripts/demo.ps1` the step `screen` makes coordinates and
+  (`demo_portraits`); every GIF and video is the
+  test pattern (the chat's video 520, or its 480p one 5202, comes after 7 seconds: `sound.mp4`, twenty seconds with a
+  clock in the picture and a tone, silent in the demo). In `scripts/demo.ps1` the step `screen` makes coordinates and
   shots those of the whole screen.
 
 ## Решения

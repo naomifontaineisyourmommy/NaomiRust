@@ -552,9 +552,14 @@ impl MainView {
         })
     }
 
-    /// "Photos" of a chat (the media viewer's "View all photos").
-    pub(super) fn show_photos_of(&mut self, peer: PeerKey, cx: &mut Context<Self>) {
-        let page = InfoPage::Media(ProfileKey::of(peer), MediaKind::Photo);
+    /// "Photos" or "Videos" of a chat (the media viewer's "View all photos").
+    pub(super) fn show_photos_of(&mut self, peer: PeerKey, videos: bool, cx: &mut Context<Self>) {
+        let kind = if videos {
+            MediaKind::Video
+        } else {
+            MediaKind::Photo
+        };
+        let page = InfoPage::Media(ProfileKey::of(peer), kind);
         self.show_info(page, cx);
     }
 

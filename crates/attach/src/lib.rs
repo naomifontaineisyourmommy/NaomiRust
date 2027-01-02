@@ -9,5 +9,7 @@ mod prepare;
 pub mod restrict;
 
 pub use list::{AlbumType, FileType, Group, Media, PreparedFile, SendFilesWay};
-pub use prepare::{PrepareError, default_name, outgoing, prepare_content, prepare_file};
+pub use prepare::{
+    PrepareError, default_name, outgoing, png_of_dib, prepare_content, prepare_file,
+};
 pub use restrict::Refusal;

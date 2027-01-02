@@ -16,7 +16,7 @@ use tdr_api::{Config, SessionData};
 use tokio::sync::mpsc;
 
 use crate::bridge::{self, AccountState, Command, MeInfo, Update};
-use crate::ui::MainView;
+use crate::ui::{KeptUploads, MainView};
 
 /// `Main::Domain::kMaxAccounts`, `kPremiumMaxAccounts`.
 pub const MAX_ACCOUNTS: usize = 3;
@@ -121,6 +121,12 @@ pub struct AccountSlot {
     pub userpic: Option<(i64, Arc<RenderImage>)>,
     pub state: AccountState,
     asked_photo: Option<i64>,
+    /// Files are uploaded (`uploadsInProgress`).
+    uploading: bool,
+    /// The local copies of files on their way, while another account is shown.
+    uploads: Option<KeptUploads>,
+    /// The chat with them is opened when the account is shown.
+    show_uploads: bool,
     /// "Log out" was asked: the account goes once its data thread reports.
     logging_out: bool,
 }
@@ -136,6 +142,10 @@ pub struct Accounts {
     pub slots: Vec<AccountSlot>,
     /// The view the active account's updates go to.
     view: Option<WeakEntity<MainView>>,
+    /// Quits the app, as the tray's "Quit".
+    pub quit: Option<Box<dyn Fn()>>,
+    /// The uploads may be stopped by it.
+    quit_anyway: bool,
 }
 
 impl EventEmitter<Activated> for Accounts {}
@@ -163,6 +173,8 @@ impl Accounts {
             registry: registry.clone(),
             slots: Vec::new(),
             view: None,
+            quit: None,
+            quit_anyway: false,
         };
         match demo {
             Some(count) => {
@@ -204,6 +216,9 @@ impl Accounts {
             userpic: None,
             state: AccountState::default(),
             asked_photo: None,
+            uploading: false,
+            uploads: None,
+            show_uploads: false,
             logging_out: false,
         });
         cx.spawn(async move |this, cx| {
@@ -223,7 +238,13 @@ impl Accounts {
         }
         let active = self.registry.active == id;
         if let Some(slot) = self.slots.iter_mut().find(|s| s.id == id) {
+            if let Some(uploads) = slot.uploads.as_mut().filter(|_| !active) {
+                uploads.apply(&update);
+            }
             match &update {
+                Update::SendFiles(bridge::send_files::Answer::Active(active)) => {
+                    slot.uploading = *active;
+                }
                 Update::Me(me) => {
                     if let Some((photo_id, dc_id)) = me.photo
                         && slot.asked_photo != Some(photo_id)
@@ -263,6 +284,60 @@ impl Accounts {
                 view.update(cx, |v, cx| v.player_account_update(id, &update, cx));
             }
         }
+    }
+
+    /// The account's view goes: what it knows of files on their way stays here.
+    pub fn keep_uploads(
+        &mut self,
+        commands: &mpsc::UnboundedSender<Command>,
+        uploads: KeptUploads,
+    ) {
+        let ours = |s: &&mut AccountSlot| s.commands.same_channel(commands);
+        if let Some(slot) = self.slots.iter_mut().find(ours) {
+            slot.uploads = Some(uploads);
+        }
+    }
+
+    /// The shown account's files on their way for its new view, and whether to open
+    /// the chat with them.
+    pub fn take_uploads(&mut self) -> Option<(KeptUploads, bool)> {
+        let active = self.registry.active;
+        let slot = self.slots.iter_mut().find(|s| s.id == active)?;
+        let show = std::mem::take(&mut slot.show_uploads);
+        slot.uploads.take().map(|uploads| (uploads, show))
+    }
+
+    pub fn is_uploading(&self, id: u32) -> bool {
+        self.slots.iter().any(|s| s.id == id && s.uploading)
+    }
+
+    /// An account with files on their way, when quitting has to ask about them
+    /// (`uploadPreventsQuit`).
+    pub fn uploads_prevent_quit(&self) -> Option<u32> {
+        let slot = self.slots.iter().find(|s| s.uploading && !s.logging_out);
+        slot.filter(|_| !self.quit_anyway).map(|s| s.id)
+    }
+
+    /// Quits though files are uploaded.
+    pub fn stop_and_quit(&mut self) {
+        self.quit_anyway = true;
+        if let Some(quit) = &self.quit {
+            quit();
+        }
+    }
+
+    /// Whether another account has copies of files on their way to show.
+    pub fn has_uploads(&self, id: u32) -> bool {
+        let kept = |s: &AccountSlot| s.uploads.as_ref().is_some_and(|u| u.current().is_some());
+        self.slots.iter().any(|s| s.id == id && kept(s))
+    }
+
+    /// Shows another account with the chat where files are uploaded.
+    pub fn show_uploads(&mut self, id: u32, cx: &mut Context<Self>) {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.id == id) {
+            slot.show_uploads = true;
+        }
+        self.activate(id, cx);
     }
 
     pub fn set_view(&mut self, view: WeakEntity<MainView>) {

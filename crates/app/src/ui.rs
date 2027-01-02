@@ -153,7 +153,7 @@ pub(crate) use player::PlayerLayer;
 pub(crate) use polls::{PollAct, PollLayer};
 pub(crate) use search::SearchAct;
 pub(crate) use search_in::SearchLayer;
-pub(crate) use send_files::{SendFilesAct, SendFilesLayer};
+pub(crate) use send_files::{KeptUploads, SendFilesAct, SendFilesLayer};
 pub(crate) use settings::SettingsAct;
 pub(crate) use star_ref::StarRefAct;
 pub(crate) use star_ref::StarRefLayer;
@@ -858,6 +858,7 @@ impl MainView {
         .detach();
         cx.observe(&input, |this: &mut Self, _, cx| this.input_changed(cx))
             .detach();
+        Self::take_pasted_files(&input, cx);
         cx.subscribe(&input, |this: &mut Self, _, FieldMenu(at), cx| {
             this.open_field_menu(*at, cx);
         })

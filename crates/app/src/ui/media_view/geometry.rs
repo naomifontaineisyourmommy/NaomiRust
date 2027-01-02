@@ -28,6 +28,8 @@ pub struct Geometry {
     own: (f32, f32),
     /// Kept free under it: the video's controls.
     bottom: f32,
+    /// A video over the whole window (`_fullScreenVideo`).
+    whole: bool,
     skip_top: f32,
     available: f32,
     zoom: i32,
@@ -63,6 +65,16 @@ impl Geometry {
         g
     }
 
+    /// A video stretched over the whole window.
+    pub fn whole(window: (f32, f32), own: (f32, f32)) -> Self {
+        let mut g = Self {
+            whole: true,
+            ..Self::new(window, own, 0.)
+        };
+        g.fit_in();
+        g
+    }
+
     fn measure(&mut self) {
         // `recountSkipTop`.
         self.skip_top = TOP_MARGIN
@@ -78,7 +90,7 @@ impl Geometry {
     }
 
     fn fit_in(&mut self) {
-        let larger = self.own.0 > self.w || self.own.1 > self.available;
+        let larger = self.whole || self.own.0 > self.w || self.own.1 > self.available;
         self.zoom = if larger { TO_SCREEN } else { 0 };
         let by = if larger { factor(self.fit) } else { 1. };
         (self.cw, self.ch) = ((self.own.0 * by).round(), (self.own.1 * by).round());
@@ -91,7 +103,11 @@ impl Geometry {
         if (self.w, self.h, self.bottom) == (window.0, window.1, bottom) {
             return false;
         }
-        *self = Self::new(window, self.own, bottom);
+        *self = if self.whole {
+            Self::whole(window, self.own)
+        } else {
+            Self::new(window, self.own, bottom)
+        };
         true
     }
 
@@ -171,7 +187,7 @@ impl Geometry {
                 new += 1;
             }
         }
-        if new == self.zoom {
+        if new == self.zoom || self.whole {
             return false;
         }
         let (ax, ay) = anchor.unwrap_or((self.w / 2., self.available / 2.));
@@ -304,6 +320,15 @@ mod tests {
         // A low one stands in the middle of the whole window.
         let g = Geometry::new(WINDOW, (400., 200.), 100.);
         assert_eq!(g.rect().1, 300.);
+    }
+
+    #[test]
+    fn a_video_fills_the_whole_window() {
+        let mut g = Geometry::whole(WINDOW, (400., 200.));
+        assert_eq!(g.rect(), (0., 150., 1000., 500.));
+        assert!(!g.zoom_in(None));
+        assert!(g.resized((800., 800.), 0.));
+        assert_eq!(g.rect(), (0., 200., 800., 400.));
     }
 
     #[test]
