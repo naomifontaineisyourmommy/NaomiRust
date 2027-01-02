@@ -22,6 +22,8 @@ static ALL_MEDIA_IN_DOWNLOADS: AtomicBool = AtomicBool::new(true);
 static HIDE_THIRD_PARTY_VERIFICATION: AtomicBool = AtomicBool::new(false);
 /// "Hide News in main menu". Off by default.
 static HIDE_NEWS: AtomicBool = AtomicBool::new(false);
+/// "Separate bars for music and voice messages" over the chat. Off by default.
+static SEPARATE_PLAYERS: AtomicBool = AtomicBool::new(false);
 /// "Hide affiliate programs" of mini apps. Off by default.
 static HIDE_AFFILIATE: AtomicBool = AtomicBool::new(false);
 /// "Skip muted chats in menu counters": the accounts' unread counters in the
@@ -109,6 +111,7 @@ pub fn load(demo: bool) {
                 HIDE_THIRD_PARTY_VERIFICATION.store(on, Ordering::Relaxed);
             }
             "hide_news" => HIDE_NEWS.store(on, Ordering::Relaxed),
+            "separate_players" => SEPARATE_PLAYERS.store(on, Ordering::Relaxed),
             "hide_affiliate_programs" => HIDE_AFFILIATE.store(on, Ordering::Relaxed),
             "menu_skips_muted" => MENU_SKIPS_MUTED.store(on, Ordering::Relaxed),
             "open_links_silently" => OPEN_LINKS_SILENTLY.store(on, Ordering::Relaxed),
@@ -146,7 +149,7 @@ pub fn load(demo: bool) {
 fn save() {
     let text = format!(
         "highlight_mono={}\nignore_empty_drafts={}\ntranscript_glow={}\n\
-         all_media_in_downloads={}\nhide_third_party_verification={}\nhide_news={}\n\
+         all_media_in_downloads={}\nhide_third_party_verification={}\nhide_news={}\nseparate_players={}\n\
          menu_skips_muted={}\nopen_links_silently={}\nshow_download_sizes={}\nshare_files={}\n\
          interface_scale={}\nanimated_card_stickers={}\n\
          hide_affiliate_programs={}\nvideo_volume={}\nvideo_speed={}\nvideo_quality={}\n\
@@ -157,6 +160,7 @@ fn save() {
         u8::from(all_media_in_downloads()),
         u8::from(hide_third_party_verification()),
         u8::from(hide_news()),
+        u8::from(separate_players()),
         u8::from(menu_skips_muted()),
         u8::from(open_links_silently()),
         u8::from(show_download_sizes()),
@@ -275,6 +279,15 @@ pub fn hide_news() -> bool {
 
 pub fn set_hide_news(on: bool) {
     HIDE_NEWS.store(on, Ordering::Relaxed);
+    save();
+}
+
+pub fn separate_players() -> bool {
+    SEPARATE_PLAYERS.load(Ordering::Relaxed)
+}
+
+pub fn set_separate_players(on: bool) {
+    SEPARATE_PLAYERS.store(on, Ordering::Relaxed);
     save();
 }
 

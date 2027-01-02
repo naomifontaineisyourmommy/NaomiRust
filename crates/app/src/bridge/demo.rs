@@ -1075,6 +1075,13 @@ pub(crate) fn demo_media_history(start: i32) -> Vec<MessageItem> {
             None,
         ));
     }
+    for doc in player::demo_songs() {
+        let view = V::Document {
+            doc,
+            spoiler: false,
+        };
+        entries.push((false, String::new(), Some(view), None));
+    }
     for (out, doc) in player::demo_voices() {
         let view = V::Document {
             doc,

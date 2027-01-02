@@ -247,6 +247,18 @@ fn one_sounds_at_a_time() {
     first.play();
     assert!(!first.interrupted() && second.interrupted());
     assert!(!aside.paused());
+
+    // Two of a group sound together, another one pauses both.
+    let grouped = || Options {
+        group: 1,
+        ..options()
+    };
+    let (song, _) = play(ramp(20.), grouped());
+    assert!(first.interrupted());
+    let (voice, _) = play(ramp(20.), grouped());
+    assert!(!song.paused() && !voice.paused());
+    second.play();
+    assert!(song.interrupted() && voice.interrupted());
 }
 
 /// A file whose bytes come when the test says.

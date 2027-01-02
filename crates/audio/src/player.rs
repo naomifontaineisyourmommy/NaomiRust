@@ -46,6 +46,8 @@ pub struct Options {
     pub at_least: Option<Duration>,
     /// Starting it pauses the other exclusive player, and the reverse.
     pub exclusive: bool,
+    /// Exclusive players of the same group (but 0) don't pause each other.
+    pub group: u32,
     /// Instead of what `set_output` chose.
     pub output: Option<Output>,
     /// Called when something but the position changed by itself (loaded,
@@ -63,6 +65,7 @@ impl Default for Options {
             speed: 1.,
             at_least: None,
             exclusive: true,
+            group: 0,
             output: None,
             on_change: None,
         }
@@ -163,6 +166,7 @@ struct Shared {
     /// Reads of the file give up.
     cancel: Arc<AtomicBool>,
     exclusive: bool,
+    group: u32,
     on_change: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
@@ -202,31 +206,41 @@ impl Shared {
     }
 }
 
-/// The exclusive player that sounds.
-static ACTIVE: Mutex<Weak<Shared>> = Mutex::new(Weak::new());
+/// The exclusive players that sound: one, or those of one group.
+static ACTIVE: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 
-/// Pauses the other exclusive player.
+/// Pauses the other exclusive players.
 fn take_over(shared: &Arc<Shared>) {
     if !shared.exclusive {
         return;
     }
-    let previous = {
-        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut *active, Arc::downgrade(shared)).upgrade()
-    };
-    let Some(previous) = previous.filter(|p| !Arc::ptr_eq(p, shared)) else {
-        return;
-    };
+    let mut others = Vec::new();
     {
-        let mut state = previous.lock();
-        if state.paused || state.ended || state.stop {
-            return;
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        for other in active.drain(..).filter_map(|w| w.upgrade()) {
+            if !Arc::ptr_eq(&other, shared) {
+                others.push(other);
+            }
         }
-        state.paused = true;
-        state.interrupted = true;
+        let (stay, go) = (others.into_iter())
+            .partition(|o: &Arc<Shared>| shared.group != 0 && o.group == shared.group);
+        others = go;
+        let stay: Vec<Arc<Shared>> = stay;
+        active.extend(stay.iter().map(Arc::downgrade));
+        active.push(Arc::downgrade(shared));
     }
-    previous.poke();
-    previous.tell();
+    for other in others {
+        {
+            let mut state = other.lock();
+            if state.paused || state.ended || state.stop {
+                continue;
+            }
+            state.paused = true;
+            state.interrupted = true;
+        }
+        other.poke();
+        other.tell();
+    }
 }
 
 /// Plays a sound until it ends or is dropped.
@@ -275,6 +289,7 @@ impl Player {
             changed: Condvar::new(),
             cancel: Arc::default(),
             exclusive: options.exclusive,
+            group: options.group,
             on_change: options.on_change,
         });
         if !options.paused {

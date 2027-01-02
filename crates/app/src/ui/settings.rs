@@ -377,6 +377,9 @@ impl MainView {
             "naomi-hide-news" => {
                 crate::app_settings::set_hide_news(!crate::app_settings::hide_news());
             }
+            "naomi-separate-players" => {
+                self.separate_players(!crate::app_settings::separate_players());
+            }
             "naomi-hide-affiliate" => {
                 crate::app_settings::set_hide_affiliate(!crate::app_settings::hide_affiliate());
             }
@@ -459,6 +462,14 @@ impl MainView {
                 crate::app_settings::hide_news(),
                 "Accounts with Telegram Premium have \"News\" in the main menu. With \
                  this on, the menu doesn't show it.",
+            ),
+            (
+                "naomi-separate-players",
+                "Separate bars for music and voice messages",
+                crate::app_settings::separate_players(),
+                "Music and voice messages share one bar over the chat. With this on, \
+                 each has its own: a voice message pauses the music, and you can go \
+                 back to either of them at any time.",
             ),
             (
                 "naomi-hide-affiliate",
