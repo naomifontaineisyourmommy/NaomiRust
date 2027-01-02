@@ -34,8 +34,8 @@ const FILE_PADDING: (f32, f32, f32) = (3., 16., 3.);
 const FILE_NAME_TOP: f32 = 7.;
 const FILE_STATUS_TOP: f32 = 24.;
 const FILE_DATE_TOP: f32 = 49.;
-const SONG_PADDING: (f32, f32, f32, f32) = (17., 7., 10., 6.);
-const SONG_THUMB: f32 = 36.;
+pub(super) const SONG_PADDING: (f32, f32, f32, f32) = (17., 7., 10., 6.);
+pub(super) const SONG_THUMB: f32 = 36.;
 const SONG_NAME_TOP: f32 = 7.;
 const SONG_STATUS_TOP: f32 = 25.;
 /// `overviewFileExt*`.
@@ -159,6 +159,8 @@ impl MediaKind {
 pub(crate) enum ListId {
     Downloads,
     Search,
+    /// The songs played now, under the player's bar.
+    Player,
     /// A page of a profile.
     Profile(super::info::Place),
 }
@@ -421,7 +423,7 @@ pub(super) fn link_row(item: &MessageItem, page: Option<&WebPageView>) -> LinkRo
 
 /// `FormatSongName::textWithEntities`: how much of a name is semibold: a
 /// song's performer when it has one, else the whole name.
-fn semibold_part(name: &str, performer: &str, title: &str) -> usize {
+pub(super) fn semibold_part(name: &str, performer: &str, title: &str) -> usize {
     if performer.is_empty() || title.is_empty() || !name.starts_with(performer) {
         name.len()
     } else {
@@ -524,6 +526,7 @@ impl MainView {
         match id {
             ListId::Downloads => &self.downloads_ui.list,
             ListId::Search => &self.search_ui.media,
+            ListId::Player => self.player_list(),
             ListId::Profile(place) => self.info.list(place),
         }
     }
@@ -532,6 +535,7 @@ impl MainView {
         match id {
             ListId::Downloads => &mut self.downloads_ui.list,
             ListId::Search => &mut self.search_ui.media,
+            ListId::Player => self.player_list_mut(),
             ListId::Profile(place) => self.info.list_mut(place),
         }
     }
@@ -1109,6 +1113,7 @@ impl MainView {
         } else {
             DocState::Idle
         };
+        let heard = self.row_heard(id, row);
         let covered = doc.thumb().is_some();
         let round = Corners::all(gpui::px(side / 2.));
         let circle = if covered {
@@ -1130,8 +1135,17 @@ impl MainView {
             div()
                 .size_full()
                 .rounded_full()
-                .bg(c(p.msg_file_in_bg))
+                .bg(c(if id == ListId::Player {
+                    p.media_player_active_fg
+                } else {
+                    p.msg_file_in_bg
+                }))
                 .into_any_element()
+        };
+        let glyph = if heard.as_ref().is_some_and(|h| h.pause) {
+            Icon::PlaylistPause
+        } else {
+            Icon::PlaylistPlay
         };
         // `overviewSongPlay` over a cover, `overviewVoicePlay` else (also over
         // a round video's thumbnail).
@@ -1141,7 +1155,10 @@ impl MainView {
             p.history_file_in_icon_fg
         };
         let duration = format_duration(doc.duration.floor() as i64);
-        let status = if music {
+        let played = heard.is_some();
+        let status = if let Some(heard) = heard {
+            heard.status
+        } else if music {
             match state {
                 DocState::Loading(bytes) => {
                     super::media::format_download(bytes, doc.size.max(0) as usize)
@@ -1220,24 +1237,31 @@ impl MainView {
         let check = side + lg(CHECK_SKIP) - lg(CHECK);
         frame
             .child(
-                self.row_area(id, row.key, "play".into(), cx, Self::open_song)
-                    .absolute()
-                    .left(px(SONG_PADDING.0))
-                    .top(px(SONG_PADDING.1))
-                    .size(gpui::px(side))
-                    .child(circle)
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(Icon::PlaylistPlay, glyph_fg, window)),
-                    )
-                    .children(self.media_check(self.list(id), row.key, (check, check), window)),
+                self.row_area(id, row.key, "play".into(), cx, move |this, row, _, cx| {
+                    this.play_list_row(id, row, cx);
+                })
+                .absolute()
+                .left(px(SONG_PADDING.0))
+                .top(px(SONG_PADDING.1))
+                .size(gpui::px(side))
+                .child(circle)
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(glyph, glyph_fg, window)),
+                )
+                .children(self.media_check(
+                    self.list(id),
+                    row.key,
+                    (check, check),
+                    window,
+                )),
             )
             .children(corner)
             .child(
@@ -1247,12 +1271,14 @@ impl MainView {
                     .top(px(SONG_NAME_TOP))
                     .w(gpui::px(text_w))
                     .child(
-                        self.row_area(id, row.key, "name".into(), cx, Self::open_song)
-                            .w_full()
-                            .text_size(font.size)
-                            .line_height(font.line_height())
-                            .text_color(c(p.history_file_name_in_fg))
-                            .child(media_name(row, p.history_file_name_in_fg)),
+                        self.row_area(id, row.key, "name".into(), cx, move |this, row, _, cx| {
+                            this.play_list_row(id, row, cx);
+                        })
+                        .w_full()
+                        .text_size(font.size)
+                        .line_height(font.line_height())
+                        .text_color(c(p.history_file_name_in_fg))
+                        .child(media_name(row, p.history_file_name_in_fg)),
                     ),
             )
             .child(
@@ -1266,7 +1292,7 @@ impl MainView {
                     .line_height(font.line_height())
                     .text_color(c(p.media_in_fg))
                     .map(|d| {
-                        if music {
+                        if music || played {
                             return d.child(one_line(status));
                         }
                         // The date is a link (`Voice::Voice`'s `_details`).
@@ -1583,12 +1609,12 @@ impl MainView {
     }
 
     /// The play button and the name of a song or a voice message.
-    fn open_song(&mut self, row: &MediaRow, window: &mut Window, cx: &mut Context<Self>) {
-        if row.kind == MediaKind::Voice {
-            // Voice messages are played in their chat.
-            self.show_row_message(row, window, cx);
-        } else {
-            self.media_row_act(row, MediaAct::Open, window, cx);
+    fn play_list_row(&mut self, id: ListId, row: &MediaRow, cx: &mut Context<Self>) {
+        self.play_row(row, id == ListId::Player, cx);
+        // Listened to.
+        let rows = &mut self.list_mut(id).rows;
+        if let Some(row) = rows.iter_mut().find(|r| r.key == row.key) {
+            row.unplayed = false;
         }
     }
 
@@ -1600,6 +1626,16 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Music plays here, downloaded or not.
+        if act == MediaAct::Open
+            && row.photo.is_none()
+            && let Some(doc) = &row.doc
+            && doc.kind == DocKind::Audio
+            && !self.downloads_ui.loading(&doc.file().key())
+        {
+            self.play_row(row, false, cx);
+            return;
+        }
         if let Some((_, path)) = &row.download {
             let key = row.doc.as_ref().map(|d| d.file().key()).unwrap_or_default();
             if self.downloads_ui.loading(&key) {
@@ -1642,6 +1678,10 @@ impl MainView {
         let Some(row) = list.rows.iter().find(|r| r.key == key).cloned() else {
             return;
         };
+        // What another account plays isn't this one's to act on.
+        if id == ListId::Player && self.plays_another() {
+            return;
+        }
         let mut e = Vec::new();
         self.push_row_entries(id, &row, None, &mut e);
         if !e.is_empty() {
@@ -1809,7 +1849,7 @@ impl MainView {
             }
         }
         // A song of a profile is in no message.
-        if id == ListId::Downloads || row.message.is_some() {
+        if id == ListId::Downloads || (row.message.is_some() && id != ListId::Player) {
             e.push(Entry::action(
                 "Select",
                 Icon::MenuSelect,
@@ -1922,6 +1962,7 @@ impl MainView {
         let (cancel_id, forward_id, delete_id) = match id {
             ListId::Downloads => ("dl-sel-cancel", "dl-sel-forward", "dl-sel-delete"),
             ListId::Search => ("se-sel-cancel", "se-sel-forward", "se-sel-delete"),
+            ListId::Player => ("pl-sel-cancel", "pl-sel-forward", "pl-sel-delete"),
             ListId::Profile(super::info::Place::Layer) => {
                 ("in-sel-cancel", "in-sel-forward", "in-sel-delete")
             }

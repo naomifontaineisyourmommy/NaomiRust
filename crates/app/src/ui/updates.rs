@@ -12,6 +12,7 @@ impl MainView {
     }
 
     pub(crate) fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
+        self.player_update(&update, cx);
         match update {
             Update::Stories(view) => {
                 self.stories_changed(view);
@@ -22,7 +23,8 @@ impl MainView {
                 cx.notify();
             }
             Update::Poll(answer) => self.poll_answered(answer),
-            Update::Player(answer) => self.player_answered(answer, cx),
+            // `player_update` took it.
+            Update::Player(_) => {}
             Update::Profile(answer) => self.profile_answered(answer, cx),
             Update::Community(view) => {
                 self.community_came(*view, cx);
@@ -97,7 +99,6 @@ impl MainView {
             }
             Update::VideoStream { key, file } => {
                 self.media_view_stream(&key, &file, cx);
-                self.player_file_came(&key, &file, cx);
                 self.video_stream_came(key, file);
                 cx.notify();
             }
@@ -431,6 +432,7 @@ impl MainView {
             }
             Update::Deleted { peer, ids } => {
                 self.info_deleted(peer, &ids);
+                self.player_deleted(peer, &ids);
                 if self.selected == Some(peer) {
                     self.dissolve.deleted(ids);
                 }

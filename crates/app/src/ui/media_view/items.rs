@@ -1,4 +1,4 @@
-//! What the viewer pages through: the photos or GIFs of a chat (the loaded ones at once,
+//! What the viewer pages through: the photos and videos or the GIFs of a chat (the loaded ones at once,
 //! the rest from the server), those of one message, or somebody's profile photos.
 
 use std::sync::Arc;
@@ -13,8 +13,8 @@ use crate::bridge::MessageItem;
 #[derive(Clone)]
 pub enum Media {
     Photo(PhotoRef),
-    /// A GIF: plays by itself.
-    Film(DocRef),
+    /// A GIF or a video.
+    Film(Box<DocRef>),
 }
 
 /// One picture; several of one message differ by `part`.
@@ -59,6 +59,11 @@ impl Item {
         }
     }
 
+    /// It has controls under it.
+    pub fn is_video(&self) -> bool {
+        self.film().is_some_and(|doc| doc.kind == DocKind::Video)
+    }
+
     /// Its inline thumbnail.
     pub fn stripped(&self) -> Option<&[u8]> {
         match &self.media {
@@ -91,8 +96,8 @@ impl Item {
     /// Which of the chat's media it is paged with (`sharedMediaType`).
     pub fn kind(&self) -> Kind {
         match &self.media {
-            Media::Photo(_) => Kind::Photo,
-            Media::Film(_) => Kind::Gif,
+            Media::Film(doc) if doc.kind == DocKind::Gif => Kind::Gif,
+            Media::Photo(_) | Media::Film(_) => Kind::PhotoVideo,
         }
     }
 
@@ -107,17 +112,19 @@ impl Item {
     }
 }
 
+fn is_film(doc: &DocRef) -> bool {
+    matches!(doc.kind, DocKind::Gif | DocKind::Video)
+}
+
 fn shown(view: &MediaView) -> Option<Media> {
     match view {
         MediaView::Photo { photo, .. } => Some(Media::Photo(photo.clone())),
-        MediaView::Document { doc, .. } if doc.kind == DocKind::Gif => {
-            Some(Media::Film(doc.clone()))
-        }
+        MediaView::Document { doc, .. } if is_film(doc) => Some(Media::Film(Box::new(doc.clone()))),
         _ => None,
     }
 }
 
-/// A chat's message with a photo or a GIF as what the viewer pages through.
+/// A chat's message with a photo, a video or a GIF as what the viewer pages through.
 pub fn chat_item(peer: PeerKey, message: &Arc<MessageItem>) -> Option<Item> {
     if message.id <= 0 {
         return None;
@@ -143,7 +150,7 @@ pub fn inner_items(peer: PeerKey, message: &Arc<MessageItem>) -> Vec<Item> {
         }) => items.iter().filter_map(shown).collect(),
         // `WebPage::replaceAttachLink`: a photo with texts opens the link instead.
         Some(MediaView::WebPage(page)) => match (&page.document, &page.photo) {
-            (Some(doc), _) if doc.kind == DocKind::Gif => vec![Media::Film(doc.clone())],
+            (Some(doc), _) if is_film(doc) => vec![Media::Film(Box::new(doc.clone()))],
             (None, Some(photo)) if page_is_photo(page) => vec![Media::Photo(photo.clone())],
             _ => Vec::new(),
         },

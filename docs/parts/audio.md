@@ -63,12 +63,14 @@ player.ended(); player.error();       // dropping the player stops it
 
 ## Voice messages in the window
 
-- `stream::StreamFile` is a `tdr_audio::Source`. `player.rs`: `next_voice` (which message comes after another). `ui/player.rs`:
-  `PlayerUi` with the one `Voice` played now, `ui/player/once.rs`: a message to be played once.
-  `bridge/player.rs`: the voice messages after one the window hasn't loaded, the demo's sounds.
+- `stream::StreamFile` is a `tdr_audio::Source`. `player.rs`: `Queue`, the pure part (what comes before
+  and after a track, which pages to ask for), `player/settings.rs`: volume, speeds, repeat and order
+  in `devices.txt`. `ui/player.rs`: `PlayerUi` with a `Playing` for the voice and one for the song,
+  `ui/player/once.rs`: a message to be played once. `bridge/player.rs`: pages of voice messages or
+  music around a message (`Request::More`), the demo's sounds.
 - A file comes by `Command::StreamVideo` (`player_file_came`): any file, not only videos. After an
   expired file reference it comes whole (`DocumentState`) and is asked for again; `MediaFailed` stops.
-- `voice_heard((peer, id))` says how the bubble looks and asks for the next frame itself
+- `heard((peer, id), document)` says how the bubble looks and asks for the next frame itself
   (`repaint::always_after_ms`: an inactive window goes on, slower, the blobs stand still).
 - A release of the mouse after seeking always plays, even if the message was paused, as the original.
   A bubble that goes out of sight while its waveform is held plays on from where it was.
@@ -78,6 +80,32 @@ player.ended(); player.error();       // dropping the player stops it
   the server removes it from the chat once it was played.
 - The demo: `--open=7`, the last messages; the long one's file comes after 2.5 seconds.
 
+## The bar and the music
+
+- A voice message and a song are two players (`Options::group`: they don't pause each other, a video
+  pauses both). Who sounds and which bars there are is decided by `player/both.rs`, pure and tested;
+  `MainView::turn` is the only way to start, pause or end one of them: it applies the difference.
+- Without our setting, as the original: one bar, the voice's while there is one. Starting a voice
+  pauses the song (`resume`), resuming it doesn't; a song started over a voice sounds with it at
+  0.05 of its volume (`_suppressVolumeSong`, before the cube, 500 ms). Voice messages go by the same
+  volume as the music (`ComputeVolume`).
+- With "Separate bars for music and voice messages" (`app_settings::separate_players`) the music's bar
+  is the first of `Bar::lines`, the voice's the second. Without it the first is for whatever plays.
+- `ui/player/bar.rs` is the bar, `drops.rs` what opens under its buttons by the mouse, `panel.rs` the
+  songs' list (`ListId::Player` of `media_list.rs`, so its rows, menus and downloads are shared).
+- `drops_tick` runs before every frame and decides by `over_button` / `over_drop` and the time what
+  opens or closes: no timers of its own, only `wake_after`.
+- `drag_zone(Held::..)` is any slider of the bar: window mouse listeners, a drag may leave it.
+- The bar takes its height from the chat column (in one column from everything under the title):
+  whatever counts from the top of the window adds `player_bar_height()`.
+- A song plays from wherever it was clicked: a chat (`List::Chat`, the queue loads both ways), or a
+  profile (`List::Profile`: the list of `info/music.rs`, newer pages by `player_profile_came`).
+- Accounts: the `MainView` is made anew when the account changes; `Root::rebuild` takes `PlayerUi`
+  from the old one (`player_take`) and gives it to the new (`player_adopt`). `Origin` remembers the
+  account and a weak sender of its commands; `Accounts::route` passes the answers of accounts that
+  aren't shown to `player_account_update`. Once the account is gone, its sound stops.
+- The demo's songs are in `--open=7` above the voice messages (`demo_songs`).
+
 ## Решения
 
 - 02.01.2027. Отдельный крейт, а не `tdr-devices`: ему нужны декодеры, и он собирается без GPUI.
@@ -86,3 +114,12 @@ player.ended(); player.error();       // dropping the player stops it
 - 02.01.2027. Следующее голосовое ищется в открытом чате, а если он закрыт или не догружен, у
   сервера (`messages.search` с фильтром голосовых и кружков): оригинал держит для этого весь
   общий список.
+- 02.01.2027. Громкость, скорости, повтор и порядок песен хранятся в `devices.txt`, общие для всех
+  аккаунтов, как в оригинале.
+- 02.01.2027. Настройка «Separate bars for music and voice messages» (просьба пользователя, по
+  умолчанию выключена). В оригинале панель одна: голосовое закрывает музыку, и до неё не добраться,
+  пока его не закрыть, а песня, включённая поверх голосового, звучит вместе с ним почти неслышно.
+  Правила с настройкой: музыка сверху, голосовое под ней; звучит что-то одно; включённое ставит
+  другое на паузу, и его панель остаётся на своём месте. Закрытое или дослушанное голосовое
+  возвращает музыку, только если само её остановило; закрытая музыка голосовое не возобновляет.
+  Переключение настройки ничего не включает: если звучали оба, песня встаёт на паузу.

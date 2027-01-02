@@ -1233,9 +1233,6 @@ impl MainView {
     pub(super) fn document_state_came(&mut self, key: String, loaded: bool) {
         self.media_ui.docs_asked.borrow_mut().remove(&key);
         self.media_ui.progress.remove(&key);
-        if loaded {
-            self.player_file_loaded(&key);
-        }
         self.media_ui.docs.insert(key, loaded);
     }
 
@@ -1315,7 +1312,6 @@ impl MainView {
                 );
             }
             None => {
-                self.player_file_failed(&key);
                 self.media_ui.failed.insert(key);
             }
         }
@@ -3126,11 +3122,7 @@ impl MainView {
         } else {
             DocState::Idle
         };
-        let act = if doc.kind == DocKind::Audio {
-            MediaAct::Open
-        } else {
-            MediaAct::Toggle
-        };
+        let act = MediaAct::Toggle;
         let clickable = matches!(doc.kind, DocKind::File | DocKind::Audio);
         let click = |act| {
             clickable
@@ -3141,8 +3133,12 @@ impl MainView {
         let mut root = div().relative().w(gpui::px(w)).h(gpui::px(h));
         // A voice message, maybe the one played now.
         let voice = super::player::is_voice(doc);
-        let key = self.media_ui.item.get().filter(|_| voice);
-        let heard = key.and_then(|key| self.voice_heard(key));
+        // (Of an album's songs each is its own message.)
+        let key = match doc.kind {
+            DocKind::Audio => self.media_ui.origin.get(),
+            _ => self.media_ui.item.get().filter(|_| voice),
+        };
+        let heard = key.and_then(|key| self.heard(key, doc.id));
         let once_layer = self.media_ui.once_layer.get();
         let play_glyph = if heard.as_ref().is_some_and(|h| h.pause) {
             Icon::HistoryFilePause
@@ -3152,11 +3148,10 @@ impl MainView {
         if let Some(key) = key
             && !self.media_ui.uploading.contains(&doc.file().key())
         {
-            let till = name_left + name_w - transcribe_width(doc);
-            root = root.children(self.voice_click(key, (till, h)));
+            let till = name_left + name_w - if voice { transcribe_width(doc) } else { 0. };
+            root = root.children(self.voice_click(key, doc, (till, h)));
             if !once_layer && doc.kind == DocKind::Voice {
-                root =
-                    root.children(self.voice_blobs(key, &doc.waveform, (tx, ty, thumb), file_bg));
+                root = root.children(self.voice_blobs(key, doc, (tx, ty, thumb), file_bg));
             }
         }
         if thumbed {
@@ -3304,7 +3299,8 @@ impl MainView {
                     .top(gpui::px(ty))
                     .size(gpui::px(thumb))
                     .child(circle)
-                    .children(click(act))
+                    // (A song plays by a click anywhere: `voice_click`.)
+                    .children((doc.kind != DocKind::Audio).then(|| click(act)).flatten())
                     .children(self.upload_cancel(doc)),
             );
             // `TTLRectFromInner`: to be played once.
@@ -3514,7 +3510,7 @@ impl MainView {
                         name_w - transcribe_w,
                         zone_bottom - zone_top,
                     );
-                    self.voice_seek_zone(key, zone)
+                    self.voice_seek_zone(key, doc, zone)
                 }));
             }
         } else {

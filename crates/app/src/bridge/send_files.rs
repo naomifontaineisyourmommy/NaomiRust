@@ -488,6 +488,7 @@ pub fn local_view(
             small_video: None,
             once: false,
             raw: None,
+            qualities: Vec::new(),
         },
         spoiler: file.spoiler,
     }
