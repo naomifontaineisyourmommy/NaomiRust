@@ -39,6 +39,10 @@ static SHARE_FILES: AtomicBool = AtomicBool::new(true);
 /// shows their first frames.
 static ANIMATED_CARD_STICKERS: AtomicBool = AtomicBool::new(true);
 
+/// `sendFilesWay` (`tdr_attach::SendFilesWay::serialize`): photos or files, grouped or not,
+/// in high quality or not; what was chosen with "Remember this choice".
+static SEND_FILES_WAY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 /// `kScaleMin`, `kScaleMax` (`MaxScaleForRatio(1)`), percent.
 pub const SCALE_MIN: u32 = 50;
 pub const SCALE_MAX: u32 = 300;
@@ -112,6 +116,9 @@ pub fn load(demo: bool) {
                 let percent = value.trim().parse().unwrap_or(90).min(100);
                 VIDEO_VOLUME.store(percent, Ordering::Relaxed);
             }
+            "send_files_way" => {
+                SEND_FILES_WAY.store(value.trim().parse().unwrap_or(0), Ordering::Relaxed);
+            }
             "interface_scale" => {
                 let percent = check_scale(value.trim().parse().unwrap_or(0));
                 INTERFACE_SCALE.store(percent, Ordering::Relaxed);
@@ -132,7 +139,7 @@ fn save() {
          all_media_in_downloads={}\nhide_third_party_verification={}\nhide_news={}\n\
          menu_skips_muted={}\nopen_links_silently={}\nshow_download_sizes={}\nshare_files={}\n\
          interface_scale={}\nanimated_card_stickers={}\n\
-         hide_affiliate_programs={}\nvideo_volume={}\n",
+         hide_affiliate_programs={}\nvideo_volume={}\nsend_files_way={}\n",
         u8::from(highlight_mono()),
         u8::from(keep_local_drafts()),
         u8::from(transcript_glow()),
@@ -147,6 +154,7 @@ fn save() {
         u8::from(animated_card_stickers()),
         u8::from(hide_affiliate()),
         VIDEO_VOLUME.load(Ordering::Relaxed),
+        send_files_way(),
     );
     if let Err(e) = tdr_api::write_atomic(&path(), text.as_bytes()) {
         tracing::error!("settings: {e}");
@@ -161,6 +169,15 @@ pub fn video_volume() -> f32 {
 pub fn set_video_volume(volume: f32) {
     let percent = (volume.clamp(0., 1.) * 100.).round() as u32;
     VIDEO_VOLUME.store(percent, Ordering::Relaxed);
+    save();
+}
+
+pub fn send_files_way() -> i32 {
+    SEND_FILES_WAY.load(Ordering::Relaxed)
+}
+
+pub fn set_send_files_way(way: i32) {
+    SEND_FILES_WAY.store(way, Ordering::Relaxed);
     save();
 }
 

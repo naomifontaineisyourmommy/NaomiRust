@@ -1,0 +1,17 @@
+[package]
+name = "tdr-attach"
+version = "0.1.0"
+description = "Files being sent: what they are, how they group into albums, photos and thumbnails made of them"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tdr-data.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+tracing = "0.1.44"
+
+[lints]
+workspace = true

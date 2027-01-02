@@ -2121,9 +2121,11 @@ impl MainView {
             (colors, ripple),
             window,
             cx,
-            move |this, _, _| {
+            move |this, window, cx| {
                 if attach.is_some() {
-                    this.show_toast("Sending files isn't supported yet.", None);
+                    this.show_toast("Replacing files isn't supported yet.", None);
+                } else {
+                    this.choose_attach(window, cx);
                 }
             },
         )
