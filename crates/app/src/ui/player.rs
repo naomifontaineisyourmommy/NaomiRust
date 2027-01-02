@@ -15,6 +15,7 @@ mod once;
 mod panel;
 mod pictures;
 mod round;
+mod system;
 
 pub(super) use once::{burning, flame};
 
@@ -43,7 +44,7 @@ use crate::bridge::player::{Answer, Page, Place, Request};
 use crate::bridge::{Command, MessageItem, Update};
 use crate::player::both::{Both, State};
 use crate::player::{
-    Go, Kind, Queue, Repeat, Track, document, played_text, settings, speed_changes,
+    Go, Kind, Queue, Repeat, Track, document, played_text, positions, settings, speed_changes,
 };
 use crate::scale;
 use crate::stream::StreamFile;
@@ -62,6 +63,8 @@ const BESIDE: f32 = 0.05;
 const BESIDE_FADE: Duration = Duration::from_millis(500);
 /// A song and a voice message pause what else sounds, but not each other.
 const PLAYER_GROUP: u32 = 1;
+/// The place in a long track is kept this often.
+const KEEP_EVERY: Duration = Duration::from_secs(10);
 /// `kScrollToVoiceAfterScrolledMs`.
 const AFTER_SCROLLED: Duration = Duration::from_secs(1);
 
@@ -92,6 +95,9 @@ pub(crate) struct PlayerUi {
     bar: bar::Bar,
     rounds: round::Rounds,
     float: float::Float,
+    system: system::System,
+    /// When the places of long tracks were kept last.
+    kept: Option<Instant>,
     /// Wakes the view the player is in now.
     wake: Wake,
 }
@@ -279,6 +285,12 @@ impl Playing {
             })),
             ..Options::default()
         }
+    }
+
+    /// A long track goes on from here when it is played again.
+    fn keep_position(&self) {
+        let key = (self.origin.account, self.track.doc.id);
+        positions::keep(key, self.times(), self.stopped());
     }
 
     fn ask_file(&self) {
@@ -611,6 +623,9 @@ impl MainView {
                 continue;
             }
             let slot = self.slot(kind);
+            if let (State::Gone | State::Paused, Some(playing)) = (to, &*slot) {
+                playing.keep_position();
+            }
             match to {
                 State::Gone => *slot = None,
                 State::Paused | State::Runs => {
@@ -865,6 +880,10 @@ impl MainView {
                 m.media_unread = false;
             }
         }
+        if let Some(before) = self.slot(kind) {
+            before.keep_position();
+        }
+        let from = positions::of((origin.account, track.doc.id));
         let once = track.item.clone().filter(|_| track.doc.once);
         let playing = Playing {
             origin,
@@ -872,7 +891,7 @@ impl MainView {
             track,
             queue,
             sound: Sound::Asked {
-                from: 0.,
+                from,
                 paused: false,
             },
             pictures: None,
@@ -975,6 +994,7 @@ impl MainView {
             _ => None,
         };
         if let Some(track) = next {
+            playing.keep_position();
             let (peer, to) = (playing.origin.list.peer(), track.id);
             if kind == Kind::Voice && playing.origin.account == self.player.account {
                 self.scroll_to_voice((peer, id), to, cx);
@@ -1127,6 +1147,7 @@ impl MainView {
 
     fn player_changed(&mut self, cx: &mut Context<Self>) {
         cx.notify();
+        self.system_pressed(cx);
         let (wake, beside) = (self.player.wake.clone(), self.player.beside());
         for kind in [Kind::Voice, Kind::Song] {
             let Some(playing) = self.slot(kind) else {
@@ -1166,6 +1187,7 @@ impl MainView {
                 }
             }
         }
+        self.system_sync();
     }
 
     /// Played to the end: the next one plays by itself.
@@ -1206,6 +1228,22 @@ impl MainView {
         });
         if hidden {
             self.scroll_to_loaded(ix, cx);
+        }
+    }
+
+    /// A track that plays long is kept now and then: the app may be closed at any time.
+    fn positions_tick(&mut self) {
+        let due = (self.player.kept).is_none_or(|at| at.elapsed() >= KEEP_EVERY);
+        if !due {
+            return;
+        }
+        self.player.kept = Some(Instant::now());
+        for playing in [&self.player.voice, &self.player.song]
+            .into_iter()
+            .flatten()
+            .filter(|p| p.runs())
+        {
+            playing.keep_position();
         }
     }
 
@@ -1253,6 +1291,8 @@ impl MainView {
         }
         self.rounds_tick(window);
         self.float_tick(window);
+        self.system_tick(window);
+        self.positions_tick();
         self.drops_tick(window, cx);
     }
 }

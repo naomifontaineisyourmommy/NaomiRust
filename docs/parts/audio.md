@@ -120,6 +120,19 @@ player.ended(); player.error();       // dropping the player stops it
 - `ui/player/float.rs`: the same in a corner of the chat when the message isn't on the screen
   (`round_in_sight`). The corner is kept in `devices.txt` (`float_player_corner`).
 
+## The system's player and the places in long tracks
+
+- `system_media.rs`: Windows' media overlay (`SystemMediaTransportControls` of the window). It is told of
+  changes in its own thread, its buttons and the media keys come back through the player's `wake`, so they
+  work in a window that isn't drawn: whatever they need must not wait for a frame (`system_pressed`,
+  `system_sync` in `player_changed`).
+- `ui/player/system.rs` says what is shown and which of the two the keys act on: the voice first, as the
+  original; with our two bars the one that sounded last. The demo isn't in the overlay without
+  `--media-keys`: it would take the keys from the user's own player.
+- `player/positions.rs`: tracks from 20 minutes on go on from where they were left
+  (`data/positions.txt`: account, document, seconds). Kept at every pause, change and close, and every
+  10 seconds while it plays.
+
 ## Решения
 
 - 02.01.2027. Отдельный крейт, а не `tdr-devices`: ему нужны декодеры, и он собирается без GPUI.

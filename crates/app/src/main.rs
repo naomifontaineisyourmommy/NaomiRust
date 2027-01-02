@@ -54,6 +54,7 @@ mod speech;
 mod spelling;
 mod spoiler;
 mod stream;
+mod system_media;
 mod text_input;
 mod toast;
 mod transcribe;
