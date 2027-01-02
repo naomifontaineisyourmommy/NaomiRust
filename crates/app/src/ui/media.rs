@@ -3117,16 +3117,18 @@ impl MainView {
             // `TTLRectFromInner`: to be played once.
             if voice && doc.once && !once_layer {
                 let size = lg(ONCE_BADGE);
-                let at = thumb - size + 2. * lg(ONCE_BADGE_INNER) - lg(ONCE_BADGE_SKIP);
+                // The line goes along the circle's edge, half of it outside.
+                let line = lg(ONCE_BADGE_LINE);
+                let at = thumb - size - line / 2. + 2. * lg(ONCE_BADGE_INNER) - lg(ONCE_BADGE_SKIP);
                 root = root.child(
                     div()
                         .absolute()
                         .left(gpui::px(tx + at))
                         .top(gpui::px(ty + at))
-                        .size(gpui::px(size))
+                        .size(gpui::px(size + line))
                         .rounded_full()
                         .bg(c(file_bg))
-                        .border(gpui::px(lg(ONCE_BADGE_LINE)))
+                        .border(gpui::px(line))
                         .border_color(c(bubble_bg))
                         .flex()
                         .items_center()
