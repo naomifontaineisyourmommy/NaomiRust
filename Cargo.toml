@@ -21,6 +21,7 @@ members = [
     "crates/webm",
     "crates/speech",
     "crates/devices",
+    "crates/audio",
     "crates/voice",
     "crates/app",
     "xtask",
@@ -52,6 +53,7 @@ tdr-lottie = { path = "crates/lottie" }
 tdr-math = { path = "crates/math" }
 tdr-webm = { path = "crates/webm" }
 tdr-devices = { path = "crates/devices" }
+tdr-audio = { path = "crates/audio" }
 tdr-voice = { path = "crates/voice" }
 
 [workspace.lints.rust]

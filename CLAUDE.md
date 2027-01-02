@@ -70,6 +70,7 @@ Decisions of a part go to the end of its file as well ("## Решения", in R
 | [media](docs/parts/media.md) | Media, files, downloads |
 | [emoji](docs/parts/emoji.md) | Emoji, stickers, GIFs, reactions, effects |
 | [voice](docs/parts/voice.md) | Voice messages: recording, recognition, the AI Editor |
+| [audio](docs/parts/audio.md) | Sound: playing voice messages, music and videos |
 | [search](docs/parts/search.md) | Search and the calendar |
 | [profiles](docs/parts/profiles.md) | Profiles and Saved Messages |
 | [gifts-stars](docs/parts/gifts-stars.md) | Gifts, Stars, Premium, invoices |

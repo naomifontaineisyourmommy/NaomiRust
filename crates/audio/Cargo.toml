@@ -1,0 +1,36 @@
+[package]
+name = "tdr-audio"
+version = "0.1.0"
+description = "Sound of voice messages, music and videos: decoding, playing, the clock"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Pure-Rust demuxers and decoders (MPL-2.0), one reader for every format but Opus.
+symphonia = { version = "0.6.1", default-features = false, features = [
+    "aac", "alac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav",
+] }
+opus-rs = "0.1.42"
+tdr-devices.workspace = true
+tracing = "0.1.44"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Media_MediaFoundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tdr-voice.workspace = true
+
+[lints]
+workspace = true
