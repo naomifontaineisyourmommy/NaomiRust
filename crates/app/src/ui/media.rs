@@ -281,6 +281,9 @@ pub(super) struct MediaUi {
     /// Files of our messages being uploaded (their local copies): they show
     /// the progress and are never asked for.
     pub(super) uploading: HashSet<String>,
+    /// More about those with a picture of ours or a size not known at first: the
+    /// picture's key (kept while it is needed) and the bytes to upload.
+    upload_files: HashMap<String, (Option<String>, usize)>,
     /// The camera's last frame of a round video being sent, until its file
     /// plays.
     posters: HashMap<String, Arc<RenderImage>>,
@@ -767,10 +770,15 @@ impl MainView {
     /// A click area cancelling the upload of our message being sent
     /// (`_cancell` while `isSending`).
     fn upload_cancel(&self, doc: &DocRef) -> Option<AnyElement> {
-        if !self.media_ui.uploading.contains(&doc.file().key()) {
+        self.upload_cancel_of(&doc.file().key())
+    }
+
+    fn upload_cancel_of(&self, key: &str) -> Option<AnyElement> {
+        if !self.media_ui.uploading.contains(key) {
             return None;
         }
-        let (peer, msg_id) = self.media_ui.item.get()?;
+        // A part of an album is a message of its own.
+        let (peer, msg_id) = (self.media_ui.origin.get()).or(self.media_ui.item.get())?;
         let me = self.me.clone();
         Some(
             div()
@@ -796,9 +804,10 @@ impl MainView {
 
     /// The local copy of a message with a file went away (sent or failed).
     pub(super) fn forget_upload(&mut self, item: &crate::bridge::MessageItem) {
-        if let Some(tdr_data::media::MediaView::Document { doc, .. }) = item.media_view.as_deref() {
-            let key = doc.file().key();
+        let view = item.media_view.as_deref();
+        if let Some(key) = view.and_then(crate::bridge::send_files::upload_key) {
             if self.media_ui.uploading.remove(&key) {
+                self.media_ui.upload_files.remove(&key);
                 self.media_ui.progress.remove(&key);
                 self.media_ui.videos_asked.borrow_mut().remove(&key);
                 if let Some(image) = self.media_ui.posters.remove(&key) {
@@ -807,6 +816,45 @@ impl MainView {
                 self.media_ui.streams.borrow_mut().remove(&key);
                 drop(self.media_ui.players.borrow_mut().remove(&key));
             }
+        }
+    }
+
+    /// A local copy with a file came into the chat: its upload's radial shows, and its
+    /// picture, which we have.
+    pub(super) fn upload_started(
+        &mut self,
+        view: &MediaView,
+        picture: Option<(Arc<RenderImage>, (u32, u32))>,
+    ) {
+        use crate::bridge::send_files::{picture_key, upload_key};
+        let Some(key) = upload_key(view) else {
+            return;
+        };
+        let picture_key = picture_key(view).zip(picture).map(|(key, (image, size))| {
+            let used = Cell::new(Instant::now());
+            let picture = Picture { image, size, used };
+            self.media_ui.pictures.insert(key.clone(), picture);
+            key
+        });
+        self.media_ui.uploading.insert(key.clone());
+        self.media_ui.upload_files.insert(key, (picture_key, 0));
+    }
+
+    /// How many bytes an upload has in all.
+    pub(super) fn upload_size_came(&mut self, key: &str, size: usize) {
+        if let Some(file) = self.media_ui.upload_files.get_mut(key) {
+            file.1 = size;
+        }
+    }
+
+    /// The server's message shows the picture of its local copy: it isn't downloaded.
+    pub(super) fn take_picture(&mut self, from: &MediaView, to: &MediaView) {
+        use crate::bridge::send_files::picture_key;
+        if let (Some(from), Some(to)) = (picture_key(from), picture_key(to))
+            && !self.media_ui.pictures.contains_key(&to)
+            && let Some(picture) = self.media_ui.pictures.remove(&from)
+        {
+            self.media_ui.pictures.insert(to, picture);
         }
     }
 
@@ -1220,6 +1268,14 @@ impl MainView {
             .pictures
             .iter()
             .filter(|(_, p)| p.used.get().elapsed() > PICTURE_KEEP)
+            // Ours can't be loaded again.
+            .filter(|(k, _)| {
+                !self
+                    .media_ui
+                    .upload_files
+                    .values()
+                    .any(|f| f.0.as_ref() == Some(*k))
+            })
             .map(|(k, _)| k.clone())
             .collect();
         for key in stale {
@@ -2192,6 +2248,9 @@ impl MainView {
             .get()
             .unwrap_or(tdr_data::auto_download::Source::User);
         let auto = large.is_some_and(|s| tdr_data::auto_download::photo(source, i64::from(s.size)));
+        let uploading = large
+            .map(|s| photo.file(s).key())
+            .filter(|k| self.media_ui.uploading.contains(k));
         let loc = large.filter(|_| auto).map(|s| photo.file(s));
         let stripped = photo
             .stripped
@@ -2201,6 +2260,12 @@ impl MainView {
         // `Photo::draw`: the radial with its cancel cross while it loads, a
         // download button when it is not loaded by itself.
         let overlay = match (&loc, large) {
+            _ if uploading.is_some() => {
+                let key = uploading.as_deref().unwrap_or_default();
+                let ready = self.media_ui.progress.get(key).copied().unwrap_or(0);
+                let total = self.media_ui.upload_files.get(key).map_or(0, |f| f.1);
+                Some(loading_overlay((w, h), ready, total, p, window))
+            }
             (Some(loc), Some(size)) => self
                 .media_progress(loc)
                 .map(|bytes| loading_overlay((w, h), bytes, size.size.max(0) as usize, p, window)),
@@ -2216,6 +2281,7 @@ impl MainView {
             .child(picture)
             .children(overlay)
             .children(click)
+            .children(uploading.and_then(|key| self.upload_cancel_of(&key)))
             .into_any_element()
     }
 
@@ -2988,7 +3054,8 @@ impl MainView {
                                 .top(gpui::px((thumb - inner) / 2.))
                                 .child(o)
                         }))
-                        .children(click(act)),
+                        .children(click(act))
+                        .children(self.upload_cancel(doc)),
                 )
                 .child(
                     div()
@@ -4418,7 +4485,7 @@ fn blur_rgba(small: image::RgbaImage, swap: bool) -> Arc<RenderImage> {
 }
 
 /// Paints `image` (`iw` x `ih` device pixels) cropped to fill `bounds`.
-fn paint_cover(
+pub(super) fn paint_cover(
     window: &mut Window,
     bounds: Bounds<Pixels>,
     corners: Corners<Pixels>,
@@ -4747,7 +4814,7 @@ fn video_size(doc: &DocRef) -> (f32, f32) {
 }
 
 /// A part's place in an album: x, y, width, height and its outer sides.
-type Cell4 = (f32, f32, f32, f32, Sides);
+pub(super) type Cell4 = (f32, f32, f32, f32, Sides);
 
 /// The sides of an album's part that are the album's edges.
 #[derive(Clone, Copy, Debug, Default)]
@@ -4758,11 +4825,34 @@ pub(super) struct Sides {
     right: bool,
 }
 
+impl Sides {
+    /// A part is rounded where the album's corner is.
+    pub(super) fn corners(self, radius: Pixels) -> Corners<Pixels> {
+        let at = |on: bool| if on { radius } else { gpui::px(0.) };
+        Corners {
+            top_left: at(self.top && self.left),
+            top_right: at(self.top && self.right),
+            bottom_left: at(self.bottom && self.left),
+            bottom_right: at(self.bottom && self.right),
+        }
+    }
+}
+
 /// `Ui::LayoutMediaGroup` at `historyGroupWidthMax`, scaled to `width`
 /// (`GroupedMedia::countCurrentSize`): each part's place and sides, and the
 /// album's height.
 fn album_layout(parts: &[Arc<MediaView>], width: f32) -> (Vec<Cell4>, f32) {
-    let layout = album_natural(parts);
+    scaled_layout(album_natural(parts), width)
+}
+
+/// The same for pictures of these sizes (the "Send files" box).
+pub(super) fn sizes_layout(sizes: &[(f32, f32)], width: f32) -> (Vec<Cell4>, f32) {
+    let max = lg(MAX_MEDIA_SIZE);
+    let layout = layout_media_group(sizes, max, lg(GROUP_WIDTH_MIN), lg(GROUP_SKIP));
+    scaled_layout(layout, width)
+}
+
+fn scaled_layout(layout: Vec<Cell4>, width: f32) -> (Vec<Cell4>, f32) {
     // `GroupedMedia::countCurrentSize`: scaled from its own width.
     let natural = layout
         .iter()

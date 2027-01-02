@@ -25,6 +25,22 @@
   `Sent.ids` ties messages to their local copies by `random_id`.
 - `nosound_video` is set for every video of an album: without it the server makes a GIF of a
   silent one and the album falls apart.
+- `bridge/send_files.rs` is the uploader: a queue of messages and albums, one uploaded at a time
+  by a task beside the data loop, which then gives `Request::Uploaded` back to the loop, and the
+  loop sends it: what was chosen first is sent first. The demo goes through the same queue and
+  really encodes the files, only its uploading is made up.
+- A part is known by its `key` (the local copy's file: progress, cancel) and its `random_id`
+  (its message). `Answer::Sent` comes before the history with the messages, `merge_pending`
+  then puts each in the place of its copy (`SendFilesUi::echo`), never by comparing texts.
+- A local copy's picture is the box's preview, put straight into `MediaUi::pictures` (`upload_started`);
+  the server's message takes it over (`take_picture`), so nothing blinks or is downloaded.
+  It can't be loaded again, so `flush_media` keeps it while the file is uploaded.
+- The box (`ui/send_files.rs`) is taken out of `MainView` while it is drawn
+  (`render_send_files_layer`): helpers called from there don't see `send_files.open`.
+- The message field keeps its text under the open box: a crash or a closed box loses nothing.
+- The caption field with its emoji button is `render_caption_field`, shared with the GIF box.
+- A check in the demo: click the attach button, `text` the path into the system's dialog
+  and press Enter (the dialog belongs to the demo's process, so the guard lets it).
 
 ## Решения
 

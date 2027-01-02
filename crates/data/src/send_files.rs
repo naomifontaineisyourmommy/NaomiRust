@@ -23,7 +23,7 @@ pub fn file_size_limit(premium: bool) -> u64 {
 
 /// `caption_length_limit_*`: the longest caption.
 pub fn caption_limit(premium: bool) -> usize {
-    if premium { 2048 } else { 1024 }
+    if premium { 4096 } else { 1024 }
 }
 
 /// What is uploaded.

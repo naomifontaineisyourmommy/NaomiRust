@@ -24,6 +24,8 @@ pub enum Command {
     Poll(polls::Request),
     /// The panel's stickers and GIFs.
     Stickers(stickers::Request),
+    /// Files and media (`bridge::send_files`).
+    SendFiles(send_files::Request),
     /// The server's stories (`bridge::stories`).
     StoriesLoaded(Arc<tdr_data::stories::Loaded>),
     /// A chat's context menu: archive, pin, mark read or unread.

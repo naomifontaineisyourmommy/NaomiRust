@@ -257,6 +257,17 @@ pub fn can_add_caption(files: &[PreparedFile], compress: bool) -> bool {
     })
 }
 
+/// `applyCaption`: the file that gets the caption, of the last group: an album of photos
+/// shows its first one's, other albums stand under each other.
+pub fn caption_at(groups: &[Group]) -> Option<usize> {
+    let last = groups.last().filter(|g| !g.files.is_empty())?;
+    Some(if last.album == AlbumType::PhotoVideo {
+        last.files.start
+    } else {
+        last.files.end - 1
+    })
+}
+
 /// `canMoveCaption`: whether the caption may stand above.
 pub fn can_move_caption(files: &[PreparedFile], album: bool, compress: bool) -> bool {
     if !can_add_caption(files, compress) || files.len() > MAX_ALBUM {
@@ -333,6 +344,17 @@ pub(crate) mod tests {
 
     fn files(kinds: &[FileType]) -> Vec<PreparedFile> {
         kinds.iter().map(|k| file(*k)).collect()
+    }
+
+    #[test]
+    fn the_last_group_gets_the_caption() {
+        use FileType as T;
+        let way = SendFilesWay::default();
+        let at = |kinds: &[T]| caption_at(&groups(&files(kinds), way, false));
+        assert_eq!(at(&[]), None);
+        assert_eq!(at(&[T::Photo, T::Photo]), Some(0));
+        assert_eq!(at(&[T::File, T::File]), Some(1));
+        assert_eq!(at(&[T::Music, T::Photo, T::Photo]), Some(1));
     }
 
     fn split(kinds: &[FileType], way: SendFilesWay) -> Vec<(usize, AlbumType)> {

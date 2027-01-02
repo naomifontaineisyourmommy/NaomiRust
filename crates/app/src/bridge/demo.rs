@@ -1419,6 +1419,7 @@ pub fn start_demo(
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
     let self_cmd = cmd_tx.downgrade();
     let mut demo_cancelled: HashSet<String> = HashSet::new();
+    let mut sending_files = send_files::State::default();
     let demo_downloads: Arc<std::sync::Mutex<Vec<crate::downloads::DownloadItem>>> =
         Default::default();
     let demo_download_cancelled: Arc<std::sync::Mutex<HashSet<String>>> = Default::default();
@@ -3185,6 +3186,12 @@ pub fn start_demo(
                     }));
                     history.push(item);
                 }
+                Command::SendFiles(request) => {
+                    let out = (&mut history, &mut next_id);
+                    if !send_files::demo(request, &mut sending_files, out, &self_cmd, &up_tx) {
+                        continue;
+                    }
+                }
                 Command::Stickers(request) => {
                     for answer in stickers::demo(request) {
                         let _ = up_tx.send(Update::Stickers(answer));
@@ -3219,6 +3226,7 @@ pub fn start_demo(
                         });
                     }
                 }
+                Command::CancelUpload { key } if sending_files.cancel(&key) => {}
                 Command::CancelUpload { key } => {
                     demo_cancelled.insert(key);
                 }

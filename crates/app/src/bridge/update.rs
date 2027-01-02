@@ -8,6 +8,7 @@ pub enum Update {
     /// A poll's results, the end of a vote.
     Poll(polls::Answer),
     Stickers(stickers::Answer),
+    SendFiles(send_files::Answer),
     /// Someone is typing (recording, ...) in a chat or its thread `root`;
     /// `None`: not any more.
     SendAction {
