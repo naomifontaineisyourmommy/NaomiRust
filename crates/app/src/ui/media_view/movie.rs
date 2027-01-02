@@ -219,6 +219,12 @@ impl Movie {
         self.clock.set_volume(volume);
     }
 
+    pub fn set_speed(&self, speed: f64) {
+        if self.clock.speed() != speed {
+            self.clock.set_speed(speed);
+        }
+    }
+
     pub fn length(&self) -> Duration {
         self.length
     }
@@ -427,6 +433,28 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("it did not come");
+    }
+
+    #[test]
+    fn pictures_go_by_the_sound_at_any_speed() {
+        tdr_audio::set_output(tdr_audio::Output::Silent);
+        let bytes = include_bytes!("../../../../webm/tests/data/sound.mp4").to_vec();
+        let file = StreamFile::complete(bytes);
+        let length = Duration::from_secs(20);
+        // From the middle, as another quality goes on.
+        let mut movie = Movie::start(file, length, 320, length / 2);
+        movie.set_speed(2.);
+        wait_for(&mut movie, |m| m.position() > length / 2 && !m.held);
+        assert!(!movie.silent, "{:?}", movie.clock.error());
+        let (began, from) = (std::time::Instant::now(), movie.position());
+        wait_for(&mut movie, |m| m.position() > from + Duration::from_secs(3));
+        let passed = (movie.position() - from).as_secs_f64();
+        let pace = passed / began.elapsed().as_secs_f64();
+        assert!((1.5..2.5).contains(&pace), "{pace}");
+        let shown = movie.current.as_ref().unwrap().at;
+        let late = movie.position().abs_diff(shown);
+        assert!(late < Duration::from_millis(400), "{late:?}");
+        assert!(!movie.silent);
     }
 
     #[test]

@@ -411,6 +411,7 @@ pub fn local_view(id: i64, file: &PreparedFile, compress: bool, large: bool) -> 
             small_video: None,
             once: false,
             raw: None,
+            qualities: Vec::new(),
         },
         spoiler: file.spoiler,
     }

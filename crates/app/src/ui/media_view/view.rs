@@ -166,8 +166,12 @@ impl Viewer {
     /// The frame of what plays, or [`Viewer::still`].
     fn best(&mut self, item: &Item, cx: &gpui::App) -> Option<(Arc<RenderImage>, (u32, u32))> {
         let key = item.file()?.key();
-        let film = self.film.as_ref().filter(|f| f.key == key);
-        match film.and_then(|f| f.play.as_ref()).and_then(Play::shown) {
+        let film = self.film.as_ref().filter(|f| f.sent == key);
+        let frame = film.and_then(|f| {
+            let frame = f.play.as_ref().and_then(Play::shown);
+            frame.or_else(|| f.before.clone())
+        });
+        match frame {
             Some(frame) => Some(frame),
             None => self.still(item, cx),
         }
@@ -205,9 +209,11 @@ impl Viewer {
 
     /// Plays the GIF or the video: asks for its file once, then goes on with its frames.
     fn play_film(&mut self, item: &Item, window: &Window, cx: &mut Context<Self>) {
-        let (Some(doc), Some(film)) = (item.film(), &mut self.film) else {
+        let (speed, paused_by_line) = (self.playing_speed(), self.slide.is_some());
+        let Some(film) = self.film.as_mut().filter(|_| item.film().is_some()) else {
             return;
         };
+        let doc = film.chosen.clone();
         if film.file.is_none() {
             // The chat may have it already.
             film.file = (self.main.upgrade()).and_then(|m| m.read(cx).playing_file(&film.key));
@@ -233,12 +239,28 @@ impl Viewer {
             let most = f32::from(view.width.max(view.height)) * window.scale_factor();
             let side = side.min(most.max(MOVIE_SIDE) as u32);
             let length = Duration::from_secs_f64(doc.duration.max(0.));
-            let movie = Movie::start(file, length, side, Duration::ZERO);
+            let mut movie = Movie::start(file, length, side, film.from);
             movie.set_volume(volume);
+            movie.set_speed(speed);
+            if film.paused {
+                movie.pause();
+            }
             Play::Movie(movie)
         });
         let (next, old) = play.advance();
         self.dropped.extend(old);
+        if play.shown().is_some() {
+            self.dropped.extend(film.before.take().map(|b| b.0));
+        }
+        if play.failed() && Some(doc.id) != item.film().map(|sent| sent.id) {
+            // (`inappPlaybackFailed`: of no use, the sent file goes on.)
+            self.play_sent();
+            self.tick_in(16, cx);
+            return;
+        }
+        if !paused_by_line {
+            self.follow_speed(cx);
+        }
         match next {
             Some(wait) if wait.as_millis() <= 16 => window.request_animation_frame(),
             Some(wait) => self.tick_in(wait.as_millis() as u64, cx),
@@ -249,10 +271,11 @@ impl Viewer {
     /// The ring over what is on its way: how much of it came, and whether it shows.
     fn loading(&mut self, item: &Item, key: &str) -> Option<f32> {
         let total = item.bytes().max(1) as f32;
-        if let Some(film) = self.film.as_mut().filter(|f| f.key == key) {
+        if let Some(film) = self.film.as_mut().filter(|f| f.sent == key) {
+            let total = film.chosen.size.max(1) as f32;
             let waits = match &film.play {
                 Some(play) => play.waits_long(&mut film.waits),
-                None => !self.failed.contains(key),
+                None => !self.failed.contains(&film.key),
             };
             let loaded = film.file.as_ref().map_or(0, |f| f.loaded());
             return waits.then_some(loaded as f32 / total);
@@ -377,7 +400,8 @@ impl Viewer {
         footer: Option<&mut Footer>,
         window: &Window,
     ) -> [f32; 3] {
-        let bar = self.bar.as_ref().map(controls::Places::list);
+        let menu = self.speed_menu_place();
+        let bar = (self.bar.as_ref()).map(|bar| menu.into_iter().chain(bar.list()));
         if self.full_video {
             let mut places: Vec<_> = bar.into_iter().flatten().collect();
             places.push((Over::Video, rect(0., 0., w, h)));
@@ -1220,6 +1244,7 @@ impl Viewer {
 
     fn animating(&self) -> bool {
         self.controls.animating()
+            || self.speed_turn.animating()
             || self.levels.values().any(|l| l.animating())
             || self.moving.as_ref().is_some_and(|m| m.1.animating())
             || self.thumbs.animating()
@@ -1231,7 +1256,7 @@ impl Viewer {
             .pressed
             .as_ref()
             .is_some_and(|p| p.dragging == Some(true));
-        if !self.controls_shown && self.menu.is_none() {
+        if !self.controls_shown && self.menu.is_none() && !self.speed_menu_open() {
             CursorStyle::None
         } else if dragging && self.geometry.is_some_and(|g| g.draggable()) {
             CursorStyle::ClosedHand
@@ -1343,6 +1368,8 @@ impl Render for Viewer {
         // (It hides with the others over a full screen video only.)
         let bar = self.bar_element(p, window);
         let bar_opacity = if self.full_video { controls } else { 1. };
+        let speed_menu = self.speed_menu_element(p, window, cx);
+        let boost = self.boost_element(w, p, window);
         let toast = self.toast_element(p, window, cx);
         let menu = self.menu_element(p, window, cx);
         if self.animating() {
@@ -1362,6 +1389,7 @@ impl Render for Viewer {
             .cursor(self.cursor())
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, e, window, cx| this.key_pressed(e, window, cx)))
+            .on_key_up(cx.listener(|this, e, _, cx| this.key_released(e, cx)))
             .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, cx| {
                 this.mouse_moved(e.position, cx);
             }))
@@ -1429,6 +1457,8 @@ impl Render for Viewer {
                     .opacity(bar_opacity)
                     .child(bar)
             }))
+            .children(speed_menu)
+            .children(boost)
             .children(toast)
             .children(menu)
             .into_any_element()

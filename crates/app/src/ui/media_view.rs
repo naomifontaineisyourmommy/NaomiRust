@@ -11,6 +11,8 @@ mod geometry;
 mod items;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod movie;
+mod quality;
+mod speed;
 mod thumbs;
 mod view;
 
@@ -24,7 +26,7 @@ use gpui::{
     TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
     WindowOptions, point, size,
 };
-use tdr_data::media::{FileLoc, PhotoRef};
+use tdr_data::media::{DocRef, FileLoc, PhotoRef};
 use tdr_data::media_view::{Kind, Portrait};
 use tdr_data::tdr_storage::{PeerKey, PeerKind};
 use tokio::sync::mpsc::UnboundedSender;
@@ -40,6 +42,7 @@ use controls::{Play, Slide};
 use geometry::{Geometry, Shown};
 use items::Item;
 pub(super) use items::page_is_photo;
+use quality::Quality;
 use thumbs::Thumbs;
 
 /// `kPreloadCount`: neighbours loaded ahead.
@@ -100,6 +103,8 @@ enum Over {
     Sound,
     Volume,
     FullVideo,
+    Speed,
+    SpeedMenu,
     Bar,
 }
 
@@ -152,7 +157,17 @@ enum Feed {
 
 /// The GIF or the video shown.
 struct Film {
+    /// The item's own file.
+    sent: String,
+    /// What plays: it, or the same in another quality.
+    chosen: DocRef,
     key: String,
+    /// Where it begins.
+    from: Duration,
+    paused: bool,
+    /// The last frame of the quality before, until the first one comes.
+    before: Option<(Arc<RenderImage>, (u32, u32))>,
+    speed: quality::Speed,
     file: Option<Arc<crate::stream::StreamFile>>,
     play: Option<Play>,
     /// It waits for the download since then.
@@ -227,6 +242,12 @@ pub(super) struct Viewer {
     last_volume: f32,
     /// `_fullScreenVideo`: nothing but the video.
     full_video: bool,
+    speed: f64,
+    speed_menu: Option<speed::Menu>,
+    /// How far its button turned.
+    speed_turn: Simple,
+    boost: speed::Boost,
+    quality: Quality,
     stepped: Option<Instant>,
     /// Images to take out of the window's atlas.
     dropped: Vec<Arc<RenderImage>>,
@@ -452,6 +473,11 @@ impl MainView {
                         volume => volume,
                     },
                     full_video: false,
+                    speed: crate::app_settings::video_speed(),
+                    speed_menu: None,
+                    speed_turn: Simple::new(0., 0., 0., linear),
+                    boost: speed::Boost::default(),
+                    quality: Quality::default(),
                     stepped: None,
                     dropped: Vec::new(),
                     rotations: HashMap::new(),
@@ -631,23 +657,134 @@ impl Viewer {
 
     /// The GIF or the video shown now plays; another one is let go.
     fn start_film(&mut self) {
-        let key = (self.current())
-            .and_then(|i| i.film())
-            .map(|doc| doc.file().key());
-        if self.film.as_ref().map(|f| &f.key) == key.as_ref() {
+        let doc = (self.current()).and_then(|i| i.film()).cloned();
+        let sent = doc.as_ref().map(|doc| doc.file().key());
+        if self.film.as_ref().map(|f| &f.sent) == sent.as_ref() {
             return;
         }
-        let shown = (self.film.take())
-            .and_then(|f| f.play)
-            .and_then(|p| p.shown());
-        self.dropped.extend(shown.map(|s| s.0));
-        self.film = key.map(|key| Film {
+        self.stop_boost();
+        self.hide_speed_menu();
+        if let Some(film) = self.film.take() {
+            let shown = film.play.and_then(|p| p.shown());
+            self.dropped.extend(shown.or(film.before).map(|s| s.0));
+        }
+        if let (Some(doc), Some(sent)) = (doc, sent) {
+            // `initialPlaybackVideoQuality`: what is here already plays as it was sent.
+            self.quality = if crate::downloads::known(&sent) {
+                Quality {
+                    manual: true,
+                    height: doc.w.min(doc.h).max(0) as u32,
+                    original: true,
+                }
+            } else {
+                Quality::decode(crate::app_settings::video_quality())
+            };
+            let chosen = quality::choose(&doc, self.quality).clone();
+            self.film = Some(Film {
+                sent,
+                key: chosen.file().key(),
+                chosen,
+                from: Duration::ZERO,
+                paused: false,
+                before: None,
+                speed: quality::Speed::default(),
+                file: None,
+                play: None,
+                waits: None,
+                asked: false,
+            });
+        }
+    }
+
+    /// `applyVideoQuality`: the same video goes on from another file.
+    fn set_quality(&mut self, quality: Quality, cx: &mut Context<Self>) {
+        if self.quality == quality {
+            return;
+        }
+        self.quality = quality;
+        crate::app_settings::set_video_quality(quality.encode());
+        let doc = (self.current()).and_then(|i| i.film());
+        if let Some(chosen) = doc.map(|doc| quality::choose(doc, quality).clone()) {
+            self.play_file(chosen);
+            cx.notify();
+        }
+    }
+
+    /// The file as it was sent, when another quality can't be played.
+    fn play_sent(&mut self) {
+        if let Some(doc) = self.current().and_then(|i| i.film()).cloned() {
+            self.quality = Quality {
+                manual: true,
+                height: doc.w.min(doc.h).max(0) as u32,
+                original: true,
+            };
+            self.play_file(doc);
+        }
+    }
+
+    fn play_file(&mut self, chosen: DocRef) {
+        let key = chosen.file().key();
+        let Some(film) = self.film.take_if(|f| f.key != key) else {
+            return;
+        };
+        let (mut from, mut paused, mut before) = (film.from, film.paused, film.before);
+        if let Some(play) = film.play {
+            if let Play::Movie(movie) = &play
+                && !movie.failed()
+            {
+                (from, paused) = (movie.position(), !movie.playing());
+            }
+            if let Some(frame) = play.shown() {
+                self.dropped.extend(before.replace(frame).map(|b| b.0));
+            }
+        }
+        self.film = Some(Film {
+            sent: film.sent,
             key,
+            chosen,
+            from,
+            paused,
+            before,
+            speed: quality::Speed::default(),
             file: None,
             play: None,
             waits: None,
             asked: false,
         });
+    }
+
+    /// Without a quality chosen by hand the speed of the download decides.
+    fn follow_speed(&mut self, cx: &mut Context<Self>) {
+        let speed = self.playing_speed();
+        if self.quality.manual {
+            return;
+        }
+        let Some(doc) = self.current().and_then(|i| i.film()).cloned() else {
+            return;
+        };
+        let Some(film) = self.film.as_mut().filter(|_| !doc.qualities.is_empty()) else {
+            return;
+        };
+        let (Some(file), Some(play)) = (&film.file, &film.play) else {
+            return;
+        };
+        if file.is_complete() {
+            return;
+        }
+        let Some(coming) = film.speed.measure(Instant::now(), file.loaded()) else {
+            return;
+        };
+        let course = quality::Course {
+            coming,
+            waits: play.waits_long(&mut film.waits),
+            ahead: file.ahead(),
+            length: film.chosen.duration,
+            speed,
+        };
+        let height = quality::switch(&doc, &film.chosen, course);
+        if let Some(height) = height.filter(|h| *h != self.quality.height) {
+            self.set_quality(Quality::auto(height), cx);
+        }
     }
 
     fn current(&self) -> Option<&Item> {
@@ -942,7 +1079,7 @@ impl Viewer {
                 .timer(Duration::from_millis(WAIT_HIDE_MS))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let held = this.pressed.is_some() || this.slide.is_some();
+                let held = this.pressed.is_some() || this.slide.is_some() || this.speed_menu_open();
                 if this.hide_timer == timer && this.menu.is_none() && !held {
                     this.show_controls(false);
                     cx.notify();
@@ -961,7 +1098,9 @@ impl Viewer {
         }
         self.last_mouse = Some(at);
         self.bar_dragged(at);
+        self.boost_moved(at.x);
         self.update_over(at);
+        self.speed_menu_moved(at);
         if self
             .last_action
             .is_some_and(|l| distance(at, l) >= SINCE_ACTION)
@@ -1004,6 +1143,7 @@ impl Viewer {
         // `handleDoubleClick`: its first click paused or resumed it.
         let twice = clicks == 2 && self.over == Over::Video;
         if twice {
+            self.stop_boost();
             self.toggle_full_video(cx);
             self.toggle_playing(cx);
         }
@@ -1031,13 +1171,16 @@ impl Viewer {
             });
         } else {
             self.down = self.over;
+            if self.over == Over::Video {
+                self.boost_held(Some(at.x), cx);
+            }
         }
         self.activate_controls(cx);
         cx.notify();
     }
 
     fn mouse_released(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.bar_released() {
+        if self.bar_released(at, cx) {
             self.update_over(at);
             self.activate_controls(cx);
             cx.notify();
@@ -1045,7 +1188,11 @@ impl Viewer {
         }
         let pressed = self.pressed.take();
         self.update_over(at);
-        let down = std::mem::take(&mut self.down);
+        let mut down = std::mem::take(&mut self.down);
+        // (Held longer it sped the video up.)
+        if down == Over::Video && !self.boost_released(true) && self.movie().is_some() {
+            down = Over::None;
+        }
         if down != Over::None && down == self.over {
             self.control_clicked(down, window, cx);
         } else if let Some(press) = pressed
@@ -1064,7 +1211,8 @@ impl Viewer {
     fn control_clicked(&mut self, over: Over, window: &mut Window, cx: &mut Context<Self>) {
         match over {
             Over::None | Over::Left | Over::Right => {}
-            Over::Seek | Over::Volume | Over::Bar => {}
+            Over::Seek | Over::Volume | Over::Bar | Over::SpeedMenu => {}
+            Over::Speed => self.show_speed_menu(),
             Over::Video | Over::Play => self.toggle_playing(cx),
             Over::Sound => {
                 self.toggle_sound();
@@ -1125,7 +1273,8 @@ impl Viewer {
             "f" | "а" if control => self.toggle_full_video(cx),
             "k" | "л" if !other => self.toggle_playing(cx),
             "space" if e.is_held => {}
-            "space" if !other => self.toggle_playing(cx),
+            // (A short one pauses as it goes up.)
+            "space" if !other => self.boost_held(None, cx),
             "j" | "о" if !other => self.seek_by(-10, cx),
             "l" | "д" if !other => self.seek_by(10, cx),
             key @ ("." | "ю" | "," | "б")
@@ -1153,6 +1302,15 @@ impl Viewer {
             _ => return false,
         }
         true
+    }
+
+    fn key_released(&mut self, e: &gpui::KeyUpEvent, cx: &mut Context<Self>) {
+        if e.keystroke.key == "space" && self.has_bar() {
+            if self.boost_released(false) {
+                self.toggle_playing(cx);
+            }
+            cx.notify();
+        }
     }
 
     fn key_pressed(&mut self, e: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {

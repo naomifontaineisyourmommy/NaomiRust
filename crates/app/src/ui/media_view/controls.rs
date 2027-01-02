@@ -40,6 +40,7 @@ const BUTTON: f32 = 32.;
 const BUTTON_ICON: f32 = 4.;
 const BUTTONS_TOP: f32 = 6.;
 const BUTTONS_RIGHT: f32 = 8.;
+const BUTTONS_SKIP: f32 = 4.;
 const VOLUME_LEFT: f32 = 6.;
 const VOLUME_SKIP: f32 = 3.;
 const VOLUME_WIDTH: f32 = 75.;
@@ -100,6 +101,8 @@ pub enum Slide {
         played: bool,
     },
     Volume,
+    /// The line of the speed in its menu.
+    Speed,
 }
 
 /// Where the parts of the bar are, from the window's corner.
@@ -111,6 +114,7 @@ pub struct Places {
     sound: Bounds<Pixels>,
     volume: Bounds<Pixels>,
     full: Bounds<Pixels>,
+    speed: Bounds<Pixels>,
     /// The time played and the time left, with their widths.
     times: [(String, f32); 2],
 }
@@ -143,8 +147,14 @@ impl Places {
             ),
             sound: at(lg(VOLUME_LEFT), lg(BUTTONS_TOP), button, button),
             volume: at(volume, volume_top, lg(VOLUME_WIDTH), lg(HANDLE)),
-            full: at(
+            speed: at(
                 width - lg(BUTTONS_RIGHT) - button,
+                lg(BUTTONS_TOP),
+                button,
+                button,
+            ),
+            full: at(
+                width - lg(BUTTONS_RIGHT) - 2. * button - lg(BUTTONS_SKIP),
                 lg(BUTTONS_TOP),
                 button,
                 button,
@@ -157,13 +167,18 @@ impl Places {
         self.bar.origin.y.into()
     }
 
-    pub fn list(&self) -> [(Over, Bounds<Pixels>); 6] {
+    pub fn speed(&self) -> Bounds<Pixels> {
+        self.speed
+    }
+
+    pub fn list(&self) -> [(Over, Bounds<Pixels>); 7] {
         [
             (Over::Play, self.play),
             (Over::Seek, self.seek),
             (Over::Sound, self.sound),
             (Over::Volume, self.volume),
             (Over::FullVideo, self.full),
+            (Over::Speed, self.speed),
             (Over::Bar, self.bar),
         ]
     }
@@ -252,7 +267,7 @@ fn slider(
     .into_any_element()
 }
 
-fn mix(a: gpui::Rgba, b: gpui::Rgba, t: f32) -> gpui::Rgba {
+pub(super) fn mix(a: gpui::Rgba, b: gpui::Rgba, t: f32) -> gpui::Rgba {
     let m = |a: f32, b: f32| a + (b - a) * t;
     gpui::Rgba {
         r: m(a.r, b.r),
@@ -432,6 +447,7 @@ impl Viewer {
                     },
                     BUTTON_ICON,
                 ))
+                .child(self.speed_button(inside(places.speed), p, window))
                 .child(time(passed).left(gpui::px(edge)))
                 .child(time(left).right(gpui::px(edge - 1.)))
                 .child(slider(
@@ -536,6 +552,11 @@ impl Viewer {
                 self.slide = Some(Slide::Volume);
                 self.set_volume(places.part(over, at));
             }
+            Over::SpeedMenu => {
+                if self.speed_menu_pressed(at) {
+                    self.slide = Some(Slide::Speed);
+                }
+            }
             Over::Bar => {}
             _ => return false,
         }
@@ -550,13 +571,18 @@ impl Viewer {
         match &mut self.slide {
             Some(Slide::Seek { to, .. }) => *to = places.part(Over::Seek, at),
             Some(Slide::Volume) => self.set_volume(places.part(Over::Volume, at)),
+            Some(Slide::Speed) => self.speed_line_moved(at),
             None => {}
         }
     }
 
     /// The line is let go.
-    pub(super) fn bar_released(&mut self) -> bool {
+    pub(super) fn bar_released(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) -> bool {
         match self.slide.take() {
+            Some(Slide::Speed) => {
+                self.speed_line_released();
+                true
+            }
             Some(Slide::Seek { to, played }) => {
                 if let Some(movie) = self.movie_mut() {
                     // (`playbackControlsSeekFinished`: one at its end plays on too.)
@@ -572,7 +598,7 @@ impl Viewer {
                 crate::app_settings::set_video_volume(self.volume);
                 true
             }
-            None => false,
+            None => self.speed_menu_released(at, cx),
         }
     }
 }

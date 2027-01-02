@@ -346,6 +346,15 @@ pub fn picture(key: String, bytes: &[u8]) -> Update {
     }
 }
 
+/// A video, for tests.
+#[cfg(test)]
+pub fn demo_video() -> tdr_data::media::DocRef {
+    tdr_data::media::DocRef {
+        kind: DocKind::Video,
+        ..super::demo::demo_document()
+    }
+}
+
 /// A message with a photo, for tests.
 #[cfg(test)]
 pub fn demo_message() -> MessageItem {

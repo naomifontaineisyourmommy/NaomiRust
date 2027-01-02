@@ -3,7 +3,8 @@
 `ui/media_view.rs` (state, mouse, keys, actions), `ui/media_view/view.rs` (drawing),
 `geometry.rs` (fitting, zoom, drag, turning), `thumbs.rs` (the album's row), `items.rs`
 (what is paged through), `controls.rs` (the bar under a video), `movie.rs` (the video
-itself), `clipboard.rs`; `bridge/media_view.rs`, `tdr_data::media_view`.
+itself), `speed.rs` (speed, quality menu, the held boost), `quality.rs` (which file plays),
+`clipboard.rs`; `bridge/media_view.rs`, `tdr_data::media_view`.
 Ported from `media/view/media_view_overlay_widget.cpp` and `media_view.style`.
 
 - It is a GPUI window of its own (the class `Viewer`), full screen at first, made anew each
@@ -43,6 +44,15 @@ Ported from `media/view/media_view_overlay_widget.cpp` and `media_view.style`.
 - The bar (`Places`) is hit-tested with the rest in `view::Places`. It always shows, but over a
   full screen video (`full_video`, `Geometry::whole`) it hides with the mouse. A video's frames
   are turned as they are painted (`paint_image_turned`), not on the CPU.
+- A video made by the server in other qualities has them in `DocRef::qualities`. `Film::chosen`
+  is the file that plays, `Film::sent` the item's own key. `set_quality` starts another `Movie`
+  from the same place, the last frame (`Film::before`) stays until its first one. "Auto" starts
+  in 480p and is switched by `quality::switch` from the speed of the download
+  (`follow_speed`); a video that is here already plays as it was sent.
+- The speed menu is not a `PopupMenu`: it opens by hovering its button, has a line to drag and
+  is hit-tested as `Over::SpeedMenu`. It goes 300 ms after the mouse left it. Space or the mouse
+  held for 200 ms on the video plays it twice as fast (`Boost`); a short space pauses when it
+  goes up, not down.
 - A streamed file keeps its parts in the file cache by itself (`PicJob::StreamPart`).
 - Pictures: the chat's decoded one (1024 px at most), or the blurred inline thumbnail, until
   `Request::Picture` brings the full one (`PhotoRef::large`, as tdesktop shows, not the 2560 px
@@ -57,7 +67,8 @@ Ported from `media/view/media_view_overlay_widget.cpp` and `media_view.style`.
   (`bridge::media_view::demo_older`: an album, long captions, small ones), photo 502 (the
   second) loads for 2 seconds. A person has eight profile photos, coming by five, a chat three
   (`demo_portraits`); every GIF and video is the
-  test pattern (the chat's video 520 comes after 7 seconds). In `scripts/demo.ps1` the step `screen` makes coordinates and
+  test pattern (the chat's video 520, or its 480p one 5202, comes after 7 seconds: `sound.mp4`, twenty seconds with a
+  clock in the picture and a tone, silent in the demo). In `scripts/demo.ps1` the step `screen` makes coordinates and
   shots those of the whole screen.
 
 ## Решения
