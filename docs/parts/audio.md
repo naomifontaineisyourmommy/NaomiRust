@@ -129,6 +129,9 @@ player.ended(); player.error();       // dropping the player stops it
 - `ui/player/system.rs` says what is shown and which of the two the keys act on: the voice first, as the
   original; with our two bars the one that sounded last. The demo isn't in the overlay without
   `--media-keys`: it would take the keys from the user's own player.
+  Check it without pressing the keys, which go to whatever player is the current one: PowerShell finds the
+  demo's own session by `SourceAppUserModelId` in `GlobalSystemMediaTransportControlsSessionManager` and
+  calls `TryPauseAsync`, `TrySkipNextAsync` and the others of it.
 - `player/positions.rs`: tracks from 20 minutes on go on from where they were left
   (`data/positions.txt`: account, document, seconds). Kept at every pause, change and close, and every
   10 seconds while it plays.
