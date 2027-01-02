@@ -690,7 +690,10 @@ impl Playing {
         let changes = crate::output_changes();
         self.makeshift = false;
         self.looked = Instant::now();
+        // (Only Windows has speakers.)
+        #[cfg_attr(not(windows), expect(unused_mut))]
         let mut default = None;
+        #[cfg_attr(not(windows), expect(unused_mut))]
         let mut device: Option<Box<dyn Device>> = None;
         #[cfg(windows)]
         if let Output::Device(id) = &wanted {
@@ -703,9 +706,7 @@ impl Playing {
                 }
             }
         }
-        #[cfg(not(windows))]
-        let _ = &mut default;
-        self.opened = (wanted, changes, default.take());
+        self.opened = (wanted, changes, default);
         let silent = || Box::new(Silent::new(rate, self.capture.clone())) as Box<dyn Device>;
         self.device = Some(device.unwrap_or_else(silent));
         self.restart();
