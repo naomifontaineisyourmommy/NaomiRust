@@ -34,6 +34,14 @@
   `data/window.txt`. Files that must survive a crash are written with
   `tdr_api::write_atomic`.
 - Proven improvements over tdesktop go to `docs/IMPROVEMENTS.md`.
+- Builds and full checks run on GitHub, not on this computer: commit, push (`main`, or your
+  `claude/**` branch), then in the background `python scripts/ci.py exe` (waits for the client
+  and puts it in `target/release`) and `python scripts/ci.py wait` (all checks, prints the
+  errors). Here only `cargo fmt` and short `cargo check`s, one at a time over all worktrees:
+  `python scripts/turn.py build cargo check -p tdr-app`; demo runs go through `turn.py demo`.
+- The artifacts of the public repository carry the API credentials and are encrypted with
+  `TDR_ARTIFACT_KEY` (`.env` and the repository's secrets): never upload the client otherwise,
+  and never let the credentials into the cache or a log.
 - Give the user the path of the built exe (`target/release/naomirust-desktop.exe`)
   after each build: they test it directly instead of rebuilding.
 - PowerShell paths with `[` `]` (this folder) need `-LiteralPath`; copy files with bash.

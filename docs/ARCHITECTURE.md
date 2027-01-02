@@ -67,6 +67,7 @@ Go / C# / Java — сборщик мусора даёт паузы при скр
 2. **Свой `api_id` / `api_hash`** с [my.telegram.org](https://my.telegram.org) — получены.
    В репозиторий ключи не коммитим: локально они лежат в `.env` (в `.gitignore`,
    шаблон — `.env.example`), в CI берутся из секретов `TDR_API_ID` / `TDR_API_HASH`.
+   Собранный клиент выкладывается в Actions зашифрованным (`TDR_ARTIFACT_KEY`).
 3. **Правила Telegram API** ([Terms of Service](https://core.telegram.org/api/terms)) —
    что из них следует для нас:
    - п. 2.3: в названии нельзя использовать «Telegram», если перед ним не стоит

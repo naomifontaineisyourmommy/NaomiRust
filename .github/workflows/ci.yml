@@ -1,9 +1,14 @@
+# Checks every push to main and to the working branches (`claude/**`), and builds the
+# Windows client of it. `python scripts/ci.py` waits for a run and fetches the client.
 name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "claude/**"]
   pull_request:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -11,7 +16,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
 
 jobs:
   test:
@@ -29,11 +33,57 @@ jobs:
             exclude: "--exclude tdr-app"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
+    env:
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Branches read main's cache: the repository has room for about 10 GB.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets ${{ matrix.exclude }}
       - run: cargo test --workspace ${{ matrix.exclude }}
       - name: Vendored upstream files are untouched
         run: cargo xtask upstream verify
+
+  # The client to try out. It carries the API credentials, and anyone may download the
+  # artifacts of a public repository: this one is encrypted (`scripts/ci.py` opens it).
+  client:
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build
+        env:
+          TDR_API_ID: ${{ secrets.TDR_API_ID }}
+          TDR_API_HASH: ${{ secrets.TDR_API_HASH }}
+        run: |
+          [ -n "$TDR_API_ID" ] && [ -n "$TDR_API_HASH" ] || { echo "::error::no API secrets"; exit 1; }
+          cargo build --release -p tdr-app -p tdr-cli
+      - name: Pack and encrypt
+        env:
+          TDR_ARTIFACT_KEY: ${{ secrets.TDR_ARTIFACT_KEY }}
+        run: |
+          set -o pipefail
+          [ -n "$TDR_ARTIFACT_KEY" ] || { echo "::error::no TDR_ARTIFACT_KEY"; exit 1; }
+          tar -C target/release -czf - naomirust-desktop.exe naomirust_desktop.pdb tdr.exe |
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+              -pass env:TDR_ARTIFACT_KEY -out client.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client
+          path: client.bin
+          compression-level: 0
+          retention-days: 14
+      # The cache is readable by pull requests: nothing with the credentials goes there.
+      - name: Keep the credentials out of the cache
+        if: always()
+        run: cargo clean --release -p tdr-app -p tdr-cli
