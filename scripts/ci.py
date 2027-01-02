@@ -2,6 +2,7 @@
 
     python scripts/ci.py wait [commit]   waits for every job, prints the errors of failed ones
     python scripts/ci.py exe [commit]    waits for the client alone and puts it in target/release
+    python scripts/ci.py pdb [commit]    the same for its symbols (names in a crash.log)
 
 The commit is HEAD by default and must be pushed. Takes minutes: run it in the background.
 Needs the GitHub CLI (`gh auth login`) and, for the client, `TDR_ARTIFACT_KEY` in the `.env`
@@ -18,9 +19,18 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
+import urllib.request
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-FILES = ("naomirust-desktop.exe", "naomirust_desktop.pdb", "tdr.exe")
+FILES = {
+    "exe": ("client", ("naomirust-desktop.exe", "tdr.exe")),
+    "pdb": ("symbols", ("naomirust_desktop.pdb",)),
+}
+# GitHub's storage gives one connection little (0.13 MB/s of 4 here): many take parts.
+CONNECTIONS, PART = 32, 1 << 19
 LIMIT = 90 * 60
 
 
@@ -88,20 +98,67 @@ def openssl():
     return next((str(p) for p in places if p and pathlib.Path(p).exists()), None) or sys.exit("no openssl")
 
 
-def fetch(run):
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def download(run, name, to):
+    """The one file inside an artifact's zip."""
+    found = json.loads(out("gh", "api", f"repos/{{owner}}/{{repo}}/actions/runs/{run}/artifacts"))
+    artifact = next((a for a in found["artifacts"] if a["name"] == name), None)
+    if not artifact:
+        sys.exit(f"the run has no artifact {name}")
+    ask = urllib.request.Request(artifact["archive_download_url"], headers={
+        "Authorization": f"Bearer {out('gh', 'auth', 'token').strip()}"})
+    try:
+        urllib.request.build_opener(NoRedirect).open(ask, timeout=30)
+        sys.exit("no address of the artifact")
+    except urllib.error.HTTPError as answer:
+        if answer.code != 302:
+            raise
+        url = answer.headers["Location"]  # Signed: needs no token, never print it.
+
+    def part(start):
+        end = min(start + PART, size) - 1
+        for attempt in range(5):
+            try:
+                ask = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
+                with urllib.request.urlopen(ask, timeout=30) as answer:
+                    data = answer.read()
+                if answer.status == 206 and len(data) == end - start + 1:
+                    return data
+            except OSError:
+                time.sleep(attempt + 1)
+        raise RuntimeError("the download breaks off")
+
+    begin = time.time()
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"Range": "bytes=0-0"}), timeout=30) as head:
+        size = int(head.headers["Content-Range"].rsplit("/", 1)[1])
+    packed = pathlib.Path(to) / "artifact.zip"
+    with ThreadPoolExecutor(CONNECTIONS) as pool, open(packed, "wb") as file:
+        for data in pool.map(part, range(0, size, PART)):
+            file.write(data)
+    print(f"downloaded {size >> 20} MB in {time.time() - begin:.0f} s", flush=True)
+    with zipfile.ZipFile(packed) as archive:
+        archive.extract(f"{name}.bin", to)
+
+
+def fetch(run, what):
     key, target = artifact_key(), ROOT / "target/release"
+    artifact, files = FILES[what]
     target.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as temp:
-        out("gh", "run", "download", run, "--name", "client", "--dir", temp)
-        packed = pathlib.Path(temp) / "client.tgz"
+        download(run, artifact, temp)
+        packed = pathlib.Path(temp) / "files.tar.xz"
         subprocess.run(
             [openssl(), "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "200000", "-pass",
-             "env:TDR_ARTIFACT_KEY", "-in", str(pathlib.Path(temp) / "client.bin"), "-out", str(packed)],
+             "env:TDR_ARTIFACT_KEY", "-in", str(pathlib.Path(temp) / f"{artifact}.bin"), "-out", str(packed)],
             check=True, env={**os.environ, "TDR_ARTIFACT_KEY": key},
         )
         with tarfile.open(packed) as tar:
-            tar.extractall(temp, members=[tar.getmember(name) for name in FILES], filter="data")
-        for name in FILES:
+            tar.extractall(temp, members=[tar.getmember(name) for name in files], filter="data")
+        for name in files:
             # A new file, not new contents: cargo's own copy is a link to the same one. The
             # client may be running: then its file is only moved away.
             to, old = target / name, target / f"{name}.old"
@@ -113,15 +170,15 @@ def fetch(run):
                 old.unlink(missing_ok=True)
             except PermissionError:
                 print(f"{name} is running: the new one is used from its next start")
-    print(target / FILES[0])
+    print(target / files[0])
 
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    if len(sys.argv) not in (2, 3) or sys.argv[1] not in ("wait", "exe"):
+    if len(sys.argv) not in (2, 3) or sys.argv[1] not in ("wait", *FILES):
         sys.exit(__doc__)
     commit = out("git", "rev-parse", sys.argv[2] if len(sys.argv) == 3 else "HEAD").strip()
-    only_client = sys.argv[1] == "exe"
+    only_client = sys.argv[1] in FILES
     run, jobs = wait(commit, lambda name: name == "client" or not only_client)
     bad = [job for job in jobs if job["conclusion"] != "success"]
     for job in bad:
@@ -129,7 +186,7 @@ def main():
     if bad:
         sys.exit(1)
     if only_client:
-        fetch(run)
+        fetch(run, sys.argv[1])
 
 
 if __name__ == "__main__":

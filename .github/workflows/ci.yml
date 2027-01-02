@@ -74,13 +74,26 @@ jobs:
         run: |
           set -o pipefail
           [ -n "$TDR_ARTIFACT_KEY" ] || { echo "::error::no TDR_ARTIFACT_KEY"; exit 1; }
-          tar -C target/release -czf - naomirust-desktop.exe naomirust_desktop.pdb tdr.exe |
-            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
-              -pass env:TDR_ARTIFACT_KEY -out client.bin
+          pack() { # <artifact> <files>
+            local to=$1
+            shift
+            tar -C target/release -cf - "$@" | xz -T0 -6 |
+              openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+                -pass env:TDR_ARTIFACT_KEY -out "$to.bin"
+          }
+          pack client naomirust-desktop.exe tdr.exe
+          pack symbols naomirust_desktop.pdb
       - uses: actions/upload-artifact@v4
         with:
           name: client
           path: client.bin
+          compression-level: 0
+          retention-days: 14
+      # For reading the addresses of a `crash.log`.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: symbols
+          path: symbols.bin
           compression-level: 0
           retention-days: 14
       # The cache is readable by pull requests: nothing with the credentials goes there.
