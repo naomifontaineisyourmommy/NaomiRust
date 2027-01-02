@@ -18,7 +18,21 @@ Ported from `media/view/media_view_overlay_widget.cpp` and `media_view.style`.
 - Opening: `media_clicked` -> `open_media_view`. The loaded photos of the chat are shown at once
   (`Feed`); `Request::Around` brings pages of 48 around a message with their number among all
   (`messages.search`, `offset_id_offset`), joined by `items::merge` only when they touch what is
-  known. Photos of one message (paid media) have no feed.
+  known. Photos of one message (paid media, an invoice's, a preview's) have no feed.
+- Lists (a profile's media, what was found) open through `media_row_act` -> `open_found_media`:
+  one item, its neighbours come from the server. Photos and GIFs are separate feeds
+  (`media_view::Kind`, as `sharedMediaType`).
+- Profile photos (`Feed::Portraits`, from the cover's userpic): a user's from
+  `photos.getUserPhotos`, the newest first, all in the row under the shown one; a group's or a
+  channel's from the messages about them (`ChatPhotos`), the oldest first. Such an `Item` has no
+  `message`; a user's has the id 0 and they differ by `part`. `part == usize::MAX`: the shown
+  photo is not in the server's list (set by us, or public only).
+- A link's preview: its photo opens the link (`WebPage::replaceAttachLink`), unless the preview
+  has no texts; its GIF opens the viewer. The picture's click and the preview's both fire:
+  `MediaUi::page_taken` tells the second one that the first did its work.
+- A GIF plays through `video::Player::advance`, which neither asks the main window to repaint
+  nor drops frames from its atlas (`frame` does both). Its file is the chat's stream if it plays
+  there (`playing_file`), else `Command::StreamVideo`, whose answer goes to both.
 - Pictures: the chat's decoded one (1024 px at most), or the blurred inline thumbnail, until
   `Request::Picture` brings the full one (`PhotoRef::large`, as tdesktop shows, not the 2560 px
   size). Three neighbours on each side are kept, others are dropped.
@@ -30,7 +44,8 @@ Ported from `media/view/media_view_overlay_widget.cpp` and `media_view.style`.
   small pictures, the note and the menu are elements that stop the event.
 - Demo: Daniel's chat (`--open=7`); 60 older photos exist for the viewer only
   (`bridge::media_view::demo_older`: an album, long captions, small ones), photo 502 (the
-  second) loads for 2 seconds. In `scripts/demo.ps1` the step `screen` makes coordinates and
+  second) loads for 2 seconds. A person has eight profile photos, coming by five, a chat three
+  (`demo_portraits`); every GIF is the test pattern. In `scripts/demo.ps1` the step `screen` makes coordinates and
   shots those of the whole screen.
 
 ## Решения

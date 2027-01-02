@@ -492,7 +492,8 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         self.in_media_view(cx, |viewer, _| {
-            if viewer.wanted.contains(key) {
+            let film = viewer.film.as_ref().is_some_and(|f| f.key == key);
+            if film || viewer.wanted.contains(key) {
                 match loaded {
                     Some(loaded) => {
                         viewer.progress.insert(key.to_string(), loaded);
