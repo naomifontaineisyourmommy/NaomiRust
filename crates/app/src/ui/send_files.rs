@@ -1423,13 +1423,16 @@ impl MainView {
         // (A message's only file isn't removed: a circle with the menu.)
         let (ew, side) = (lg(EDIT_CONTROLS.0), lg(EDIT_CONTROLS.1));
         let circle = edits.then(|| {
-            let (x, y) = (
-                w - lg(CONTROLS_SKIP) - ew + (ew - side) / 2.,
-                lg(CONTROLS_SKIP),
-            );
+            let skip = lg(CONTROLS_SKIP);
+            let middle = (((w - side) / 2.).round(), ((h - side) / 2.).round());
+            let x = w - skip - ((ew + side) / 2.).round();
             (
-                x.min((w - side) / 2.).max(0.),
-                y.min((h - side) / 2.).max(0.),
+                if ew + 2. * skip <= w { x } else { middle.0 },
+                if side + 2. * skip <= h {
+                    skip
+                } else {
+                    middle.1
+                },
             )
         });
         let vertical = lg(CONTROLS.0) > w && !edits;

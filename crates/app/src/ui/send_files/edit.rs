@@ -145,7 +145,7 @@ impl MainView {
             let act = MenuAction::SendFiles(SendFilesAct::EditCaption);
             entries.push(Entry::action(label, glyph, act));
         }
-        self.open_popup(PopupMenu::new(entries, false, at));
+        self.open_popup(PopupMenu::new(entries, true, at));
         cx.stop_propagation();
         cx.notify();
     }
