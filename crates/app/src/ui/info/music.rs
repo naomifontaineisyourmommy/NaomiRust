@@ -32,7 +32,24 @@ impl MainView {
         self.send_profile(Request::Music { peer, offset });
     }
 
-    pub(super) fn music_came(&mut self, peer: PeerKey, offset: i32, list: Vec<DocRef>, total: i32) {
+    /// The songs of a profile for the player, and whether there are more.
+    pub(in crate::ui) fn profile_songs(&self, peer: PeerKey) -> (Vec<MediaRow>, bool) {
+        let more = (self.info.music.get(&peer)).is_some_and(|s| (s.list.len() as i32) < s.total);
+        (self.song_rows(peer), more)
+    }
+
+    pub(in crate::ui) fn ask_more_songs(&mut self, peer: PeerKey) {
+        self.ask_songs(peer, true);
+    }
+
+    pub(super) fn music_came(
+        &mut self,
+        peer: PeerKey,
+        offset: i32,
+        list: Vec<DocRef>,
+        total: i32,
+        cx: &mut Context<Self>,
+    ) {
         let songs = self.info.music.entry(peer).or_default();
         songs.loading = false;
         songs.loaded = true;
@@ -55,6 +72,7 @@ impl MainView {
                 self.media_rows(place);
             }
         }
+        self.player_profile_came(peer, cx);
     }
 
     pub(super) fn song_rows(&self, peer: PeerKey) -> Vec<MediaRow> {

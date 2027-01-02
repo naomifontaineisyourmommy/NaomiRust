@@ -1,15 +1,22 @@
-//! Playing voice messages (`Media::Player::Instance`, the playing part of
-//! `HistoryView::Document`): play and pause in the bubble, the waveform with seeking by
-//! it, the blobs around the button, "listened", the next message by itself. A message to
-//! be played once plays in its own layer (`once`).
+//! Playing voice messages and music (`Media::Player::Instance`, the playing part of
+//! `HistoryView::Document`): play and pause in the bubble and in the lists, the waveform
+//! with seeking by it, the blobs around the button, "listened", what plays next. A message
+//! to be played once plays in its own layer (`once`); the bar over the chat is in `bar`,
+//! what opens from it in `drops`, the songs' list in `panel`.
+//!
+//! What plays outlives the window's view: another account's view takes it over
+//! (`player_take`, `player_adopt`), with the account it is from.
 
+mod bar;
+mod drops;
 mod once;
+mod panel;
 
 pub(super) use once::{burning, flame};
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -21,14 +28,18 @@ use tdr_audio::{Options, Player};
 use tdr_data::media::{DocKind, DocRef};
 use tdr_data::tdr_storage::PeerKey;
 use tdr_theme::Color;
+use tokio::sync::mpsc;
 
 use super::MainView;
 use super::layers::LayerBox;
+use super::media_list::MediaRow;
 use super::record_bar::{Blob, Blobs, sk_color};
 use super::scrolling::Area;
-use crate::bridge::player::{Answer, Place, Request};
-use crate::bridge::{Command, MessageItem};
-use crate::player::{document, next_voice, played_text};
+use crate::bridge::player::{Answer, Page, Place, Request};
+use crate::bridge::{Command, MessageItem, Update};
+use crate::player::{
+    Go, Kind, Queue, Repeat, Track, document, played_text, settings, speed_changes,
+};
 use crate::scale;
 use crate::stream::StreamFile;
 
@@ -52,18 +63,61 @@ pub(crate) enum PlayerLayer {
 }
 
 #[derive(Default)]
-pub(super) struct PlayerUi {
-    voice: Option<Voice>,
-    /// A voice message ended and the next one isn't known yet.
-    after: Option<Place>,
+pub(crate) struct PlayerUi {
+    /// The account of the view.
+    account: u32,
+    voice: Option<Playing>,
+    song: Option<Playing>,
+    /// The song goes on when the voice message ends (`resumeOnVoiceEnd`).
+    resume_song: bool,
     /// The layer of a message played once stays while it fades out.
     once: Option<once::Once>,
+    bar: bar::Bar,
+    /// Wakes the view the player is in now.
+    wake: Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>,
 }
 
-/// The voice message played now.
-struct Voice {
-    place: Place,
-    item: Arc<MessageItem>,
+/// Where a row of songs or voice messages is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum List {
+    Chat {
+        peer: PeerKey,
+        root: Option<i32>,
+    },
+    /// The songs kept in a profile.
+    Profile(PeerKey),
+}
+
+impl List {
+    fn peer(self) -> PeerKey {
+        match self {
+            List::Chat { peer, .. } | List::Profile(peer) => peer,
+        }
+    }
+}
+
+/// Whose the played is. The account may go while it plays: its thread isn't held.
+#[derive(Clone)]
+struct Origin {
+    account: u32,
+    commands: mpsc::WeakUnboundedSender<Command>,
+    list: List,
+}
+
+impl Origin {
+    fn send(&self, command: Command) {
+        if let Some(commands) = self.commands.upgrade() {
+            let _ = commands.send(command);
+        }
+    }
+}
+
+/// The song or the voice message played now (`Instance::Data`).
+struct Playing {
+    origin: Origin,
+    kind: Kind,
+    track: Track,
+    queue: Queue,
     sound: Sound,
     /// The place in the waveform under the mouse, and the one it holds, 0..1.
     hover: Option<f32>,
@@ -71,7 +125,12 @@ struct Voice {
     /// The waveform was painted since the last frame began.
     painted: Rc<Cell<bool>>,
     blobs: Rc<RefCell<VoiceBlobs>>,
-    next: Next,
+    /// Its end was seen.
+    finished: bool,
+    /// Faster while the speed's button is held (`SpeedController::startSpeedBoost`).
+    boost: Option<f64>,
+    /// The one to go to isn't known yet: whether it is the next one.
+    waiting: Option<bool>,
 }
 
 enum Sound {
@@ -83,15 +142,12 @@ enum Sound {
     },
 }
 
-enum Next {
-    Unknown,
-    Asked,
-    Known(Option<Arc<MessageItem>>),
-}
-
-impl Voice {
-    fn doc(&self) -> &DocRef {
-        document(&self.item).expect("a voice message has a document")
+impl Playing {
+    fn is(&self, account: u32, (peer, id): (PeerKey, i32), doc: i64) -> bool {
+        self.origin.account == account
+            && self.origin.list.peer() == peer
+            && self.track.id == id
+            && self.track.doc.id == doc
     }
 
     fn paused(&self) -> bool {
@@ -101,9 +157,18 @@ impl Voice {
         }
     }
 
+    /// Played to the end (`IsStopped`).
+    fn stopped(&self) -> bool {
+        matches!(&self.sound, Sound::Playing { player, .. } if player.ended())
+    }
+
+    fn runs(&self) -> bool {
+        !self.paused() && !self.stopped()
+    }
+
     /// The position and the length, seconds.
     fn times(&self) -> (f64, f64) {
-        let stated = self.doc().duration.max(0.);
+        let stated = self.track.doc.duration.max(0.);
         match &self.sound {
             Sound::Asked { from, .. } => (*from, stated),
             Sound::Playing { player, .. } => {
@@ -113,12 +178,69 @@ impl Voice {
         }
     }
 
+    /// The played part, 0..1.
+    fn progress(&self) -> f32 {
+        let (position, length) = self.times();
+        self.seeking.unwrap_or(if length > 0. {
+            (position / length).clamp(0., 1.) as f32
+        } else {
+            0.
+        })
+    }
+
     fn set_paused(&mut self, pause: bool) {
+        if !pause {
+            self.finished = false;
+            self.waiting = None;
+        }
         match &mut self.sound {
             Sound::Asked { paused, .. } => *paused = pause,
             Sound::Playing { player, .. } if pause => player.pause(),
             Sound::Playing { player, .. } => player.play(),
         }
+    }
+
+    fn seek(&mut self, part: f32) {
+        let target = f64::from(part) * self.times().1;
+        self.finished = false;
+        match &mut self.sound {
+            Sound::Asked { from, .. } => *from = target,
+            Sound::Playing { player, .. } => player.seek(Duration::from_secs_f64(target)),
+        }
+    }
+
+    fn volume(&self) -> f64 {
+        match self.kind {
+            Kind::Song => f64::from(settings::volume()),
+            Kind::Voice => 1.,
+        }
+    }
+
+    fn speed(&self) -> f64 {
+        if speed_changes(&self.track.doc) {
+            (self.boost).unwrap_or_else(|| settings::speed(self.kind))
+        } else {
+            1.
+        }
+    }
+
+    fn ask_file(&self) {
+        let (doc, id) = (&self.track.doc, self.track.id);
+        self.origin.send(Command::StreamVideo {
+            loc: doc.file(),
+            origin: (id > 0).then(|| (self.origin.list.peer(), id)),
+            size: doc.size.max(0) as usize,
+        });
+    }
+
+    /// Until something of a song's look changes: its time, or the line of the bar
+    /// `width` device pixels wide.
+    fn next_change(&self, width: f32) -> u64 {
+        let (position, length) = self.times();
+        let speed = self.speed();
+        let second = (1. - position.fract()).max(0.) / speed;
+        let step = length / f64::from(width.max(1.)) / speed;
+        ((second.min(step) * 1000.) as u64 + 5).clamp(FRAME_MS, 1000)
     }
 }
 
@@ -202,34 +324,47 @@ fn blobs_level(waveform: &[u8], progress: f32) -> f32 {
 }
 
 impl MainView {
-    fn voice_of(&self, (peer, id): (PeerKey, i32)) -> Option<&Voice> {
-        let voice = self.player.voice.as_ref()?;
-        (voice.place.peer == peer && voice.place.id == id).then_some(voice)
+    /// The song or the voice message, when it is the one played now.
+    fn playing_of(&self, key: (PeerKey, i32), doc: i64) -> Option<&Playing> {
+        let player = &self.player;
+        [&player.voice, &player.song]
+            .into_iter()
+            .flatten()
+            .find(|p| p.is(player.account, key, doc))
     }
 
-    /// The message is the one played now; it is drawn again in time.
-    pub(super) fn voice_heard(&self, key: (PeerKey, i32)) -> Option<Heard> {
-        let voice = self.voice_of(key)?;
-        let (position, length) = voice.times();
-        let progress = voice.seeking.unwrap_or(if length > 0. {
-            (position / length).clamp(0., 1.) as f32
-        } else {
-            0.
-        });
+    fn slot(&mut self, kind: Kind) -> &mut Option<Playing> {
+        match kind {
+            Kind::Voice => &mut self.player.voice,
+            Kind::Song => &mut self.player.song,
+        }
+    }
+
+    /// It is the one played now: how it looks. It is drawn again in time.
+    pub(super) fn heard(&self, key: (PeerKey, i32), doc: i64) -> Option<Heard> {
+        self.heard_in(self.playing_of(key, doc)?)
+    }
+
+    fn heard_in(&self, playing: &Playing) -> Option<Heard> {
+        // A song that ended looks as any other.
+        if playing.stopped() && playing.waiting.is_none() {
+            return None;
+        }
+        let (position, length) = playing.times();
         // The time under the mouse stands in place of the one played.
-        let held = voice.seeking.or(voice.hover);
+        let held = playing.seeking.or(playing.hover);
         let shown = held.map_or(position, |at| f64::from(at) * length);
-        if !voice.paused() {
-            crate::repaint::always_after_ms(if self.window_active {
-                FRAME_MS
-            } else {
-                INACTIVE_FRAME_MS
+        if playing.runs() {
+            crate::repaint::always_after_ms(match playing.kind {
+                Kind::Song => playing.next_change(1.),
+                Kind::Voice if self.window_active => FRAME_MS,
+                Kind::Voice => INACTIVE_FRAME_MS,
             });
         }
         Some(Heard {
-            progress,
-            hover: voice.hover.filter(|_| voice.seeking.is_none()),
-            pause: !voice.paused() || voice.seeking.is_some(),
+            progress: playing.progress(),
+            hover: playing.hover.filter(|_| playing.seeking.is_none()),
+            pause: playing.runs() || playing.seeking.is_some(),
             status: played_text(shown, length),
         })
     }
@@ -238,14 +373,13 @@ impl MainView {
     pub(super) fn voice_blobs(
         &self,
         key: (PeerKey, i32),
-        waveform: &[u8],
+        doc: &DocRef,
         (x, y, side): (f32, f32, f32),
         color: Color,
     ) -> Option<AnyElement> {
-        let voice = self.voice_of(key)?;
-        let heard = self.voice_heard(key)?;
-        let level = blobs_level(waveform, heard.progress);
-        let moving = !voice.paused() && self.window_active;
+        let voice = self.playing_of(key, doc.id)?;
+        let level = blobs_level(&doc.waveform, voice.progress());
+        let moving = voice.runs() && self.window_active;
         let blobs = voice.blobs.clone();
         Some(
             canvas(
@@ -264,19 +398,23 @@ impl MainView {
         )
     }
 
-    /// The bubble of a voice message plays it by a click (`_openl`), `(w, h)` of it.
+    /// A click plays a song or a voice message (`_openl`): over `(w, h)` of its bubble.
     pub(super) fn voice_click(
         &self,
-        (peer, id): (PeerKey, i32),
+        key: (PeerKey, i32),
+        doc: &DocRef,
         (w, h): (f32, f32),
     ) -> Option<AnyElement> {
-        if id <= 0 {
+        if key.1 <= 0 {
             return None;
         }
-        let me = self.me.clone();
+        let (me, doc) = (self.me.clone(), Arc::new(doc.clone()));
         Some(
             div()
-                .id(gpui::SharedString::from(format!("voice-{id}")))
+                .id(gpui::SharedString::from(format!(
+                    "voice-{}-{}",
+                    key.1, doc.id
+                )))
                 .absolute()
                 .top_0()
                 .left_0()
@@ -292,7 +430,7 @@ impl MainView {
                     }
                     let _ = me.update(cx, |this, cx| {
                         if !this.select.any() {
-                            this.voice_clicked(peer, id, cx);
+                            this.play_clicked(key, &doc, cx);
                         }
                     });
                 })
@@ -305,10 +443,11 @@ impl MainView {
     pub(super) fn voice_seek_zone(
         &self,
         key: (PeerKey, i32),
+        doc: &DocRef,
         (x, y, w, h): (f32, f32, f32, f32),
     ) -> Option<AnyElement> {
-        let voice = self.voice_of(key)?;
-        if voice.item.media_view.is_none() || voice.doc().once || self.select.any() {
+        let voice = self.playing_of(key, doc.id)?;
+        if doc.once || self.select.any() {
             return None;
         }
         let (me, painted) = (self.me.clone(), voice.painted.clone());
@@ -337,13 +476,14 @@ impl MainView {
                         {
                             cx.stop_propagation();
                             let at = part(e.position);
-                            let _ = view.update(cx, |this, cx| this.voice_seek_start(at, cx));
+                            let _ =
+                                view.update(cx, |this, cx| this.seek_start(Kind::Voice, at, cx));
                         }
                     });
                     let view = me;
                     window.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, _, cx| {
                         if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
-                            let _ = view.update(cx, |this, cx| this.voice_seek_end(cx));
+                            let _ = view.update(cx, |this, cx| this.seek_end(Kind::Voice, cx));
                         }
                     });
                 },
@@ -370,74 +510,298 @@ impl MainView {
     }
 
     /// `Instance::startSeeking`: silent while the mouse holds it.
-    fn voice_seek_start(&mut self, at: f32, cx: &mut Context<Self>) {
-        if let Some(voice) = &mut self.player.voice {
-            voice.set_paused(true);
-            voice.seeking = Some(at);
+    fn seek_start(&mut self, kind: Kind, at: f32, cx: &mut Context<Self>) {
+        if kind == Kind::Song {
+            self.player.resume_song = false;
+        }
+        if let Some(playing) = self.slot(kind) {
+            playing.set_paused(true);
+            playing.seeking = Some(at);
             cx.notify();
         }
     }
 
     /// `Instance::finishSeeking`: it plays from there, even when it was paused.
-    fn voice_seek_end(&mut self, cx: &mut Context<Self>) {
-        let Some(voice) = &mut self.player.voice else {
+    fn seek_end(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        let Some(playing) = self.slot(kind) else {
             return;
         };
-        let Some(at) = voice.seeking.take() else {
+        let Some(at) = playing.seeking.take() else {
             return;
         };
-        let target = f64::from(at) * voice.times().1;
-        match &mut voice.sound {
-            Sound::Asked { from, .. } => *from = target,
-            Sound::Playing { player, .. } => player.seek(Duration::from_secs_f64(target)),
-        }
-        voice.set_paused(false);
+        playing.seek(at);
+        self.pause(kind, false);
         cx.notify();
     }
 
-    /// `Instance::playPause(audioId)`.
-    fn voice_clicked(&mut self, peer: PeerKey, id: i32, cx: &mut Context<Self>) {
+    fn pause(&mut self, kind: Kind, pause: bool) {
+        match kind {
+            Kind::Voice if !pause => self.hold_song(),
+            Kind::Voice => {}
+            Kind::Song => {
+                self.player.resume_song = false;
+                if !pause {
+                    self.player.voice = None;
+                }
+            }
+        }
+        if let Some(playing) = self.slot(kind) {
+            playing.set_paused(pause);
+        }
+    }
+
+    /// `Instance::playPause(type)`.
+    fn play_pause(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        let runs = self.slot(kind).as_ref().is_some_and(Playing::runs);
+        self.pause(kind, runs);
         cx.notify();
-        if self.voice_of((peer, id)).is_some() {
-            if let Some(voice) = &mut self.player.voice {
-                let paused = voice.paused();
-                voice.set_paused(!paused);
+    }
+
+    /// A voice message silences the song (`pauseSongForVoice`).
+    fn hold_song(&mut self) {
+        if let Some(song) = self.player.song.as_mut().filter(|s| s.runs()) {
+            song.set_paused(true);
+            self.player.resume_song = true;
+        }
+    }
+
+    /// The voice message is over: the song goes on.
+    fn voice_stopped(&mut self) {
+        self.player.voice = None;
+        if std::mem::take(&mut self.player.resume_song)
+            && let Some(song) = &mut self.player.song
+        {
+            song.set_paused(false);
+        }
+    }
+
+    /// `Widget::stopAndClose`: under a voice message the song may go on.
+    fn player_close(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        let under = self.player.song.as_ref().is_some_and(|s| !s.stopped());
+        if self.player.voice.is_some() && under {
+            self.voice_stopped();
+        } else {
+            self.player.voice = None;
+            self.player.song = None;
+            self.player.resume_song = false;
+        }
+    }
+
+    /// Whose voice message it is (`FormatVoiceName`).
+    fn voice_from(&self, peer: PeerKey, item: &MessageItem) -> Option<String> {
+        if let Some(forwarded) = &item.forwarded {
+            return Some(forwarded.name.clone());
+        }
+        if item.out && item.post.is_none() {
+            return Some("You".into());
+        }
+        let sender = item.sender.as_ref().map(|(name, _)| name.clone());
+        sender.or_else(|| self.chat_item(peer).map(|c| c.name.clone()))
+    }
+
+    fn track(&self, peer: PeerKey, item: &Arc<MessageItem>, kind: Kind) -> Option<Track> {
+        let doc = document(item).filter(|d| Kind::of(d) == Some(kind))?;
+        Some(Track {
+            id: item.id,
+            doc: Arc::new(doc.clone()),
+            item: Some(item.clone()),
+            from: self.voice_from(peer, item).unwrap_or_default(),
+        })
+    }
+
+    fn origin(&self, list: List) -> Origin {
+        Origin {
+            account: self.player.account,
+            commands: self.commands.downgrade(),
+            list,
+        }
+    }
+
+    /// What of the row the open chat has.
+    fn loaded_tracks(&self, origin: &Origin, kind: Kind) -> Vec<Track> {
+        let root = self.thread.as_ref().and_then(|t| t.root);
+        let List::Chat { peer, root: of } = origin.list else {
+            return Vec::new();
+        };
+        if origin.account != self.player.account || self.selected != Some(peer) || root != of {
+            return Vec::new();
+        }
+        let items = (self.messages.iter())
+            .filter(|m| m.id > 0)
+            .filter(|m| document(m).is_some_and(|d| Kind::of(d) == Some(kind)));
+        items
+            .filter_map(|m| self.track(peer, &Arc::new(m.clone()), kind))
+            .collect()
+    }
+
+    /// A song or a voice message in the open chat (`Instance::playPause(audioId)`).
+    pub(super) fn play_clicked(
+        &mut self,
+        key: (PeerKey, i32),
+        doc: &Arc<DocRef>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.notify();
+        if self.play_again(self.player.account, key, doc.id, cx) {
+            return;
+        }
+        let (peer, id) = key;
+        let item = self.messages.iter().find(|m| m.id == id).cloned();
+        let root = self.thread.as_ref().and_then(|t| t.root);
+        let item = item.map(Arc::new);
+        let from = (item.as_ref()).and_then(|item| self.voice_from(peer, item));
+        let track = Track {
+            id,
+            doc: doc.clone(),
+            item,
+            from: from.unwrap_or_default(),
+        };
+        self.start(
+            self.origin(List::Chat { peer, root }),
+            track,
+            Queue::default(),
+        );
+    }
+
+    /// The one played now is paused or goes on.
+    fn play_again(
+        &mut self,
+        account: u32,
+        key: (PeerKey, i32),
+        doc: i64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        for kind in [Kind::Voice, Kind::Song] {
+            if (self.slot(kind).as_ref()).is_some_and(|p| p.is(account, key, doc)) {
+                self.play_pause(kind, cx);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A song or a voice message of a list: a profile's, the search's, the player's own.
+    pub(super) fn play_row(&mut self, row: &MediaRow, own: bool, cx: &mut Context<Self>) {
+        cx.notify();
+        let Some(doc) = row.doc.clone() else {
+            return;
+        };
+        // The player's list may be another account's.
+        let account = match &self.player.song {
+            Some(song) if own => song.origin.account,
+            _ => self.player.account,
+        };
+        if self.play_again(account, row.key, doc.id, cx) {
+            return;
+        }
+        let (peer, id) = row.key;
+        // Another song of the row played now.
+        if let Some(song) = &self.player.song
+            && song.origin.account == account
+            && song.origin.list.peer() == peer
+            && let Some(track) = song.queue.get(id).filter(|t| t.doc.id == doc.id)
+        {
+            let (origin, track) = (song.origin.clone(), track.clone());
+            let queue = song.queue.clone();
+            self.start(origin, track, queue);
+            return;
+        }
+        if id < 0 {
+            let origin = self.origin(List::Profile(peer));
+            let mut queue = Queue::default();
+            let (tracks, more) = self.profile_tracks(peer);
+            queue.set_profile(tracks, more);
+            if let Some(track) = queue.get(id).cloned() {
+                self.start(origin, track, queue);
             }
             return;
         }
-        let Some(item) = self.messages.iter().find(|m| m.id == id).cloned() else {
-            return;
+        let item = row.message.clone();
+        let from = (item.as_ref()).and_then(|item| self.voice_from(peer, item));
+        let track = Track {
+            id,
+            doc,
+            item,
+            from: from.unwrap_or_default(),
         };
-        let root = self.thread.as_ref().and_then(|t| t.root);
-        self.play_voice(Place { peer, root, id }, Arc::new(item));
+        let origin = self.origin(List::Chat { peer, root: None });
+        self.start(origin, track, Queue::default());
     }
 
-    fn play_voice(&mut self, place: Place, item: Arc<MessageItem>) {
-        self.player.after = None;
-        let Some(doc) = document(&item) else {
+    /// The songs of a profile as they are listed, and whether there are more.
+    fn profile_tracks(&self, peer: PeerKey) -> (Vec<Track>, bool) {
+        let (rows, more) = self.profile_songs(peer);
+        let tracks = rows.into_iter().filter_map(|row| {
+            Some(Track {
+                id: row.key.1,
+                doc: row.doc?,
+                item: None,
+                from: String::new(),
+            })
+        });
+        (tracks.collect(), more)
+    }
+
+    /// More songs of a profile came.
+    pub(super) fn player_profile_came(&mut self, peer: PeerKey, cx: &mut Context<Self>) {
+        let account = self.player.account;
+        let here = (self.player.song.as_ref())
+            .is_some_and(|p| p.origin.account == account && p.origin.list == List::Profile(peer));
+        if !here {
+            return;
+        }
+        let (tracks, more) = self.profile_tracks(peer);
+        let Some(song) = &mut self.player.song else {
             return;
         };
-        let once = doc.once;
-        let next = if once {
-            Next::Known(None)
-        } else {
-            self.loaded_next(place)
+        // The places are by the order: the song may have moved.
+        if let Some(track) = tracks.iter().find(|t| t.doc.id == song.track.doc.id) {
+            song.track.id = track.id;
+        }
+        song.queue.set_profile(tracks, more);
+        self.queue_grew(Kind::Song, cx);
+    }
+
+    fn start(&mut self, origin: Origin, track: Track, mut queue: Queue) {
+        let Some(kind) = Kind::of(&track.doc) else {
+            return;
         };
+        match kind {
+            Kind::Voice => self.hold_song(),
+            Kind::Song => {
+                self.player.voice = None;
+                self.player.resume_song = false;
+            }
+        }
+        if let List::Chat { .. } = origin.list {
+            queue.merge(self.loaded_tracks(&origin, kind));
+            queue.merge([track.clone()]);
+        }
+        let (peer, id) = (origin.list.peer(), track.id);
         // `markMediaRead`.
-        if !item.out && item.media_unread {
-            let _ = self.commands.send(Command::ReadContents {
-                peer: place.peer,
-                ids: vec![place.id],
+        if kind == Kind::Voice
+            && let Some(item) = &track.item
+            && !item.out
+            && item.media_unread
+        {
+            origin.send(Command::ReadContents {
+                peer,
+                ids: vec![id],
             });
-            if self.selected == Some(place.peer)
-                && let Some(m) = self.messages.iter_mut().find(|m| m.id == place.id)
+            if origin.account == self.player.account
+                && self.selected == Some(peer)
+                && let Some(m) = self.messages.iter_mut().find(|m| m.id == id)
             {
                 m.media_unread = false;
             }
         }
-        self.player.voice = Some(Voice {
-            place,
-            item: item.clone(),
+        let once = track.item.clone().filter(|_| track.doc.once);
+        let playing = Playing {
+            origin,
+            kind,
+            track,
+            queue,
             sound: Sound::Asked {
                 from: 0.,
                 paused: false,
@@ -446,88 +810,249 @@ impl MainView {
             seeking: None,
             painted: Default::default(),
             blobs: Rc::new(RefCell::new(VoiceBlobs::new())),
-            next,
-        });
-        self.ask_voice_file();
-        self.ask_next_voice();
-        if once {
+            finished: false,
+            boost: None,
+            waiting: None,
+        };
+        playing.ask_file();
+        *self.slot(kind) = Some(playing);
+        if let Some(item) = once {
+            let place = Place {
+                peer,
+                root: None,
+                id,
+            };
             self.player.once = Some(once::Once::new(place, item));
             self.layers.show_layer(LayerBox::Player(PlayerLayer::Once));
+        } else {
+            self.ask_more(kind);
         }
+        self.panel_changed();
     }
 
-    fn ask_voice_file(&self) {
-        if let Some(voice) = &self.player.voice {
-            let doc = voice.doc();
-            let _ = self.commands.send(Command::StreamVideo {
-                loc: doc.file(),
-                origin: Some((voice.place.peer, voice.place.id)),
-                size: doc.size.max(0) as usize,
-            });
-        }
-    }
-
-    /// The next message as the open chat tells it.
-    fn loaded_next(&self, place: Place) -> Next {
-        let root = self.thread.as_ref().and_then(|t| t.root);
-        let here = self.selected == Some(place.peer)
-            && root == place.root
-            && self.messages.iter().any(|m| m.id == place.id);
-        if !here {
-            return Next::Unknown;
-        }
-        match next_voice(&self.messages, place.id) {
-            Some(item) => Next::Known(Some(Arc::new(item.clone()))),
-            None if self.newer_available => Next::Unknown,
-            None => Next::Known(None),
-        }
-    }
-
-    fn ask_next_voice(&mut self) {
-        if let Some(voice) = &mut self.player.voice
-            && matches!(voice.next, Next::Unknown)
-        {
-            voice.next = Next::Asked;
-            let _ = self
-                .commands
-                .send(Command::Player(Request::Next(voice.place)));
-        }
-    }
-
-    pub(super) fn player_answered(&mut self, answer: Answer, cx: &mut Context<Self>) {
-        let Answer::Next(place, list) = answer;
-        let next = next_voice(&list, place.id).cloned().map(Arc::new);
-        if self.player.after == Some(place) {
-            self.player.after = None;
-            if let Some(item) = next {
-                self.play_next_voice(place, item, cx);
+    /// `Instance::validatePlaylist`.
+    fn ask_more(&mut self, kind: Kind) {
+        let account = self.player.account;
+        let Some(playing) = self.slot(kind) else {
+            return;
+        };
+        let wants = playing.queue.wants(playing.track.id, settings::rules(kind));
+        let origin = playing.origin.clone();
+        for (side, id) in wants {
+            match origin.list {
+                List::Chat { peer, root } => {
+                    let place = Place { peer, root, id };
+                    let page = Page { place, kind, side };
+                    origin.send(Command::Player(Request::More(page)));
+                }
+                List::Profile(peer) if origin.account == account => {
+                    self.ask_more_songs(peer);
+                }
+                List::Profile(_) => {}
             }
-            cx.notify();
-        } else if let Some(voice) = &mut self.player.voice
-            && voice.place == place
-        {
-            voice.next = Next::Known(next);
         }
+    }
+
+    fn player_answered(&mut self, account: u32, answer: Answer, cx: &mut Context<Self>) {
+        let Answer::More(page, list) = answer;
+        let Place { peer, root, .. } = page.place;
+        let of = List::Chat { peer, root };
+        let here = (self.slot(page.kind).as_ref())
+            .filter(|p| p.origin.account == account && p.origin.list == of);
+        let Some(from) = here.map(|p| p.track.from.clone()) else {
+            return;
+        };
+        let tracks = (list.into_iter().map(Arc::new))
+            .filter_map(|item| {
+                let mut track = self.track(peer, &item, page.kind)?;
+                if track.from.is_empty() {
+                    track.from = from.clone();
+                }
+                Some(track)
+            })
+            .collect();
+        if let Some(playing) = self.slot(page.kind) {
+            playing.queue.came(page.side, tracks);
+        }
+        self.queue_grew(page.kind, cx);
+    }
+
+    fn queue_grew(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        let waiting = (self.slot(kind).as_mut()).and_then(|p| p.waiting.take());
+        if let Some(forward) = waiting {
+            self.step(kind, forward, cx);
+        }
+        self.ask_more(kind);
+        self.panel_changed();
+        cx.notify();
+    }
+
+    /// `Instance::moveInPlaylist`. Nowhere to go: a voice message that ended is over, a
+    /// song stays as it is.
+    fn step(&mut self, kind: Kind, forward: bool, cx: &mut Context<Self>) {
+        cx.notify();
+        let Some(mut playing) = self.slot(kind).take() else {
+            return;
+        };
+        // Newer messages may have come since.
+        let loaded = self.loaded_tracks(&playing.origin, kind);
+        playing.queue.merge(loaded);
+        let id = playing.track.id;
+        let random = super::record_bar::random().abs();
+        let go = (playing.queue).go(id, forward, settings::rules(kind), random);
+        let next = match &go {
+            Go::To(next) => playing.queue.get(*next).cloned(),
+            _ => None,
+        };
+        if let Some(track) = next {
+            let (peer, to) = (playing.origin.list.peer(), track.id);
+            if kind == Kind::Voice && playing.origin.account == self.player.account {
+                self.scroll_to_voice((peer, id), to, cx);
+            }
+            self.start(playing.origin, track, playing.queue);
+            return;
+        }
+        let over = go == Go::End && kind == Kind::Voice && playing.stopped();
+        playing.waiting = (go == Go::Wait).then_some(forward);
+        *self.slot(kind) = Some(playing);
+        if over {
+            self.voice_stopped();
+        } else if go == Go::Wait {
+            self.ask_more(kind);
+        }
+    }
+
+    /// Messages were deleted.
+    pub(super) fn player_deleted(&mut self, peer: PeerKey, ids: &[i32]) {
+        let account = self.player.account;
+        for playing in [&mut self.player.voice, &mut self.player.song]
+            .into_iter()
+            .flatten()
+        {
+            if playing.origin.account == account
+                && matches!(playing.origin.list, List::Chat { peer: of, .. } if of == peer)
+            {
+                playing.queue.remove(ids);
+            }
+        }
+        self.panel_changed();
+    }
+
+    /// The updates the player waits for, of its own account.
+    pub(super) fn player_update(&mut self, update: &Update, cx: &mut Context<Self>) {
+        self.player_account_update(self.player.account, update, cx);
+    }
+
+    /// The same of any account: also of one that isn't shown.
+    pub(crate) fn player_account_update(
+        &mut self,
+        account: u32,
+        update: &Update,
+        cx: &mut Context<Self>,
+    ) {
+        match update {
+            Update::Player(answer) => self.player_answered(account, answer.clone(), cx),
+            Update::VideoStream { key, file } => self.player_file_came(account, key, file, cx),
+            // The file was downloaded another way.
+            Update::DocumentState {
+                key, loaded: true, ..
+            } => {
+                for playing in self.playing_file(account, key) {
+                    if matches!(playing.sound, Sound::Asked { .. }) {
+                        playing.ask_file();
+                    }
+                }
+            }
+            Update::MediaFailed(key) => {
+                let failed: Vec<Kind> =
+                    (self.playing_file(account, key).iter().map(|p| p.kind)).collect();
+                for kind in failed {
+                    self.player_failed(kind);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn player_failed(&mut self, kind: Kind) {
+        match kind {
+            Kind::Voice => self.voice_stopped(),
+            Kind::Song => self.player.song = None,
+        }
+    }
+
+    fn playing_file(&mut self, account: u32, key: &str) -> Vec<&mut Playing> {
+        [&mut self.player.voice, &mut self.player.song]
+            .into_iter()
+            .flatten()
+            .filter(|p| p.origin.account == account && p.track.doc.file().key() == key)
+            .collect()
     }
 
     /// The file is there, or its beginning.
-    pub(super) fn player_file_came(
+    fn player_file_came(
         &mut self,
+        account: u32,
         key: &str,
         file: &Arc<StreamFile>,
         cx: &mut Context<Self>,
     ) {
-        let Some(voice) = &mut self.player.voice else {
-            return;
-        };
-        let Sound::Asked { from, paused } = voice.sound else {
-            return;
-        };
-        if voice.doc().file().key() != key {
-            return;
+        let wake = self.player.wake.clone();
+        for playing in self.playing_file(account, key) {
+            let Sound::Asked { from, paused } = playing.sound else {
+                continue;
+            };
+            // The player's threads wake the view it is in by then.
+            let wake = wake.clone();
+            let options = Options {
+                from: Duration::from_secs_f64(from.max(0.)),
+                paused,
+                volume: playing.volume(),
+                speed: playing.speed(),
+                on_change: Some(Box::new(move || {
+                    let view = wake.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(view) = &*view {
+                        let _ = view.send(());
+                    }
+                })),
+                ..Options::default()
+            };
+            playing.sound = Sound::Playing {
+                player: Player::file(file.clone(), options),
+                file: file.clone(),
+            };
+            cx.notify();
         }
-        // The player's threads wake the window.
-        let (wake, mut woken) = tokio::sync::mpsc::unbounded_channel();
+    }
+
+    /// The volume or a speed was changed.
+    fn player_tuned(&self) {
+        for playing in [&self.player.voice, &self.player.song]
+            .into_iter()
+            .flatten()
+        {
+            if let Sound::Playing { player, .. } = &playing.sound {
+                player.set_volume(playing.volume());
+                player.set_speed(playing.speed());
+            }
+        }
+    }
+
+    /// For another account's view.
+    pub(crate) fn player_take(&mut self) -> PlayerUi {
+        std::mem::take(&mut self.player)
+    }
+
+    /// The view is made, `player` is what played in the one before it.
+    pub(crate) fn player_adopt(&mut self, player: PlayerUi, account: u32, cx: &mut Context<Self>) {
+        let (wake, mut woken) = mpsc::unbounded_channel();
+        *player.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
+        self.player = player;
+        self.player.account = account;
+        self.player.bar.moved();
+        if let Some(open) = self.player.bar.open_message.take() {
+            self.text_ui.pending_open = Some((open.0, Some(open.1)));
+        }
         cx.spawn(async move |this, cx| {
             while woken.recv().await.is_some() {
                 if this.update(cx, |this, cx| this.player_changed(cx)).is_err() {
@@ -536,108 +1061,60 @@ impl MainView {
             }
         })
         .detach();
-        let options = Options {
-            from: Duration::from_secs_f64(from.max(0.)),
-            paused,
-            on_change: Some(Box::new(move || {
-                let _ = wake.send(());
-            })),
-            ..Options::default()
-        };
-        voice.sound = Sound::Playing {
-            player: Player::file(file.clone(), options),
-            file: file.clone(),
-        };
-        cx.notify();
     }
 
     fn player_changed(&mut self, cx: &mut Context<Self>) {
         cx.notify();
-        let Some(voice) = &mut self.player.voice else {
-            return;
-        };
-        let Sound::Playing { player, file } = &voice.sound else {
-            return;
-        };
-        if !player.ended() {
-            return;
-        }
-        match player.error() {
-            None => self.voice_ended(cx),
-            // The download failed: an expired file reference is renewed and the
-            // file comes whole (`player_file_loaded`), else `player_file_failed`.
-            Some(_) if file.failed() => {
-                voice.sound = Sound::Asked {
-                    from: player.position().as_secs_f64(),
-                    paused: player.paused(),
-                };
+        for kind in [Kind::Voice, Kind::Song] {
+            let Some(playing) = self.slot(kind) else {
+                continue;
+            };
+            let Sound::Playing { player, file } = &playing.sound else {
+                continue;
+            };
+            if playing.finished || !player.ended() {
+                continue;
             }
-            Some(error) => {
-                tracing::info!("voice message: {error}");
-                self.player.voice = None;
-            }
-        }
-    }
-
-    /// The file was downloaded another way.
-    pub(super) fn player_file_loaded(&self, key: &str) {
-        if let Some(voice) = &self.player.voice
-            && matches!(voice.sound, Sound::Asked { .. })
-            && voice.doc().file().key() == key
-        {
-            self.ask_voice_file();
-        }
-    }
-
-    pub(super) fn player_file_failed(&mut self, key: &str) {
-        if (self.player.voice.as_ref()).is_some_and(|v| v.doc().file().key() == key) {
-            self.player.voice = None;
-        }
-    }
-
-    /// Played to the end: the next one plays by itself (`moveInPlaylist`).
-    fn voice_ended(&mut self, cx: &mut Context<Self>) {
-        let Some(voice) = self.player.voice.take() else {
-            return;
-        };
-        if voice.doc().once {
-            return;
-        }
-        // Newer messages may have come since.
-        let next = match self.loaded_next(voice.place) {
-            Next::Unknown => voice.next,
-            known => known,
-        };
-        match next {
-            Next::Known(Some(item)) => self.play_next_voice(voice.place, item, cx),
-            Next::Known(None) => {}
-            Next::Asked => self.player.after = Some(voice.place),
-            Next::Unknown => {
-                self.player.after = Some(voice.place);
-                let _ = self
-                    .commands
-                    .send(Command::Player(Request::Next(voice.place)));
+            match player.error() {
+                None => {
+                    playing.finished = true;
+                    self.track_ended(kind, cx);
+                }
+                // The download failed: an expired file reference is renewed and the
+                // file comes whole (`DocumentState`), else `MediaFailed`.
+                Some(_) if file.failed() => {
+                    playing.sound = Sound::Asked {
+                        from: player.position().as_secs_f64(),
+                        paused: player.paused(),
+                    };
+                }
+                Some(error) => {
+                    tracing::info!("the player: {error}");
+                    self.player_failed(kind);
+                }
             }
         }
     }
 
-    fn play_next_voice(&mut self, from: Place, item: Arc<MessageItem>, cx: &mut Context<Self>) {
-        self.scroll_to_voice(from, item.id, cx);
-        // As the chat has it now: it may have been listened to elsewhere.
-        let item = (self.messages.iter())
-            .find(|m| self.selected == Some(from.peer) && m.id == item.id)
-            .map_or(item, |m| Arc::new(m.clone()));
-        let id = item.id;
-        self.play_voice(Place { id, ..from }, item);
+    /// Played to the end: the next one plays by itself.
+    fn track_ended(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        let Some(playing) = self.slot(kind) else {
+            return;
+        };
+        if playing.track.doc.once {
+            self.voice_stopped();
+        } else if settings::rules(kind).repeat == Repeat::One {
+            playing.set_paused(false);
+        } else {
+            self.step(kind, true, cx);
+        }
     }
 
     /// `HistoryWidget::scrollToCurrentVoiceMessage`: when the message before is seen
     /// and the user doesn't scroll.
-    fn scroll_to_voice(&mut self, from: Place, to: i32, cx: &mut Context<Self>) {
+    fn scroll_to_voice(&mut self, (peer, from): (PeerKey, i32), to: i32, cx: &mut Context<Self>) {
         let scrolled = self.bar(Area::History).last_scroll;
-        if self.selected != Some(from.peer)
-            || scrolled.is_some_and(|t| t.elapsed() <= AFTER_SCROLLED)
-        {
+        if self.selected != Some(peer) || scrolled.is_some_and(|t| t.elapsed() <= AFTER_SCROLLED) {
             return;
         }
         let place = |id: i32| {
@@ -645,7 +1122,7 @@ impl MainView {
             Some((ix, self.messages_state.bounds_for_item(ix)))
         };
         let view = self.messages_state.viewport_bounds();
-        let (Some((_, Some(seen))), Some((ix, next))) = (place(from.id), place(to)) else {
+        let (Some((_, Some(seen))), Some((ix, next))) = (place(from), place(to)) else {
             return;
         };
         if seen.bottom() <= view.top() || seen.top() >= view.bottom() {
@@ -661,16 +1138,26 @@ impl MainView {
     }
 
     /// Before a frame.
-    pub(super) fn player_tick(&mut self) {
+    pub(super) fn player_tick(&mut self, window: &Window, cx: &mut Context<Self>) {
         let layer = LayerBox::Player(PlayerLayer::Once);
         let shown = self.layers.shows(layer);
-        let playing = (self.player.voice.as_ref()).is_some_and(|v| v.doc().once);
+        let playing = (self.player.voice.as_ref()).is_some_and(|v| v.track.doc.once);
         if playing && !shown {
             // The layer was closed: it stops.
-            self.player.voice = None;
+            self.voice_stopped();
         } else if shown && !playing {
             // `TTLVoiceStops`.
             self.layers.hide_layer();
+        }
+        // Its account was logged out of.
+        let gone = |p: &Option<Playing>| {
+            (p.as_ref()).is_some_and(|p| p.origin.commands.upgrade().is_none())
+        };
+        if gone(&self.player.song) {
+            self.player.song = None;
+        }
+        if gone(&self.player.voice) {
+            self.voice_stopped();
         }
         if let Some(voice) = &mut self.player.voice
             && !voice.painted.replace(false)
@@ -681,6 +1168,7 @@ impl MainView {
                 voice.set_paused(false);
             }
         }
+        self.drops_tick(window, cx);
     }
 }
 

@@ -715,7 +715,7 @@ impl MainView {
 
     /// [`Self::icon_button`] with a ripple of its own color.
     #[allow(clippy::too_many_arguments)]
-    fn icon_button_rippled(
+    pub(super) fn icon_button_rippled(
         &self,
         id: &'static str,
         glyph: Icon,
@@ -2081,9 +2081,10 @@ impl MainView {
             cx,
             move |this, window, _| {
                 // Its top right under the button (`TopBarWidget::showPeerMenu`).
+                let top = lg(super::TITLE_HEIGHT) + lg(this.player_bar_height());
                 let at = gpui::point(
                     window.viewport_size().width,
-                    gpui::px(lg(super::TITLE_HEIGHT) + lg(super::TOP_BAR_HEIGHT) - lg(8.)),
+                    gpui::px(top + lg(super::TOP_BAR_HEIGHT) - lg(8.)),
                 );
                 this.open_chat_menu(at, peer);
             },

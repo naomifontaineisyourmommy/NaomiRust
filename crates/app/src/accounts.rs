@@ -255,8 +255,13 @@ impl Accounts {
                 _ => {}
             }
         }
-        if active && let Some(view) = self.view.as_ref().and_then(|v| v.upgrade()) {
-            view.update(cx, |v, cx| v.apply(update, cx));
+        if let Some(view) = self.view.as_ref().and_then(|v| v.upgrade()) {
+            if active {
+                view.update(cx, |v, cx| v.apply(update, cx));
+            } else {
+                // What it plays goes on.
+                view.update(cx, |v, cx| v.player_account_update(id, &update, cx));
+            }
         }
     }
 

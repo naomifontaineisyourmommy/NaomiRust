@@ -27,7 +27,9 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Self {
         let view = Self::make_view(&accounts, dark, &columns_path, window, cx);
+        let account = accounts.read(cx).active().map_or(0, |s| s.id);
         view.update(cx, |v, cx| {
+            v.player_adopt(Default::default(), account, cx);
             v.open_on_start = open_on_start;
             // `Some(can_back)`: the login screens over the account (demo).
             if let Some(can_back) = show_intro {
@@ -85,7 +87,11 @@ impl Root {
         // Logged in from the login screens: the account slides in over them
         // (`MainWindow::setupMain` animated), as after "back".
         let leaving = self.view.read(cx).intro_view();
+        let player = self.view.update(cx, |v, _| v.player_take());
         self.view = Self::make_view(&self.accounts, dark, &self.columns_path, window, cx);
+        let account = self.accounts.read(cx).active().map_or(0, |s| s.id);
+        self.view
+            .update(cx, |v, cx| v.player_adopt(player, account, cx));
         if let Some(old) = leaving {
             self.view.update(cx, |v, _| {
                 v.intro_slide = Some(crate::ui::IntroSlide {

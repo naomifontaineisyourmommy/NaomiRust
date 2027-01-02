@@ -2141,6 +2141,141 @@ upstream = "Telegram/Resources/icons/player/player_check@3x.png"
 sha256 = "9f0d2f5ef36ca3fd578d240122c38d3e74c7aefbcab667cbf8ef1b6bda629013"
 
 [[vendored]]
+path = "assets/tdesktop-icons/player__player_forward.png"
+upstream = "Telegram/Resources/icons/player/player_forward.png"
+sha256 = "4e6d396b4b3af290afe12b185d9f064ab2cd6afd3aecf357149600ff3837dc87"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_forward@2x.png"
+upstream = "Telegram/Resources/icons/player/player_forward@2x.png"
+sha256 = "98f243dff96290422655d7ef5ee54e6ffa8283c9ed54be4e30af208377c3850c"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_forward@3x.png"
+upstream = "Telegram/Resources/icons/player/player_forward@3x.png"
+sha256 = "a38c644c0aa60faee6876a55a0208152add9d88bcd074d8b052ebff587d39ebb"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_mini_full.png"
+upstream = "Telegram/Resources/icons/player/player_mini_full.png"
+sha256 = "9d765d175d50e42873b1b576754bb9c353067a910e8cefdd89ad9db83adb850f"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_mini_full@2x.png"
+upstream = "Telegram/Resources/icons/player/player_mini_full@2x.png"
+sha256 = "9ac3293ff1542f63bedf76addc28c8863c06dad86cab108ff7ff0e7d524d7dc2"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_mini_full@3x.png"
+upstream = "Telegram/Resources/icons/player/player_mini_full@3x.png"
+sha256 = "312740f95706367329c88e77575d50744d2801261ef854042313597aa1bf51b3"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_mini_half.png"
+upstream = "Telegram/Resources/icons/player/player_mini_half.png"
+sha256 = "8682750760dbc873c5f5411ab220e2275923373eee76bea36e102def637304e4"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_mini_half@2x.png"
+upstream = "Telegram/Resources/icons/player/player_mini_half@2x.png"
+sha256 = "c029bbb6af35438f2e1f570ed15f98b832cce2aec1be15bb5c91944c0c77124b"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_mini_half@3x.png"
+upstream = "Telegram/Resources/icons/player/player_mini_half@3x.png"
+sha256 = "ada494b21de24d2e911c0de5532f4e8c4a78c881a6c5e523f45a41f6911d1914"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_mini_off.png"
+upstream = "Telegram/Resources/icons/player/player_mini_off.png"
+sha256 = "cc2781d66990d7bb5778aa3d5d48072e65e97ccd420d0bc8cc1d42b81e48a608"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_mini_off@2x.png"
+upstream = "Telegram/Resources/icons/player/player_mini_off@2x.png"
+sha256 = "a6e3b89eefee8c487d59e4af64ac88e68e4965fbddcd112f74f927e95c90757b"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_mini_off@3x.png"
+upstream = "Telegram/Resources/icons/player/player_mini_off@3x.png"
+sha256 = "4b13d50b42ad87f51b433a1418aa96e59bd58b960785c2c88bccff6625ab3721"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_order.png"
+upstream = "Telegram/Resources/icons/player/player_order.png"
+sha256 = "f1661d37a6604b7958ff610c0fc69a07e9dc5809210e330d2ce82cfe6d2295ec"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_order@2x.png"
+upstream = "Telegram/Resources/icons/player/player_order@2x.png"
+sha256 = "ba83e737cd21dccf9e9b9b121aa105008007812a2443b62bffe835ecbdeff3f1"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_order@3x.png"
+upstream = "Telegram/Resources/icons/player/player_order@3x.png"
+sha256 = "b89e0eb6c406c3fc07c93225893addc8d8eb8643e08a1dfe8e7c9b071100ccb5"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_repeat.png"
+upstream = "Telegram/Resources/icons/player/player_repeat.png"
+sha256 = "3b995ef2e0757524c514f7f60c6b18a5546f6640e5b742bc22727f21fc68e7b4"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_repeat@2x.png"
+upstream = "Telegram/Resources/icons/player/player_repeat@2x.png"
+sha256 = "c99f53371c21defaa4c6a025b1868b6f9fc5f63fd1f7e2428bded5032089f5c4"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_repeat@3x.png"
+upstream = "Telegram/Resources/icons/player/player_repeat@3x.png"
+sha256 = "1bd1843f25e108094cf34c3656094250ed360e9ec35cbcd5d957f13603bf68f5"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_repeat_single.png"
+upstream = "Telegram/Resources/icons/player/player_repeat_single.png"
+sha256 = "851e593b7d7922458c76d70caf10b7705f739bbee27efd94f5fcca2b1dd329fc"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_repeat_single@2x.png"
+upstream = "Telegram/Resources/icons/player/player_repeat_single@2x.png"
+sha256 = "5ee0f084494b21d7fff07d80b56e9ee803f3aedc92b6e184c08531697bdc9085"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_repeat_single@3x.png"
+upstream = "Telegram/Resources/icons/player/player_repeat_single@3x.png"
+sha256 = "cc488dd59ef328e0e3db3d32b474593e7f73ffc1689e0365b1e197f8848db7e6"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_shuffle.png"
+upstream = "Telegram/Resources/icons/player/player_shuffle.png"
+sha256 = "3c808fc76c9ed9528508610d514fbd4168376adc358d48b7f0b762ea8bd4f69d"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_shuffle@2x.png"
+upstream = "Telegram/Resources/icons/player/player_shuffle@2x.png"
+sha256 = "0e98fbe1995eeaeb4ff6d612ad627f75379b86f87c1fe48e2b4b36b7cb614d50"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_shuffle@3x.png"
+upstream = "Telegram/Resources/icons/player/player_shuffle@3x.png"
+sha256 = "ec1778ab03917f935f5a995b3ea4adc35d214adedf1dfdeed6789d8f4b6d8a73"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_speed.png"
+upstream = "Telegram/Resources/icons/player/player_speed.png"
+sha256 = "2a700c943833c540e937a364bf07d4a26eca7ca91e7a7f9a0278d9356107326e"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_speed@2x.png"
+upstream = "Telegram/Resources/icons/player/player_speed@2x.png"
+sha256 = "54656cc051aa1d491c952edc328f65ac79b9ce8fcf03cbfb1a7f2b6cefca5bc2"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_speed@3x.png"
+upstream = "Telegram/Resources/icons/player/player_speed@3x.png"
+sha256 = "2651bfa819032d6c3b3bbb06549249cdf6bf25e1413394c90f376593a39e3e32"
+
+[[vendored]]
 path = "assets/tdesktop-icons/menu__report.png"
 upstream = "Telegram/Resources/icons/menu/report.png"
 sha256 = "5bd1d3f9ba68e49a6937c0169cff4f078ef2d832bb205a94d5504a3f4874a141"
@@ -4414,6 +4549,96 @@ upstream = "Telegram/Resources/icons/player/playlist_play@3x.png"
 sha256 = "e1c4b04408ff9f2b616cefea4794e20131d48c2c10b5612a5c60f323f26908ad"
 
 [[vendored]]
+path = "assets/tdesktop-icons/player__speed__audiospeed_menu_0.5.png"
+upstream = "Telegram/Resources/icons/player/speed/audiospeed_menu_0.5.png"
+sha256 = "2491645546b38d6b3f52b4192631d98402a0c9e8d25a6ce67b7047ab6a7e44df"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__speed__audiospeed_menu_0.5@2x.png"
+upstream = "Telegram/Resources/icons/player/speed/audiospeed_menu_0.5@2x.png"
+sha256 = "5140244125c35d81f4553d6af0f804054c17ccb17e92d608cd0365afe9131f71"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__speed__audiospeed_menu_0.5@3x.png"
+upstream = "Telegram/Resources/icons/player/speed/audiospeed_menu_0.5@3x.png"
+sha256 = "c4ee9eb174eb7d77693f3cb56d8beef2d5856d389421bc6784089f497b85a208"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__speed__audiospeed_menu_1.0.png"
+upstream = "Telegram/Resources/icons/player/speed/audiospeed_menu_1.0.png"
+sha256 = "25ed68fca2efaac91f1e45c295788e2eec14fb586a09653050e6c7ade9f55554"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__speed__audiospeed_menu_1.0@2x.png"
+upstream = "Telegram/Resources/icons/player/speed/audiospeed_menu_1.0@2x.png"
+sha256 = "837c7ac969b207186781f4a8f8f2d647a2bd553b9df34049292b6e8263e9f33d"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__speed__audiospeed_menu_1.0@3x.png"
+upstream = "Telegram/Resources/icons/player/speed/audiospeed_menu_1.0@3x.png"
+sha256 = "81a3117673c666d206bda8516206957d6ef1f62852b82d67cadb92393fdec67a"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__speed__audiospeed_menu_1.2.png"
+upstream = "Telegram/Resources/icons/player/speed/audiospeed_menu_1.2.png"
+sha256 = "de750f64b680b5b6128d820768e4af3a5137999cd3a1754ca23d4821689cbf85"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__speed__audiospeed_menu_1.2@2x.png"
+upstream = "Telegram/Resources/icons/player/speed/audiospeed_menu_1.2@2x.png"
+sha256 = "6c37d981081d1454880d33a63c74010dd63a371c004b48722a74e867fac3b745"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__speed__audiospeed_menu_1.2@3x.png"
+upstream = "Telegram/Resources/icons/player/speed/audiospeed_menu_1.2@3x.png"
+sha256 = "da904f1e7869dc166b95bd3a170e95e994a09988fa876c9e3432e2bd85e3eec2"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__speed__audiospeed_menu_1.5.png"
+upstream = "Telegram/Resources/icons/player/speed/audiospeed_menu_1.5.png"
+sha256 = "50c0bd94f9a1f883517c87e15fef8bc4ce74454c7508d20b2687d26d75d53c3a"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__speed__audiospeed_menu_1.5@2x.png"
+upstream = "Telegram/Resources/icons/player/speed/audiospeed_menu_1.5@2x.png"
+sha256 = "b7adb0a516e25b54d40e67b29019f0b75c278868bfb2dd57f3c815203fa5f86a"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__speed__audiospeed_menu_1.5@3x.png"
+upstream = "Telegram/Resources/icons/player/speed/audiospeed_menu_1.5@3x.png"
+sha256 = "9952be46407337159c89ee001de22e2baed58d5f622995927109923eeca44f0c"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__speed__audiospeed_menu_1.7.png"
+upstream = "Telegram/Resources/icons/player/speed/audiospeed_menu_1.7.png"
+sha256 = "d58ac05d4987cdd4b60f71963a098d8f966ca001364dad64d51551ae7b3166ac"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__speed__audiospeed_menu_1.7@2x.png"
+upstream = "Telegram/Resources/icons/player/speed/audiospeed_menu_1.7@2x.png"
+sha256 = "0e9137faf14a6e36b1d8b70d28c0113e729cc862e9f7058cc6890af0ef223bed"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__speed__audiospeed_menu_1.7@3x.png"
+upstream = "Telegram/Resources/icons/player/speed/audiospeed_menu_1.7@3x.png"
+sha256 = "3a478b51d00cea024309c8e89edd02b704a359adeec4e714f0da1db9c6b31c0f"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__speed__audiospeed_menu_2.0.png"
+upstream = "Telegram/Resources/icons/player/speed/audiospeed_menu_2.0.png"
+sha256 = "305ab69cc376a8be6d9e2d75692df450da734e66f867f288a7b92219303d4594"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__speed__audiospeed_menu_2.0@2x.png"
+upstream = "Telegram/Resources/icons/player/speed/audiospeed_menu_2.0@2x.png"
+sha256 = "ef909d928223b364d1dd6469638d03f20a8f49b2a456f14ccd389add062a86df"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__speed__audiospeed_menu_2.0@3x.png"
+upstream = "Telegram/Resources/icons/player/speed/audiospeed_menu_2.0@3x.png"
+sha256 = "96d42e7082f93cdc35c2f6a7875e49f9bb39ed23759ea5a41faf2df7cae1063e"
+
+[[vendored]]
 path = "assets/tdesktop-icons/player__playlist_pause.png"
 upstream = "Telegram/Resources/icons/player/playlist_pause.png"
 sha256 = "8e120555678c3a1bf7006034f1e80f37fb0a6307d6a42d0f7ecbebabe04c350b"
@@ -5402,6 +5627,36 @@ sha256 = "849b2e98faf3ecb3398f02f4d4445d75880773de77ab3a35214c3a1b943abb1f"
 path = "assets/tdesktop-icons/plane_white.svg"
 upstream = "Telegram/Resources/icons/plane_white.svg"
 sha256 = "03c4d53763861ff93e08314a3f5bf710059cb89aadfffc44c6be24dba29e57cb"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__panel_close.png"
+upstream = "Telegram/Resources/icons/player/panel_close.png"
+sha256 = "0800198e20a93c30a259ef2e8e2dcfcf75278d02635584f7f39febd3f83e503b"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__panel_close@2x.png"
+upstream = "Telegram/Resources/icons/player/panel_close@2x.png"
+sha256 = "8703aa477efda64be2fcbbf9e8fc5353b877277d75585710d64c902a559bf89e"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__panel_close@3x.png"
+upstream = "Telegram/Resources/icons/player/panel_close@3x.png"
+sha256 = "f2f8388a71217080d4bae7f1a151697ee566fbe634efa1001b87b025d0395a73"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_backward.png"
+upstream = "Telegram/Resources/icons/player/player_backward.png"
+sha256 = "12056d172c07c590186cb1780799ce9ac84660a60ab4e4c44676c5bb1c5c2fec"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_backward@2x.png"
+upstream = "Telegram/Resources/icons/player/player_backward@2x.png"
+sha256 = "9e795b390c639d5b51caceee693534bfce5d48b47db85f870dd438a102a33453"
+
+[[vendored]]
+path = "assets/tdesktop-icons/player__player_backward@3x.png"
+upstream = "Telegram/Resources/icons/player/player_backward@3x.png"
+sha256 = "c7f50328f7bead31da29276e5d27424f2c497457d98c4d3ee1d0014f2905ac9e"
 
 [[vendored]]
 path = "assets/tdesktop-icons/poll_select_check.png"

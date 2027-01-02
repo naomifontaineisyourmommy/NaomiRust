@@ -37,6 +37,7 @@ icons! {
     DialogsDownloads = png("dialogs__dialogs_downloads"),
     FastToOriginal = png("fast_to_original"),
     PlaylistPlay = png("player__playlist_play"),
+    PlaylistPause = png("player__playlist_pause"),
     OverviewVideoPlay = png("overview_video_play"),
     HistoryAudioCancel = png("history_audio_cancel"),
     MediaFileEmpty = png("info__info_media_file_empty"),
@@ -81,6 +82,24 @@ icons! {
     /// A checked menu item's check (`mediaPlayerMenuCheck`) and the phone's
     /// "Hide with Spoiler" (`menuIconSpoiler`).
     PlayerCheck = png("player__player_check"),
+    // The player's bar (`media_player.style`) and its menus.
+    PlayerRepeat = png("player__player_repeat"),
+    PlayerRepeatOne = png("player__player_repeat_single"),
+    PlayerOrder = png("player__player_order"),
+    PlayerShuffle = png("player__player_shuffle"),
+    PlayerSpeed = png("player__player_speed"),
+    PlayerVolumeOff = png("player__player_mini_off"),
+    PlayerVolumeHalf = png("player__player_mini_half"),
+    PlayerVolumeFull = png("player__player_mini_full"),
+    PlayerNext = png("player__player_forward"),
+    PlayerPrevious = png("player__player_backward"),
+    PlayerClose = png("player__panel_close"),
+    PlayerSpeedSlow = png("player__speed__audiospeed_menu_0.5"),
+    PlayerSpeedNormal = png("player__speed__audiospeed_menu_1.0"),
+    PlayerSpeedMedium = png("player__speed__audiospeed_menu_1.2"),
+    PlayerSpeedFast = png("player__speed__audiospeed_menu_1.5"),
+    PlayerSpeedVeryFast = png("player__speed__audiospeed_menu_1.7"),
+    PlayerSpeedSuperFast = png("player__speed__audiospeed_menu_2.0"),
     MenuSpoiler = png("menu__spoiler_on"),
     /// The bar over the field while replying (`historyReplyIcon`) and its cross.
     InputReply = png("chat__input_reply_settings"),
