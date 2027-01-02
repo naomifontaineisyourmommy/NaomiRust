@@ -123,6 +123,16 @@ impl StreamFile {
         Some(part)
     }
 
+    /// How many bytes are here without a gap from where it is read, and whether they are
+    /// all till the end.
+    pub fn ahead(&self) -> (usize, bool) {
+        let state = self.state.lock().unwrap();
+        let from = state.reading.min(state.have.len());
+        let parts = state.have[from..].iter().take_while(|&&have| have).count();
+        let till = ((from + parts) * PART).min(self.size);
+        (till.saturating_sub(from * PART), till >= self.size)
+    }
+
     /// A part whose download failed is free again.
     pub fn release(&self, part: usize) {
         if let Some(asked) = self.state.lock().unwrap().asked.get_mut(part) {

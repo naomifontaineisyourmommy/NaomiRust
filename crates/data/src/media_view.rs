@@ -14,7 +14,6 @@ pub const PAGE: i32 = 48;
 /// What the viewer pages through (`SharedMediaType`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    Photo,
     PhotoVideo,
     Gif,
 }
@@ -22,7 +21,6 @@ pub enum Kind {
 impl Kind {
     fn tl(self) -> enums::MessagesFilter {
         match self {
-            Kind::Photo => enums::MessagesFilter::InputMessagesFilterPhotos,
             Kind::PhotoVideo => enums::MessagesFilter::InputMessagesFilterPhotoVideo,
             Kind::Gif => enums::MessagesFilter::InputMessagesFilterGif,
         }

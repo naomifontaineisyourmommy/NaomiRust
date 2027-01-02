@@ -140,6 +140,8 @@ pub struct DocRef {
     pub once: bool,
     /// The document as sent (stickers are downloaded like custom emoji).
     pub raw: Option<enums::Document>,
+    /// The same video in other qualities, the best first (`VideoData::qualities`).
+    pub qualities: Vec<DocRef>,
 }
 
 impl DocRef {
@@ -565,6 +567,18 @@ pub(crate) fn web_photo(document: &enums::WebDocument) -> Option<PhotoRef> {
     })
 }
 
+/// `DocumentData::setVideoQualities`: one of each height, the smaller file of two.
+fn qualities_of(list: &[enums::Document]) -> Vec<DocRef> {
+    let height = |d: &DocRef| d.w.min(d.h);
+    let mut out: Vec<DocRef> = (list.iter())
+        .filter_map(|d| doc_ref(d, false, false, true))
+        .filter(|d| d.kind == DocKind::Video && height(d) > 0)
+        .collect();
+    out.sort_by_key(|d| (std::cmp::Reverse(height(d)), d.size));
+    out.dedup_by_key(|d| height(d));
+    out
+}
+
 pub fn doc_ref(
     document: &enums::Document,
     voice: bool,
@@ -601,6 +615,7 @@ pub fn doc_ref(
         }),
         once: false,
         raw: None,
+        qualities: Vec::new(),
     };
     let (mut is_voice, mut is_round, mut is_video) = (voice, round, video);
     let (mut audio, mut animated, mut sticker) = (false, false, false);
@@ -724,6 +739,7 @@ pub fn media_view(media: &enums::MessageMedia) -> Option<MediaView> {
         M::Document(d) => MediaView::Document {
             doc: DocRef {
                 once: d.ttl_seconds.is_some(),
+                qualities: qualities_of(d.alt_documents.as_deref().unwrap_or_default()),
                 ..doc_ref(d.document.as_ref()?, d.voice, d.round, d.video)?
             },
             spoiler: d.spoiler,
@@ -1084,6 +1100,7 @@ pub fn locations(view: &MediaView) -> Vec<FileLoc> {
     let doc = |d: &DocRef| {
         let mut out: Vec<_> = d.thumbs.iter().map(|t| d.thumb_file(t)).collect();
         out.push(d.file());
+        out.extend(d.qualities.iter().map(DocRef::file));
         out
     };
     match view {

@@ -174,6 +174,7 @@ pub fn recorded_doc_view(
             small_video: None,
             once: false,
             raw: None,
+            qualities: Vec::new(),
         },
         spoiler: false,
     }

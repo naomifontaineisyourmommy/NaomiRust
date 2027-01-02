@@ -46,6 +46,11 @@ static SEND_FILES_WAY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI
 /// `kScaleMin`, `kScaleMax` (`MaxScaleForRatio(1)`), percent.
 pub const SCALE_MIN: u32 = 50;
 pub const SCALE_MAX: u32 = 300;
+/// `videoVolume`: of the media viewer's videos, percent (`kDefaultVolume`).
+static VIDEO_VOLUME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(90);
+/// `videoPlaybackSpeed`, percent, and `videoQuality` (`media_view::quality`: SD by itself).
+static VIDEO_SPEED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+static VIDEO_QUALITY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(480 << 2);
 /// `cConfigScale`: the interface scale in percent, 0 for the display's
 /// (`kScaleAuto`, "Default interface scale").
 static INTERFACE_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -110,6 +115,17 @@ pub fn load(demo: bool) {
             "show_download_sizes" => SHOW_DOWNLOAD_SIZES.store(on, Ordering::Relaxed),
             "share_files" => SHARE_FILES.store(on, Ordering::Relaxed),
             "animated_card_stickers" => ANIMATED_CARD_STICKERS.store(on, Ordering::Relaxed),
+            "video_volume" => {
+                let percent = value.trim().parse().unwrap_or(90).min(100);
+                VIDEO_VOLUME.store(percent, Ordering::Relaxed);
+            }
+            "video_speed" => {
+                let percent = value.trim().parse().unwrap_or(100).clamp(50, 250);
+                VIDEO_SPEED.store(percent, Ordering::Relaxed);
+            }
+            "video_quality" => {
+                VIDEO_QUALITY.store(value.trim().parse().unwrap_or(480 << 2), Ordering::Relaxed);
+            }
             "send_files_way" => {
                 SEND_FILES_WAY.store(value.trim().parse().unwrap_or(0), Ordering::Relaxed);
             }
@@ -133,7 +149,8 @@ fn save() {
          all_media_in_downloads={}\nhide_third_party_verification={}\nhide_news={}\n\
          menu_skips_muted={}\nopen_links_silently={}\nshow_download_sizes={}\nshare_files={}\n\
          interface_scale={}\nanimated_card_stickers={}\n\
-         hide_affiliate_programs={}\nsend_files_way={}\n",
+         hide_affiliate_programs={}\nvideo_volume={}\nvideo_speed={}\nvideo_quality={}\n\
+         send_files_way={}\n",
         u8::from(highlight_mono()),
         u8::from(keep_local_drafts()),
         u8::from(transcript_glow()),
@@ -147,11 +164,44 @@ fn save() {
         interface_scale(),
         u8::from(animated_card_stickers()),
         u8::from(hide_affiliate()),
+        VIDEO_VOLUME.load(Ordering::Relaxed),
+        VIDEO_SPEED.load(Ordering::Relaxed),
+        video_quality(),
         send_files_way(),
     );
     if let Err(e) = tdr_api::write_atomic(&path(), text.as_bytes()) {
         tracing::error!("settings: {e}");
     }
+}
+
+/// 0..1.
+pub fn video_volume() -> f32 {
+    VIDEO_VOLUME.load(Ordering::Relaxed) as f32 / 100.
+}
+
+pub fn set_video_volume(volume: f32) {
+    let percent = (volume.clamp(0., 1.) * 100.).round() as u32;
+    VIDEO_VOLUME.store(percent, Ordering::Relaxed);
+    save();
+}
+
+pub fn video_speed() -> f64 {
+    f64::from(VIDEO_SPEED.load(Ordering::Relaxed)) / 100.
+}
+
+pub fn set_video_speed(speed: f64) {
+    let percent = (speed.clamp(0.5, 2.5) * 100.).round() as u32;
+    VIDEO_SPEED.store(percent, Ordering::Relaxed);
+    save();
+}
+
+pub fn video_quality() -> u32 {
+    VIDEO_QUALITY.load(Ordering::Relaxed)
+}
+
+pub fn set_video_quality(quality: u32) {
+    VIDEO_QUALITY.store(quality, Ordering::Relaxed);
+    save();
 }
 
 pub fn send_files_way() -> i32 {

@@ -352,11 +352,16 @@ impl Reader {
 
     /// Back to the start (a loop).
     pub fn rewind(&mut self) -> Result<(), Error> {
+        self.seek(0)
+    }
+
+    /// To the keyframe at or before `ms`: the next frames may be earlier than it.
+    pub fn seek(&mut self, ms: u64) -> Result<(), Error> {
         unsafe {
             let mut position = PROPVARIANT::default();
             let value = &mut position.Anonymous.Anonymous;
             value.vt = VT_I8;
-            value.Anonymous.hVal = 0;
+            value.Anonymous.hVal = ms as i64 * 10_000;
             self.reader
                 .SetCurrentPosition(&windows::core::GUID::zeroed(), &position)
                 .map_err(err)

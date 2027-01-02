@@ -540,6 +540,7 @@ pub(super) fn demo_document() -> tdr_data::media::DocRef {
         small_video: None,
         once: false,
         raw: None,
+        qualities: Vec::new(),
     }
 }
 
@@ -640,7 +641,13 @@ pub(crate) fn demo_media_history(start: i32) -> Vec<MessageItem> {
         false,
         "",
         Some(V::Document {
-            doc: video(520, DocKind::Video, 1280, 720, 95., 15_400_000),
+            doc: DocRef {
+                qualities: vec![
+                    video(5202, DocKind::Video, 854, 480, 95., 6_100_000),
+                    video(5203, DocKind::Video, 640, 360, 95., 3_200_000),
+                ],
+                ..video(520, DocKind::Video, 1280, 720, 95., 15_400_000)
+            },
             spoiler: false,
         }),
         None,
@@ -2758,8 +2765,20 @@ pub fn start_demo(
                         let _ = up_tx.send(Update::VideoStream { key, file });
                         continue;
                     }
-                    let bytes = include_bytes!("../../../webm/tests/data/test.mp4").to_vec();
-                    let slow = matches!(loc, tdr_data::media::FileLoc::Demo { id: 520, .. });
+                    // (Daniel's: twenty seconds with a clock and a sound.)
+                    let long = matches!(
+                        loc,
+                        tdr_data::media::FileLoc::Demo {
+                            id: 520 | 5202 | 5203,
+                            ..
+                        }
+                    );
+                    let bytes = if long {
+                        include_bytes!("../../../webm/tests/data/sound.mp4").to_vec()
+                    } else {
+                        include_bytes!("../../../webm/tests/data/test.mp4").to_vec()
+                    };
+                    let slow = matches!(loc, tdr_data::media::FileLoc::Demo { id: 520 | 5202, .. });
                     // (The radial repaints the window meanwhile.)
                     let file = if slow {
                         let file = crate::stream::StreamFile::new(bytes.len());
