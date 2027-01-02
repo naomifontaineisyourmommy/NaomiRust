@@ -163,7 +163,7 @@ const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
 impl Reader {
     /// Opens a video from its bytes; frames come at most `max_side` pixels on
-    /// their longer side (the native size when the system can't scale).
+    /// their longer side (the native size when the system can't scale), upright.
     pub fn open(bytes: &[u8], max_side: u32) -> Result<Reader, Error> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -206,7 +206,13 @@ impl Reader {
             reader.SetStreamSelection(VIDEO, true).map_err(err)?;
             let native = reader.GetNativeMediaType(VIDEO, 0).map_err(err)?;
             let size = native.GetUINT64(&MF_MT_FRAME_SIZE).map_err(err)?;
-            let (w, h) = ((size >> 32) as u32, size as u32);
+            let (mut w, mut h) = ((size >> 32) as u32, size as u32);
+            // The processor turns a phone's video by itself: into a picture of the stored
+            // one's sides it would fit it with black stripes.
+            let turned = native.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0);
+            if turned % 180 != 0 {
+                std::mem::swap(&mut w, &mut h);
+            }
             if w == 0 || h == 0 {
                 return Err(Error::Container);
             }

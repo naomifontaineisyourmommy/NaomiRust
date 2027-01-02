@@ -215,7 +215,14 @@ impl Viewer {
             side: f32::from(view.width.max(view.height)) * window.scale_factor(),
             exclusive: true,
         };
-        let next = match film.advance(item, &by, &mut self.dropped, cx) {
+        let next = film.advance(item, &by, &mut self.dropped, cx);
+        if film.lost() {
+            self.saved = Some(super::Saved {
+                since: std::time::Instant::now(),
+                path: None,
+            });
+        }
+        let next = match next {
             Step::In(next) => next,
             // (`inappPlaybackFailed`: of no use, the sent file goes on.)
             Step::Failed if film.key != film.sent => {
@@ -933,6 +940,22 @@ impl Viewer {
             self.tick_in((show + stay - ms) as u64 + 5, cx);
         }
         let text = scale::font(16.);
+        let saved = path.is_some();
+        let message = match path {
+            None => vec![crate::stream::LOST.into_any_element()],
+            Some(path) => vec![
+                "Image was saved to your\u{a0}".into_any_element(),
+                div()
+                    .id("viewer-saved-folder")
+                    .text_color(c(p.mediaview_text_link_fg))
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .on_click(move |_, _, cx| cx.reveal_path(&path))
+                    .child("Downloads")
+                    .into_any_element(),
+                "\u{a0}folder".into_any_element(),
+            ],
+        };
         let element = div()
             .absolute()
             .top_0()
@@ -946,7 +969,7 @@ impl Viewer {
                 div()
                     .relative()
                     .flex()
-                    .pl(scale::px(55.))
+                    .pl(scale::px(if saved { 55. } else { 29. }))
                     .pr(scale::px(29.))
                     .pt(scale::px(19.))
                     .pb(scale::px(20.))
@@ -957,7 +980,7 @@ impl Viewer {
                     .line_height(text.line_height())
                     .whitespace_nowrap()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
+                    .children(saved.then(|| {
                         div()
                             .absolute()
                             .left(scale::px(23.))
@@ -966,19 +989,9 @@ impl Viewer {
                                 Icon::ViewerSaved,
                                 p.mediaview_save_msg_fg,
                                 window,
-                            )),
-                    )
-                    .child("Image was saved to your\u{a0}")
-                    .child(
-                        div()
-                            .id("viewer-saved-folder")
-                            .text_color(c(p.mediaview_text_link_fg))
-                            .cursor_pointer()
-                            .hover(|s| s.underline())
-                            .on_click(move |_, _, cx| cx.reveal_path(&path))
-                            .child("Downloads"),
-                    )
-                    .child("\u{a0}folder"),
+                            ))
+                    }))
+                    .children(message),
             );
         Some(element.into_any_element())
     }

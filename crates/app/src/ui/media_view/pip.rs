@@ -473,6 +473,15 @@ impl Pip {
         let next = match film.advance(&self.item, &by, &mut self.dropped, cx) {
             Step::In(next) => next,
             Step::Failed => {
+                if film.lost() {
+                    let main = self.main.clone();
+                    cx.defer(move |cx| {
+                        let _ = main.update(cx, |main, cx| {
+                            main.show_toast(crate::stream::LOST, None);
+                            cx.notify();
+                        });
+                    });
+                }
                 self.tick_in(16, cx);
                 return self.play_sent();
             }

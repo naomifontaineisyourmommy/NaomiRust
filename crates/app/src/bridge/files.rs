@@ -554,21 +554,24 @@ pub(super) fn spawn_userpics(
                     }
                     PicJob::WantStream { loc, origin, size } => {
                         let key = loc.key();
+                        // A saved file may be large: it is read as it plays.
                         let saved = match downloads.lock().unwrap().locate(&key) {
-                            crate::downloads::Located::Saved(path) => std::fs::read(path).ok(),
+                            crate::downloads::Located::Saved(path) => {
+                                let opened = crate::stream::StreamFile::open(&path);
+                                opened
+                                    .inspect_err(|e| tracing::info!("a saved file: {e}"))
+                                    .ok()
+                            }
                             _ => None,
                         };
-                        let from_disk = saved.is_some();
-                        let bytes = saved.or_else(|| files.get(&key));
-                        match bytes {
-                            Some(bytes) => {
-                                if !from_disk {
-                                    downloads.lock().unwrap().save_auto(&key, origin, &bytes);
-                                }
-                                let _ = tx.send(Update::VideoStream {
-                                    key,
-                                    file: crate::stream::StreamFile::complete(bytes),
-                                });
+                        let file = saved.or_else(|| {
+                            let bytes = files.get(&key)?;
+                            downloads.lock().unwrap().save_auto(&key, origin, &bytes);
+                            Some(crate::stream::StreamFile::complete(bytes))
+                        });
+                        match file {
+                            Some(file) => {
+                                let _ = tx.send(Update::VideoStream { key, file });
                             }
                             _ => {
                                 // What came before the last run ended isn't
