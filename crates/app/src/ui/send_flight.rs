@@ -460,12 +460,12 @@ impl MainView {
                 None => {
                     // One that failed keeps its place among the newer ones.
                     let after = |m: &crate::bridge::MessageItem| m.date <= item.date;
-                    let at = if self.send_files.failed(item.id) {
+                    let place = if self.send_files.failed(item.id) {
                         list.iter().rposition(after).map_or(0, |i| i + 1)
                     } else {
                         list.len()
                     };
-                    list.insert(at, item.clone());
+                    list.insert(place, item.clone());
                     keep.push((p, item, at));
                 }
             }

@@ -235,7 +235,7 @@ impl SendBox {
 }
 
 /// A picture blurred beyond knowing.
-pub(super) fn blurred(image: &Arc<RenderImage>) -> Option<Arc<RenderImage>> {
+pub(in crate::ui) fn blurred(image: &Arc<RenderImage>) -> Option<Arc<RenderImage>> {
     let size = image.size(0);
     let (w, h) = (size.width.0 as u32, size.height.0 as u32);
     let pixels = image::RgbaImage::from_raw(w, h, image.as_bytes(0)?.to_vec())?;
