@@ -54,7 +54,7 @@ environment:
 
 /// `TDR_ACCOUNT=2` works with another account of the app.
 fn data_dir() -> PathBuf {
-    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let data = tdr_api::data_dir(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
     match std::env::var("TDR_ACCOUNT") {
         Ok(id) if !id.is_empty() && id != "1" => data.join("accounts").join(id),
         _ => data,

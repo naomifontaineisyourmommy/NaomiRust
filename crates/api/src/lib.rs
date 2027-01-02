@@ -7,6 +7,7 @@
 //! * `initConnection` on every new key, `*_MIGRATE_X` and short `FLOOD_WAIT_X` handled
 //!   transparently.
 
+mod paths;
 mod session;
 
 use std::collections::HashMap;
@@ -22,6 +23,7 @@ use tdr_tl::{Deserializable, Reader, RemoteCall, Serializable, enums, functions}
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tracing::{debug, info};
 
+pub use paths::data_dir;
 pub use session::{DcKeys, SessionData, SessionError, TempKey};
 
 /// Replaces `path` with `data` so that a crash at any moment leaves either the old or
