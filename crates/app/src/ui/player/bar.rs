@@ -1033,7 +1033,7 @@ impl MainView {
     }
 
     /// The message of what plays, in its account.
-    fn show_played(
+    pub(super) fn show_played(
         &mut self,
         account: u32,
         (peer, id): (PeerKey, i32),

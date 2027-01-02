@@ -14,6 +14,29 @@ const SONG_VOLUME: &str = "song_volume";
 /// The volume before it was muted (`rememberedSongVolume`).
 const KEPT_VOLUME: &str = "song_volume_kept";
 
+/// The corner of a round video played beside its message: right and bottom
+/// (`floatPlayerCorner`).
+const FLOAT_CORNER: &str = "float_player_corner";
+
+pub fn float_corner() -> (bool, bool) {
+    match pref(FLOAT_CORNER).as_str() {
+        "top_left" => (false, false),
+        "bottom_left" => (false, true),
+        "bottom_right" => (true, true),
+        _ => (true, false),
+    }
+}
+
+pub fn set_float_corner(corner: (bool, bool)) {
+    let value = match corner {
+        (false, false) => "top_left",
+        (false, true) => "bottom_left",
+        (true, true) => "bottom_right",
+        (true, false) => "",
+    };
+    set_pref(FLOAT_CORNER, value);
+}
+
 /// The rules of a row: voice messages always go one after another.
 pub fn rules(kind: Kind) -> Rules {
     match kind {

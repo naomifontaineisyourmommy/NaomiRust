@@ -115,11 +115,19 @@ const VOICES: [(i64, bool, f64, bool); 4] = [
     (9_403, false, 6., true),
     (9_404, true, 75., false),
 ];
+/// The demo's round videos below them: ours or not, played once.
+const ROUNDS: [(i64, bool, bool); 3] = [
+    (9_411, false, false),
+    (9_412, true, false),
+    (9_413, false, true),
+];
+const ROUND_SECONDS: f64 = 12.;
+
 /// It comes this long after it was asked for.
 const SLOW: (i64, std::time::Duration) = (9_404, std::time::Duration::from_millis(2500));
 
 pub(super) fn demo_voices() -> impl Iterator<Item = (bool, DocRef)> {
-    VOICES.into_iter().map(|(id, out, duration, once)| {
+    let voices = VOICES.into_iter().map(|(id, out, duration, once)| {
         let waveform = (0..100).map(|i: i64| {
             let slow = ((i as f64 * 0.21 + id as f64).sin() + 1.) * 9.;
             (slow as i64 + (i * (id % 17 + 5)) % 13) as u8
@@ -135,11 +143,30 @@ pub(super) fn demo_voices() -> impl Iterator<Item = (bool, DocRef)> {
             ..demo_document()
         };
         (out, doc)
-    })
+    });
+    let rounds = ROUNDS.into_iter().map(|(id, out, once)| {
+        let doc = DocRef {
+            id,
+            kind: DocKind::Round,
+            duration: ROUND_SECONDS,
+            size: ROUND.len() as i64,
+            mime: "video/mp4".into(),
+            w: 240,
+            h: 240,
+            once,
+            ..demo_document()
+        };
+        (out, doc)
+    });
+    voices.chain(rounds)
 }
 
+/// Every round video of the demo: a picture counting the seconds, with a soft tone.
+const ROUND: &[u8] = include_bytes!("player/round.mp4");
+
 pub(super) fn demo_unread(out: bool, doc: &DocRef) -> bool {
-    !out && VOICES.iter().any(|v| v.0 == doc.id)
+    let round = ROUNDS.iter().any(|r| r.0 == doc.id);
+    !out && (round || VOICES.iter().any(|v| v.0 == doc.id))
 }
 
 /// The demo's songs: in Daniel's chat, and those of Alice's profile.
@@ -188,6 +215,11 @@ pub(super) fn demo_songs() -> impl Iterator<Item = DocRef> {
 /// The sound of a demo's voice message or song: a soft tone coming and going every second.
 pub(super) fn demo_file(loc: &FileLoc) -> Option<Arc<crate::stream::StreamFile>> {
     const RATE: u32 = 8_000;
+    if let FileLoc::Demo { id, .. } = loc
+        && (matches!(id, 522 | 523) || ROUNDS.iter().any(|r| r.0 == *id))
+    {
+        return Some(crate::stream::StreamFile::complete(ROUND.to_vec()));
+    }
     let FileLoc::Demo { id, w: 0, .. } = loc else {
         return None;
     };
@@ -262,5 +294,29 @@ mod tests {
         }
         assert!(player.ended() && player.error().is_none());
         assert_eq!(player.duration().map(|d| d.as_secs()), Some(4));
+    }
+
+    /// The demo's round video has a sound as long as its picture.
+    #[test]
+    fn a_demo_round_has_sound() {
+        let loc = FileLoc::Demo {
+            id: ROUNDS[0].0,
+            w: 0,
+            h: 0,
+        };
+        let options = Options {
+            from: Duration::from_millis(11_700),
+            output: Some(Output::Silent),
+            exclusive: false,
+            ..Options::default()
+        };
+        let player = Player::file(demo_file(&loc).unwrap(), options);
+        let since = Instant::now();
+        while !player.ended() && since.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(player.ended() && player.error().is_none());
+        let length = player.duration().unwrap().as_secs_f64();
+        assert!((length - ROUND_SECONDS).abs() < 0.2, "{length}");
     }
 }

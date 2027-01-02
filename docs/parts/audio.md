@@ -75,7 +75,6 @@ player.ended(); player.error();       // dropping the player stops it
 - A release of the mouse after seeking always plays, even if the message was paused, as the original.
   A bubble that goes out of sight while its waveform is held plays on from where it was.
 - The mouse handlers of the waveform are the window's (`voice_seek_zone`): a drag may leave the bubble.
-- A round video ends the row of messages played one after another, until round videos have sound here.
 - `DocRef::once` is the media's `ttl_seconds`. The layer keeps the message itself (`PlayerUi::once`):
   the server removes it from the chat once it was played.
 - The demo: `--open=7`, the last messages; the long one's file comes after 2.5 seconds.
@@ -105,6 +104,45 @@ player.ended(); player.error();       // dropping the player stops it
   account and a weak sender of its commands; `Accounts::route` passes the answers of accounts that
   aren't shown to `player_account_update`. Once the account is gone, its sound stops.
 - The demo's songs are in `--open=7` above the voice messages (`demo_songs`).
+
+## Round videos with sound
+
+- A round video is a voice message for the player (`Kind::Voice`): the same queue, bar, speed, "listened".
+  Its sound is the clock: `ui/player/pictures.rs` decodes the pictures in its own thread and is asked for
+  the one of a moment (`Playing::picture`); it sees jumps of the sound itself. Without a sound track
+  (`"no sound"`) the clock is `tdr_audio::Silence`.
+- `ui/player/round.rs`: while it is the one played the message is 320 wide and not 240 (`round_side`), its
+  height is measured again in every frame of the 220 ms (`rounds_tick`, `measure_again` keeps the top
+  in place), then it is scrolled to if it doesn't fit. `Ring` draws the line, and the wide one with a dot
+  while it is paused or held; `round_zone` is the mouse: a click pauses, the edge (40) seeks.
+- The one playing by itself (muted, `video_frame`) is another stream: it goes on until the first picture with
+  the sound is there. It has the crossed speaker at its top.
+- `ui/player/float.rs`: the same in a corner of the chat when the message isn't on the screen
+  (`round_in_sight`). The corner is kept in `devices.txt` (`float_player_corner`).
+
+## The system's player and the places in long tracks
+
+- `system_media.rs`: Windows' media overlay (`SystemMediaTransportControls` of the window). It is told of
+  changes in its own thread, its buttons and the media keys come back through the player's `wake`, so they
+  work in a window that isn't drawn: whatever they need must not wait for a frame (`system_pressed`,
+  `system_sync` in `player_changed`).
+- `ui/player/system.rs` says what is shown and which of the two the keys act on: the voice first, as the
+  original; with our two bars the one that sounded last. The demo isn't in the overlay without
+  `--media-keys`: it would take the keys from the user's own player.
+  Check it without pressing the keys, which go to whatever player is the current one: PowerShell finds the
+  demo's own session by `SourceAppUserModelId` in `GlobalSystemMediaTransportControlsSessionManager` and
+  calls `TryPauseAsync`, `TrySkipNextAsync` and the others of it.
+- `player/positions.rs`: tracks from 20 minutes on go on from where they were left
+  (`data/positions.txt`: account, document, seconds). Kept at every pause, change and close, and every
+  10 seconds while it plays.
+
+## A video of the viewer and the player
+
+- The viewer's film is an exclusive player without a group: its start pauses both the song and the voice
+  message, in both modes (`OverlayWidget::playbackPauseMusic`). Like the original's `Instance::pause`, this
+  leaves `resume_song` as it was: a voice message resumed and ended afterwards still brings its song back.
+  Nothing resumes by itself when the viewer is closed.
+- A track whose file is still awaited must not start over a video begun meanwhile: `tdr_audio::lone_starts`.
 
 ## Решения
 

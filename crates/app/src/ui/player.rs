@@ -2,15 +2,20 @@
 //! `HistoryView::Document`): play and pause in the bubble and in the lists, the waveform
 //! with seeking by it, the blobs around the button, "listened", what plays next. A message
 //! to be played once plays in its own layer (`once`); the bar over the chat is in `bar`,
-//! what opens from it in `drops`, the songs' list in `panel`.
+//! what opens from it in `drops`, the songs' list in `panel`, round videos in `round` and
+//! `float`, their pictures in `pictures`.
 //!
 //! What plays outlives the window's view: another account's view takes it over
 //! (`player_take`, `player_adopt`), with the account it is from.
 
 mod bar;
 mod drops;
+mod float;
 mod once;
 mod panel;
+mod pictures;
+mod round;
+mod system;
 
 pub(super) use once::{burning, flame};
 
@@ -39,7 +44,7 @@ use crate::bridge::player::{Answer, Page, Place, Request};
 use crate::bridge::{Command, MessageItem, Update};
 use crate::player::both::{Both, State};
 use crate::player::{
-    Go, Kind, Queue, Repeat, Track, document, played_text, settings, speed_changes,
+    Go, Kind, Queue, Repeat, Track, document, played_text, positions, settings, speed_changes,
 };
 use crate::scale;
 use crate::stream::StreamFile;
@@ -58,6 +63,8 @@ const BESIDE: f32 = 0.05;
 const BESIDE_FADE: Duration = Duration::from_millis(500);
 /// A song and a voice message pause what else sounds, but not each other.
 const PLAYER_GROUP: u32 = 1;
+/// The place in a long track is kept this often.
+const KEEP_EVERY: Duration = Duration::from_secs(10);
 /// `kScrollToVoiceAfterScrolledMs`.
 const AFTER_SCROLLED: Duration = Duration::from_secs(1);
 
@@ -67,6 +74,8 @@ pub(crate) enum PlayerLayer {
     /// A message that can be played once (`ChatHelpers::ShowTTLMediaLayerWidget`).
     Once,
 }
+
+type Wake = Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>;
 
 #[derive(Default)]
 pub(crate) struct PlayerUi {
@@ -84,8 +93,13 @@ pub(crate) struct PlayerUi {
     /// The layer of a message played once stays while it fades out.
     once: Option<once::Once>,
     bar: bar::Bar,
+    rounds: round::Rounds,
+    float: float::Float,
+    system: system::System,
+    /// When the places of long tracks were kept last.
+    kept: Option<Instant>,
     /// Wakes the view the player is in now.
-    wake: Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>,
+    wake: Wake,
 }
 
 impl PlayerUi {
@@ -136,6 +150,8 @@ struct Playing {
     track: Track,
     queue: Queue,
     sound: Sound,
+    /// Of a round video.
+    pictures: Option<Rc<RefCell<pictures::Pictures>>>,
     /// The place in the waveform under the mouse, and the one it holds, 0..1.
     hover: Option<f32>,
     seeking: Option<f32>,
@@ -152,7 +168,12 @@ struct Playing {
 
 enum Sound {
     /// Its file was asked for.
-    Asked { from: f64, paused: bool },
+    Asked {
+        from: f64,
+        paused: bool,
+        /// `tdr_audio::lone_starts` of then: a video that began meanwhile isn't interrupted.
+        since: u64,
+    },
     Playing {
         player: Player,
         file: Arc<StreamFile>,
@@ -211,7 +232,10 @@ impl Playing {
             self.waiting = None;
         }
         match &mut self.sound {
-            Sound::Asked { paused, .. } => *paused = pause,
+            Sound::Asked { paused, since, .. } => {
+                *paused = pause;
+                *since = tdr_audio::lone_starts();
+            }
             Sound::Playing { player, .. } if pause => player.pause(),
             Sound::Playing { player, .. } => player.play(),
         }
@@ -251,6 +275,30 @@ impl Playing {
         } else {
             1.
         }
+    }
+
+    /// The player's threads wake the view it is in by then.
+    fn options(&self, (from, paused): (f64, bool), wake: Wake, beside: f32) -> Options {
+        Options {
+            from: Duration::from_secs_f64(from.max(0.)),
+            paused,
+            volume: self.volume(beside),
+            group: PLAYER_GROUP,
+            speed: self.speed(),
+            on_change: Some(Box::new(move || {
+                let view = wake.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(view) = &*view {
+                    let _ = view.send(());
+                }
+            })),
+            ..Options::default()
+        }
+    }
+
+    /// A long track goes on from here when it is played again.
+    fn keep_position(&self) {
+        let key = (self.origin.account, self.track.doc.id);
+        positions::keep(key, self.times(), self.stopped());
     }
 
     fn ask_file(&self) {
@@ -583,6 +631,9 @@ impl MainView {
                 continue;
             }
             let slot = self.slot(kind);
+            if let (State::Gone | State::Paused, Some(playing)) = (to, &*slot) {
+                playing.keep_position();
+            }
             match to {
                 State::Gone => *slot = None,
                 State::Paused | State::Runs => {
@@ -837,6 +888,10 @@ impl MainView {
                 m.media_unread = false;
             }
         }
+        if let Some(before) = self.slot(kind) {
+            before.keep_position();
+        }
+        let from = positions::of((origin.account, track.doc.id));
         let once = track.item.clone().filter(|_| track.doc.once);
         let playing = Playing {
             origin,
@@ -844,9 +899,11 @@ impl MainView {
             track,
             queue,
             sound: Sound::Asked {
-                from: 0.,
+                from,
                 paused: false,
+                since: tdr_audio::lone_starts(),
             },
+            pictures: None,
             hover: None,
             seeking: None,
             painted: Default::default(),
@@ -946,6 +1003,7 @@ impl MainView {
             _ => None,
         };
         if let Some(track) = next {
+            playing.keep_position();
             let (peer, to) = (playing.origin.list.peer(), track.id);
             if kind == Kind::Voice && playing.origin.account == self.player.account {
                 self.scroll_to_voice((peer, id), to, cx);
@@ -1043,25 +1101,17 @@ impl MainView {
     ) {
         let (wake, beside) = (self.player.wake.clone(), self.player.beside());
         for playing in self.players_of(account, key) {
-            let Sound::Asked { from, paused } = playing.sound else {
+            let Sound::Asked {
+                from,
+                paused,
+                since,
+            } = playing.sound
+            else {
                 continue;
             };
-            // The player's threads wake the view it is in by then.
-            let wake = wake.clone();
-            let options = Options {
-                from: Duration::from_secs_f64(from.max(0.)),
-                paused,
-                volume: playing.volume(beside),
-                group: PLAYER_GROUP,
-                speed: playing.speed(),
-                on_change: Some(Box::new(move || {
-                    let view = wake.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(view) = &*view {
-                        let _ = view.send(());
-                    }
-                })),
-                ..Options::default()
-            };
+            let paused = paused || since != tdr_audio::lone_starts();
+            let options = playing.options((from, paused), wake.clone(), beside);
+            playing.show_pictures(file);
             playing.sound = Sound::Playing {
                 player: Player::file(file.clone(), options),
                 file: file.clone(),
@@ -1095,6 +1145,7 @@ impl MainView {
         self.player = player;
         self.player.account = account;
         self.player.bar.moved();
+        self.rounds_moved();
         self.panel_changed();
         if let Some(open) = self.player.bar.open_message.take() {
             self.text_ui.pending_open = Some((open.0, Some(open.1)));
@@ -1111,6 +1162,8 @@ impl MainView {
 
     fn player_changed(&mut self, cx: &mut Context<Self>) {
         cx.notify();
+        self.system_pressed(cx);
+        let (wake, beside) = (self.player.wake.clone(), self.player.beside());
         for kind in [Kind::Voice, Kind::Song] {
             let Some(playing) = self.slot(kind) else {
                 continue;
@@ -1132,6 +1185,16 @@ impl MainView {
                     playing.sound = Sound::Asked {
                         from: player.position().as_secs_f64(),
                         paused: player.paused(),
+                        since: tdr_audio::lone_starts(),
+                    };
+                }
+                Some(error) if Self::round_is_silent(playing, &error).is_some() => {
+                    let length = Self::round_is_silent(playing, &error).unwrap_or_default();
+                    let now = (player.position().as_secs_f64(), player.paused());
+                    let options = playing.options(now, wake.clone(), beside);
+                    playing.sound = Sound::Playing {
+                        player: Player::sound(tdr_audio::Silence::new(length), options),
+                        file: file.clone(),
                     };
                 }
                 Some(error) => {
@@ -1140,6 +1203,7 @@ impl MainView {
                 }
             }
         }
+        self.system_sync();
     }
 
     /// Played to the end: the next one plays by itself.
@@ -1183,6 +1247,22 @@ impl MainView {
         }
     }
 
+    /// A track that plays long is kept now and then: the app may be closed at any time.
+    fn positions_tick(&mut self) {
+        let due = (self.player.kept).is_none_or(|at| at.elapsed() >= KEEP_EVERY);
+        if !due {
+            return;
+        }
+        self.player.kept = Some(Instant::now());
+        for playing in [&self.player.voice, &self.player.song]
+            .into_iter()
+            .flatten()
+            .filter(|p| p.runs())
+        {
+            playing.keep_position();
+        }
+    }
+
     /// Before a frame.
     pub(super) fn player_tick(&mut self, window: &Window, cx: &mut Context<Self>) {
         let layer = LayerBox::Player(PlayerLayer::Once);
@@ -1210,6 +1290,7 @@ impl MainView {
         {
             // The mouse let it go out of sight.
             voice.hover = None;
+            self.player.rounds.press_gone();
             if voice.seeking.take().is_some() {
                 self.pause(Kind::Voice, false);
             }
@@ -1224,6 +1305,10 @@ impl MainView {
             self.player_tuned();
             crate::repaint::always_after_ms(FRAME_MS);
         }
+        self.rounds_tick(window);
+        self.float_tick(window);
+        self.system_tick(window);
+        self.positions_tick();
         self.drops_tick(window, cx);
     }
 }
