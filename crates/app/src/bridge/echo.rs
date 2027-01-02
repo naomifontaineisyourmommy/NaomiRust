@@ -172,6 +172,7 @@ pub fn recorded_doc_view(
             thumbs: Vec::new(),
             stripped: None,
             small_video: None,
+            once: false,
             raw: None,
         },
         spoiler: false,

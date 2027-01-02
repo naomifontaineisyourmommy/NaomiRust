@@ -101,6 +101,8 @@ pub(super) struct Blob {
     seg_angle: f32,
     angle_diff: f32,
     scale: f32,
+    /// `BlobData::maxSpeed`.
+    pub(super) max_speed: f32,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -117,7 +119,7 @@ const MAX_SPEED: f32 = 5.;
 const SEGMENT_SPEED: f32 = 0.017;
 const SEGMENT_SPEED_DIFF: f32 = 0.003;
 
-fn random() -> f32 {
+pub(super) fn random() -> f32 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static STATE: AtomicU64 = AtomicU64::new(0);
     let mut x = STATE.load(Ordering::Relaxed);
@@ -136,7 +138,7 @@ fn random() -> f32 {
 }
 
 impl Blob {
-    fn new(n: usize, min_scale: f32, min_r: f32, max_r: f32) -> Blob {
+    pub(super) fn new(n: usize, min_scale: f32, min_r: f32, max_r: f32) -> Blob {
         let mut blob = Blob {
             segments: vec![Segment::default(); n],
             min_scale,
@@ -146,6 +148,7 @@ impl Blob {
             seg_angle: 360. / n as f32,
             angle_diff: 360. / n as f32 * 0.05,
             scale: 0.,
+            max_speed: MAX_SPEED,
         };
         for i in 0..n {
             blob.single(i);
@@ -173,7 +176,7 @@ impl Blob {
         self.scale = level;
         for i in 0..self.segments.len() {
             let s = &mut self.segments[i];
-            s.progress += (MIN_SPEED + level * MAX_SPEED) * s.speed * rate;
+            s.progress += (MIN_SPEED + level * self.max_speed) * s.speed * rate;
             if s.progress >= 1. {
                 self.single(i);
                 self.two(i);
@@ -229,12 +232,14 @@ pub(super) struct Blobs {
 impl Blobs {
     /// `max`: the level of a full circle.
     pub(super) fn new(max: f32) -> Blobs {
+        let small = Blob::new(9, 0.605_229, 40., 47.);
+        Blobs::of(max, [small, Blob::new(12, 0.553_943, 43., 50.)])
+    }
+
+    pub(super) fn of(max: f32, blobs: [Blob; 2]) -> Blobs {
         Blobs {
             max,
-            blobs: [
-                Blob::new(9, 0.605_229, 40., 47.),
-                Blob::new(12, 0.553_943, 43., 50.),
-            ],
+            blobs,
             level: 0.,
             to: 0.,
             delta: 0.,
@@ -392,7 +397,7 @@ fn with_alpha(color: Color, alpha: f32) -> Color {
     Color((color.0 & 0xffff_ff00) | a)
 }
 
-fn sk_color(color: Color, opacity: f32) -> sk::Color {
+pub(super) fn sk_color(color: Color, opacity: f32) -> sk::Color {
     let v = color.0;
     sk::Color::from_rgba8(
         (v >> 24) as u8,

@@ -168,8 +168,16 @@ impl MainView {
             self.go_to_original(peer, Some(id), window, cx);
             return;
         };
-        self.stick_to_bottom = false;
         self.highlight = Some((id, Instant::now()));
+        self.scroll_to_loaded(ix, cx);
+    }
+
+    /// The same to a loaded message, without the highlight.
+    pub(super) fn scroll_to_loaded(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(id) = self.messages.get(ix).map(|m| m.id) else {
+            return;
+        };
+        self.stick_to_bottom = false;
         self.stop_scroll_anim(Area::History);
         // Where the view's top is against the message's top now, and where
         // it goes (the message in the middle). Farther than a screen (or not

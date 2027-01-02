@@ -221,6 +221,22 @@ impl tdr_webm::Source for StreamFile {
     }
 }
 
+/// The sound of a file that may still be downloading. The player holds the file as long
+/// as it plays: the download stops once nobody does.
+impl tdr_audio::Source for StreamFile {
+    fn size(&self) -> u64 {
+        self.size() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8], cancel: &AtomicBool) -> Option<usize> {
+        self.read(offset as usize, buf, cancel, &AtomicBool::new(false))
+    }
+
+    fn is_complete(&self) -> bool {
+        self.is_complete()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

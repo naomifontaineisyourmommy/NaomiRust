@@ -7,6 +7,7 @@ use super::*;
 pub enum Update {
     /// A poll's results, the end of a vote.
     Poll(polls::Answer),
+    Player(player::Answer),
     Stickers(stickers::Answer),
     /// Someone is typing (recording, ...) in a chat or its thread `root`;
     /// `None`: not any more.

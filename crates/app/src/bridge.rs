@@ -41,6 +41,7 @@ mod history;
 pub mod media_view;
 mod messages;
 mod online;
+pub mod player;
 pub mod polls;
 mod previews;
 pub mod profile;

@@ -22,6 +22,7 @@ impl MainView {
                 cx.notify();
             }
             Update::Poll(answer) => self.poll_answered(answer),
+            Update::Player(answer) => self.player_answered(answer, cx),
             Update::Profile(answer) => self.profile_answered(answer, cx),
             Update::Community(view) => {
                 self.community_came(*view, cx);
@@ -96,6 +97,7 @@ impl MainView {
             }
             Update::VideoStream { key, file } => {
                 self.media_view_stream(&key, &file, cx);
+                self.player_file_came(&key, &file, cx);
                 self.video_stream_came(key, file);
                 cx.notify();
             }

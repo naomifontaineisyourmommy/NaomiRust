@@ -393,6 +393,9 @@ icons! {
     ReactionsRoundBig = png("chat__reactions_round_big"),
     ReactionsExpandPanel = png("chat__reactions_expand_panel"),
     HistoryFilePlay = png("history_file_play"),
+    HistoryFilePause = png("history_file_pause"),
+    /// `historyVoiceMessageInTTL`: on the button of a message to be played once.
+    VoiceOnceBadge = png("chat__mini_media_once"),
     /// `dialogsMiniPlay`: over a video's mini picture in the chat list.
     DialogsMiniPlay = png("dialogs__dialogs_mini_play"),
     /// `dialogsMiniForward`, `dialogsMiniAudioIcon`, `dialogsMiniFileIcon`:

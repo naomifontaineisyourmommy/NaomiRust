@@ -37,6 +37,7 @@ mod markdown;
 mod memory;
 mod one_line;
 mod placement;
+mod player;
 mod popup_menu;
 mod present;
 mod profile;

@@ -1,0 +1,198 @@
+//! What the player asks for: the voice messages after one the window hasn't loaded.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use tdr_api::Client;
+use tdr_data::media::{DocKind, DocRef, FileLoc};
+use tdr_data::search::{FoundMessages, MediaFilter, PageAt};
+use tdr_data::tdr_storage::PeerKey;
+use tokio::sync::mpsc;
+
+use super::{Command, MessageItem, Sync, Update, demo_document, message_items};
+
+/// The place in a row of voice messages: a chat, its thread, the message played.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    pub peer: PeerKey,
+    pub root: Option<i32>,
+    pub id: i32,
+}
+
+#[derive(Debug, Clone)]
+pub enum Request {
+    /// The voice messages after this one (`refreshPlaylist`).
+    Next(Place),
+    /// They came (the data loop's own).
+    Found(Place, Arc<FoundMessages>),
+}
+
+#[derive(Debug, Clone)]
+pub enum Answer {
+    /// Older ones first; empty at the end of the row, or when the server failed.
+    Next(Place, Vec<MessageItem>),
+}
+
+pub(super) fn handle(
+    request: Request,
+    sync: &mut Sync,
+    client: &Client,
+    commands: &mpsc::UnboundedSender<Command>,
+    tx: &mpsc::UnboundedSender<Update>,
+) -> anyhow::Result<()> {
+    match request {
+        Request::Next(place) => {
+            let Some(input) = sync.input_peer(place.peer) else {
+                let _ = tx.send(Update::Player(Answer::Next(place, Vec::new())));
+                return Ok(());
+            };
+            let (client, commands) = (client.clone(), commands.clone());
+            tokio::spawn(async move {
+                let (filter, at) = (MediaFilter::RoundVoice, PageAt::Newer(place.id));
+                let found =
+                    tdr_data::profile::media(&client, input, place.root, filter, "", at).await;
+                let found = found.unwrap_or_else(|e| {
+                    tracing::debug!("next voice messages: {e}");
+                    FoundMessages::default()
+                });
+                let found = Request::Found(place, Arc::new(found));
+                let _ = commands.send(Command::Player(found));
+            });
+        }
+        Request::Found(place, found) => {
+            sync.store_peers(&found.peers)?;
+            let mut list = message_items(sync.store(), place.peer, &found.rows);
+            list.retain(|m| m.id > place.id);
+            list.sort_by_key(|m| m.id);
+            let _ = tx.send(Update::Player(Answer::Next(place, list)));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn demo(
+    request: Request,
+    sent: &HashMap<PeerKey, Vec<MessageItem>>,
+    tx: &mpsc::UnboundedSender<Update>,
+) {
+    if let Request::Next(place) = request {
+        let all = sent.get(&place.peer).into_iter().flatten();
+        let list = all.filter(|m| m.id > place.id).cloned().collect();
+        let _ = tx.send(Update::Player(Answer::Next(place, list)));
+    }
+}
+
+/// The demo's voice messages by their ids: ours or not, seconds, played once. Those
+/// not ours weren't listened to.
+const VOICES: [(i64, bool, f64, bool); 4] = [
+    (9_401, false, 4., false),
+    (9_402, false, 9., false),
+    (9_403, false, 6., true),
+    (9_404, true, 75., false),
+];
+/// It comes this long after it was asked for.
+const SLOW: (i64, std::time::Duration) = (9_404, std::time::Duration::from_millis(2500));
+
+pub(super) fn demo_voices() -> impl Iterator<Item = (bool, DocRef)> {
+    VOICES.into_iter().map(|(id, out, duration, once)| {
+        let waveform = (0..100).map(|i: i64| {
+            let slow = ((i as f64 * 0.21 + id as f64).sin() + 1.) * 9.;
+            (slow as i64 + (i * (id % 17 + 5)) % 13) as u8
+        });
+        let doc = DocRef {
+            id,
+            kind: DocKind::Voice,
+            duration,
+            size: (duration * 4_000.) as i64,
+            mime: "audio/ogg".into(),
+            waveform: waveform.collect(),
+            once,
+            ..demo_document()
+        };
+        (out, doc)
+    })
+}
+
+pub(super) fn demo_unread(out: bool, doc: &DocRef) -> bool {
+    !out && VOICES.iter().any(|v| v.0 == doc.id)
+}
+
+/// The sound of a demo's voice message: a soft tone coming and going every second.
+pub(super) fn demo_file(loc: &FileLoc) -> Option<Arc<crate::stream::StreamFile>> {
+    const RATE: u32 = 8_000;
+    let FileLoc::Demo { id, w: 0, .. } = loc else {
+        return None;
+    };
+    let seconds = match *id {
+        533 => 12.,
+        id => VOICES.iter().find(|v| v.0 == id)?.2,
+    };
+    let count = (seconds * f64::from(RATE)) as u32;
+    let mut wav = Vec::with_capacity(44 + count as usize * 2);
+    wav.extend(b"RIFF");
+    wav.extend((36 + count * 2).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend([1u16, 1].map(u16::to_le_bytes).as_flattened());
+    wav.extend([RATE, RATE * 2].map(u32::to_le_bytes).as_flattened());
+    wav.extend([2u16, 16].map(u16::to_le_bytes).as_flattened());
+    wav.extend(b"data");
+    wav.extend((count * 2).to_le_bytes());
+    for i in 0..count {
+        let t = f64::from(i) / f64::from(RATE);
+        let loud = (t * std::f64::consts::PI).sin().abs() * 3_000.;
+        let value = (t * 220. * std::f64::consts::TAU).sin() * loud;
+        wav.extend((value as i16).to_le_bytes());
+    }
+    if *id != SLOW.0 {
+        return Some(crate::stream::StreamFile::complete(wav));
+    }
+    let file = crate::stream::StreamFile::new(wav.len());
+    let later = file.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(SLOW.1);
+        for (n, part) in wav.chunks(tdr_data::media::DOWNLOAD_PART).enumerate() {
+            later.put(n, part);
+        }
+    });
+    Some(file)
+}
+
+/// Messages listened to stay so when the demo sends the chat again.
+pub(super) fn demo_read(sent: &mut HashMap<PeerKey, Vec<MessageItem>>, peer: PeerKey, ids: &[i32]) {
+    for m in sent.get_mut(&peer).into_iter().flatten() {
+        m.media_unread &= !ids.contains(&m.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use tdr_audio::{Options, Output, Player};
+
+    /// The demo's sound plays (into nothing) and ends where it says.
+    #[test]
+    fn a_demo_voice_plays() {
+        let loc = FileLoc::Demo {
+            id: 9_401,
+            w: 0,
+            h: 0,
+        };
+        let player = Player::file(
+            demo_file(&loc).unwrap(),
+            Options {
+                from: Duration::from_millis(3_700),
+                output: Some(Output::Silent),
+                exclusive: false,
+                ..Options::default()
+            },
+        );
+        let since = Instant::now();
+        while !player.ended() && since.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(player.ended() && player.error().is_none());
+        assert_eq!(player.duration().map(|d| d.as_secs()), Some(4));
+    }
+}

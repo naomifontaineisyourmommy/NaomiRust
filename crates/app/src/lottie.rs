@@ -306,6 +306,8 @@ struct Layer {
 pub struct Animation {
     width: f64,
     height: f64,
+    /// The time of the first frame (`ip`).
+    start: f64,
     pub frames: usize,
     layers: Vec<Layer>,
 }
@@ -336,6 +338,7 @@ impl Animation {
         Some(Self {
             width: num(&v["w"]).max(1.),
             height: num(&v["h"]).max(1.),
+            start: ip,
             frames: (op - ip).max(1.) as usize,
             layers,
         })
@@ -352,8 +355,9 @@ impl Animation {
         }
     }
 
-    /// Coverage of frame `frame` at `size` x `size` pixels.
+    /// Coverage of frame `frame` (from 0) at `size` x `size` pixels.
     pub fn render(&self, frame: f64, size: u32) -> Vec<u8> {
+        let frame = self.start + frame;
         let Some(mut pixmap) = Pixmap::new(size, size) else {
             return Vec::new();
         };

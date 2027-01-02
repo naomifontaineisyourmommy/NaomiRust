@@ -61,8 +61,28 @@ player.ended(); player.error();       // dropping the player stops it
   practically mute.
 - `tdr_devices::Player` remains for listening to a paused recording (`record.rs`).
 
+## Voice messages in the window
+
+- `stream::StreamFile` is a `tdr_audio::Source`. `player.rs`: `next_voice` (which message comes after another). `ui/player.rs`:
+  `PlayerUi` with the one `Voice` played now, `ui/player/once.rs`: a message to be played once.
+  `bridge/player.rs`: the voice messages after one the window hasn't loaded, the demo's sounds.
+- A file comes by `Command::StreamVideo` (`player_file_came`): any file, not only videos. After an
+  expired file reference it comes whole (`DocumentState`) and is asked for again; `MediaFailed` stops.
+- `voice_heard((peer, id))` says how the bubble looks and asks for the next frame itself
+  (`repaint::always_after_ms`: an inactive window goes on, slower, the blobs stand still).
+- A release of the mouse after seeking always plays, even if the message was paused, as the original.
+  A bubble that goes out of sight while its waveform is held plays on from where it was.
+- The mouse handlers of the waveform are the window's (`voice_seek_zone`): a drag may leave the bubble.
+- A round video ends the row of messages played one after another, until round videos have sound here.
+- `DocRef::once` is the media's `ttl_seconds`. The layer keeps the message itself (`PlayerUi::once`):
+  the server removes it from the chat once it was played.
+- The demo: `--open=7`, the last messages; the long one's file comes after 2.5 seconds.
+
 ## Решения
 
 - 02.01.2027. Отдельный крейт, а не `tdr-devices`: ему нужны декодеры, и он собирается без GPUI.
 - 02.01.2027. Затухание у паузы 12 мс, нарастание после неё и после перемотки 40 мс. В оригинале по
   500 мс: с ними звук видео отставал бы от остановленной картинки.
+- 02.01.2027. Следующее голосовое ищется в открытом чате, а если он закрыт или не догружен, у
+  сервера (`messages.search` с фильтром голосовых и кружков): оригинал держит для этого весь
+  общий список.
