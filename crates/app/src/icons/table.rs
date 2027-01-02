@@ -107,7 +107,7 @@ icons! {
     PlayerOrder = png("player__player_order"),
     PlayerShuffle = png("player__player_shuffle"),
     PlayerSpeed = png("player__player_speed"),
-    PlayerVolumeOff = png("player__player_mini_off"),
+    PlayerMiniOff = png("player__player_mini_off"),
     PlayerVolumeHalf = png("player__player_mini_half"),
     PlayerVolumeFull = png("player__player_mini_full"),
     PlayerNext = png("player__player_forward"),

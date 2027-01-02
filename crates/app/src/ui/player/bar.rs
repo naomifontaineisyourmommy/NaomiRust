@@ -778,7 +778,7 @@ impl MainView {
         }
         let volume = settings::volume();
         let glyph = if volume == 0. {
-            Icon::PlayerVolumeOff
+            Icon::PlayerMiniOff
         } else if volume < 0.66 {
             Icon::PlayerVolumeHalf
         } else {
