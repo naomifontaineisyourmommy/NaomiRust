@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, Bounds, Context, FontWeight, IntoElement, ParentElement, Pixels, Point,
-    RenderImage, Styled, Window, canvas, div, point, prelude::*, size,
+    RenderImage, Styled, Window, canvas, div, point, size,
 };
 use tdr_theme::{Color, Palette};
 
