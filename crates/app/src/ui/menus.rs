@@ -1136,6 +1136,8 @@ impl MainView {
             MenuAction::Community(act) => self.community_act(act, window, cx),
             MenuAction::Archive(act) => self.archive_act(act, window, cx),
             MenuAction::Download(act) => self.download_act(act, window, cx),
+            // (The viewer's menu is its own.)
+            MenuAction::MediaView(_) => {}
             MenuAction::Settings(act) => self.settings_act(act, window, cx),
             MenuAction::None => {}
             MenuAction::Panel(act) => self.panel_act(act, window, cx),

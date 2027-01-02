@@ -288,7 +288,10 @@ fn tinted(icon: Icon, color: Color, scale_factor: f32) -> Arc<Tinted> {
     ) {
         image::imageops::flip_vertical_in_place(&mut mask);
     }
-    if matches!(icon, Icon::MiniQuoteFlipped | Icon::BoxForward) {
+    if matches!(
+        icon,
+        Icon::MiniQuoteFlipped | Icon::BoxForward | Icon::ViewerPrev | Icon::ViewerPrevShadow
+    ) {
         image::imageops::flip_horizontal_in_place(&mut mask);
     }
     let rgba = color.rgba();

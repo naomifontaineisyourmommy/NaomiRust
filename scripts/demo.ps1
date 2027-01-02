@@ -51,6 +51,7 @@ foreach ($s in ($Steps -split ';')) {
     'key'   { Guard; [W]::keybd_event([byte]$a[1],0,0,[UIntPtr]::Zero); Start-Sleep -Milliseconds 40; [W]::keybd_event([byte]$a[1],0,2,[UIntPtr]::Zero); Start-Sleep -Milliseconds 400 }
     'text'  { Guard; Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait($a[1]); Start-Sleep -Milliseconds 400 }
     'rect'  { [void][W]::GetWindowRect($h, [ref]$script:r); Write-Output "rect $($script:r.L) $($script:r.T) $($script:r.Rt) $($script:r.B)" }
+    'screen' { Add-Type -AssemblyName System.Windows.Forms; $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $script:r.L = $b.Left; $script:r.T = $b.Top; $script:r.Rt = $b.Right; $script:r.B = $b.Bottom; Write-Output "screen $($b.Width) $($b.Height)" }
     'size'  { [void][W]::MoveWindow($h, [int]$a[1], [int]$a[2], [int]$a[3], [int]$a[4], $true); Start-Sleep -Milliseconds 500; [void][W]::GetWindowRect($h, [ref]$script:r) }
     'wait'  { Start-Sleep -Milliseconds ([int]$a[1]) }
     'shot'  { Guard; $w = $script:r.Rt - $script:r.L; $t = $script:r.B - $script:r.T

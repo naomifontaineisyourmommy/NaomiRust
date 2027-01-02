@@ -77,6 +77,7 @@ Decisions of a part go to the end of its file as well ("## Решения", in R
 | [messages](docs/parts/messages.md) | Messages and the history |
 | [field](docs/parts/field.md) | The message field and sending |
 | [media](docs/parts/media.md) | Media, files, downloads |
+| [media-view](docs/parts/media-view.md) | The photo and video viewer |
 | [emoji](docs/parts/emoji.md) | Emoji, stickers, GIFs, reactions, effects |
 | [voice](docs/parts/voice.md) | Voice messages: recording, recognition, the AI Editor |
 | [audio](docs/parts/audio.md) | Sound: playing voice messages, music and videos |

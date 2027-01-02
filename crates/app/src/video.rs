@@ -123,10 +123,27 @@ impl Player {
     /// The frame to show now (and the repaint for the next one); `None` until
     /// the first one is decoded.
     pub fn frame(&mut self) -> Option<(Arc<RenderImage>, (u32, u32))> {
+        let (next, old) = self.advance(crate::repaint::paused());
+        old.into_iter().for_each(replaced);
+        if let Some(wait) = next {
+            crate::repaint::at(Instant::now() + wait);
+        }
+        self.shown()
+    }
+
+    /// The frame taken last.
+    pub fn shown(&self) -> Option<(Arc<RenderImage>, (u32, u32))> {
+        self.current.clone()
+    }
+
+    /// Goes on to the frame of this moment. Returns when to look again, and the frames
+    /// shown before: the window that painted them takes them out of its atlas.
+    pub fn advance(&mut self, paused: bool) -> (Option<Duration>, Vec<Arc<RenderImage>>) {
         let now = Instant::now();
+        let mut old_frames = Vec::new();
         let mut queue = self.shared.queue.lock().unwrap();
         // Waiting for the next frame (the download, the decoder) stops the clock.
-        if !crate::repaint::paused()
+        if !paused
             && !queue.is_empty()
             && let Some(moved) = self.moved
         {
@@ -145,24 +162,20 @@ impl Player {
                 self.clock = next.time_ms;
             }
             if let Some((old, _)) = self.current.replace((next.image, next.size)) {
-                replaced(old);
+                old_frames.push(old);
             }
             took = true;
         }
         if took {
             self.shared.space.notify_one();
         }
-        match queue.front() {
-            Some(next) => {
-                let wait = next.time_ms.saturating_sub(self.clock);
-                crate::repaint::at(now + Duration::from_millis(wait.max(1)));
-            }
+        let wait = match queue.front() {
+            Some(next) => Some(next.time_ms.saturating_sub(self.clock).max(1)),
             // Decoding is behind: look again soon.
-            None if !self.shared.failed.load(Ordering::Relaxed) => crate::repaint::after_ms(16),
-            None => {}
-        }
-        drop(queue);
-        self.current.clone()
+            None if !self.shared.failed.load(Ordering::Relaxed) => Some(16),
+            None => None,
+        };
+        (wait.map(Duration::from_millis), old_frames)
     }
 
     /// It waits for bytes not downloaded yet, nothing left to show (the

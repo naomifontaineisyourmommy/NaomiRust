@@ -180,6 +180,7 @@ pub enum Update {
     },
     Community(Box<community::CommunityView>),
     Profile(profile::Answer),
+    MediaView(media_view::Answer),
     /// The chat list of a folder (0: all chats); the window shows the open one's.
     Dialogs {
         folder: i32,

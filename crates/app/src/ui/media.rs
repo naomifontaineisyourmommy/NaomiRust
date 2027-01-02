@@ -279,6 +279,8 @@ pub(super) struct MediaUi {
     /// The message whose media draws now (an expired file reference is
     /// refreshed from it) and its chat's kind for the auto-download rules.
     origin: Cell<Option<(PeerKey, i32)>>,
+    /// A click on a preview's picture was for the picture, not for the link.
+    pub(super) page_taken: Cell<bool>,
     source: Cell<Option<tdr_data::auto_download::Source>>,
     /// Bytes received of pictures and documents being downloaded (or sent).
     progress: HashMap<String, usize>,
@@ -759,6 +761,18 @@ impl MainView {
     }
 
     /// A picture or a document is coming: `loaded` bytes so far.
+    /// A picture as the chat shows it (at most 1024 px), if it is there.
+    pub(super) fn chat_picture(&self, key: &str) -> Option<(Arc<RenderImage>, (u32, u32))> {
+        let p = self.media_ui.pictures.get(key)?;
+        Some((p.image.clone(), p.size))
+    }
+
+    /// The file of a video the chat plays.
+    pub(super) fn playing_file(&self, key: &str) -> Option<Arc<crate::stream::StreamFile>> {
+        let streams = self.media_ui.streams.borrow();
+        streams.get(key).map(|(file, _)| file.clone())
+    }
+
     pub(super) fn media_progress_came(&mut self, key: String, loaded: usize) {
         self.media_ui.progress.insert(key, loaded);
     }
@@ -3723,7 +3737,11 @@ impl MainView {
         }
         // The whole preview opens its link (`WebPage::_openl`): t.me links
         // and sets here, the rest in the browser.
+        // One that is only a photo opens it.
         let (url, me) = (page.url.clone(), self.me.clone());
+        let file = (page.photo.as_ref())
+            .filter(|_| super::media_view::page_is_photo(page) && page.document.is_none())
+            .and_then(|photo| photo.large().map(|s| photo.file(s)));
         div()
             .relative()
             .w(gpui::px(w))
@@ -3734,6 +3752,16 @@ impl MainView {
                     .cursor_pointer()
                     .on_click(move |_, window, cx| {
                         let _ = me.update(cx, |this, cx| {
+                            // Its picture was clicked and is open.
+                            if this.media_ui.page_taken.take() {
+                                return;
+                            }
+                            if let Some(file) = &file
+                                && let Some(peer) = this.selected
+                                && this.open_media_view(file, (peer, id), window, cx)
+                            {
+                                return;
+                            }
                             if hidden {
                                 this.open_hidden_url(&url, window, cx);
                             } else {
@@ -4532,7 +4560,7 @@ enum BlurSource<'a> {
 
 /// `Images::Blur` of a small picture (an inline thumbnail is a JPEG: RGBA,
 /// swapped to BGRA; a decoded picture already is BGRA).
-fn blur_rgba(small: image::RgbaImage, swap: bool) -> Arc<RenderImage> {
+pub(super) fn blur_rgba(small: image::RgbaImage, swap: bool) -> Arc<RenderImage> {
     let (w, h) = small.dimensions();
     let up = image::imageops::resize(
         &small,

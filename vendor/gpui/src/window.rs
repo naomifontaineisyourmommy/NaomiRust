@@ -10,7 +10,7 @@ use crate::{
     LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
     MouseMoveEvent, MouseUpEvent, Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, PromptButton, PromptLevel, Quad,
-    Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
+    Radians, Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
     SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
     SharedString, Size, StrikethroughStyle, Style, SubscriberSet, Subscription, SystemWindowTab,
     SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task, TextStyle, TextStyleRefinement,
@@ -3207,6 +3207,47 @@ impl Window {
                 .map_size(|size| size.ceil()),
             content_mask,
             corner_radii,
+            tile,
+            opacity,
+        });
+        Ok(())
+    }
+
+    // tdr patch: an image turned about its center (the media viewer's rotation).
+    // Only the Windows renderer turns it: the others paint it straight.
+    /// Paints an image stretched over `bounds` and then turned by `angle` clockwise.
+    pub fn paint_image_turned(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        data: Arc<RenderImage>,
+        angle: Radians,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+
+        let scale_factor = self.scale_factor();
+        let params = RenderImageParams {
+            image_id: data.id,
+            frame_index: 0,
+        };
+        let tile = self
+            .sprite_atlas
+            .get_or_insert_with(&params.into(), &mut || {
+                Ok(Some((
+                    data.size(0),
+                    Cow::Borrowed(data.as_bytes(0).expect("an image has a frame")),
+                )))
+            })?
+            .expect("Callback above only returns Some");
+        let content_mask = self.content_mask().scale(scale_factor);
+        let opacity = self.element_opacity();
+        // (It is ordered by its straight bounds: paint it in a layer of its own.)
+        self.next_frame.scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: angle.0.to_bits(),
+            grayscale: false,
+            bounds: bounds.scale(scale_factor),
+            content_mask,
+            corner_radii: Corners::default(),
             tile,
             opacity,
         });

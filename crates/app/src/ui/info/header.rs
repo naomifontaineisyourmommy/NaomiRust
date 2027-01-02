@@ -877,7 +877,18 @@ impl MainView {
                                 .child(self.topic_picture(topic, side, p.window_bold_fg, window))
                                 .into_any_element()
                         }
-                        None => self.chat_userpic(photo, &item),
+                        // `openPhoto`.
+                        None => match view.and_then(|v| v.info.photo.clone()) {
+                            Some(full) => div()
+                                .id("cover-userpic")
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_portrait(key.peer, full.clone(), window, cx);
+                                }))
+                                .child(self.chat_userpic(photo, &item))
+                                .into_any_element(),
+                            None => self.chat_userpic(photo, &item),
+                        },
                     }),
             );
         }

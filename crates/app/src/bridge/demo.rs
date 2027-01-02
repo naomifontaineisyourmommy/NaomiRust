@@ -6,6 +6,10 @@ use super::*;
 /// colors from `id`.
 pub(super) fn demo_picture(id: i64, w: i32, h: i32) -> (Arc<RenderImage>, (u32, u32)) {
     let (w, h) = (w.clamp(16, 1024) as u32, h.clamp(16, 1024) as u32);
+    bgra_image(demo_pixels(id, w, h))
+}
+
+pub(super) fn demo_pixels(id: i64, w: u32, h: u32) -> image::RgbaImage {
     let palette: [([u8; 3], [u8; 3]); 6] = [
         ([255, 153, 102], [255, 94, 98]),
         ([86, 204, 242], [47, 128, 237]),
@@ -31,7 +35,7 @@ pub(super) fn demo_picture(id: i64, w: i32, h: i32) -> (Arc<RenderImage>, (u32, 
         }
         *px = image::Rgba([c[0], c[1], c[2], 255]);
     }
-    bgra_image(img)
+    img
 }
 
 /// The demo's third-party verification icon (a demo custom emoji).
@@ -539,10 +543,27 @@ pub(super) fn demo_document() -> tdr_data::media::DocRef {
     }
 }
 
+pub(super) fn demo_photo(id: i64, w: i32, h: i32) -> tdr_data::media::PhotoRef {
+    tdr_data::media::PhotoRef {
+        id,
+        access_hash: 0,
+        file_reference: Vec::new(),
+        dc_id: 0,
+        sizes: vec![tdr_data::media::SizeRef {
+            kind: "x".into(),
+            w,
+            h,
+            size: w * h / 8,
+        }],
+        stripped: None,
+        web: None,
+    }
+}
+
 pub(crate) fn demo_media_history(start: i32) -> Vec<MessageItem> {
     use tdr_data::media::{
-        ContactView, DocKind, DocRef, GeoView, MediaView as V, PhotoRef, PollAnswerView, PollView,
-        SizeRef, StickerFormat, WebPageView,
+        ContactView, DocKind, DocRef, GeoView, MediaView as V, PollAnswerView, PollView, SizeRef,
+        StickerFormat, WebPageView,
     };
     let size = |kind: &str, w: i32, h: i32| SizeRef {
         kind: kind.into(),
@@ -550,15 +571,7 @@ pub(crate) fn demo_media_history(start: i32) -> Vec<MessageItem> {
         h,
         size: w * h / 8,
     };
-    let photo = |id: i64, w: i32, h: i32| PhotoRef {
-        id,
-        access_hash: 0,
-        file_reference: Vec::new(),
-        dc_id: 0,
-        sizes: vec![size("x", w, h)],
-        stripped: None,
-        web: None,
-    };
+    let photo = demo_photo;
     let doc = |id: i64, kind: DocKind| DocRef {
         id,
         kind,
@@ -956,6 +969,31 @@ pub(crate) fn demo_media_history(start: i32) -> Vec<MessageItem> {
             photo: Some(photo(542, 320, 320)),
             document: None,
             large_media: false,
+            duration: None,
+            iv: false,
+            set_stickers: Vec::new(),
+            emoji_set: false,
+            gift: None,
+            gift_docs: Vec::new(),
+        })),
+        None,
+    );
+    push(
+        false,
+        "https://example.com/waves",
+        Some(V::WebPage(WebPageView {
+            url: "https://example.com/waves".into(),
+            kind: "gif".into(),
+            site_name: "Example".into(),
+            title: "Waves, again and again".into(),
+            description: String::new(),
+            author: String::new(),
+            photo: None,
+            document: Some(DocRef {
+                name: "waves.mp4".into(),
+                ..video(522, DocKind::Gif, 480, 270, 3., 820_000)
+            }),
+            large_media: true,
             duration: None,
             iv: false,
             set_stickers: Vec::new(),
@@ -2070,6 +2108,7 @@ pub fn start_demo(
                     }
                     continue;
                 }
+                Command::MediaView(request) => media_view::demo(request, &up_tx),
                 Command::Profile(request) => {
                     profile::demo(
                         request,

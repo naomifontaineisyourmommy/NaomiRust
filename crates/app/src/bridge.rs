@@ -38,6 +38,7 @@ mod forums;
 pub mod gift_message;
 pub mod gifts;
 mod history;
+pub mod media_view;
 mod messages;
 mod online;
 pub mod player;

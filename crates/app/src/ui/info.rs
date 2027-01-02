@@ -540,6 +540,24 @@ impl MainView {
         self.info.top(Place::Side).map(|e| e.page.clone())
     }
 
+    /// The topic whose media the open page lists.
+    pub(super) fn list_topic(&self, peer: PeerKey) -> Option<i32> {
+        let layer = self.layers.special() == Some(Special::Profile);
+        let places = [(Place::Layer, layer), (Place::Side, !layer)];
+        places.into_iter().find_map(|(place, open)| {
+            match self.info.top(place).filter(|_| open)?.page {
+                InfoPage::Media(key, _) if key.peer == peer => key.topic,
+                _ => None,
+            }
+        })
+    }
+
+    /// "Photos" of a chat (the media viewer's "View all photos").
+    pub(super) fn show_photos_of(&mut self, peer: PeerKey, cx: &mut Context<Self>) {
+        let page = InfoPage::Media(ProfileKey::of(peer), MediaKind::Photo);
+        self.show_info(page, cx);
+    }
+
     /// Opens a page over the window, on top of the pages there.
     fn show_info(&mut self, page: InfoPage, cx: &mut Context<Self>) {
         let layer = self.layers.special() == Some(Special::Profile);

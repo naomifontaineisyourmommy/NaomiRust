@@ -28,6 +28,7 @@ pub mod gifts;
 mod history;
 pub mod login;
 pub mod media;
+pub mod media_view;
 pub mod message_actions;
 mod peers;
 pub mod polls;
