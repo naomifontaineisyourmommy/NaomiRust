@@ -3,8 +3,9 @@
 //! shown with its new media while it is uploaded.
 
 use super::*;
+use crate::bridge::MessageItem;
 use crate::bridge::send_files::{EditOf, upload_key};
-use crate::bridge::{MessageItem, TextEntity};
+use crate::rich_text::TextEntity;
 use crate::ui::message_actions::EditAttach;
 
 /// The message the box changes.
