@@ -484,7 +484,8 @@ pub fn local_view(
             } else {
                 Vec::new()
             },
-            stripped: None,
+            // (As of a photo.)
+            stripped: file.spoiler.then(Vec::new),
             small_video: None,
             once: false,
             raw: None,

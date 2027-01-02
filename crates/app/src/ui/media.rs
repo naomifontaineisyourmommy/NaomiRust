@@ -565,20 +565,20 @@ impl MediaUi {
         }
     }
 
-    /// What our photo shows under its spoiler, made of the photo itself.
+    /// What our photo or video shows under its spoiler, made of its own picture.
     fn blur_ours(&self, view: &MediaView) {
-        let MediaView::Photo {
-            photo,
-            spoiler: true,
-        } = view
-        else {
-            return;
+        let hidden = match view {
+            MediaView::Photo {
+                photo,
+                spoiler: true,
+            } => format!("stripped:photo:{}", photo.id),
+            MediaView::Document { doc, spoiler: true } => format!("stripped:doc:{}", doc.id),
+            _ => return,
         };
         let key = crate::bridge::send_files::picture_key(view);
         if let Some(picture) = key.and_then(|key| self.pictures.get(&key)) {
             let blurred = super::send_files::blurred(&picture.image);
-            let key = format!("stripped:photo:{}", photo.id);
-            self.blurred.borrow_mut().insert(key, blurred);
+            self.blurred.borrow_mut().insert(hidden, blurred);
         }
     }
 }
@@ -591,6 +591,25 @@ fn hidden_photo(photo: &PhotoRef) -> PhotoRef {
         size.kind.clear();
     }
     hidden
+}
+
+/// A video under a spoiler: known by its thumbnail without a name, neither loaded nor
+/// played.
+fn hidden_video(doc: &DocRef) -> DocRef {
+    let nameless = tdr_data::media::SizeRef {
+        kind: String::new(),
+        w: 0,
+        h: 0,
+        size: 0,
+    };
+    DocRef {
+        thumbs: vec![nameless],
+        ..doc.clone()
+    }
+}
+
+fn is_hidden(doc: &DocRef) -> bool {
+    doc.thumbs.first().is_some_and(|t| t.kind.is_empty())
 }
 
 /// `FormatSizeText`.
@@ -1527,10 +1546,7 @@ impl MainView {
             }),
             MediaView::Document { doc, spoiler } => match doc.kind {
                 DocKind::Video | DocKind::Gif => Plan::Video(if *spoiler {
-                    DocRef {
-                        thumbs: Vec::new(),
-                        ..doc.clone()
-                    }
+                    hidden_video(doc)
                 } else {
                     doc.clone()
                 }),
@@ -2395,6 +2411,7 @@ impl MainView {
         window: &Window,
     ) -> AnyElement {
         let p = self.palette();
+        let hidden = is_hidden(doc);
         let loc = doc.thumb().map(|t| doc.thumb_file(t));
         let stripped = doc
             .stripped
@@ -2406,7 +2423,7 @@ impl MainView {
         // left instead of the duration, no play button (`Gif::draw` with an
         // active autoplay); while it streams, how much came instead of the
         // size, and the radial while it waits for the download.
-        let playing = if small {
+        let playing = if small || hidden {
             None
         } else {
             self.video_frame(doc, (w, h))
@@ -2644,13 +2661,10 @@ impl MainView {
                     self.render_photo(&shown, (cw, ch), cell_corners, window)
                 }
                 MediaView::Document { doc, spoiler } => {
-                    let shown = DocRef {
-                        thumbs: if *spoiler {
-                            Vec::new()
-                        } else {
-                            doc.thumbs.clone()
-                        },
-                        ..doc.clone()
+                    let shown = if *spoiler {
+                        hidden_video(doc)
+                    } else {
+                        doc.clone()
                     };
                     // A part not as wide as the album is small (`_smallGroupPart`):
                     // no autoplay, no status, a smaller play button.

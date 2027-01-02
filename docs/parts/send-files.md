@@ -66,6 +66,7 @@
   or the way must call `SendBox::cancel_drag`, the places are kept by index.
 - A spoiler's picture is made of 32 px of the preview (`album::blurred`). For the local copy it
   lies in `MediaUi::blurred` under the key of an inline thumbnail (`blur_ours`).
+  A video under one is `hidden_video`: it neither plays nor loads its thumbnail.
 - A copy that was not sent stays (`Echo::failed`) with the clock, as in tdesktop, and keeps its place
   by its date; "Delete" drops it here only (ids below zero never go to the server).
 - Another account shown: the view is made anew, so `keep_uploads` gives the copies to `Accounts`,
