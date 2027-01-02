@@ -117,6 +117,8 @@ icons! {
     MenuBoosts = png("menu__boosts"),
     MenuCreatePoll = png("menu__create_poll"),
     MenuMute = png("menu__mute"),
+    MenuAbove = png("menu__link_above"),
+    MenuBelow = png("menu__link_below"),
     MenuMuteFor = png("menu__mute_for"),
     MenuSoundOff = png("menu__sound_disable"),
     MenuSoundSelect = png("menu__sound_select"),
@@ -405,6 +407,8 @@ icons! {
     MiniForward = png("mini_forward"),
     MiniAudio = svg("menu__rich__audio", 18, 18),
     MiniFile = svg("local_storage__documents", 18, 18),
+    DragMedia = svg("local_storage__photos", 64, 64),
+    DragFiles = svg("local_storage__documents", 64, 64),
     /// `dialogsMiniInvoiceIcon` (`payments/payment_card-18x18`).
     MiniInvoice = sized("payments__payment_card", 18, 18),
     /// `dialogsMiniPollIcon`.

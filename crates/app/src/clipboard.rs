@@ -290,6 +290,78 @@ pub fn read_tagged() -> Option<Tagged> {
     None
 }
 
+/// Files or a picture on the clipboard.
+#[derive(Debug, Clone)]
+pub enum Pasted {
+    Files(Vec<std::path::PathBuf>),
+    Picture {
+        bytes: std::sync::Arc<[u8]>,
+        /// A bitmap of Windows (`CF_DIB`), not a file's bytes.
+        dib: bool,
+        /// The text beside it.
+        text: Option<String>,
+    },
+}
+
+/// Files or a picture on the clipboard, if they are there. GPUI joins the files' names
+/// without separators and knows no bitmaps.
+#[cfg(windows)]
+pub fn read_files() -> Option<Pasted> {
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    };
+    use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+    let (drop, dib) = (u32::from(CF_HDROP.0), u32::from(CF_DIB.0));
+    let png = format("PNG");
+    // SAFETY: the clipboard is opened, read and closed on this thread.
+    unsafe {
+        let has = |f| IsClipboardFormatAvailable(f).is_ok();
+        if !has(drop) && !has(png) && !has(dib) {
+            return None;
+        }
+        OpenClipboard(None).ok()?;
+        let mut files = Vec::new();
+        if has(drop)
+            && let Ok(handle) = GetClipboardData(drop)
+        {
+            let hdrop = HDROP(handle.0);
+            for i in 0..DragQueryFileW(hdrop, u32::MAX, None) {
+                let length = DragQueryFileW(hdrop, i, None) as usize;
+                let mut name = vec![0u16; length + 1];
+                let length = DragQueryFileW(hdrop, i, Some(&mut name)) as usize;
+                files.push(String::from_utf16_lossy(&name[..length]).into());
+            }
+        }
+        let mut picture = None;
+        if files.is_empty() {
+            let bytes = get_data(png).filter(|b| !b.is_empty()).map(|b| (b, false));
+            picture = bytes.or_else(|| get_data(dib).map(|b| (b, true)));
+        }
+        let text = get_data(CF_UNICODETEXT.0.into()).map(|bytes| {
+            let units = bytes.as_chunks::<2>().0.iter();
+            let units: Vec<u16> = (units.map(|c| u16::from_ne_bytes(*c)))
+                .take_while(|u| *u != 0)
+                .collect();
+            String::from_utf16_lossy(&units).replace("\r\n", "\n")
+        });
+        let _ = CloseClipboard();
+        if !files.is_empty() {
+            return Some(Pasted::Files(files));
+        }
+        picture.map(|(bytes, dib)| Pasted::Picture {
+            bytes: bytes.into(),
+            dib,
+            text: text.filter(|t| !t.is_empty()),
+        })
+    }
+}
+
+#[cfg(not(windows))]
+pub fn read_files() -> Option<Pasted> {
+    None
+}
+
 #[cfg(windows)]
 fn format(name: &str) -> u32 {
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;

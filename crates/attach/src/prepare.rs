@@ -105,6 +105,21 @@ pub fn prepare_content(content: Arc<[u8]>, preview: u32, large: bool) -> Prepare
     result
 }
 
+/// A bitmap of the Windows clipboard (`CF_DIB`: a BMP without its file header) as a PNG.
+pub fn png_of_dib(dib: &[u8]) -> Option<Vec<u8>> {
+    let reader = std::io::Cursor::new(dib);
+    let decoder = image::codecs::bmp::BmpDecoder::new_without_file_header(reader).ok()?;
+    let mut picture = image::DynamicImage::from_decoder(decoder).ok()?;
+    // Many programs leave the alpha empty.
+    let empty = |p: &image::RgbaImage| p.pixels().all(|p| p.0[3] == 0);
+    if picture.as_rgba8().is_some_and(empty) {
+        picture = picture.to_rgb8().into();
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(png.into_inner())
+}
+
 fn may_be_picture(mime: &str, size: u64) -> bool {
     size <= photo::READ_BYTES_LIMIT
         && matches!(
@@ -332,6 +347,20 @@ mod tests {
             (FileType::Photo, "image/bmp")
         );
         assert!(outgoing(&file, false, false).unwrap().thumb.is_some());
+    }
+
+    #[test]
+    fn a_bitmap_of_the_clipboard_becomes_a_png() {
+        let mut bmp = std::io::Cursor::new(Vec::new());
+        sample(50, 40)
+            .write_to(&mut bmp, image::ImageFormat::Bmp)
+            .unwrap();
+        // The file header takes 14 bytes.
+        let png = png_of_dib(&bmp.into_inner()[14..]).unwrap();
+        let file = prepare_content(png.into(), 385, false);
+        assert_eq!(file.mime, "image/png");
+        assert_eq!(file.original, (50, 40));
+        assert!(png_of_dib(b"nothing").is_none());
     }
 
     #[test]

@@ -32,6 +32,14 @@ use crate::popup_menu::{Entry, MenuAction, PopupMenu};
 use crate::scale::{self, lg, px};
 use crate::text_input::{FieldMenu, Submit, SubmitEmpty, TagSpan, TextInput};
 
+mod album;
+mod drop;
+mod uploads;
+
+pub(super) use album::blurred;
+pub(crate) use uploads::KeptUploads;
+use uploads::{Echo, StopUploads};
+
 /// boxWideWidth, boxPhotoPadding, sendMediaPreviewSize.
 const WIDTH: f32 = 364.;
 const LEFT: f32 = 28.;
@@ -83,6 +91,8 @@ pub(crate) enum SendFilesLayer {
     TooLarge {
         over: bool,
     },
+    /// "Are you sure you want to stop uploading your files?"
+    Stop(StopUploads),
 }
 
 impl SendFilesLayer {
@@ -97,6 +107,14 @@ pub(crate) enum SendFilesAct {
     Replace(usize),
     /// "High Quality" photos.
     Large,
+    /// "Send without sound".
+    Silent,
+    /// "Hide with Spoiler": this one or all.
+    Spoiler(Option<usize>),
+    /// "Move Caption Up", "Move Caption Down".
+    Caption,
+    /// Of a local copy.
+    CancelUpload(PeerKey, i32),
 }
 
 /// What the files being chosen are for.
@@ -131,6 +149,15 @@ struct SendBox {
     waiting: usize,
     send_pending: bool,
     sent: bool,
+    silent: bool,
+    /// The caption goes above (`_invertCaption`).
+    caption_above: bool,
+    /// Inserted into the field when nothing is sent (`insertTextOnCancel`).
+    insert: String,
+    /// Pictures hidden under spoilers, by the pictures they are made of.
+    blurred: HashMap<gpui::ImageId, Arc<RenderImage>>,
+    dragging: Option<album::Dragging>,
+    settling: Option<album::Settling>,
     emoji_at: Rc<Cell<Bounds<Pixels>>>,
     emoji_over: bool,
 }
@@ -141,14 +168,26 @@ pub(super) struct SendFilesUi {
     serial: u64,
     /// The system's dialog is open.
     choosing: bool,
-    /// Local copies: their `random_id` and, once sent, their message.
-    echoes: HashMap<i32, (i64, Option<i32>)>,
+    /// The local copies.
+    echoes: HashMap<i32, Echo>,
+    drop: drop::DropUi,
+    /// Of the files being read for a new box: pictures go as photos or not, what is
+    /// inserted when nothing is sent.
+    photos: Option<bool>,
+    insert: String,
+    /// This chat opens with the list of chats: files are uploaded there.
+    show: Option<PeerKey>,
 }
 
 impl SendFilesUi {
     /// A local copy of a file of ours: its message, if it is sent already.
     pub(super) fn echo(&self, id: i32) -> Option<Option<i32>> {
-        self.echoes.get(&id).map(|e| e.1)
+        self.echoes.get(&id).map(|e| e.sent)
+    }
+
+    /// A local copy that was not sent and stays.
+    pub(super) fn failed(&self, id: i32) -> bool {
+        self.echoes.get(&id).is_some_and(|e| e.failed)
     }
 
     pub(super) fn forget(&mut self, id: i32) {
@@ -156,7 +195,7 @@ impl SendFilesUi {
     }
 
     fn echo_of(&self, random: i64) -> Option<i32> {
-        let found = self.echoes.iter().find(|(_, e)| e.0 == random);
+        let found = self.echoes.iter().find(|(_, e)| e.random_id == random);
         found.map(|(id, _)| *id)
     }
 }
@@ -204,12 +243,15 @@ fn refusal_text(refusal: Refusal) -> String {
 
 /// Reads a file and makes its preview: not for the window's thread.
 fn choose(path: &Path, width: u32, large: bool, premium: bool) -> Result<Chosen, PrepareError> {
-    let mut file = tdr_attach::prepare_file(path, width, large, premium)?;
+    tdr_attach::prepare_file(path, width, large, premium).map(chosen)
+}
+
+fn chosen(mut file: PreparedFile) -> Chosen {
     let preview = file.preview.take().map(Arc::unwrap_or_clone);
-    Ok(Chosen {
+    Chosen {
         file,
         picture: preview.map(picture),
-    })
+    }
 }
 
 impl MainView {
@@ -221,7 +263,9 @@ impl MainView {
 
     /// Slow mode and a message of ours is not sent yet.
     fn slowmode_waits(&self, peer: PeerKey) -> bool {
-        self.send_bans(peer).slowmode && self.pending_sends.iter().any(|(p, ..)| *p == peer)
+        let waits = |id: i32| !self.send_files.failed(id);
+        self.send_bans(peer).slowmode
+            && (self.pending_sends.iter()).any(|(p, item, _)| *p == peer && waits(item.id))
     }
 
     /// Whether the "Send files" box is open.
@@ -231,15 +275,24 @@ impl MainView {
 
     /// The attach button (`HistoryWidget::chooseAttach`).
     pub(super) fn choose_attach(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.may_attach() {
+            self.send_files.photos = None;
+            self.send_files.insert.clear();
+            self.pick_files(Pick::Open, cx);
+        }
+    }
+
+    /// Whether the open chat takes files now; tells why not.
+    fn may_attach(&mut self) -> bool {
         let Some(peer) = self.selected else {
-            return;
+            return false;
         };
         let waits = self.slowmode_waits(peer).then_some(Refusal::Slowmode);
-        if let Some(refusal) = restrict::nothing_allowed(&self.send_bans(peer)).or(waits) {
+        let refusal = restrict::nothing_allowed(&self.send_bans(peer)).or(waits);
+        if let Some(refusal) = refusal {
             self.show_toast(&refusal_text(refusal), None);
-            return;
         }
-        self.pick_files(Pick::Open, cx);
+        refusal.is_none()
     }
 
     /// `FileDialog::GetOpenPaths`.
@@ -270,20 +323,9 @@ impl MainView {
     /// `PrepareMediaList` beside the window's thread: ten files at first, then one by one
     /// (`enqueueNextPrepare`).
     fn read_files(&mut self, pick: Pick, mut paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let Some(peer) = self.selected else {
+        let Some(((serial, peer), width, large)) = self.start_reading(pick, paths.len()) else {
             return;
         };
-        if pick == Pick::Open {
-            self.send_files.serial += 1;
-        } else if let Some(b) = self.send_files.open.as_mut().filter(|b| !b.sent) {
-            b.waiting += paths.len();
-        } else {
-            return;
-        }
-        let serial = self.send_files.serial;
-        // Enough for the box and for the chat.
-        let width = (lg(MAX_MEDIA_SIZE) * scale::get()).ceil() as u32;
-        let large = self.send_way().large_photos;
         let premium = self.have_premium(cx);
         let mut first = true;
         cx.spawn(async move |this, cx| {
@@ -310,6 +352,22 @@ impl MainView {
             }
         })
         .detach();
+    }
+
+    /// `count` files will be read for the box: what it is then known by, and the width
+    /// and the quality of the previews.
+    fn start_reading(&mut self, pick: Pick, count: usize) -> Option<((u64, PeerKey), u32, bool)> {
+        let peer = self.selected?;
+        if pick == Pick::Open {
+            self.send_files.serial += 1;
+        } else {
+            let open = self.send_files.open.as_mut().filter(|b| !b.sent);
+            open?.waiting += count;
+        }
+        // Enough for the box and for the chat.
+        let width = (lg(MAX_MEDIA_SIZE) * scale::get()).ceil() as u32;
+        let large = self.send_way().large_photos;
+        Some(((self.send_files.serial, peer), width, large))
     }
 
     /// Files are read: they open the box or come into it. Whether to read on.
@@ -352,9 +410,9 @@ impl MainView {
         self.add_files(pick, chosen);
         let pending = (self.send_files.open.as_ref())
             .filter(|b| b.waiting == 0 && b.send_pending)
-            .is_some();
-        if pending {
-            self.submit_files(cx);
+            .map(|b| b.silent);
+        if let Some(silent) = pending {
+            self.submit_files(silent, cx);
         }
         true
     }
@@ -373,6 +431,7 @@ impl MainView {
         let Some(mut b) = self.send_files.open.take() else {
             return;
         };
+        b.cancel_drag();
         let mut files = b.files.clone();
         let mut pictures = b.pictures.clone();
         for Chosen { file, picture } in chosen {
@@ -435,6 +494,9 @@ impl MainView {
         // `SendFilesBox::initSendWay`.
         let stickers = files.iter().any(PreparedFile::is_sticker);
         let mut way = self.send_way();
+        if let Some(photos) = self.send_files.photos.take() {
+            way.set_images_as_photos(photos, stickers);
+        }
         if bans.slowmode && files.len() > 1 {
             way.set_group_files(true, stickers);
         }
@@ -454,6 +516,7 @@ impl MainView {
             field.set_cursor(end, cx);
             field
         });
+        Self::take_pasted_files(&field, cx);
         cx.observe(&field, |_: &mut Self, _, cx| cx.notify())
             .detach();
         cx.subscribe(&field, |this: &mut Self, _, e: &Submit, cx| {
@@ -489,6 +552,12 @@ impl MainView {
             waiting,
             send_pending: false,
             sent: false,
+            silent: false,
+            caption_above: false,
+            insert: std::mem::take(&mut self.send_files.insert),
+            blurred: HashMap::new(),
+            dragging: None,
+            settling: None,
             emoji_at: Rc::default(),
             emoji_over: false,
         });
@@ -510,6 +579,9 @@ impl MainView {
         let Some(b) = self.send_files.open.take() else {
             return;
         };
+        for image in b.blurred.into_values() {
+            let _ = window.drop_image(image);
+        }
         if b.sent {
             return;
         }
@@ -522,13 +594,17 @@ impl MainView {
         let (text, tags) = (field.text(), field.tags());
         if self.selected == Some(b.peer) {
             self.set_draft_text(text, tags, cx);
+            if !b.insert.is_empty() && self.editing.is_none() {
+                self.input.update(cx, |i, cx| i.insert_text(&b.insert, cx));
+            }
         }
         window.focus(&self.input.focus_handle(cx));
     }
 
     /// "Send" or Enter.
-    fn submit_files(&mut self, cx: &mut Context<Self>) {
-        if let Some(b) = self.send_files.open.as_ref().filter(|b| !b.sent) {
+    fn submit_files(&mut self, silent: bool, cx: &mut Context<Self>) {
+        if let Some(b) = self.send_files.open.as_mut().filter(|b| !b.sent) {
+            b.silent = silent;
             let field = b.field.clone();
             field.update(cx, |f, cx| f.submit(cx));
         }
@@ -549,6 +625,8 @@ impl MainView {
             b.field
                 .update(cx, |f, cx| f.set_text_with_tags(text, tags, cx));
             if !wait {
+                // (The next Enter is an ordinary one.)
+                b.silent = false;
                 let characters = if over == 1 { "character" } else { "characters" };
                 self.show_toast(
                     &format!(
@@ -585,7 +663,11 @@ impl MainView {
         // Enter reaches the caption under an open menu of the box.
         self.text_ui.menu = None;
         let (peer, way, remember) = (b.peer, b.way, b.remember);
-        let (files, pictures) = (b.files.clone(), b.pictures.clone());
+        let (mut files, pictures) = (b.files.clone(), b.pictures.clone());
+        let (silent, above) = (b.silent, b.caption_above);
+        for file in &mut files {
+            file.spoiler &= way.images_as_photos;
+        }
         // Only the quality is kept without being asked to.
         let saved = SendFilesWay {
             large_photos: way.large_photos,
@@ -599,9 +681,12 @@ impl MainView {
         }
         let groups = list::groups(&files, way, self.send_bans(peer).slowmode);
         let with_caption = list::caption_at(&groups);
+        let album_way = way.group_files || self.send_bans(peer).slowmode;
         let reply = self.reply_line_for_echo(peer);
         let options = OutOptions {
             reply_to: self.take_reply_for_send(peer),
+            silent,
+            invert_media: above && list::can_move_caption(&files, album_way, way.images_as_photos),
             ..Default::default()
         };
         // As for voice messages: no local copies where the new messages aren't shown.
@@ -621,9 +706,14 @@ impl MainView {
                     let id = i64::from(item.id) - (1 << 40);
                     let view = local_view(id, &files[i], way.images_as_photos, way.large_photos);
                     self.upload_started(&view, pictures[i].clone());
-                    self.send_files.echoes.insert(item.id, (random_id, None));
+                    let echo = Echo {
+                        random_id,
+                        ..Default::default()
+                    };
+                    self.send_files.echoes.insert(item.id, echo);
                     let key = crate::bridge::send_files::upload_key(&view);
                     item.grouped_id = album;
+                    item.invert_media = options.invert_media;
                     item.media_view = Some(Arc::new(view));
                     echoes.push(item);
                     key
@@ -665,7 +755,9 @@ impl MainView {
                         continue;
                     };
                     if message.is_some() {
-                        self.send_files.echoes.insert(id, (random, message));
+                        if let Some(echo) = self.send_files.echoes.get_mut(&id) {
+                            echo.sent = message;
+                        }
                     } else {
                         // It comes with the history some time.
                         self.drop_files(&[id]);
@@ -680,25 +772,29 @@ impl MainView {
                 let ids: Vec<i32> = (random_ids.iter())
                     .filter_map(|r| self.send_files.echo_of(*r))
                     .collect();
-                let gone = self.drop_files(&ids);
-                let reply = gone.into_iter().find_map(|m| m.reply);
-                if let Some(caption) = caption {
-                    self.text_back(peer, caption as FailedText, reply, cx);
+                self.uploads_failed(&ids);
+                // Without local copies only the caption can be kept.
+                if let Some(caption) = caption.filter(|_| ids.is_empty()) {
+                    self.text_back(peer, caption as FailedText, None, cx);
                 }
             }
+            // (`Accounts` keeps it.)
+            Answer::Active(_) => {}
         }
         cx.notify();
     }
 
-    fn drop_files(&mut self, ids: &[i32]) -> Vec<crate::bridge::MessageItem> {
+    /// Local copies go away.
+    pub(super) fn drop_files(&mut self, ids: &[i32]) {
         let peer = (self.pending_sends.iter())
             .find(|(_, item, _)| ids.contains(&item.id))
             .map(|(p, ..)| *p);
         for id in ids {
             self.send_files.forget(*id);
         }
-        peer.map(|peer| self.drop_echoes(peer, ids))
-            .unwrap_or_default()
+        if let Some(peer) = peer {
+            self.drop_echoes(peer, ids);
+        }
     }
 
     pub(super) fn send_files_act(
@@ -714,6 +810,24 @@ impl MainView {
                     b.way.large_photos = !b.way.large_photos;
                 }
             }
+            SendFilesAct::Silent => self.submit_files(true, cx),
+            SendFilesAct::Spoiler(at) => {
+                if let Some(b) = &mut self.send_files.open {
+                    let on = match at {
+                        Some(at) => b.files.get(at).is_some_and(|f| !f.spoiler),
+                        None => b.files.iter().any(|f| !f.spoiler),
+                    };
+                    for i in at.map_or(0..b.files.len(), |at| at..at + 1) {
+                        b.set_spoiler(i, on);
+                    }
+                }
+            }
+            SendFilesAct::Caption => {
+                if let Some(b) = &mut self.send_files.open {
+                    b.caption_above = !b.caption_above;
+                }
+            }
+            SendFilesAct::CancelUpload(peer, id) => self.cancel_upload(peer, id),
         }
         cx.notify();
     }
@@ -729,6 +843,7 @@ impl MainView {
             self.layers.hide_layer();
             return;
         }
+        b.cancel_drag();
         b.files.remove(at);
         b.pictures.remove(at);
     }
@@ -746,6 +861,7 @@ impl MainView {
         if let Some(refusal) = restrict::refusal(&b.files, false, &bans, photos) {
             self.show_toast(&refusal_text(refusal), None);
         } else if let Some(b) = &mut self.send_files.open {
+            b.cancel_drag();
             b.way = way;
             b.focus_pending = true;
         }
@@ -757,14 +873,17 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if let SendFilesLayer::TooLarge { .. } = layer {
-            return self.render_too_large(window, cx);
+        match layer {
+            SendFilesLayer::Box => {}
+            SendFilesLayer::TooLarge { .. } => return self.render_too_large(window, cx),
+            SendFilesLayer::Stop(stop) => return self.render_stop_uploads(stop, window, cx),
         }
+        let areas = self.render_drop_areas(true, window, cx);
         // (Taken out while the box is drawn: nothing below reads it.)
         let Some(mut b) = self.send_files.open.take() else {
             return div().into_any_element();
         };
-        let element = self.render_send_files(&mut b, window, cx);
+        let element = self.render_send_files(&mut b, areas, window, cx);
         self.send_files.open = Some(b);
         element
     }
@@ -772,6 +891,7 @@ impl MainView {
     fn render_send_files(
         &mut self,
         b: &mut SendBox,
+        areas: Option<AnyElement>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -825,8 +945,7 @@ impl MainView {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(c(p.box_title_fg))
             .child(title(&b.files));
-        let more = list::has_large_option(&b.files, b.way.images_as_photos).then(|| {
-            let large = b.way.large_photos;
+        let more = (!self.send_menu_entries(b).is_empty()).then(|| {
             self.icon_button(
                 "send-files-menu",
                 Icon::MenuDots,
@@ -837,10 +956,7 @@ impl MainView {
                 window,
                 cx,
                 move |this, window, cx| {
-                    let act = MenuAction::SendFiles(SendFilesAct::Large);
-                    let entry = Entry::checked("High Quality", Icon::MenuQualityHd, act, large);
-                    let menu = PopupMenu::new(vec![entry], true, window.mouse_position());
-                    this.open_popup(menu.top_right_origin());
+                    this.open_send_menu(window.mouse_position(), true);
                     cx.notify();
                 },
             )
@@ -877,14 +993,23 @@ impl MainView {
             .children(caption)
             .children(more);
 
-        let send = self.box_button(
-            "send-files-send",
-            "Send",
-            false,
-            window,
-            cx,
-            |this, _, cx| this.submit_files(cx),
-        );
+        let send = self
+            .box_button(
+                "send-files-send",
+                "Send",
+                false,
+                window,
+                cx,
+                |this, _, cx| this.submit_files(false, cx),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+                    this.open_send_menu(e.position, false);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
         let cancel = self.box_button(
             "send-files-cancel",
             "Cancel",
@@ -899,7 +1024,10 @@ impl MainView {
             })
             .ml(px(10.));
         let space = div().id("send-files-space").flex_1();
-        self.box_frame(WIDTH, body, vec![send, cancel, space, add])
+        let frame = self.box_frame(WIDTH, body, vec![send, cancel, space, add]);
+        Self::follow_files(frame, true, cx)
+            .relative()
+            .children(areas)
             .track_focus(&b.focus)
             .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
                 let keys = &e.keystroke;
@@ -908,12 +1036,75 @@ impl MainView {
                     cx.stop_propagation();
                 } else if keys.key == "enter" {
                     // (The field takes Enter itself.)
-                    this.submit_files(cx);
+                    this.submit_files(false, cx);
                     cx.stop_propagation();
                 }
                 cx.notify();
             }))
             .into_any_element()
+    }
+
+    /// `FillSendMenu`.
+    fn send_menu_entries(&self, b: &SendBox) -> Vec<Entry> {
+        let act = MenuAction::SendFiles;
+        let photos = b.way.images_as_photos;
+        let mut edit = Vec::new();
+        if list::has_large_option(&b.files, photos) {
+            let (large, of) = (b.way.large_photos, act(SendFilesAct::Large));
+            edit.push(Entry::checked(
+                "High Quality",
+                Icon::MenuQualityHd,
+                of,
+                large,
+            ));
+        }
+        if list::has_spoiler_option(&b.files, photos) {
+            let all = b.files.iter().all(|f| f.spoiler);
+            let of = act(SendFilesAct::Spoiler(None));
+            edit.push(Entry::checked(
+                "Hide with Spoiler",
+                Icon::MenuSpoiler,
+                of,
+                all,
+            ));
+        }
+        let album = b.way.group_files || self.send_bans(b.peer).slowmode;
+        if list::can_move_caption(&b.files, album, photos) {
+            let (label, glyph) = if b.caption_above {
+                ("Move Caption Down", Icon::MenuBelow)
+            } else {
+                ("Move Caption Up", Icon::MenuAbove)
+            };
+            edit.push(Entry::action(label, glyph, act(SendFilesAct::Caption)));
+        }
+        // To oneself everything goes without sound.
+        let saved = self.chat_item(b.peer).is_some_and(|c| c.is_saved);
+        let mut all = Vec::new();
+        if !saved {
+            let of = act(SendFilesAct::Silent);
+            all.push(Entry::action("Send without sound", Icon::MenuMute, of));
+            if !edit.is_empty() {
+                all.push(Entry::Separator);
+            }
+        }
+        all.extend(edit);
+        all
+    }
+
+    fn open_send_menu(&mut self, at: gpui::Point<Pixels>, from_button: bool) {
+        let Some(b) = self.send_files.open.as_ref().filter(|b| !b.sent) else {
+            return;
+        };
+        let entries = self.send_menu_entries(b);
+        if entries.is_empty() {
+            return;
+        }
+        let menu = PopupMenu::new(entries, true, at);
+        self.open_popup(if from_button {
+            menu.top_right_origin()
+        } else {
+            menu
+        });
     }
 
     /// "Group items", "Send as documents", "Remember this choice".
@@ -982,7 +1173,7 @@ impl MainView {
         block: std::ops::Range<usize>,
         slowmode: bool,
         mut column: gpui::Div,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let media = |i: usize| match b.files[i].kind {
@@ -998,7 +1189,7 @@ impl MainView {
             column = column.child(match b.pictures[i].as_ref().filter(|_| media(i)) {
                 Some(picture) => {
                     let whole = block.len() > 1;
-                    self.render_single(i, &b.files[i], picture, whole, window, cx)
+                    self.render_single(b, i, picture, whole, window, cx)
                 }
                 None => {
                     self.render_attached_file(i, &b.files[i], b.pictures[i].as_ref(), window, cx)
@@ -1008,49 +1199,19 @@ impl MainView {
         column
     }
 
-    /// `AlbumPreview`.
-    fn render_files_album(
-        &self,
-        b: &SendBox,
-        block: std::ops::Range<usize>,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let sizes: Vec<(f32, f32)> = (b.files[block.clone()].iter())
-            .map(|f| (f.shown.0.max(1) as f32, f.shown.1.max(1) as f32))
-            .collect();
-        let (cells, height) = sizes_layout(&sizes, lg(PREVIEW));
-        let mut root = div().relative().flex_none().w(px(PREVIEW)).h(gpx(height));
-        for (i, (x, y, w, h, sides)) in block.zip(cells) {
-            let Some(picture) = &b.pictures[i] else {
-                continue;
-            };
-            root = root.child(
-                div()
-                    .absolute()
-                    .left(gpx(x))
-                    .top(gpx(y))
-                    .w(gpx(w))
-                    .h(gpx(h))
-                    .child(cover(picture, sides.corners(px(RADIUS_LARGE))))
-                    .children(self.render_controls(i, (w, h), window, cx)),
-            );
-        }
-        root.into_any_element()
-    }
-
     /// One picture: `SingleMediaPreview`, or one of a column of them (`whole`,
     /// `AlbumThumbnail::paintPhoto`).
     fn render_single(
         &self,
+        b: &SendBox,
         i: usize,
-        file: &PreparedFile,
         picture: &Shown,
         whole: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette();
+        let file = &b.files[i];
         let full = lg(PREVIEW);
         let (iw, ih) = (file.original.0.max(1) as f32, file.original.1.max(1) as f32);
         let w = (iw / window.scale_factor())
@@ -1082,7 +1243,7 @@ impl MainView {
                     .top(gpx(((frame - h) / 2.).round()))
                     .w(gpx(w))
                     .h(gpx(h))
-                    .child(cover(picture, corners)),
+                    .child(b.thumb(i, picture, corners)),
             )
             .children(self.render_controls(i, (full, frame), window, cx))
             .into_any_element()
@@ -1138,6 +1299,8 @@ impl MainView {
                 .rounded(gpx(cw.min(ch) / 2.))
                 .bg(c(p.radial_bg))
                 .flex()
+                // The picture under it isn't dragged.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .when(vertical, |d| d.flex_col())
                 .child(
                     half("send-media-more", Icon::SendMediaMore).on_click(cx.listener(
@@ -1160,8 +1323,19 @@ impl MainView {
 
     fn open_file_menu(&mut self, i: usize, at: gpui::Point<Pixels>) {
         let act = MenuAction::SendFiles(SendFilesAct::Replace(i));
-        let entry = Entry::action("Replace attachment", Icon::MenuReplace, act);
-        self.open_popup(PopupMenu::new(vec![entry], true, at).top_right_origin());
+        let mut entries = vec![Entry::action("Replace attachment", Icon::MenuReplace, act)];
+        let open = self.send_files.open.as_ref();
+        if let Some(b) = open.filter(|b| b.way.images_as_photos)
+            && let Some(file) = b.files.get(i).filter(|f| f.kind == FileType::Photo)
+        {
+            entries.push(Entry::checked(
+                "Hide with Spoiler",
+                Icon::MenuSpoiler,
+                MenuAction::SendFiles(SendFilesAct::Spoiler(Some(i))),
+                file.spoiler,
+            ));
+        }
+        self.open_popup(PopupMenu::new(entries, true, at).top_right_origin());
     }
 
     /// `SingleFilePreview`, `AlbumThumbnail::paintFile`.
@@ -1392,7 +1566,11 @@ mod tests {
     #[test]
     fn a_copy_is_known_until_its_message_comes() {
         let mut ui = SendFilesUi::default();
-        ui.echoes.insert(-3, (77, None));
+        let echo = Echo {
+            random_id: 77,
+            ..Default::default()
+        };
+        ui.echoes.insert(-3, echo);
         assert_eq!((ui.echo(-3), ui.echo(-4)), (Some(None), None));
         assert_eq!(ui.echo_of(77), Some(-3));
         ui.forget(-3);

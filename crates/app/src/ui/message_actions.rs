@@ -366,12 +366,17 @@ impl MainView {
         if d.touched && d.remember {
             crate::device_settings::set_pref(ONLY_FOR_ME, if d.revoke { "0" } else { "1" });
         }
-        let _ = self.commands.send(Command::Delete {
-            peer: d.peer,
-            ids: d.marks.keys().copied().collect(),
-            // Bots' chats are always deleted for both.
-            revoke: kind == ChatKind::Bot || (asked && d.revoke),
-        });
+        // Ours that were not sent are only here.
+        let (local, ids): (Vec<i32>, Vec<i32>) = d.marks.keys().partition(|id| **id < 0);
+        self.drop_files(&local);
+        if !ids.is_empty() {
+            let _ = self.commands.send(Command::Delete {
+                peer: d.peer,
+                ids,
+                // Bots' chats are always deleted for both.
+                revoke: kind == ChatKind::Bot || (asked && d.revoke),
+            });
+        }
         if self
             .editing
             .as_ref()
@@ -402,6 +407,7 @@ impl MainView {
         let revoke = revoke_text(kind, &name, &d.marks);
         let hint = match &revoke {
             Some(r) => r.description.clone(),
+            None if d.marks.keys().all(|id| *id < 0) => None,
             None => delete_hint(kind, d.peer.kind == PeerKind::Channel, saved, count == 1),
         };
         let checked = d.revoke;
@@ -924,7 +930,7 @@ impl MainView {
         let peer = (self.selected).filter(|p| by < 0 && idle && !self.reply_to.contains_key(p));
         let last = peer.and_then(|peer| {
             // A message still being sent is the last one: nothing to edit.
-            if self.messages.last().is_some_and(|m| m.id < 0) {
+            if (self.messages.last()).is_some_and(|m| m.id < 0 && !self.send_files.failed(m.id)) {
                 return None;
             }
             (self.messages.iter().rev())

@@ -3074,6 +3074,11 @@ upstream = "Telegram/Resources/icons/local_storage/documents.svg"
 sha256 = "a8748f2fe6f8372f0166983ab09d674ec18d8fb3b111a50b0acf4fcce429d15a"
 
 [[vendored]]
+path = "assets/tdesktop-icons/local_storage__photos.svg"
+upstream = "Telegram/Resources/icons/local_storage/photos.svg"
+sha256 = "80cfdaf17431e308361294b1ff4ec7db933a44eca2b357bacbd48927129046fd"
+
+[[vendored]]
 path = "assets/tdesktop-icons/media_video_play.png"
 upstream = "Telegram/Resources/icons/media_video_play.png"
 sha256 = "b27399f9b1f3bd5753b20bf8142bc1e7394cb4e1c86858a39c25e7a6d8a002b0"
@@ -5782,6 +5787,36 @@ sha256 = "078bb7465ef694ddab3225479acf9253eef96511ab48fa1bfe96f15b32d2ab2e"
 path = "assets/tdesktop-icons/menu__link@3x.png"
 upstream = "Telegram/Resources/icons/menu/link@3x.png"
 sha256 = "1d753a228cfe9508d248f0599d0b4b1beb2a90e064e9d023dd289d0b99634aef"
+
+[[vendored]]
+path = "assets/tdesktop-icons/menu__link_above.png"
+upstream = "Telegram/Resources/icons/menu/link_above.png"
+sha256 = "69d1a159c0567f2c88cee26fbb04ad78f02b2bb1e5d6fb34ac5d8ad6de99bba6"
+
+[[vendored]]
+path = "assets/tdesktop-icons/menu__link_above@2x.png"
+upstream = "Telegram/Resources/icons/menu/link_above@2x.png"
+sha256 = "58bc234272d5f89b043b2946e3696249dd3a087215d51461a74ee46f72bfb17f"
+
+[[vendored]]
+path = "assets/tdesktop-icons/menu__link_above@3x.png"
+upstream = "Telegram/Resources/icons/menu/link_above@3x.png"
+sha256 = "95c9d0cec1ae7af4bf3b182b9413f358d517217f03b79d9c88b489c6819099c5"
+
+[[vendored]]
+path = "assets/tdesktop-icons/menu__link_below.png"
+upstream = "Telegram/Resources/icons/menu/link_below.png"
+sha256 = "7b47cae95c20e6dcb20768ccc2329264929e3ea7a494621fac323b376c1c1a4c"
+
+[[vendored]]
+path = "assets/tdesktop-icons/menu__link_below@2x.png"
+upstream = "Telegram/Resources/icons/menu/link_below@2x.png"
+sha256 = "7aa3e87e76f3242cab636fcb240abc6a6780b5951e6f10f6e681685b796d46ef"
+
+[[vendored]]
+path = "assets/tdesktop-icons/menu__link_below@3x.png"
+upstream = "Telegram/Resources/icons/menu/link_below@3x.png"
+sha256 = "5e24e4b0fd2c84f5f7a4f77095ac4a10d98b6e90e7965cd960420bb93d1b4a69"
 
 [[vendored]]
 path = "assets/tdesktop-animations/greeting.tgs"

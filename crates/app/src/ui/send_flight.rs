@@ -316,11 +316,7 @@ impl MainView {
     }
 
     /// Local copies go away: their messages were not sent.
-    pub(super) fn drop_echoes(
-        &mut self,
-        peer: PeerKey,
-        ids: &[i32],
-    ) -> Vec<crate::bridge::MessageItem> {
+    pub(super) fn drop_echoes(&mut self, peer: PeerKey, ids: &[i32]) {
         let mut gone = Vec::new();
         self.pending_sends.retain(|(p, item, _)| {
             let drop = *p == peer && ids.contains(&item.id);
@@ -337,7 +333,6 @@ impl MainView {
             list.retain(|m| !ids.contains(&m.id));
             self.set_messages(list);
         }
-        gone
     }
 
     pub(super) fn echo_item(
@@ -463,7 +458,14 @@ impl MainView {
                     self.forget_upload(&item);
                 }
                 None => {
-                    list.push(item.clone());
+                    // One that failed keeps its place among the newer ones.
+                    let after = |m: &crate::bridge::MessageItem| m.date <= item.date;
+                    let at = if self.send_files.failed(item.id) {
+                        list.iter().rposition(after).map_or(0, |i| i + 1)
+                    } else {
+                        list.len()
+                    };
+                    list.insert(at, item.clone());
                     keep.push((p, item, at));
                 }
             }

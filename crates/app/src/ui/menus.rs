@@ -647,6 +647,7 @@ impl MainView {
                 MenuAction::Message(MessageAct::Edit(key.1)),
             ));
         }
+        self.local_copy_entries(key.0, key.1, &mut e);
         e.extend(self.poll_entries(key, item));
         if can_pin {
             e.push(if item.pinned {
