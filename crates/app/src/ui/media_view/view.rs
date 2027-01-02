@@ -1020,7 +1020,7 @@ impl Viewer {
     }
 
     /// Asks for a frame later: for what stands still meanwhile.
-    fn tick_in(&mut self, ms: u64, cx: &mut Context<Self>) {
+    pub(super) fn tick_in(&mut self, ms: u64, cx: &mut Context<Self>) {
         if self.ticking {
             return;
         }
