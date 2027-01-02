@@ -12,6 +12,13 @@ tdr-data.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 tracing = "0.1.44"
+# The same demuxers as `tdr-audio` has, with the tags of MP3.
+symphonia = { version = "0.6.1", default-features = false, features = [
+    "aac", "alac", "flac", "id3v1", "id3v2", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav",
+] }
+
+[target."cfg(windows)".dependencies]
+tdr-webm.workspace = true
 
 [lints]
 workspace = true

@@ -5883,7 +5883,9 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "image",
+ "symphonia",
  "tdr-data",
+ "tdr-webm",
  "tracing",
 ]
 

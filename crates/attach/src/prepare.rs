@@ -8,7 +8,7 @@ use std::sync::Arc;
 use tdr_data::send_files::{FileKind, OutAttribute, OutFile, UploadSource, file_size_limit};
 
 use crate::list::{FileType, Media, PreparedFile};
-use crate::{mime, photo};
+use crate::{mime, photo, song, video};
 
 /// `PreparedList::Error`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,7 +86,11 @@ pub fn prepare_file(
         .map_err(unreadable)?;
     let mut result = empty(name.clone(), size, mime::of_file(&name, &head));
     result.path = Some(path.to_path_buf());
-    if may_be_picture(&result.mime, size) {
+    if mime::may_be_song(&name, &result.mime) {
+        fill_song(&mut result, file, preview);
+    } else if mime::may_be_video(&name, &result.mime) {
+        fill_video(&mut result, path, preview, large);
+    } else if may_be_picture(&result.mime, size) {
         let bytes = std::fs::read(path).map_err(unreadable)?;
         fill_picture(&mut result, &bytes, preview, large);
     }
@@ -147,6 +151,41 @@ fn fill_picture(file: &mut PreparedFile, bytes: &[u8], preview: u32, large: bool
     file.preview = Some(Arc::new(photo::preview(&picture.image, preview)));
 }
 
+fn fill_song(file: &mut PreparedFile, source: std::fs::File, preview: u32) {
+    let Some(song) = song::read(source) else {
+        return;
+    };
+    file.kind = FileType::Music;
+    file.media = Media::Song {
+        duration_ms: song.duration_ms,
+        title: song.title,
+        performer: song.performer,
+    };
+    if let Some(cover) = song.cover {
+        file.original = (cover.width(), cover.height());
+        file.preview = Some(Arc::new(photo::preview(&cover, preview)));
+    }
+}
+
+fn fill_video(file: &mut PreparedFile, path: &Path, preview: u32, large: bool) {
+    let Some(video) = video::read(path) else {
+        return;
+    };
+    let size = (video.frame.width(), video.frame.height());
+    if !photo::valid_dimensions(size.0, size.1) {
+        return;
+    }
+    file.kind = FileType::Video;
+    file.media = Media::Video {
+        duration_ms: video.duration_ms,
+        has_audio: video.has_audio,
+        supports_streaming: video.supports_streaming,
+    };
+    file.original = size;
+    file.shown = photo::shown_size(size, photo::side_limit(large));
+    file.preview = Some(Arc::new(photo::preview(&video.frame, preview)));
+}
+
 /// `FileThumbnailUploadRequired`: the server makes the others itself.
 fn thumbnail_needed(mime: &str, size: u64) -> bool {
     size > 5 * 1024 * 1024
@@ -157,8 +196,14 @@ fn thumbnail_needed(mime: &str, size: u64) -> bool {
 }
 
 /// What is uploaded for a file (`FileLoadTask::process`): `compress` sends pictures as
-/// photos. Encodes pictures: not for the window's thread.
-pub fn outgoing(file: &PreparedFile, compress: bool, large: bool) -> Result<OutFile, PrepareError> {
+/// photos and videos as videos, `grouped`: it is a part of an album. Encodes pictures: not
+/// for the window's thread.
+pub fn outgoing(
+    file: &PreparedFile,
+    compress: bool,
+    large: bool,
+    grouped: bool,
+) -> Result<OutFile, PrepareError> {
     let lost = || PrepareError::Empty(file.name.clone());
     let read = || -> Result<Arc<[u8]>, PrepareError> {
         match (&file.content, &file.path) {
@@ -202,8 +247,8 @@ pub fn outgoing(file: &PreparedFile, compress: bool, large: bool) -> Result<OutF
     let size = source.size();
     let mut attributes = Vec::new();
     let mut thumb = None;
+    let (w, h) = file.original;
     if let Media::Image { animated } = file.media {
-        let (w, h) = file.original;
         attributes.push(OutAttribute::ImageSize { w, h });
         if photo::valid_dimensions(w, h) {
             let sticker = mime::is_sticker(&file.mime)
@@ -217,8 +262,51 @@ pub fn outgoing(file: &PreparedFile, compress: bool, large: bool) -> Result<OutF
             if thumbnail_needed(&file.mime, size)
                 && let Some(picture) = photo::read(&read()?)
             {
-                thumb = photo::thumbnail(&picture.image).map(|(bytes, _)| bytes.into());
+                thumb = photo::thumbnail(&picture.image);
             }
+        }
+    }
+    if let Media::Song {
+        duration_ms,
+        title,
+        performer,
+    } = &file.media
+    {
+        attributes.push(OutAttribute::Audio {
+            duration: (duration_ms / 1000) as i32,
+            title: title.clone(),
+            performer: performer.clone(),
+        });
+        if w > 0
+            && thumbnail_needed(&file.mime, size)
+            && let Some(path) = &file.path
+        {
+            let song = std::fs::File::open(path).ok().and_then(song::read);
+            thumb = song.and_then(|s| photo::thumbnail(&s.cover?));
+        }
+    }
+    if let Media::Video {
+        duration_ms,
+        has_audio,
+        supports_streaming,
+    } = file.media
+    {
+        if compress {
+            if file.goes_as_gif(grouped) {
+                attributes.push(OutAttribute::Animated);
+            }
+            attributes.push(OutAttribute::Video {
+                duration: duration_ms as f64 / 1000.,
+                w,
+                h,
+                supports_streaming,
+                nosound: !has_audio,
+            });
+        }
+        if thumbnail_needed(&file.mime, size)
+            && let Some(path) = &file.path
+        {
+            thumb = video::read(path).and_then(|v| photo::thumbnail(&v.frame));
         }
     }
     Ok(out(
@@ -228,7 +316,7 @@ pub fn outgoing(file: &PreparedFile, compress: bool, large: bool) -> Result<OutF
             attributes,
             force_file: !compress && file.kind == FileType::Video,
         },
-        thumb,
+        thumb.map(|(bytes, _)| bytes.into()),
     ))
 }
 
@@ -278,11 +366,11 @@ mod tests {
         assert_eq!((file.original, file.shown), ((1600, 800), (1280, 640)));
         assert_eq!(file.preview.as_ref().unwrap().dimensions(), (385, 192));
 
-        let photo = outgoing(&file, true, false).unwrap();
+        let photo = outgoing(&file, true, false, false).unwrap();
         assert_eq!(photo.kind, FileKind::Photo { w: 1280, h: 640 });
         assert!(matches!(&photo.source, UploadSource::Bytes(b) if b.starts_with(b"\xFF\xD8")));
 
-        let document = outgoing(&file, false, false).unwrap();
+        let document = outgoing(&file, false, false, false).unwrap();
         assert_eq!(document.name, "Scan.png");
         assert_eq!(document.source.size(), file.size);
         assert_eq!(
@@ -293,8 +381,8 @@ mod tests {
 
         // Gone before it was sent.
         std::fs::remove_file(&path).unwrap();
-        assert!(outgoing(&file, true, false).is_err());
-        assert!(outgoing(&file, false, false).is_err());
+        assert!(outgoing(&file, true, false, false).is_err());
+        assert!(outgoing(&file, false, false, false).is_err());
     }
 
     #[test]
@@ -306,7 +394,7 @@ mod tests {
             (file.kind, file.mime.as_str()),
             (FileType::File, "text/plain")
         );
-        assert!(attributes(&outgoing(&file, true, false).unwrap()).is_empty());
+        assert!(attributes(&outgoing(&file, true, false, false).unwrap()).is_empty());
         // A broken picture, and one too narrow for a photo.
         let broken = folder.file("broken.png", b"\x89PNG\r\n\x1A\nnothing");
         let broken = prepare_file(&broken, 385, false, false).unwrap();
@@ -315,7 +403,7 @@ mod tests {
         let narrow = prepare_file(&narrow, 385, false, false).unwrap();
         assert_eq!(narrow.kind, FileType::File);
         assert_eq!(
-            attributes(&outgoing(&narrow, true, false).unwrap()),
+            attributes(&outgoing(&narrow, true, false, false).unwrap()),
             [OutAttribute::ImageSize { w: 2100, h: 100 }]
         );
     }
@@ -346,7 +434,12 @@ mod tests {
             (file.kind, file.mime.as_str()),
             (FileType::Photo, "image/bmp")
         );
-        assert!(outgoing(&file, false, false).unwrap().thumb.is_some());
+        assert!(
+            outgoing(&file, false, false, false)
+                .unwrap()
+                .thumb
+                .is_some()
+        );
     }
 
     #[test]
@@ -371,7 +464,7 @@ mod tests {
             .unwrap();
         let file = prepare_content(webp.into_inner().into(), 385, false);
         assert!(file.is_sticker());
-        let sent = outgoing(&file, false, false).unwrap();
+        let sent = outgoing(&file, false, false, false).unwrap();
         assert_eq!(
             attributes(&sent),
             [
@@ -380,8 +473,114 @@ mod tests {
             ]
         );
         assert!(matches!(
-            outgoing(&file, true, false).unwrap().kind,
+            outgoing(&file, true, false, false).unwrap().kind,
             FileKind::Photo { .. }
         ));
+    }
+
+    fn sample_file(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data")
+            .join(name)
+    }
+
+    #[test]
+    fn songs_tell_their_names_and_lengths() {
+        let read = |name: &str| prepare_file(&sample_file(name), 100, false, false).unwrap();
+        let song = |file: &PreparedFile| match &file.media {
+            Media::Song {
+                duration_ms,
+                title,
+                performer,
+            } => (*duration_ms, title.clone(), performer.clone()),
+            other => panic!("{other:?}"),
+        };
+        let mp3 = read("song.mp3");
+        assert_eq!(mp3.kind, FileType::Music);
+        let (length, title, performer) = song(&mp3);
+        assert!((2_900..3_150).contains(&length), "{length}");
+        assert_eq!(
+            (title.as_str(), performer.as_str()),
+            ("Morning Ferry", "The Demos")
+        );
+        assert_eq!(mp3.original, (8, 8));
+        let sent = outgoing(&mp3, true, false, false).unwrap();
+        assert_eq!(
+            attributes(&sent),
+            [OutAttribute::Audio {
+                duration: (length / 1000) as i32,
+                title,
+                performer
+            }]
+        );
+        assert!(sent.thumb.unwrap().starts_with(b"\xFF\xD8"));
+
+        for (name, title, performer, length) in [
+            ("song.ogg", "Second Wind", "", 2_000),
+            ("song.m4a", "Slow River", "Paper Boats", 2_000),
+            ("bare.flac", "", "", 1_000),
+        ] {
+            let file = read(name);
+            let (ms, t, p) = song(&file);
+            assert_eq!((t.as_str(), p.as_str()), (title, performer), "{name}");
+            assert!(ms.abs_diff(length) < 100, "{name}: {ms}");
+            assert!(file.preview.is_none());
+            assert!(outgoing(&file, true, false, false).unwrap().thumb.is_none());
+        }
+        // Called so, but no music.
+        let folder = Folder::new("song");
+        let fake = folder.file("fake.mp3", b"hello");
+        let fake = prepare_file(&fake, 100, false, false).unwrap();
+        assert_eq!(fake.kind, FileType::File);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_video_is_seen_upright() {
+        let path = sample_file("turned.mp4");
+        let file = prepare_file(&path, 100, false, false).unwrap();
+        assert_eq!((file.kind, file.original), (FileType::Video, (96, 128)));
+        // Its left half was red: turned clockwise, the upper one is.
+        let preview = file.preview.clone().unwrap();
+        let (top, bottom) = (preview.get_pixel(48, 10).0, preview.get_pixel(48, 110).0);
+        assert!(top[0] > 200 && top[2] < 60, "{top:?} {bottom:?}");
+        assert!(bottom[2] > 200 && bottom[0] < 60, "{top:?} {bottom:?}");
+        let sent = outgoing(&file, true, false, false).unwrap();
+        let [
+            OutAttribute::Video {
+                duration,
+                w: 96,
+                h: 128,
+                supports_streaming: true,
+                nosound: false,
+            },
+        ] = attributes(&sent)
+        else {
+            panic!("{sent:?}");
+        };
+        assert!((duration - 1.).abs() < 0.1, "{duration}");
+        assert!(sent.thumb.is_none());
+        // As a file it is only a file.
+        let sent = outgoing(&file, false, false, false).unwrap();
+        assert!(attributes(&sent).is_empty());
+        assert!(matches!(
+            sent.kind,
+            FileKind::Document {
+                force_file: true,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_silent_video_is_a_gif_but_not_in_an_album() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../webm/tests/data/test.mp4");
+        let file = prepare_file(&path, 100, false, false).unwrap();
+        let animated = |grouped| {
+            let sent = outgoing(&file, true, false, grouped).unwrap();
+            attributes(&sent).contains(&OutAttribute::Animated)
+        };
+        assert!(file.is_gif() && animated(false) && !animated(true));
     }
 }

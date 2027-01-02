@@ -302,7 +302,7 @@ pub(super) struct MediaUi {
     /// they were painted last; videos asked for, and the side they are wanted
     /// at (device pixels); streams that failed.
     players: RefCell<HashMap<String, (crate::video::Player, Instant)>>,
-    streams: RefCell<HashMap<String, (Arc<crate::stream::StreamFile>, Instant)>>,
+    pub(super) streams: RefCell<HashMap<String, (Arc<crate::stream::StreamFile>, Instant)>>,
     pub(super) videos_asked: RefCell<HashMap<String, u32>>,
     videos_wanted: RefCell<Vec<(FileLoc, Origin, usize)>>,
     videos_failed: RefCell<HashSet<String>>,
@@ -1069,8 +1069,11 @@ impl MainView {
         }
         let key = doc.file().key();
         if self.media_ui.uploading.contains(&key) {
-            // Our round video being sent plays its own file (sent to us by
-            // the bridge, never asked for).
+            // Our round video or GIF being sent plays its own file (given to us,
+            // never asked for).
+            if doc.kind != DocKind::Round && !self.media_ui.streams.borrow().contains_key(&key) {
+                return None;
+            }
             let side = ((w.max(h) * scale::get()).ceil() as u32).max(2);
             return self.stream_frame(doc.file(), doc.size.max(0) as usize, side);
         }
@@ -1120,7 +1123,7 @@ impl MainView {
             })
     }
 
-    fn gif_cell_of(
+    pub(super) fn gif_cell_of(
         &self,
         doc: &DocRef,
         (file, bytes): (FileLoc, usize),
@@ -2417,7 +2420,16 @@ impl MainView {
         // Without "Show file size and download progress" as tdesktop: a
         // video only has its time, a GIF its size and progress in the corner.
         let sizes = crate::app_settings::show_download_sizes();
-        let status = if gif && sizes {
+        // Ours being sent: how much went, and the radial with its cross in the middle.
+        let uploading = match self.document_state(doc) {
+            DocState::Loading(bytes) if self.media_ui.uploading.contains(&doc.file().key()) => {
+                Some(bytes)
+            }
+            _ => None,
+        };
+        let status = if let Some(bytes) = uploading {
+            format_download(bytes, size)
+        } else if gif && sizes {
             "GIF".to_string()
         } else if gif {
             match self.document_state(doc) {
@@ -2450,8 +2462,25 @@ impl MainView {
             Some((image, frame_size)) => frame_canvas(image.clone(), *frame_size, corners),
             None => self.picture_canvas(loc, stripped, p.msg_service_bg, corners, true),
         };
+        // `historyGroupRadialSize` in a small part.
+        let radial = if small { lg(GROUP_RADIAL_SIZE) } else { thumb };
         // A GIF on its way: the radial and how much came, as photos.
         let overlay = match (&playing, self.document_state(doc)) {
+            _ if let Some(bytes) = uploading => Some(
+                div()
+                    .absolute()
+                    .left(gpui::px((w - radial) / 2.))
+                    .top(gpui::px((h - radial) / 2.))
+                    .child(radial_circle(
+                        radial,
+                        bytes,
+                        size,
+                        (p.msg_date_img_bg, p.history_file_thumb_icon_fg),
+                        window,
+                    ))
+                    .children(self.upload_cancel(doc))
+                    .into_any_element(),
+            ),
             (Some(playing), _) if playing.buffering => Some(
                 div()
                     .absolute()
@@ -2499,7 +2528,11 @@ impl MainView {
         let video_file = doc.kind == DocKind::Video;
         // On its way to the disk: how much came, and the cancel button.
         let state = self.document_state(doc);
-        let download = video_file && playing.is_none() && !small && state != DocState::Loaded;
+        let download = video_file
+            && playing.is_none()
+            && !small
+            && state != DocState::Loaded
+            && uploading.is_none();
         let mute = video_file && playing.as_ref().is_some_and(|p| p.frame.is_some());
         let corner = (!small).then(|| {
             if download {
@@ -2531,13 +2564,13 @@ impl MainView {
         });
         // `Gif::needCornerStatusDisplay`: "GIF" shows under the mouse only.
         let shown = !gif
+            || uploading.is_some()
             || self.media_ui.last_self.get()
             || (self.media_ui.hovered.is_some()
                 && self.media_ui.hovered == self.media_ui.item.get());
         let corner = corner.filter(|_| shown);
-        let gif = gif || playing.is_some();
-        // `historyGroupRadialSize` in a small part.
-        let thumb = if small { lg(GROUP_RADIAL_SIZE) } else { thumb };
+        let gif = gif || playing.is_some() || uploading.is_some();
+        let thumb = radial;
         div()
             .relative()
             .w(gpui::px(w))
@@ -3087,9 +3120,8 @@ impl MainView {
         };
         // Files may be downloaded (`Data::AutoDownload`); voice messages and
         // music are streamed, never downloaded first.
-        let state = if matches!(doc.kind, DocKind::File | DocKind::Audio)
-            || self.media_ui.uploading.contains(&doc.file().key())
-        {
+        let uploading = self.media_ui.uploading.contains(&doc.file().key());
+        let state = if matches!(doc.kind, DocKind::File | DocKind::Audio) || uploading {
             self.document_state(doc)
         } else {
             DocState::Idle
@@ -3192,13 +3224,15 @@ impl MainView {
                 );
         } else {
             let circle: AnyElement = match state {
-                DocState::Loading(bytes) if doc.kind != DocKind::Audio => radial_circle(
-                    thumb,
-                    bytes,
-                    doc.size.max(0) as usize,
-                    (file_bg, icon_fg),
-                    window,
-                ),
+                DocState::Loading(bytes) if doc.kind != DocKind::Audio || uploading => {
+                    radial_circle(
+                        thumb,
+                        bytes,
+                        doc.size.max(0) as usize,
+                        (file_bg, icon_fg),
+                        window,
+                    )
+                }
                 // `isSongWithCover`: music with a thumbnail shows it in the
                 // circle (`DrawThumbnailAsSongCover`, darkened by
                 // `songCoverOverlayFg`) with `historyFileThumbPlay` over it.
@@ -3297,7 +3331,7 @@ impl MainView {
             }
             // `drawCornerDownload`: music streams, its download is a small
             // button at the corner of the play one.
-            if doc.kind == DocKind::Audio && state != DocState::Loaded {
+            if doc.kind == DocKind::Audio && state != DocState::Loaded && !uploading {
                 let glyph = match state {
                     DocState::Loading(_) => Icon::HistoryAudioCancel,
                     _ => Icon::HistoryAudioDownload,

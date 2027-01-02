@@ -2753,7 +2753,8 @@ pub fn start_demo(
                 // Every demo video plays the test pattern of `tdr-webm`'s tests;
                 // Daniel's video "streams" for seven seconds first (the radial).
                 Command::StreamVideo { loc, .. } => {
-                    if let Some(file) = player::demo_file(&loc) {
+                    let sent = send_files::demo_file(&loc);
+                    if let Some(file) = sent.or_else(|| player::demo_file(&loc)) {
                         let key = loc.key();
                         let _ = up_tx.send(Update::VideoStream { key, file });
                         continue;
