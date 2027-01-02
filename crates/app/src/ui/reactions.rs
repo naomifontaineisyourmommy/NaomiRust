@@ -462,7 +462,8 @@ impl MainView {
         let Some(item) = self.message_of(peer, msg_id) else {
             return Possible::default();
         };
-        if item.perms.no_reactions {
+        // (The server doesn't know our local copies.)
+        if item.id < 0 || item.perms.no_reactions {
             return Possible::default();
         }
         let chat = self.chat_item(peer);

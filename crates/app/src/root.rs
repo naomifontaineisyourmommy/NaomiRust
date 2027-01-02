@@ -27,7 +27,9 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Self {
         let view = Self::make_view(&accounts, dark, &columns_path, window, cx);
+        let account = accounts.read(cx).active().map_or(0, |s| s.id);
         view.update(cx, |v, cx| {
+            v.player_adopt(Default::default(), account, cx);
             v.open_on_start = open_on_start;
             // `Some(can_back)`: the login screens over the account (demo).
             if let Some(can_back) = show_intro {
@@ -85,7 +87,13 @@ impl Root {
         // Logged in from the login screens: the account slides in over them
         // (`MainWindow::setupMain` animated), as after "back".
         let leaving = self.view.read(cx).intro_view();
+        self.view.update(cx, |v, cx| v.keep_uploads(cx));
+        let player = self.view.update(cx, |v, _| v.player_take());
         self.view = Self::make_view(&self.accounts, dark, &self.columns_path, window, cx);
+        self.view.update(cx, |v, cx| v.restore_uploads(cx));
+        let account = self.accounts.read(cx).active().map_or(0, |s| s.id);
+        self.view
+            .update(cx, |v, cx| v.player_adopt(player, account, cx));
         if let Some(old) = leaving {
             self.view.update(cx, |v, _| {
                 v.intro_slide = Some(crate::ui::IntroSlide {
@@ -98,6 +106,23 @@ impl Root {
             let _ = slot.commands.send(Command::Refresh);
         }
         cx.notify();
+    }
+
+    /// What quits the app.
+    #[cfg(windows)]
+    pub fn set_quit(&mut self, quit: Box<dyn Fn()>, cx: &mut Context<Self>) {
+        self.accounts.update(cx, |a, _| a.quit = Some(quit));
+    }
+
+    /// `Application::preventsQuit`: files are uploaded, and the window asks about them.
+    #[cfg(windows)]
+    pub fn prevents_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.accounts.read(cx).uploads_prevent_quit() else {
+            return false;
+        };
+        self.view
+            .update(cx, |v, cx| v.ask_stop_uploads(id, true, cx));
+        true
     }
 
     pub fn window_activation_changed(&mut self, active: bool, cx: &mut Context<Self>) {

@@ -3,7 +3,8 @@
 `ui/media_view.rs` (state, mouse, keys, actions), `ui/media_view/view.rs` (drawing),
 `geometry.rs` (fitting, zoom, drag, turning), `thumbs.rs` (the album's row), `items.rs`
 (what is paged through), `controls.rs` (the bar under a video), `movie.rs` (the video
-itself), `speed.rs` (speed, quality menu, the held boost), `quality.rs` (which file plays),
+itself), `film.rs` (the file that plays and its `Movie`, common to the viewer and picture in picture),
+`speed.rs` (speed, quality menu, the held boost), `pip.rs` and `pip_place.rs` (picture in picture), `quality.rs` (which file plays),
 `clipboard.rs`; `bridge/media_view.rs`, `tdr_data::media_view`.
 Ported from `media/view/media_view_overlay_widget.cpp` and `media_view.style`.
 
@@ -53,6 +54,21 @@ Ported from `media/view/media_view_overlay_widget.cpp` and `media_view.style`.
   is hit-tested as `Over::SpeedMenu`. It goes 300 ms after the mouse left it. Space or the mouse
   held for 200 ms on the video plays it twice as fast (`Boost`); a short space pauses when it
   goes up, not down.
+- Picture in picture (`Pip`) is one more window, `MediaViewUi::pip`; `in_pip` is its
+  `in_media_view`. The `Film` with its `Movie` goes there and back whole (`Opening::going`), so
+  nothing is opened anew but the clock: a sound is exclusive from its start on, so
+  `Movie::set_exclusive` opens it again at the same moment. The viewer's video and the music
+  pause each other, picture in picture plays beside them, as in the original.
+  `pip::instead()` (`_showAsPip`) stays after the window is closed: every next video opens so
+  until one is enlarged. The window goes with its message, with the account and when the file
+  can't be played.
+- Its place is counted in device pixels of the screen (`pip_place::Frame`, no I/O, tested) and
+  kept in `data/media-pip.txt` (`media-pip-demo.txt`). The window is the video with the shadow's
+  padding; sides at the screen's edge have neither padding nor round corners.
+- `SetWindowPos` of a GPUI window must run outside of the app's update (`cx.spawn`), or the
+  messages it sends back are lost and the window keeps drawing in its old size. Without a
+  `titlebar` GPUI keeps a strip of the window's sides for itself: the window has one and then
+  drops the style `WS_CAPTION`. It is shown by `SetWindowPos` without activation.
 - A streamed file keeps its parts in the file cache by itself (`PicJob::StreamPart`).
 - Pictures: the chat's decoded one (1024 px at most), or the blurred inline thumbnail, until
   `Request::Picture` brings the full one (`PhotoRef::large`, as tdesktop shows, not the 2560 px
@@ -67,7 +83,8 @@ Ported from `media/view/media_view_overlay_widget.cpp` and `media_view.style`.
   (`bridge::media_view::demo_older`: an album, long captions, small ones), photo 502 (the
   second) loads for 2 seconds. A person has eight profile photos, coming by five, a chat three
   (`demo_portraits`); every GIF and video is the
-  test pattern (the chat's video 520, or its 480p one 5202, comes after 7 seconds: `sound.mp4`, twenty seconds with a
+  test pattern (the chat's video 520, or its 480p one 5202, comes after 7 seconds; 5204 has no other qualities, so
+  its menu offers speeds: `sound.mp4`, twenty seconds with a
   clock in the picture and a tone, silent in the demo). In `scripts/demo.ps1` the step `screen` makes coordinates and
   shots those of the whole screen.
 
@@ -79,3 +96,6 @@ Ported from `media/view/media_view_overlay_widget.cpp` and `media_view.style`.
   высоты окна, дальше текст не прочитать.
 - 2027-01-02. «Save As...» сохраняет то же фото, что и кнопка загрузки; рисование поверх фото,
   распознавание текста и «Create Sticker» отложены (`BACKLOG.md`).
+- 2027-01-02. «Картинка в картинке» звучит вместе с музыкой и голосовыми, как в оригинале; видео в
+  самом просмотрщике и проигрыватель останавливают друг друга (в оригинале музыка не
+  останавливает видео, но звучать вместе им незачем).

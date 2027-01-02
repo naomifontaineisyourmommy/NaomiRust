@@ -467,6 +467,8 @@ impl Pip {
             volume: self.volume,
             speed: self.speed,
             side: f32::from(view.width.max(view.height)) * window.scale_factor(),
+            // (As the original: the music goes on beside it.)
+            exclusive: false,
         };
         let next = match film.advance(&self.item, &by, &mut self.dropped, cx) {
             Step::In(next) => next,

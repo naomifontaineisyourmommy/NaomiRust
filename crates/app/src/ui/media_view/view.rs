@@ -213,6 +213,7 @@ impl Viewer {
             volume: self.volume,
             speed,
             side: f32::from(view.width.max(view.height)) * window.scale_factor(),
+            exclusive: true,
         };
         let next = match film.advance(item, &by, &mut self.dropped, cx) {
             Step::In(next) => next,

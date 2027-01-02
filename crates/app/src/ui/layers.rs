@@ -985,10 +985,7 @@ impl MainView {
             true,
             window,
             cx,
-            move |this, _, cx| {
-                this.layers.hide_all();
-                this.accounts.update(cx, |a, cx| a.log_out(account, cx));
-            },
+            move |this, _, cx| this.log_out_checked(account, cx),
         );
         let cancel = self.box_button(
             "logout-cancel",

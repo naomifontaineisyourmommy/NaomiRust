@@ -147,6 +147,9 @@ pub struct Submit {
 /// emptied.
 pub struct SubmitEmpty;
 
+/// Files or a picture were pasted (`setMimeDataHook`).
+pub struct PasteFiles(pub crate::clipboard::Pasted);
+
 /// The right button in the field: its menu at this window point.
 pub struct FieldMenu(pub Point<Pixels>);
 
@@ -288,6 +291,8 @@ pub struct TextInput {
     /// clipboard (`FieldTagMimeProcessor`); the cell says whether custom emoji
     /// need Premium there.
     rich_paste: Option<Rc<std::cell::Cell<bool>>>,
+    /// Pasted files and pictures are told as [`PasteFiles`].
+    takes_files: bool,
     /// The height it grows to before scrolling (logical px; `None`: the
     /// message field's).
     max_height: Option<f32>,
@@ -323,6 +328,7 @@ impl EventEmitter<Submit> for TextInput {}
 impl EventEmitter<SubmitEmpty> for TextInput {}
 impl EventEmitter<FieldMenu> for TextInput {}
 impl EventEmitter<EmptyArrow> for TextInput {}
+impl EventEmitter<PasteFiles> for TextInput {}
 
 /// `kColdSpellcheckingTimeout`: a word being typed is checked after a pause.
 const SPELLING_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -563,6 +569,7 @@ impl TextInput {
             replaced: Vec::new(),
             suggest: None,
             rich_paste: None,
+            takes_files: false,
             max_height: None,
             spelling: None,
         }
@@ -1620,8 +1627,23 @@ impl TextInput {
         window.show_character_palette();
     }
 
+    /// The field takes files and pictures too.
+    pub fn take_files(&mut self) {
+        self.takes_files = true;
+    }
+
+    /// `canSendFiles`: files and pictures go before the text beside them.
+    fn paste_files(&mut self, cx: &mut Context<Self>) -> bool {
+        let pasted = self.takes_files.then(crate::clipboard::read_files);
+        let Some(pasted) = pasted.flatten() else {
+            return false;
+        };
+        cx.emit(PasteFiles(pasted));
+        true
+    }
+
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if self.paste_tagged(cx) {
+        if self.paste_files(cx) || self.paste_tagged(cx) {
             return;
         }
         self.paste_plain(&PastePlain, window, cx);
@@ -1718,7 +1740,7 @@ impl TextInput {
     }
 
     pub fn paste_text(&mut self, cx: &mut Context<Self>) {
-        if self.paste_tagged(cx) {
+        if self.paste_files(cx) || self.paste_tagged(cx) {
             return;
         }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {

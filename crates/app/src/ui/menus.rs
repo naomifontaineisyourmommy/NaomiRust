@@ -595,7 +595,7 @@ impl MainView {
         let marks = chat.map(|c| self.marks_of(c, item)).unwrap_or_default();
         let can_edit = self.can_edit(key.0, item);
         // `canPin`: private chats, the groups and channels we manage.
-        let can_pin = item.service.is_none() && chat.is_some_and(Self::can_pin);
+        let can_pin = item.id > 0 && item.service.is_none() && chat.is_some_and(Self::can_pin);
         let selection = self.text_selection_range(key);
         let upon_selected = match (&selection, hit) {
             (Some(s), Some(h)) => s.start <= h.index && h.index <= s.end,
@@ -695,7 +695,8 @@ impl MainView {
                 MenuAction::Message(MessageAct::Forward(key.1)),
             ));
         }
-        if marks.can_delete {
+        self.local_copy_entries(key.0, key.1, &mut e);
+        if item.id > 0 && marks.can_delete {
             e.push(Entry::action(
                 "Delete",
                 Icon::MenuDelete,

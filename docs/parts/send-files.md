@@ -43,6 +43,25 @@
   the demo's process, so the guard lets it): first `text` the folder and Enter, then the names,
   `"a.jpg" "b.jpg"`, and Enter. The dialog's line takes 260 characters and starts in Documents
   every time. A file over 2 GB is made sparse (`fsutil sparse setflag`, then truncated).
+- Dragged files (`send_files/drop.rs`): GPUI shows them as an active drag of `ExternalPaths`
+  (`CF_HDROP` only). `follow_files` hangs on the chat's column and on the box, `render_drop_areas`
+  draws over them. GPUI paints nothing when the files leave the window: a canvas listens to
+  `FileDropEvent`.
+- Pasting: `TextInput::take_files` and `PasteFiles`; `clipboard::read_files` reads `CF_HDROP`, "PNG"
+  and `CF_DIB` itself, GPUI joins the files' names without separators and knows no bitmaps.
+- The album (`send_files/album.rs`): files change places in `drop_dragged`; whatever changes the files
+  or the way must call `SendBox::cancel_drag`, the places are kept by index.
+- A spoiler's picture is made of 32 px of the preview (`album::blurred`). For the local copy it
+  lies in `MediaUi::blurred` under the key of an inline thumbnail (`blur_ours`).
+- A copy that was not sent stays (`Echo::failed`) with the clock, as in tdesktop, and keeps its place
+  by its date; "Delete" drops it here only (ids below zero never go to the server).
+- Another account shown: the view is made anew, so `keep_uploads` gives the copies to `Accounts`,
+  which applies the updates to them (`KeptUploads::apply`) until `restore_uploads`. New state of an
+  upload belongs into `UploadState` and there.
+- `Answer::Active` tells `Accounts` that something is uploaded: quitting and logging out ask
+  (`ask_stop_uploads`). The tray's "Quit" comes back through `Accounts::quit`.
+- In the demo a file called `fail...` isn't sent. Dropping is checked with a small window of another
+  process that never takes the focus and starts `DoDragDrop` when it is pressed.
 - The box moves when its content changes: take the next click's place from a fresh shot.
 
 ## Решения
@@ -57,3 +76,6 @@
   вместе с файлами, а закрытое окно или сбой ничего не теряют (tdesktop забирает текст сразу).
 - 02.01.2027. Копии файлов в ленте узнают свои сообщения по `random_id` из ответа сервера, а не по
   тексту, как у обычных сообщений: одинаковых файлов без подписи может быть много.
+- 02.01.2027. Неотправленный файл остаётся в ленте с часами и удаляется из меню, как в оригинале;
+  подпись остаётся при нём и в поле не возвращается.
+- 02.01.2027. Папка, перетащенная в чат, отправляется файлами: области «архивом» нет, пока нет архивов.

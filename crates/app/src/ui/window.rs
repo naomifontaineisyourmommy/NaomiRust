@@ -29,7 +29,7 @@ impl MainView {
         self.trim_userpics(window);
         crate::video::drop_replaced(window);
         self.record_tick(window, cx);
-        self.player_tick();
+        self.player_tick(window, cx);
         self.trim_text_cache();
         crate::vector::begin_frame(window);
         self.flush_media(window);
@@ -455,11 +455,12 @@ impl MainView {
         let day = {
             // Under the header and the pinned bar: the background stays
             // where it is when the bar comes or goes.
-            let top = if self.selected.is_some() {
-                TOP_BAR_HEIGHT + self.pinned_bar_height()
-            } else {
-                0.
-            };
+            let top = self.player_bar_height()
+                + if self.selected.is_some() {
+                    TOP_BAR_HEIGHT + self.pinned_bar_height()
+                } else {
+                    0.
+                };
             self.chat_background(top, window, cx)
                 .or_else(|| self.day_background(top, window, cx))
         };
@@ -568,7 +569,9 @@ impl MainView {
                     .children(to_down)
                     .children(self.render_unread_reactions_button(down_shown, window, cx))
                     .children(self.render_bot_commands(window, cx));
-                let chat_h = f32::from(window.viewport_size().height) - lg(TITLE_HEIGHT);
+                let chat_h = f32::from(window.viewport_size().height)
+                    - lg(TITLE_HEIGHT)
+                    - lg(self.player_bar_height());
                 let feed = feed.children(self.render_emoji_panel(chat_h, window, cx));
                 let placeholder = self.field_placeholder();
                 self.input
@@ -677,7 +680,8 @@ impl MainView {
                     // `VoiceRecordBar` spans the whole width under the raised
                     // send button: while listening the button sends.
                     .children(send_button);
-                let live = div()
+                let live = Self::follow_files(div(), false, cx)
+                    .relative()
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
@@ -716,13 +720,16 @@ impl MainView {
                                     .children(reply_keyboard)
                                     .into_any_element()
                             }),
-                    );
+                    )
+                    .children(self.render_drop_areas(false, window, cx));
                 self.with_slide(live, border, window, cx)
             }
         };
+        // The player's bar: over the chat, in one column over everything.
+        let player_bar = self.render_player_bar(self.chat_width(window), window, cx);
         // One column: the list or the chat, or both while one slides over the other.
         let main_columns: Vec<AnyElement> = if one_column {
-            match self.column_slide {
+            let columns = match self.column_slide {
                 Some(slide) => {
                     let over = div().size_full().flex().child(right);
                     let width = f32::from(window.viewport_size().width) - self.filters_width();
@@ -739,10 +746,18 @@ impl MainView {
                 }
                 None if self.selected.is_some() => vec![right.into_any_element()],
                 None => vec![left.into_any_element()],
-            }
+            };
+            let columns = div()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .flex()
+                .children(columns);
+            vec![self.under_player(player_bar, columns.into_any_element())]
         } else {
             let body_h = f32::from(window.viewport_size().height) - lg(TITLE_HEIGHT);
-            let mut columns = vec![left.into_any_element(), right.into_any_element()];
+            let right = self.under_player(player_bar, right.into_any_element());
+            let mut columns = vec![left.into_any_element(), right];
             if let Some(section) = self.render_emoji_section(body_h, window, cx) {
                 columns.push(section);
             }
@@ -927,6 +942,7 @@ impl MainView {
             .child(body)
             .children(self.render_chat_switch(window, cx))
             .children(flight_el)
+            .children(self.render_player_drops(window, cx))
             .children(self.render_dissolve())
             .children(layers)
             .child(painted_end)

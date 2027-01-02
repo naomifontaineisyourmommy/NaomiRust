@@ -1,4 +1,4 @@
-//! What the player asks for: the voice messages after one the window hasn't loaded.
+//! What the player asks for: the songs and voice messages the window hasn't loaded.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,8 +10,9 @@ use tdr_data::tdr_storage::PeerKey;
 use tokio::sync::mpsc;
 
 use super::{Command, MessageItem, Sync, Update, demo_document, message_items};
+use crate::player::{Kind, Side};
 
-/// The place in a row of voice messages: a chat, its thread, the message played.
+/// A place in a row of songs or voice messages: a chat, its thread, a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Place {
     pub peer: PeerKey,
@@ -19,18 +20,35 @@ pub struct Place {
     pub id: i32,
 }
 
+/// A page of a row, on one side of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Page {
+    pub place: Place,
+    pub kind: Kind,
+    pub side: Side,
+}
+
+impl Page {
+    fn has(&self, item: &MessageItem) -> bool {
+        match self.side {
+            Side::Older => item.id < self.place.id,
+            Side::Newer => item.id > self.place.id,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Request {
-    /// The voice messages after this one (`refreshPlaylist`).
-    Next(Place),
-    /// They came (the data loop's own).
-    Found(Place, Arc<FoundMessages>),
+    /// More of the row (`validatePlaylist`).
+    More(Page),
+    /// It came (the data loop's own).
+    Found(Page, Arc<FoundMessages>),
 }
 
 #[derive(Debug, Clone)]
 pub enum Answer {
-    /// Older ones first; empty at the end of the row, or when the server failed.
-    Next(Place, Vec<MessageItem>),
+    /// Empty at the end of the row, or when the server failed.
+    More(Page, Vec<MessageItem>),
 }
 
 pub(super) fn handle(
@@ -41,30 +59,37 @@ pub(super) fn handle(
     tx: &mpsc::UnboundedSender<Update>,
 ) -> anyhow::Result<()> {
     match request {
-        Request::Next(place) => {
+        Request::More(page) => {
+            let place = page.place;
             let Some(input) = sync.input_peer(place.peer) else {
-                let _ = tx.send(Update::Player(Answer::Next(place, Vec::new())));
+                let _ = tx.send(Update::Player(Answer::More(page, Vec::new())));
                 return Ok(());
             };
             let (client, commands) = (client.clone(), commands.clone());
             tokio::spawn(async move {
-                let (filter, at) = (MediaFilter::RoundVoice, PageAt::Newer(place.id));
+                let filter = match page.kind {
+                    Kind::Song => MediaFilter::Music,
+                    Kind::Voice => MediaFilter::RoundVoice,
+                };
+                let at = match page.side {
+                    Side::Older => PageAt::Older(place.id),
+                    Side::Newer => PageAt::Newer(place.id),
+                };
                 let found =
                     tdr_data::profile::media(&client, input, place.root, filter, "", at).await;
                 let found = found.unwrap_or_else(|e| {
-                    tracing::debug!("next voice messages: {e}");
+                    tracing::debug!("more to play: {e}");
                     FoundMessages::default()
                 });
-                let found = Request::Found(place, Arc::new(found));
+                let found = Request::Found(page, Arc::new(found));
                 let _ = commands.send(Command::Player(found));
             });
         }
-        Request::Found(place, found) => {
+        Request::Found(page, found) => {
             sync.store_peers(&found.peers)?;
-            let mut list = message_items(sync.store(), place.peer, &found.rows);
-            list.retain(|m| m.id > place.id);
-            list.sort_by_key(|m| m.id);
-            let _ = tx.send(Update::Player(Answer::Next(place, list)));
+            let mut list = message_items(sync.store(), page.place.peer, &found.rows);
+            list.retain(|m| page.has(m));
+            let _ = tx.send(Update::Player(Answer::More(page, list)));
         }
     }
     Ok(())
@@ -75,10 +100,10 @@ pub(super) fn demo(
     sent: &HashMap<PeerKey, Vec<MessageItem>>,
     tx: &mpsc::UnboundedSender<Update>,
 ) {
-    if let Request::Next(place) = request {
-        let all = sent.get(&place.peer).into_iter().flatten();
-        let list = all.filter(|m| m.id > place.id).cloned().collect();
-        let _ = tx.send(Update::Player(Answer::Next(place, list)));
+    if let Request::More(page) = request {
+        let all = sent.get(&page.place.peer).into_iter().flatten();
+        let list = all.filter(|m| page.has(m)).cloned().collect();
+        let _ = tx.send(Update::Player(Answer::More(page, list)));
     }
 }
 
@@ -117,7 +142,50 @@ pub(super) fn demo_unread(out: bool, doc: &DocRef) -> bool {
     !out && VOICES.iter().any(|v| v.0 == doc.id)
 }
 
-/// The sound of a demo's voice message: a soft tone coming and going every second.
+/// The demo's songs: in Daniel's chat, and those of Alice's profile.
+fn demo_song(id: i64) -> Option<f64> {
+    Some(match id {
+        532 => 248.,
+        560..=569 => 99. + (id - 560) as f64 * 10.,
+        7_700..=7_709 => 184. + 17. * (id - 7_700) as f64,
+        // (In the list of a chat's music made for the player.)
+        id => SONGS.iter().find(|s| s.0 == id)?.3,
+    })
+}
+
+/// More songs of Daniel's chat: performer, title, seconds.
+const SONGS: [(i64, &str, &str, f64); 7] = [
+    (9_421, "The Demos", "Morning Ferry", 7.),
+    (9_422, "The Demos", "Second Wind", 205.),
+    (9_423, "Night Train", "Harbour Lights", 231.),
+    (
+        9_424,
+        "Night Train",
+        "A Song with a Name Too Long for the Player's Bar",
+        187.,
+    ),
+    (9_425, "Paper Boats", "Slow River", 312.),
+    (9_426, "Paper Boats", "An Hour by the Sea", 3_725.),
+    (9_427, "", "Untitled", 64.),
+];
+
+pub(super) fn demo_songs() -> impl Iterator<Item = DocRef> {
+    SONGS
+        .into_iter()
+        .map(|(id, performer, title, duration)| DocRef {
+            id,
+            kind: DocKind::Audio,
+            duration,
+            size: (duration * 32_000.) as i64,
+            mime: "audio/mpeg".into(),
+            name: format!("{title}.mp3"),
+            performer: performer.into(),
+            title: title.into(),
+            ..demo_document()
+        })
+}
+
+/// The sound of a demo's voice message or song: a soft tone coming and going every second.
 pub(super) fn demo_file(loc: &FileLoc) -> Option<Arc<crate::stream::StreamFile>> {
     const RATE: u32 = 8_000;
     let FileLoc::Demo { id, w: 0, .. } = loc else {
@@ -125,7 +193,7 @@ pub(super) fn demo_file(loc: &FileLoc) -> Option<Arc<crate::stream::StreamFile>>
     };
     let seconds = match *id {
         533 => 12.,
-        id => VOICES.iter().find(|v| v.0 == id)?.2,
+        id => (VOICES.iter().find(|v| v.0 == id).map(|v| v.2)).or_else(|| demo_song(id))?,
     };
     let count = (seconds * f64::from(RATE)) as u32;
     let mut wav = Vec::with_capacity(44 + count as usize * 2);

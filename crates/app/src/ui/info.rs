@@ -1073,7 +1073,7 @@ impl MainView {
                 offset,
                 list,
                 total,
-            } => self.music_came(peer, offset, list, total),
+            } => self.music_came(peer, offset, list, total, cx),
             Answer::Bought(item, info) => self.bought_came(item, info, cx),
             Answer::TonConfig(config) => self.info.ton = config,
             Answer::Media {

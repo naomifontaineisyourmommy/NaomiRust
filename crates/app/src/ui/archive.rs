@@ -412,9 +412,13 @@ impl MainView {
                 |this, window, _| {
                     // Its top right at the button's bottom right.
                     let x = this.dialogs_right(window);
+                    let mut top = lg(super::TITLE_HEIGHT);
+                    if this.one_column() {
+                        top += lg(this.player_bar_height());
+                    }
                     let at = gpui::point(
                         gpui::px(x),
-                        gpui::px(lg(super::TITLE_HEIGHT) + lg(super::TOP_BAR_HEIGHT) - lg(8.)),
+                        gpui::px(top + lg(super::TOP_BAR_HEIGHT) - lg(8.)),
                     );
                     this.open_archive_menu(at, ArchiveMenu::TopBar);
                 },

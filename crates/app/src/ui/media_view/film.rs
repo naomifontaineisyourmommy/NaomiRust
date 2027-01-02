@@ -51,6 +51,8 @@ pub struct Shower<'a> {
     pub speed: f64,
     /// The window's larger side, device pixels.
     pub side: f32,
+    /// It and the music or a voice message pause each other.
+    pub exclusive: bool,
 }
 
 /// When to look at it again.
@@ -191,7 +193,7 @@ impl Film {
             }
             let side = side.min(by.side.max(MOVIE_SIDE) as u32);
             let length = Duration::from_secs_f64(doc.duration.max(0.));
-            let mut movie = Movie::start(file, length, side, self.from);
+            let mut movie = Movie::start(file, length, side, self.from, by.exclusive);
             movie.set_volume(f64::from(by.volume));
             movie.set_speed(by.speed);
             if self.paused {
@@ -199,6 +201,9 @@ impl Film {
             }
             Play::Movie(movie)
         });
+        if let Play::Movie(movie) = play {
+            movie.set_exclusive(by.exclusive);
+        }
         let (next, old) = play.advance();
         dropped.extend(old);
         if play.shown().is_some() {
