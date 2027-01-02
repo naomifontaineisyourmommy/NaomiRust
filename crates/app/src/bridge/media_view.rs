@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use gpui::RenderImage;
 use tdr_api::Client;
-use tdr_data::media::{FileLoc, MediaView};
-use tdr_data::media_view::{self, Kind, Slice};
+use tdr_data::media::{DocKind, FileLoc, MediaView};
+use tdr_data::media_view::{self, Kind, Portrait, Portraits, Slice};
 use tdr_data::profile;
-use tdr_data::tdr_storage::{PeerKey, Storage};
+use tdr_data::tdr_storage::{PeerKey, PeerKind, Storage};
 use tokio::sync::mpsc;
 use tracing::debug;
 
@@ -25,15 +25,30 @@ pub enum Request {
         kind: Kind,
         id: i32,
     },
+    /// The profile photos after the `known` newest ones; of a group or a channel, those
+    /// before the message `before`.
+    Portraits {
+        peer: PeerKey,
+        known: usize,
+        before: i32,
+    },
     /// A picture at its full size (the chat's are decoded smaller).
     Picture(FileLoc, Option<(PeerKey, i32)>),
 }
 
 #[derive(Debug)]
-pub struct Got {
-    peer: PeerKey,
-    id: i32,
-    found: Option<Slice>,
+pub enum Got {
+    Around {
+        peer: PeerKey,
+        kind: Kind,
+        id: i32,
+        found: Option<Slice>,
+    },
+    Portraits {
+        peer: PeerKey,
+        known: usize,
+        found: Option<Portraits>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +56,7 @@ pub enum Answer {
     /// The oldest first; `first`: the place of the first one among `total`.
     Around {
         peer: PeerKey,
+        kind: Kind,
         id: i32,
         list: Vec<Arc<MessageItem>>,
         first: Option<usize>,
@@ -48,6 +64,13 @@ pub enum Answer {
     },
     /// Nothing came for this message.
     NotFound { peer: PeerKey, id: i32 },
+    /// The newest first, after the `known` ones.
+    Portraits {
+        peer: PeerKey,
+        known: usize,
+        list: Vec<Portrait>,
+        total: usize,
+    },
     Picture {
         key: String,
         image: Arc<RenderImage>,
@@ -61,31 +84,69 @@ pub fn run(
     store: &Storage,
     client: Client,
 ) -> impl std::future::Future<Output = Option<Got>> + Send + 'static {
-    let input = match &request {
-        Request::Around { peer, .. } => profile::input_peer(store, *peer),
-        Request::Picture(..) => None,
+    let (input, user) = match &request {
+        Request::Around { peer, .. } | Request::Portraits { peer, .. } => (
+            profile::input_peer(store, *peer),
+            profile::input_user_in(store, *peer),
+        ),
+        Request::Picture(..) => (None, None),
     };
     async move {
-        let Request::Around {
-            peer,
-            topic,
-            kind,
-            id,
-        } = request
-        else {
-            return None;
-        };
-        let found = media_view::around(&client, input?, topic, kind, id)
-            .await
-            .map_err(|e| debug!("media viewer: {e}"))
-            .ok();
-        Some(Got { peer, id, found })
+        match request {
+            Request::Around {
+                peer,
+                topic,
+                kind,
+                id,
+            } => {
+                let found = media_view::around(&client, input?, topic, kind, id)
+                    .await
+                    .map_err(|e| debug!("media viewer: {e}"))
+                    .ok();
+                Some(Got::Around {
+                    peer,
+                    kind,
+                    id,
+                    found,
+                })
+            }
+            Request::Portraits {
+                peer,
+                known,
+                before,
+            } => {
+                let found = match user {
+                    Some(user) => media_view::user_photos(&client, user, known as i32).await,
+                    None => media_view::chat_photos(&client, input?, before).await,
+                };
+                let found = found.map_err(|e| debug!("profile photos: {e}")).ok();
+                Some(Got::Portraits { peer, known, found })
+            }
+            Request::Picture(..) => None,
+        }
     }
 }
 
 /// What came, and the people it names.
 pub fn answer(got: Got, store: &Storage) -> (Answer, Vec<tdr_data::tdr_storage::PeerRow>) {
-    let Got { peer, id, found } = got;
+    let (peer, kind, id, found) = match got {
+        Got::Around {
+            peer,
+            kind,
+            id,
+            found,
+        } => (peer, kind, id, found),
+        Got::Portraits { peer, known, found } => {
+            let Portraits { list, total } = found.unwrap_or_default();
+            let answer = Answer::Portraits {
+                peer,
+                known,
+                list,
+                total,
+            };
+            return (answer, Vec::new());
+        }
+    };
     let Some(mut found) = found else {
         return (Answer::NotFound { peer, id }, Vec::new());
     };
@@ -98,6 +159,7 @@ pub fn answer(got: Got, store: &Storage) -> (Answer, Vec<tdr_data::tdr_storage::
         .collect();
     let answer = Answer::Around {
         peer,
+        kind,
         id,
         list,
         first,
@@ -169,20 +231,39 @@ fn demo_older(history: &[MessageItem]) -> Vec<Arc<MessageItem>> {
         .collect()
 }
 
+/// The demo's profile photos: eight of a person, three of a group or a channel.
+pub fn demo_portraits(peer: PeerKey) -> Vec<Portrait> {
+    let user = peer.kind == PeerKind::User;
+    let count = if user { 8 } else { 3 };
+    let morning = demo_morning();
+    (0..count)
+        .map(|k| Portrait {
+            photo: super::demo::demo_photo(9500 + peer.id % 100 * 10 + i64::from(k), 640, 640),
+            date: morning - k * 9 * 86_400,
+            id: if user { 0 } else { 900 - k },
+        })
+        .collect()
+}
+
 /// The demo's answers: the chat's photos and older ones.
 pub fn demo(request: Request, tx: &mpsc::UnboundedSender<Update>) {
     let answer = match request {
         Request::Around { peer, id, kind, .. } => {
             let history = super::demo::demo_media_history(demo_morning());
-            let mut all = demo_older(&history);
+            let mut all = match kind {
+                Kind::Gif => Vec::new(),
+                Kind::Photo | Kind::PhotoVideo => demo_older(&history),
+            };
             all.extend(
                 history
                     .iter()
                     .filter(|m| match m.media_view.as_deref() {
-                        Some(MediaView::Photo { .. }) => true,
-                        Some(MediaView::Document { doc, .. }) => {
-                            kind == Kind::PhotoVideo && doc.kind == tdr_data::media::DocKind::Video
-                        }
+                        Some(MediaView::Photo { .. }) => kind != Kind::Gif,
+                        Some(MediaView::Document { doc, .. }) => match kind {
+                            Kind::Photo => false,
+                            Kind::PhotoVideo => doc.kind == DocKind::Video,
+                            Kind::Gif => doc.kind == DocKind::Gif,
+                        },
                         _ => false,
                     })
                     .cloned()
@@ -196,10 +277,29 @@ pub fn demo(request: Request, tx: &mpsc::UnboundedSender<Update>) {
             let list = all[from..(at + half).min(total)].to_vec();
             Answer::Around {
                 peer,
+                kind,
                 id,
                 first: Some(from),
                 total,
                 list,
+            }
+        }
+        Request::Portraits {
+            peer,
+            known,
+            before,
+        } => {
+            let all = demo_portraits(peer);
+            let from = match peer.kind {
+                PeerKind::User => known,
+                _ if before == 0 => 0,
+                _ => (all.iter().position(|p| p.id < before)).unwrap_or(all.len()),
+            };
+            Answer::Portraits {
+                peer,
+                known,
+                total: all.len(),
+                list: all.into_iter().skip(from).take(5).collect(),
             }
         }
         Request::Picture(loc, _) => {

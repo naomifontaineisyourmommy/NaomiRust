@@ -12,11 +12,13 @@ use gpui::{
     Window, WindowControlArea, canvas, div, point, prelude::*, size,
 };
 use resvg::tiny_skia;
-use tdr_data::tdr_storage::PeerKey;
+use tdr_data::describe::PeerKind as ChatKind;
+use tdr_data::tdr_storage::{PeerKey, PeerKind};
 use tdr_theme::{Color, Palette};
 
 use super::geometry::{Geometry, Shown};
 use super::{Item, Over, RING_AFTER, TITLE_HEIGHT, TOAST_MS, Turned, Viewer, items, thumbs};
+use crate::bridge::Command;
 use crate::icons::{self, Icon};
 use crate::one_line::one_line;
 use crate::popup_menu::{MenuAction, MenuColors, MenuEvent};
@@ -40,6 +42,8 @@ const TITLE_BUTTON: f32 = 44.;
 const CAPTION_PADDING: (f32, f32) = (11., 6.);
 const CAPTION_MARGIN: f32 = 11.;
 const CAPTION_RADIUS: f32 = 6.;
+/// A GIF is decoded at most this big (`kMaxDisplayImageSize`).
+const FILM_SIDE_MAX: i32 = 4096;
 /// `radialSize`, `radialLine`.
 const RING: (f32, f32) = (50., 3.);
 
@@ -78,6 +82,8 @@ struct Footer {
     header: String,
     name: String,
     date: String,
+    /// Where the date stands.
+    date_left: f32,
 }
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
@@ -157,18 +163,28 @@ impl Viewer {
     /// inline thumbnail.
     fn best(&mut self, item: &Item, cx: &gpui::App) -> Option<(Arc<RenderImage>, (u32, u32))> {
         let key = item.file()?.key();
+        if let Some(film) = self.film.as_ref().filter(|f| f.key == key)
+            && let Some(frame) = film.player.as_ref().and_then(|p| p.shown())
+        {
+            return Some(frame);
+        }
         if let Some(p) = self.pictures.get(&key) {
             return Some((p.image.clone(), p.size));
         }
-        let chat = (self.main.upgrade()).and_then(|m| m.read(cx).chat_picture(&key));
+        // A GIF's thumbnail, the chat's or the list's.
+        let key = match item.film() {
+            Some(doc) => doc.thumb().map(|t| doc.thumb_file(t).key()),
+            None => Some(key),
+        };
+        let chat = (self.main.upgrade().zip(key)).and_then(|(m, k)| m.read(cx).chat_picture(&k));
         if chat.is_some() {
             return chat;
         }
         let blurred = self
             .blurred
-            .entry(item.photo.id)
+            .entry(item.media_id())
             .or_insert_with(|| {
-                let bytes = item.photo.stripped.as_deref()?;
+                let bytes = item.stripped()?;
                 let jpeg = tdr_data::media::expand_inline_bytes(bytes)?;
                 let small = image::load_from_memory(&jpeg).ok()?.to_rgba8();
                 Some(crate::ui::media::blur_rgba(small, true))
@@ -176,6 +192,54 @@ impl Viewer {
             .clone()?;
         let size = blurred.size(0);
         Some((blurred, (size.width.0 as u32, size.height.0 as u32)))
+    }
+
+    /// Plays the GIF: asks for its file once, then goes on with its frames.
+    fn play_film(&mut self, item: &Item, window: &Window, cx: &mut Context<Self>) {
+        let (Some(doc), Some(film)) = (item.film(), &mut self.film) else {
+            return;
+        };
+        if film.file.is_none() {
+            // The chat may have it already.
+            film.file = (self.main.upgrade()).and_then(|m| m.read(cx).playing_file(&film.key));
+        }
+        let Some(file) = film.file.clone() else {
+            if !std::mem::replace(&mut film.asked, true) {
+                let _ = self.commands.send(Command::StreamVideo {
+                    loc: doc.file(),
+                    origin: Some((item.peer, item.id)),
+                    size: doc.size.max(0) as usize,
+                });
+            }
+            self.tick_in(33, cx);
+            return;
+        };
+        let side = doc.w.max(doc.h).clamp(2, FILM_SIDE_MAX) as u32;
+        let player = (film.player).get_or_insert_with(|| crate::video::Player::start(file, side));
+        let (next, old) = player.advance(false);
+        self.dropped.extend(old);
+        match next {
+            Some(wait) if wait.as_millis() <= 16 => window.request_animation_frame(),
+            Some(wait) => self.tick_in(wait.as_millis() as u64, cx),
+            None => {}
+        }
+    }
+
+    /// The ring over what is on its way: how much of it came, and whether it shows.
+    fn loading(&self, item: &Item, key: &str) -> Option<f32> {
+        let total = item.bytes().max(1) as f32;
+        if let Some(film) = self.film.as_ref().filter(|f| f.key == key) {
+            let waits = match &film.player {
+                Some(player) => {
+                    !player.failed() && (player.shown().is_none() || player.buffering())
+                }
+                None => !self.failed.contains(key),
+            };
+            let loaded = film.file.as_ref().map_or(0, |f| f.loaded());
+            return waits.then_some(loaded as f32 / total);
+        }
+        let loaded = self.progress.get(key).copied().unwrap_or(0) as f32;
+        (self.wanted.contains(key)).then_some(loaded / total)
     }
 
     /// The picture turned and mirrored as it is looked at.
@@ -223,27 +287,60 @@ impl Viewer {
 
     fn footer(&mut self, cx: &gpui::App) -> Option<Footer> {
         let item = self.current()?.clone();
-        let message = &item.message;
         if self.from.is_none() {
-            // `originalSender`.
-            self.from = Some(match &message.forwarded {
-                Some(f) => (f.name.clone(), f.author.as_ref().and_then(|a| a.key)),
-                None => {
-                    let name = (self.main.upgrade())
-                        .map(|m| m.read(cx).message_author_name(item.peer, message, cx));
-                    let key: Option<PeerKey> = message.author.key;
-                    (name.unwrap_or_default(), key)
+            let main = self.main.upgrade();
+            // `originalSender`; a user's name over their photos, none over a chat's.
+            self.from = Some(match &item.message {
+                Some(message) => match &message.forwarded {
+                    Some(f) => (f.name.clone(), f.author.as_ref().and_then(|a| a.key)),
+                    None => {
+                        let name =
+                            main.map(|m| m.read(cx).message_author_name(item.peer, message, cx));
+                        let key: Option<PeerKey> = message.author.key;
+                        (name.unwrap_or_default(), key)
+                    }
+                },
+                None if item.peer.kind == PeerKind::User => {
+                    let name = main.and_then(|m| {
+                        m.read(cx)
+                            .person_item(item.peer, cx)
+                            .map(|i| i.name.clone())
+                    });
+                    (name.unwrap_or_default(), Some(item.peer))
                 }
+                None => Default::default(),
             });
         }
-        let header = match self.number() {
-            Some((n, total)) => format!("Photo {n} of {total}"),
-            None => "Single Photo".to_string(),
+        // `updateHeader`.
+        let file = item.film().map(|doc| match doc.name.as_str() {
+            "" => "File".to_string(),
+            name => name.to_string(),
+        });
+        let header = match (self.number(), file) {
+            (Some((n, total)), Some(file)) => format!("{file} {n} of {total}"),
+            (Some((n, total)), None) => format!("Photo {n} of {total}"),
+            (None, Some(file)) => file,
+            (None, None) if item.message.is_some() => "Single Photo".to_string(),
+            (None, None) if item.peer.kind == PeerKind::User => "Profile Photo".to_string(),
+            (None, None) => {
+                let main = self.main.upgrade();
+                let chat = main.and_then(|m| m.read(cx).chat_item(item.peer).cloned());
+                match chat {
+                    Some(c) if c.extra.community.is_some() => "Community Photo",
+                    Some(c) if c.kind == ChatKind::Channel => "Channel Photo",
+                    _ => "Group Photo",
+                }
+                .to_string()
+            }
         };
         Some(Footer {
             header,
             name: self.from.as_ref().map(|f| f.0.clone()).unwrap_or_default(),
-            date: crate::ui::media_list::date_time(message.date),
+            date: match item.date {
+                0 => String::new(),
+                date => crate::ui::media_list::date_time(date),
+            },
+            date_left: 0.,
         })
     }
 
@@ -258,7 +355,7 @@ impl Viewer {
     fn place_controls(
         &mut self,
         (w, h): (f32, f32),
-        footer: Option<&Footer>,
+        footer: Option<&mut Footer>,
         window: &Window,
     ) -> [f32; 3] {
         let mut places = Vec::new();
@@ -287,7 +384,7 @@ impl Viewer {
             let name = text_width(window, &f.name, 13., FontWeight::NORMAL).min(most);
             let date = text_width(window, &f.date, 13., FontWeight::NORMAL);
             widths = [header, name, date];
-            if self.feed.is_some() {
+            if self.has_overview() {
                 places.push((Over::Header, rect(left, h - lg(HEADER_TOP), header, line)));
             }
             let top = h - lg(TEXT_TOP);
@@ -300,7 +397,10 @@ impl Viewer {
                     + 2. * lg(TEXT_SKIP)
                     + text_width(window, "\u{2022}", 13., FontWeight::NORMAL);
             }
-            places.push((Over::Date, rect(x, top, date, line)));
+            f.date_left = x;
+            if self.current().is_some_and(|i| i.id > 0) {
+                places.push((Over::Date, rect(x, top, date, line)));
+            }
         }
         let nav = lg(NAV_WIDTH);
         let (top, height) = (lg(HEADER_TOP), (h - 2. * lg(HEADER_TOP)).max(0.));
@@ -456,27 +556,21 @@ impl Viewer {
             h - lg(HEADER_TOP),
             header,
             Over::Header,
-            self.feed.is_some(),
+            self.has_overview(),
         )];
-        let mut x = left;
         if name > 0. {
             let known = self.places.of(Over::Name).is_some();
-            out.push(line(&footer.name, x, top, name, Over::Name, known));
+            out.push(line(&footer.name, left, top, name, Over::Name, known));
         }
-        if let Some(b) = self.places.of(Over::Date) {
+        if !footer.date.is_empty() {
+            let at = footer.date_left;
             if name > 0. {
-                x += name + lg(TEXT_SKIP);
-                let width = f32::from(b.origin.x) - lg(TEXT_SKIP) - x;
+                let x = left + name + lg(TEXT_SKIP);
+                let width = at - lg(TEXT_SKIP) - x;
                 out.push(line("\u{2022}", x, top, width, Over::None, false));
             }
-            out.push(line(
-                &footer.date,
-                b.origin.x.into(),
-                top,
-                date,
-                Over::Date,
-                true,
-            ));
+            let known = self.places.of(Over::Date).is_some();
+            out.push(line(&footer.date, at, top, date, Over::Date, known));
         }
         out
     }
@@ -491,13 +585,11 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let item = self.current()?.clone();
-        if item.message.text.is_empty() {
-            return None;
-        }
+        let message = item.message.clone().filter(|m| !m.text.is_empty())?;
         let (px, py) = (lg(CAPTION_PADDING.0), lg(CAPTION_PADDING.1));
         let most = (available - 2. * px).max(1.);
         let measured = self.caption.measured.get_or_insert_with(|| {
-            let rich = crate::rich_text::prepare(&item.message.text, &item.message.entities);
+            let rich = crate::rich_text::prepare(&message.text, &message.entities);
             Rc::new(Measured::new(Rc::new(rich), window))
         });
         let width = measured.natural_width(0.).ceil().min(most);
@@ -954,6 +1046,7 @@ impl Viewer {
         let Some(key) = item.file().map(|f| f.key()) else {
             return Vec::new();
         };
+        self.play_film(&item, window, cx);
         let mut out = Vec::new();
         let rotation = self.rotation();
         let (x, y, w, h) = shown.rect;
@@ -1037,22 +1130,16 @@ impl Viewer {
                     .into_any_element(),
             );
         }
-        let loading = self.wanted.contains(&key) && self.since.elapsed() > RING_AFTER;
-        if self.wanted.contains(&key) {
+        let loading = self.loading(&item, &key);
+        if loading.is_some() {
             self.tick_in(33, cx);
         }
         if let Some(old) = self.ring.take() {
             self.dropped.push(old);
         }
-        if loading {
-            let total = item.photo.large().map_or(0, |s| s.size).max(1) as f32;
-            let loaded = self.progress.get(&key).copied().unwrap_or(0) as f32;
+        if let Some(loaded) = loading.filter(|_| self.since.elapsed() > RING_AFTER) {
             let side = lg(RING.0);
-            let ring = ring_image(
-                (side * window.scale_factor()).round(),
-                loaded / total,
-                p.radial_fg,
-            );
+            let ring = ring_image((side * window.scale_factor()).round(), loaded, p.radial_fg);
             self.ring = ring.clone();
             out.push(
                 div()
@@ -1149,15 +1236,11 @@ impl Render for Viewer {
             }
             None => self.geometry = Some(Geometry::new((w, h), own, 0.)),
         }
-        let footer = self.footer(cx);
-        let widths = self.place_controls((w, h), footer.as_ref(), window);
+        let mut footer = self.footer(cx);
+        let widths = self.place_controls((w, h), footer.as_mut(), window);
         let margin = lg(CAPTION_MARGIN);
-        let right = |over| {
-            self.places
-                .of(over)
-                .map_or(0., |b: Bounds<Pixels>| f32::from(b.origin.x + b.size.width))
-        };
-        let edge = right(Over::Date).max(lg(TEXT_LEFT) + widths[0]) + margin;
+        let date_right = footer.as_ref().map_or(0., |f| f.date_left + widths[2]);
+        let edge = date_right.max(lg(TEXT_LEFT) + widths[0]) + margin;
         let available = (w - 2. * edge).max(lg(160. + 22.));
         if std::mem::take(&mut self.thumbs_stale) {
             self.update_thumbs(available);

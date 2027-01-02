@@ -21,20 +21,21 @@ use gpui::{
     TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
     WindowOptions, point, size,
 };
-use tdr_data::media::FileLoc;
-use tdr_data::media_view::Kind;
-use tdr_data::tdr_storage::PeerKey;
+use tdr_data::media::{FileLoc, PhotoRef};
+use tdr_data::media_view::{Kind, Portrait};
+use tdr_data::tdr_storage::{PeerKey, PeerKind};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::MainView;
 use crate::anim::{Simple, linear};
+use crate::bridge::Command;
 use crate::bridge::media_view::{self as data, Answer, Request};
-use crate::bridge::{Command, MessageItem};
 use crate::icons::Icon;
 use crate::popup_menu::{Entry, MenuAction, PopupMenu};
 use crate::scale::lg;
 use geometry::{Geometry, Shown};
 use items::Item;
+pub(super) use items::page_is_photo;
 use thumbs::Thumbs;
 
 /// `kPreloadCount`: neighbours loaded ahead.
@@ -123,11 +124,25 @@ pub(super) struct MediaViewUi {
     window: Option<WindowHandle<Viewer>>,
 }
 
-/// A chat whose media is paged through.
+/// Whose media is paged through.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Feed {
-    peer: PeerKey,
-    topic: Option<i32>,
+enum Feed {
+    Chat {
+        peer: PeerKey,
+        topic: Option<i32>,
+        kind: Kind,
+    },
+    /// Somebody's profile photos.
+    Portraits(PeerKey),
+}
+
+/// The GIF shown.
+struct Film {
+    key: String,
+    file: Option<Arc<crate::stream::StreamFile>>,
+    player: Option<crate::video::Player>,
+    /// The bridge was asked for it.
+    asked: bool,
 }
 
 /// What to show.
@@ -188,6 +203,7 @@ pub(super) struct Viewer {
     progress: HashMap<String, usize>,
     blurred: HashMap<i64, Option<Arc<RenderImage>>>,
     turned: Option<Turned>,
+    film: Option<Film>,
     /// Images to take out of the window's atlas.
     dropped: Vec<Arc<RenderImage>>,
 
@@ -251,10 +267,12 @@ impl MainView {
         let key = loc.key();
         let is_it = |i: &Item| i.id == origin.1 && i.file().is_some_and(|f| f.key() == key);
         let message = Arc::new(message.clone());
-        let opening = if items::chat_item(origin.0, &message).is_some() {
+        let opening = if let Some(item) = items::chat_item(origin.0, &message) {
+            let kind = item.kind();
             let items: Vec<Item> = (self.messages.iter())
                 .filter(|m| m.media_view.is_some())
                 .filter_map(|m| items::chat_item(origin.0, &Arc::new(m.clone())))
+                .filter(|i| i.kind() == kind)
                 .collect();
             let topic = (self.thread.as_ref())
                 .filter(|t| matches!(t.kind, super::threads::ThreadKind::Topic { .. }))
@@ -262,9 +280,10 @@ impl MainView {
             items.iter().position(is_it).map(|index| Opening {
                 items,
                 index,
-                feed: Some(Feed {
+                feed: Some(Feed::Chat {
                     peer: origin.0,
                     topic,
+                    kind,
                 }),
             })
         } else {
@@ -280,6 +299,66 @@ impl MainView {
         };
         self.show_media_view(opening, window, cx);
         true
+    }
+
+    /// The same for a message of a list (a profile's media, what was found): its
+    /// neighbours come from the server.
+    pub(super) fn open_found_media(
+        &mut self,
+        message: &Arc<crate::bridge::MessageItem>,
+        (peer, topic): (PeerKey, Option<i32>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(item) = items::chat_item(peer, message) else {
+            return false;
+        };
+        let kind = item.kind();
+        let opening = Opening {
+            items: vec![item],
+            index: 0,
+            feed: Some(Feed::Chat { peer, topic, kind }),
+        };
+        self.show_media_view(opening, window, cx);
+        true
+    }
+
+    /// Somebody's userpic (`SessionController::openPhoto` with a peer).
+    pub(super) fn open_portrait(
+        &mut self,
+        peer: PeerKey,
+        photo: PhotoRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let portrait = Portrait {
+            photo,
+            date: 0,
+            id: 0,
+        };
+        let opening = Opening {
+            items: vec![items::portrait_item(peer, portrait, 0)],
+            index: 0,
+            feed: Some(Feed::Portraits(peer)),
+        };
+        self.show_media_view(opening, window, cx);
+    }
+
+    /// A video asked for by the viewer, maybe by the chat too.
+    pub(super) fn media_view_stream(
+        &mut self,
+        key: &str,
+        file: &Arc<crate::stream::StreamFile>,
+        cx: &mut Context<Self>,
+    ) {
+        self.in_media_view(cx, |viewer, _| {
+            if let Some(film) = &mut viewer.film
+                && film.key == key
+                && film.file.is_none()
+            {
+                film.file = Some(file.clone());
+            }
+        });
     }
 
     fn show_media_view(&mut self, opening: Opening, window: &mut Window, cx: &mut Context<Self>) {
@@ -340,6 +419,7 @@ impl MainView {
                     progress: HashMap::new(),
                     blurred: HashMap::new(),
                     turned: None,
+                    film: None,
                     dropped: Vec::new(),
                     rotations: HashMap::new(),
                     flip: (false, false),
@@ -481,8 +561,8 @@ impl Viewer {
     fn open(&mut self, opening: Opening) {
         let same = (self.items.get(self.index))
             .zip(opening.items.get(opening.index))
-            .is_some_and(|(a, b)| a.peer == b.peer && a.key() == b.key());
-        if same {
+            .is_some_and(|(a, b)| a.peer == b.peer && a.media_id() == b.media_id());
+        if same && self.feed == opening.feed {
             return;
         }
         self.items = opening.items;
@@ -510,6 +590,27 @@ impl Viewer {
         self.thumbs_stale = true;
         self.load_pages();
         self.load_pictures();
+        self.start_film();
+    }
+
+    /// The GIF shown now plays; another one is let go.
+    fn start_film(&mut self) {
+        let key = (self.current())
+            .and_then(|i| i.film())
+            .map(|doc| doc.file().key());
+        if self.film.as_ref().map(|f| &f.key) == key.as_ref() {
+            return;
+        }
+        let shown = (self.film.take())
+            .and_then(|f| f.player)
+            .and_then(|p| p.shown());
+        self.dropped.extend(shown.map(|s| s.0));
+        self.film = key.map(|key| Film {
+            key,
+            file: None,
+            player: None,
+            asked: false,
+        });
     }
 
     fn current(&self) -> Option<&Item> {
@@ -531,7 +632,11 @@ impl Viewer {
 
     /// Asks for what is beyond the known ones once their end is near.
     fn load_pages(&mut self) {
-        let Some(feed) = self.feed else { return };
+        let (peer, topic, kind) = match self.feed {
+            Some(Feed::Chat { peer, topic, kind }) => (peer, topic, kind),
+            Some(Feed::Portraits(peer)) => return self.load_portraits(peer),
+            None => return,
+        };
         let mut ids = Vec::new();
         if self.first.is_none() {
             ids.extend(self.current().map(|i| i.id));
@@ -548,13 +653,48 @@ impl Viewer {
         for id in ids {
             if self.asked.insert(id) {
                 let _ = self.commands.send(Command::MediaView(Request::Around {
-                    peer: feed.peer,
-                    topic: feed.topic,
-                    kind: Kind::Photo,
+                    peer,
+                    topic,
+                    kind,
                     id,
                 }));
             }
         }
+    }
+
+    /// The same for profile photos: a user's end is the last one, a chat's the first.
+    fn load_portraits(&mut self, peer: PeerKey) {
+        let known = self.portraits_known();
+        let user = peer.kind == PeerKind::User;
+        let left = if user {
+            self.items.len() - self.index
+        } else {
+            self.index
+        };
+        let more = match self.first {
+            None => true,
+            Some(first) if user => first + self.items.len() < self.total && left <= PAGE_AHEAD,
+            Some(first) => first > 0 && left <= PAGE_AHEAD,
+        };
+        let known = if self.first.is_none() { 0 } else { known };
+        if more && self.asked.insert(known as i32) {
+            let before = if known == 0 {
+                0
+            } else {
+                self.items.first().map_or(0, |i| i.id)
+            };
+            let request = Request::Portraits {
+                peer,
+                known,
+                before,
+            };
+            let _ = self.commands.send(Command::MediaView(request));
+        }
+    }
+
+    /// How many came from the server (the shown one may be none of them).
+    fn portraits_known(&self) -> usize {
+        (self.items.iter()).filter(|i| i.part != usize::MAX).count()
     }
 
     /// The shown picture and its neighbours; those farther away are let go.
@@ -569,12 +709,15 @@ impl Viewer {
         let mut keep = HashSet::new();
         for i in near {
             let item = &self.items[i];
+            if item.film().is_some() {
+                continue;
+            }
             let Some(loc) = item.file() else { continue };
             let key = loc.key();
             keep.insert(key.clone());
             let have = self.pictures.get(&key).is_some_and(|p| p.full);
             if !have && !self.failed.contains(&key) && self.wanted.insert(key) {
-                let origin = Some((item.peer, item.id));
+                let origin = (item.message.is_some()).then_some((item.peer, item.id));
                 let request = Request::Picture(loc, origin);
                 let _ = self.commands.send(Command::MediaView(request));
             }
@@ -605,18 +748,45 @@ impl Viewer {
             }
             // Asked for again at the next step.
             Answer::NotFound { peer, id } => {
-                if self.feed.is_some_and(|f| f.peer == peer) {
+                if matches!(self.feed, Some(Feed::Chat { peer: p, .. }) if p == peer) {
                     self.asked.remove(&id);
                 }
             }
+            Answer::Portraits {
+                peer,
+                known,
+                list,
+                total,
+            } => {
+                if self.feed != Some(Feed::Portraits(peer)) {
+                    return;
+                }
+                if list.is_empty() {
+                    return;
+                }
+                let came = (known, list);
+                self.index = items::merge_portraits(&mut self.items, self.index, peer, came);
+                let own = self.items.len() - self.portraits_known();
+                self.total = total.max(self.items.len() - own) + own;
+                self.first = Some(if peer.kind == PeerKind::User {
+                    0
+                } else {
+                    self.total - self.items.len()
+                });
+                self.thumbs_stale = true;
+                self.load_pages();
+                self.load_pictures();
+            }
             Answer::Around {
                 peer,
+                kind,
                 id,
                 list,
                 first,
                 total,
             } => {
-                if self.feed.is_none_or(|f| f.peer != peer) {
+                let ours = |f: &Feed| matches!(f, Feed::Chat { peer: p, kind: k, .. } if (*p, *k) == (peer, kind));
+                if !self.feed.as_ref().is_some_and(ours) {
                     return;
                 }
                 // Where the message it was asked for stands among all.
@@ -655,7 +825,7 @@ impl Viewer {
 
     fn rotation(&self) -> i32 {
         self.current()
-            .and_then(|i| self.rotations.get(&i.photo.id))
+            .and_then(|i| self.rotations.get(&i.media_id()))
             .copied()
             .unwrap_or(0)
     }
@@ -681,7 +851,7 @@ impl Viewer {
     /// `playbackControlsRotate`: a quarter to the left, fitted anew.
     fn rotate(&mut self) {
         let from = self.shown();
-        let Some(id) = self.current().map(|i| i.photo.id) else {
+        let Some(id) = self.current().map(Item::media_id) else {
             return;
         };
         let rotation = (self.rotation() + 270) % 360;
@@ -914,13 +1084,32 @@ impl Viewer {
 
     // ----- Actions -----
 
-    fn full_picture(&self) -> Option<&Picture> {
+    /// The picture at its full size, or the GIF's frame.
+    fn full_picture(&self) -> Option<Arc<RenderImage>> {
+        if let Some(film) = &self.film {
+            return film.player.as_ref()?.shown().map(|s| s.0);
+        }
         let key = self.current()?.file()?.key();
-        self.pictures.get(&key).filter(|p| p.full)
+        let full = self.pictures.get(&key).filter(|p| p.full);
+        full.map(|p| p.image.clone())
     }
 
     fn can_save(&self) -> bool {
-        self.full_picture().is_some() && self.current().is_some_and(|i| !i.message.perms.noforwards)
+        let Some(item) = self.current() else {
+            return false;
+        };
+        !item.restricted() && (item.film().is_some() || self.full_picture().is_some())
+    }
+
+    /// The pictures have a page of their own in the profile (`computeOverviewType`).
+    fn has_overview(&self) -> bool {
+        matches!(
+            self.feed,
+            Some(Feed::Chat {
+                kind: Kind::Photo | Kind::PhotoVideo,
+                ..
+            })
+        )
     }
 
     /// Does something in the main window, closing the viewer first if `close`.
@@ -1008,27 +1197,31 @@ impl Viewer {
             return Vec::new();
         };
         let act = |label: &str, icon, act| Entry::action(label, icon, MenuAction::MediaView(act));
-        let message: &MessageItem = &item.message;
-        let allowed = !message.perms.noforwards;
+        let allowed = !item.restricted();
+        let message = item.message.as_ref().filter(|m| m.id > 0);
         let mut e = Vec::new();
-        if message.id > 0 {
+        if item.id > 0 {
             e.push(act("Go To Message", Icon::MenuShowInChat, ViewAct::GoTo));
         }
         if allowed && self.full_picture().is_some() {
-            e.push(act("Copy", Icon::MenuCopy, ViewAct::Copy));
+            let label = match item.film() {
+                Some(_) => "Copy Frame",
+                None => "Copy",
+            };
+            e.push(act(label, Icon::MenuCopy, ViewAct::Copy));
         }
-        if allowed && message.id > 0 {
+        if allowed && message.is_some() {
             e.push(act("Forward", Icon::MenuForward, ViewAct::Forward));
         }
-        let can_delete = (self.main.upgrade())
-            .is_some_and(|main| main.read(cx).row_can_delete(item.peer, message));
+        let can_delete = (self.main.upgrade().zip(message))
+            .is_some_and(|(main, m)| main.read(cx).row_can_delete(item.peer, m));
         if can_delete {
             e.push(act("Delete", Icon::MenuDelete, ViewAct::Delete));
         }
         if allowed {
             e.push(act("Save As...", Icon::MenuDownload, ViewAct::SaveAs));
         }
-        if self.feed.is_some() {
+        if self.has_overview() {
             e.push(act("View all photos", Icon::MenuAllMedia, ViewAct::ViewAll));
         }
         e
@@ -1039,6 +1232,8 @@ impl Viewer {
             return;
         };
         match act {
+            // (A user's photo is in no message.)
+            ViewAct::GoTo if item.id <= 0 => {}
             ViewAct::GoTo => self.leave(true, window, cx, move |main, window, cx| {
                 main.layers.hide_all();
                 main.show_message(item.peer, item.id, window, cx);
@@ -1046,15 +1241,19 @@ impl Viewer {
             }),
             ViewAct::Copy => self.copy(cx),
             ViewAct::Forward => self.leave(true, window, cx, move |main, window, cx| {
-                main.forward_items(item.peer, vec![(*item.message).clone()], window, cx);
+                if let Some(message) = &item.message {
+                    main.forward_items(item.peer, vec![(**message).clone()], window, cx);
+                }
             }),
             ViewAct::Delete => self.leave(true, window, cx, move |main, _, cx| {
-                main.delete_found_message(item.peer, &item.message, cx);
+                if let Some(message) = &item.message {
+                    main.delete_found_message(item.peer, message, cx);
+                }
                 cx.notify();
             }),
             ViewAct::SaveAs => self.save_as(&item, cx),
             ViewAct::ViewAll => {
-                if self.feed.is_some() {
+                if self.has_overview() {
                     let close = !self.place.windowed;
                     self.leave(close, window, cx, move |main, _, cx| {
                         main.show_photos_of(item.peer, cx);
@@ -1065,10 +1264,10 @@ impl Viewer {
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
-        if self.current().is_none_or(|i| i.message.perms.noforwards) {
+        if self.current().is_none_or(Item::restricted) {
             return;
         }
-        let Some(image) = self.full_picture().map(|p| p.image.clone()) else {
+        let Some(image) = self.full_picture() else {
             return;
         };
         let made = cx
@@ -1092,14 +1291,16 @@ impl Viewer {
         };
         let folder = data::folder(self.demo);
         let _ = std::fs::create_dir_all(&folder);
-        let name = crate::downloads::dated_name("photo", ".jpg", item.message.date);
+        let name = item.file_name();
+        // (A file's download shows in the main window.)
+        let film = item.film().is_some();
         let path = free_path(&folder, &name);
         let _ = self.commands.send(Command::Download {
             loc,
             origin: (item.peer, item.id),
             save_as: Some(path.clone()),
         });
-        self.saved = Some(Saved {
+        self.saved = (!film).then(|| Saved {
             since: Instant::now(),
             path,
         });
@@ -1107,13 +1308,13 @@ impl Viewer {
     }
 
     fn save_as(&mut self, item: &Item, cx: &mut Context<Self>) {
-        if item.message.perms.noforwards {
+        if item.restricted() {
             return;
         }
         let Some(loc) = item.file() else { return };
         let folder = data::folder(self.demo);
         let _ = std::fs::create_dir_all(&folder);
-        let name = crate::downloads::dated_name("photo", ".jpg", item.message.date);
+        let name = item.file_name();
         let chosen = cx.prompt_for_new_path(&folder, Some(&name));
         let origin = (item.peer, item.id);
         let commands = self.commands.clone();

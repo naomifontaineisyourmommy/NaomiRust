@@ -759,6 +759,12 @@ impl MainView {
         Some((p.image.clone(), p.size))
     }
 
+    /// The file of a video the chat plays.
+    pub(super) fn playing_file(&self, key: &str) -> Option<Arc<crate::stream::StreamFile>> {
+        let streams = self.media_ui.streams.borrow();
+        streams.get(key).map(|(file, _)| file.clone())
+    }
+
     pub(super) fn media_progress_came(&mut self, key: String, loaded: usize) {
         self.media_ui.progress.insert(key, loaded);
     }
@@ -3595,7 +3601,11 @@ impl MainView {
         }
         // The whole preview opens its link (`WebPage::_openl`): t.me links
         // and sets here, the rest in the browser.
+        // One that is only a photo opens it.
         let (url, me) = (page.url.clone(), self.me.clone());
+        let file = (page.photo.as_ref())
+            .filter(|_| super::media_view::page_is_photo(page) && page.document.is_none())
+            .and_then(|photo| photo.large().map(|s| photo.file(s)));
         div()
             .relative()
             .w(gpui::px(w))
@@ -3606,6 +3616,12 @@ impl MainView {
                     .cursor_pointer()
                     .on_click(move |_, window, cx| {
                         let _ = me.update(cx, |this, cx| {
+                            if let Some(file) = &file
+                                && let Some(peer) = this.selected
+                                && this.open_media_view(file, (peer, id), window, cx)
+                            {
+                                return;
+                            }
                             if hidden {
                                 this.open_hidden_url(&url, window, cx);
                             } else {

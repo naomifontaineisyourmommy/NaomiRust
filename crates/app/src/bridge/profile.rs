@@ -1593,6 +1593,10 @@ fn demo_view(
                 })
         },
         collectible_names: alice.then(|| "alicej".into()).into_iter().collect(),
+        photo: (super::media_view::demo_portraits(key.peer)
+            .into_iter()
+            .next())
+        .map(|p| p.photo),
         wallet: alice.then(super::gifts::demo_wallet),
         music: (alice.then(|| demo_songs(1).pop()).flatten()).map(Box::new),
         verified_by: alice.then(|| {

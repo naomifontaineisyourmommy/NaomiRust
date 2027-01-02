@@ -95,6 +95,7 @@ impl MainView {
                 cx.notify();
             }
             Update::VideoStream { key, file } => {
+                self.media_view_stream(&key, &file, cx);
                 self.video_stream_came(key, file);
                 cx.notify();
             }

@@ -542,10 +542,27 @@ pub(super) fn demo_document() -> tdr_data::media::DocRef {
     }
 }
 
+pub(super) fn demo_photo(id: i64, w: i32, h: i32) -> tdr_data::media::PhotoRef {
+    tdr_data::media::PhotoRef {
+        id,
+        access_hash: 0,
+        file_reference: Vec::new(),
+        dc_id: 0,
+        sizes: vec![tdr_data::media::SizeRef {
+            kind: "x".into(),
+            w,
+            h,
+            size: w * h / 8,
+        }],
+        stripped: None,
+        web: None,
+    }
+}
+
 pub(super) fn demo_media_history(start: i32) -> Vec<MessageItem> {
     use tdr_data::media::{
-        ContactView, DocKind, DocRef, GeoView, MediaView as V, PhotoRef, PollAnswerView, PollView,
-        SizeRef, StickerFormat, WebPageView,
+        ContactView, DocKind, DocRef, GeoView, MediaView as V, PollAnswerView, PollView, SizeRef,
+        StickerFormat, WebPageView,
     };
     let size = |kind: &str, w: i32, h: i32| SizeRef {
         kind: kind.into(),
@@ -553,15 +570,7 @@ pub(super) fn demo_media_history(start: i32) -> Vec<MessageItem> {
         h,
         size: w * h / 8,
     };
-    let photo = |id: i64, w: i32, h: i32| PhotoRef {
-        id,
-        access_hash: 0,
-        file_reference: Vec::new(),
-        dc_id: 0,
-        sizes: vec![size("x", w, h)],
-        stripped: None,
-        web: None,
-    };
+    let photo = demo_photo;
     let doc = |id: i64, kind: DocKind| DocRef {
         id,
         kind,
