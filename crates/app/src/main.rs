@@ -85,7 +85,10 @@ pub static STARTED: std::sync::LazyLock<std::time::Instant> =
     std::sync::LazyLock::new(std::time::Instant::now);
 
 pub fn data_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data")
+    static DIR: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        tdr_api::data_dir(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
+    });
+    DIR.clone()
 }
 
 fn config() -> Option<Config> {

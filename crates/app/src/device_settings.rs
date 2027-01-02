@@ -69,6 +69,17 @@ pub fn load(demo: bool) {
                 .insert(key.trim().to_string(), value.trim().to_string());
         }
     }
+    drop(ids);
+    apply_playback();
+}
+
+/// Everything plays to the chosen speakers; the demo is silent.
+fn apply_playback() {
+    tdr_audio::set_output(if demo() {
+        tdr_audio::Output::Silent
+    } else {
+        tdr_audio::Output::Device(id(Kind::Playback))
+    });
 }
 
 /// The chosen device of a kind, `DEFAULT_ID` when none is.
@@ -85,6 +96,9 @@ pub fn set(kind: Kind, id: &str) {
         let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
         // Line breaks would split the file's lines (ids never have them).
         ids[slot(kind)] = id.replace(['\r', '\n'], "");
+    }
+    if kind == Kind::Playback {
+        apply_playback();
     }
     save();
 }
