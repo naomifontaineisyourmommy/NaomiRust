@@ -7,8 +7,7 @@
 - Crate names use the `tdr-` prefix, directories under `crates/` drop it.
 - `schema/*.tl` are byte-exact copies from tdesktop; never edit them. Use
   `cargo xtask upstream sync`; `cargo xtask upstream verify` runs in CI.
-- Before finishing: `cargo fmt --all`, `cargo clippy --workspace --all-targets`
-  (CI uses `-D warnings`), `cargo test --workspace`.
+- Before finishing: `cargo fmt --all`, then clippy (`-D warnings`) and all tests green on GitHub.
 - License is GPL-3.0-or-later; porting tdesktop code is allowed and expected.
 - Never commit `api_id`/`api_hash`; they come from environment variables at build time.
 - Profiles: `release` is the fast everyday optimized build (incremental, no LTO);
@@ -37,8 +36,10 @@
 - Builds and full checks run on GitHub, not on this computer: commit, push (`main`, or your
   `claude/**` branch), then in the background `python scripts/ci.py exe` (waits for the client
   and puts it in `target/release`) and `python scripts/ci.py wait` (all checks, prints the
-  errors). Here only `cargo fmt` and short `cargo check`s, one at a time over all worktrees:
-  `python scripts/turn.py build cargo check -p tdr-app`; demo runs go through `turn.py demo`.
+  errors). For compile errors while writing: push and `python scripts/ci.py check` (clippy
+  alone, the quickest). Nothing is compiled here, `cargo check` included, only `cargo fmt`;
+  if GitHub is down, one at a time: `python scripts/turn.py build <command>`. Demo runs go
+  through `python scripts/turn.py demo`.
 - The artifacts of the public repository carry the API credentials and are encrypted with
   `TDR_ARTIFACT_KEY` (`.env` and the repository's secrets): never upload the client otherwise,
   and never let the credentials into the cache or a log.
