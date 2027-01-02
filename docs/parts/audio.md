@@ -8,7 +8,7 @@
 let player = tdr_audio::Player::file(source, tdr_audio::Options {
     from, paused, volume, speed,      // volume 0..1 as the user sees it, its cube is heard
     at_least: Some(video_length),     // the clock runs on in silence when the sound is shorter
-    exclusive: true,                  // starting it pauses the other exclusive player
+    exclusive: true,                  // starting it pauses the other exclusive player (`set_exclusive` changes it)
     on_change: Some(Box::new(..)),    // wakes the UI; any thread, don't call the player from it
     ..Default::default()
 });

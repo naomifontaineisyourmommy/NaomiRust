@@ -114,6 +114,7 @@ pub struct Places {
     sound: Bounds<Pixels>,
     volume: Bounds<Pixels>,
     full: Bounds<Pixels>,
+    pip: Bounds<Pixels>,
     speed: Bounds<Pixels>,
     /// The time played and the time left, with their widths.
     times: [(String, f32); 2],
@@ -153,8 +154,14 @@ impl Places {
                 button,
                 button,
             ),
-            full: at(
+            pip: at(
                 width - lg(BUTTONS_RIGHT) - 2. * button - lg(BUTTONS_SKIP),
+                lg(BUTTONS_TOP),
+                button,
+                button,
+            ),
+            full: at(
+                width - lg(BUTTONS_RIGHT) - 3. * button - 2. * lg(BUTTONS_SKIP),
                 lg(BUTTONS_TOP),
                 button,
                 button,
@@ -171,13 +178,14 @@ impl Places {
         self.speed
     }
 
-    pub fn list(&self) -> [(Over, Bounds<Pixels>); 7] {
+    pub fn list(&self) -> [(Over, Bounds<Pixels>); 8] {
         [
             (Over::Play, self.play),
             (Over::Seek, self.seek),
             (Over::Sound, self.sound),
             (Over::Volume, self.volume),
             (Over::FullVideo, self.full),
+            (Over::Pip, self.pip),
             (Over::Speed, self.speed),
             (Over::Bar, self.bar),
         ]
@@ -280,22 +288,16 @@ pub(super) fn mix(a: gpui::Rgba, b: gpui::Rgba, t: f32) -> gpui::Rgba {
 impl Viewer {
     /// The video that plays, with the bar under it.
     pub(super) fn movie(&self) -> Option<&Movie> {
-        match self.film.as_ref()?.play.as_ref()? {
-            Play::Movie(movie) if !movie.failed() => Some(movie),
-            _ => None,
-        }
+        self.film.as_ref()?.movie()
     }
 
     pub(super) fn movie_mut(&mut self) -> Option<&mut Movie> {
-        match self.film.as_mut()?.play.as_mut()? {
-            Play::Movie(movie) if !movie.failed() => Some(movie),
-            _ => None,
-        }
+        self.film.as_mut()?.movie_mut()
     }
 
     /// The shown one is a video: it has the bar, also before its file comes.
     pub(super) fn has_bar(&self) -> bool {
-        let failed = (self.film.as_ref().and_then(|f| f.play.as_ref())).is_some_and(Play::failed);
+        let failed = self.film.as_ref().is_some_and(super::Film::failed);
         self.current().is_some_and(super::Item::is_video) && !failed
     }
 
@@ -447,6 +449,7 @@ impl Viewer {
                     },
                     BUTTON_ICON,
                 ))
+                .child(button(Over::Pip, places.pip, Icon::PlayerPip, BUTTON_ICON))
                 .child(self.speed_button(inside(places.speed), p, window))
                 .child(time(passed).left(gpui::px(edge)))
                 .child(time(left).right(gpui::px(edge - 1.)))

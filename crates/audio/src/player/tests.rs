@@ -222,9 +222,12 @@ fn a_video_outlasts_its_sound() {
     assert!((at(&player) - 0.3).abs() < 1e-3);
 }
 
-/// (The only test with exclusive players: they are common to the process.)
+/// Exclusive players are common to the process: their tests go one by one.
+static EXCLUSIVE: Mutex<()> = Mutex::new(());
+
 #[test]
 fn one_sounds_at_a_time() {
+    let _one = EXCLUSIVE.lock().unwrap_or_else(|e| e.into_inner());
     let told = Arc::new(AtomicBool::new(false));
     let options = || Options {
         exclusive: true,
@@ -259,6 +262,38 @@ fn one_sounds_at_a_time() {
     assert!(!song.paused() && !voice.paused());
     second.play();
     assert!(song.interrupted() && voice.interrupted());
+}
+
+#[test]
+fn exclusive_changes_on_the_go() {
+    let _one = EXCLUSIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let options = || Options {
+        exclusive: true,
+        ..quiet()
+    };
+    let (video, _) = play(ramp(20.), options());
+    wait("start", || at(&video) > 0.05);
+
+    // No more: it goes on, and so does what starts beside it.
+    video.set_exclusive(false);
+    let (song, _) = play(ramp(20.), options());
+    assert!(!video.paused() && !video.interrupted() && !song.paused());
+    let was = at(&video);
+    wait("the video", || at(&video) > was + 0.05);
+
+    // Again, while it sounds: the other stops at once, and the reverse.
+    video.set_exclusive(true);
+    assert!(song.interrupted() && !video.paused());
+    song.play();
+    assert!(video.interrupted() && !song.paused());
+
+    // While it is paused: once it plays.
+    video.set_exclusive(false);
+    video.pause();
+    video.set_exclusive(true);
+    assert!(video.paused() && !song.paused());
+    video.play();
+    assert!(song.interrupted() && !video.paused());
 }
 
 /// A file whose bytes come when the test says.

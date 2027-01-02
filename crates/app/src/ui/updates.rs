@@ -432,6 +432,7 @@ impl MainView {
             }
             Update::Deleted { peer, ids } => {
                 self.info_deleted(peer, &ids);
+                self.media_view_deleted(peer, &ids, cx);
                 self.player_deleted(peer, &ids);
                 if self.selected == Some(peer) {
                     self.dissolve.deleted(ids);
