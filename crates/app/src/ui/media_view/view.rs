@@ -21,7 +21,6 @@ use super::film::{Film, Shower, Step};
 use super::geometry::{Geometry, Shown};
 use super::quality::Quality;
 use super::{Item, Over, RING_AFTER, TITLE_HEIGHT, TOAST_MS, Turned, Viewer, items, thumbs};
-use crate::bridge::Command;
 use crate::icons::{self, Icon};
 use crate::one_line::one_line;
 use crate::popup_menu::{MenuAction, MenuColors, MenuEvent};

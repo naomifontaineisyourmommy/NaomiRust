@@ -170,6 +170,9 @@ impl Places {
     }
 }
 
+/// From one place to another.
+type Slide = ((i32, i32), (i32, i32), Simple);
+
 /// The mouse went down here (on the screen), over these sides.
 struct Press {
     at: (i32, i32),
@@ -201,7 +204,7 @@ pub struct Pip {
     /// The window stands so, or will in a moment.
     placed: Rect,
     /// It slides to its place.
-    sliding: Option<((i32, i32), (i32, i32), Simple)>,
+    sliding: Option<Slide>,
     sides: u8,
     press: Option<Press>,
 
