@@ -256,11 +256,14 @@ fn one_sounds_at_a_time() {
         group: 1,
         ..options()
     };
+    let starts = super::lone_starts();
     let (song, _) = play(ramp(20.), grouped());
     assert!(first.interrupted());
     let (voice, _) = play(ramp(20.), grouped());
     assert!(!song.paused() && !voice.paused());
+    assert_eq!(super::lone_starts(), starts);
     second.play();
+    assert_eq!(super::lone_starts(), starts + 1);
     assert!(song.interrupted() && voice.interrupted());
 }
 

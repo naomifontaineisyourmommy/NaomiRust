@@ -309,6 +309,12 @@ pub(super) enum PicJob {
     },
     ListDownloads,
     DeleteDownloads(Vec<i64>),
+    /// A file of this computer was sent: the message's document is there.
+    SentFile {
+        key: String,
+        path: PathBuf,
+        size: u64,
+    },
     /// The UI wants to know whether this document is downloaded.
     WantDocument {
         loc: tdr_data::media::FileLoc,
@@ -551,6 +557,15 @@ pub(super) fn spawn_userpics(
                         } else {
                             send_media_image(&tx, key, &bytes);
                         }
+                    }
+                    PicJob::SentFile { key, path, size } => {
+                        downloads.lock().unwrap().file_sent(&key, &path, size);
+                        crate::downloads::remember_files([key.clone()]);
+                        let _ = tx.send(Update::DocumentState {
+                            key,
+                            loaded: true,
+                            path: Some(path),
+                        });
                     }
                     PicJob::WantStream { loc, origin, size } => {
                         let key = loc.key();

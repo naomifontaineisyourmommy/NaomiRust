@@ -29,3 +29,5 @@ Running the app with made-up chats, screenshots, `tdr probe`.
 - `tdr probe message-types [seconds]` counts kinds of messages in all chats and which are not drawn
   (names of kinds and counts only). Never send greetings, start bots, toggle checklists or share
   anything on the real account in checks.
+- "ABORT: foreground is not the demo" is also what a crashed demo looks like: look at the time and the
+  place of the last record of the worktree's `data/crash.log` after every run.

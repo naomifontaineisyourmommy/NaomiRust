@@ -447,6 +447,14 @@ impl Downloads {
         self.locate_in(key, crate::app_settings::share_files())
     }
 
+    /// `DocumentData::setLocation`: a file we sent is opened from where it is.
+    pub fn file_sent(&self, key: &str, path: &Path, size: u64) {
+        let path = path.to_path_buf();
+        if let Err(e) = self.store.put_file(key, &SavedFile { path, size }) {
+            tracing::error!("the place of a sent file: {e}");
+        }
+    }
+
     fn locate_in(&self, key: &str, all: bool) -> Located {
         let own = self.store.file(key).ok().flatten();
         let shared = (all.then(|| self.store.shared_file(key).ok().flatten())).flatten();

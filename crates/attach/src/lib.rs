@@ -7,6 +7,8 @@ pub mod mime;
 pub mod photo;
 mod prepare;
 pub mod restrict;
+mod song;
+mod video;
 
 pub use list::{AlbumType, FileType, Group, Media, PreparedFile, SendFilesWay};
 pub use prepare::{

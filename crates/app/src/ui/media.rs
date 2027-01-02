@@ -91,6 +91,8 @@ const FILE_THUMB_GROUPED: FileLayout = FileLayout {
 pub(super) const REPLY_PREVIEW: f32 = 32.;
 const REPLY_PREVIEW_RADIUS: f32 = 3.;
 /// `mediaUnreadSize`, `mediaUnreadSkip`, `mediaUnreadTop`.
+/// `historyVideoMessageMuteSize`.
+const ROUND_MUTE_SIZE: f32 = 25.;
 const MEDIA_UNREAD_SIZE: f32 = 7.;
 const MEDIA_UNREAD_SKIP: f32 = 5.;
 const MEDIA_UNREAD_TOP: f32 = 6.;
@@ -302,7 +304,7 @@ pub(super) struct MediaUi {
     /// they were painted last; videos asked for, and the side they are wanted
     /// at (device pixels); streams that failed.
     players: RefCell<HashMap<String, (crate::video::Player, Instant)>>,
-    streams: RefCell<HashMap<String, (Arc<crate::stream::StreamFile>, Instant)>>,
+    pub(super) streams: RefCell<HashMap<String, (Arc<crate::stream::StreamFile>, Instant)>>,
     pub(super) videos_asked: RefCell<HashMap<String, u32>>,
     videos_wanted: RefCell<Vec<(FileLoc, Origin, usize)>>,
     videos_failed: RefCell<HashSet<String>>,
@@ -565,20 +567,20 @@ impl MediaUi {
         }
     }
 
-    /// What our photo shows under its spoiler, made of the photo itself.
+    /// What our photo or video shows under its spoiler, made of its own picture.
     fn blur_ours(&self, view: &MediaView) {
-        let MediaView::Photo {
-            photo,
-            spoiler: true,
-        } = view
-        else {
-            return;
+        let hidden = match view {
+            MediaView::Photo {
+                photo,
+                spoiler: true,
+            } => format!("stripped:photo:{}", photo.id),
+            MediaView::Document { doc, spoiler: true } => format!("stripped:doc:{}", doc.id),
+            _ => return,
         };
         let key = crate::bridge::send_files::picture_key(view);
         if let Some(picture) = key.and_then(|key| self.pictures.get(&key)) {
             let blurred = super::send_files::blurred(&picture.image);
-            let key = format!("stripped:photo:{}", photo.id);
-            self.blurred.borrow_mut().insert(key, blurred);
+            self.blurred.borrow_mut().insert(hidden, blurred);
         }
     }
 }
@@ -591,6 +593,25 @@ fn hidden_photo(photo: &PhotoRef) -> PhotoRef {
         size.kind.clear();
     }
     hidden
+}
+
+/// A video under a spoiler: known by its thumbnail without a name, neither loaded nor
+/// played.
+fn hidden_video(doc: &DocRef) -> DocRef {
+    let nameless = tdr_data::media::SizeRef {
+        kind: String::new(),
+        w: 0,
+        h: 0,
+        size: 0,
+    };
+    DocRef {
+        thumbs: vec![nameless],
+        ..doc.clone()
+    }
+}
+
+fn is_hidden(doc: &DocRef) -> bool {
+    doc.thumbs.first().is_some_and(|t| t.kind.is_empty())
 }
 
 /// `FormatSizeText`.
@@ -1070,8 +1091,11 @@ impl MainView {
         }
         let key = doc.file().key();
         if self.media_ui.uploading.contains(&key) {
-            // Our round video being sent plays its own file (sent to us by
-            // the bridge, never asked for).
+            // Our round video or GIF being sent plays its own file (given to us,
+            // never asked for).
+            if doc.kind != DocKind::Round && !self.media_ui.streams.borrow().contains_key(&key) {
+                return None;
+            }
             let side = ((w.max(h) * scale::get()).ceil() as u32).max(2);
             return self.stream_frame(doc.file(), doc.size.max(0) as usize, side);
         }
@@ -1121,7 +1145,7 @@ impl MainView {
             })
     }
 
-    fn gif_cell_of(
+    pub(super) fn gif_cell_of(
         &self,
         doc: &DocRef,
         (file, bytes): (FileLoc, usize),
@@ -1525,10 +1549,7 @@ impl MainView {
             }),
             MediaView::Document { doc, spoiler } => match doc.kind {
                 DocKind::Video | DocKind::Gif => Plan::Video(if *spoiler {
-                    DocRef {
-                        thumbs: Vec::new(),
-                        ..doc.clone()
-                    }
+                    hidden_video(doc)
                 } else {
                     doc.clone()
                 }),
@@ -2393,6 +2414,7 @@ impl MainView {
         window: &Window,
     ) -> AnyElement {
         let p = self.palette();
+        let hidden = is_hidden(doc);
         let loc = doc.thumb().map(|t| doc.thumb_file(t));
         let stripped = doc
             .stripped
@@ -2404,7 +2426,7 @@ impl MainView {
         // left instead of the duration, no play button (`Gif::draw` with an
         // active autoplay); while it streams, how much came instead of the
         // size, and the radial while it waits for the download.
-        let playing = if small {
+        let playing = if small || hidden {
             None
         } else {
             self.video_frame(doc, (w, h))
@@ -2414,7 +2436,16 @@ impl MainView {
         // Without "Show file size and download progress" as tdesktop: a
         // video only has its time, a GIF its size and progress in the corner.
         let sizes = crate::app_settings::show_download_sizes();
-        let status = if gif && sizes {
+        // Ours being sent: how much went, and the radial with its cross in the middle.
+        let uploading = match self.document_state(doc) {
+            DocState::Loading(bytes) if self.media_ui.uploading.contains(&doc.file().key()) => {
+                Some(bytes)
+            }
+            _ => None,
+        };
+        let status = if let Some(bytes) = uploading {
+            format_download(bytes, size)
+        } else if gif && sizes {
             "GIF".to_string()
         } else if gif {
             match self.document_state(doc) {
@@ -2447,8 +2478,25 @@ impl MainView {
             Some((image, frame_size)) => frame_canvas(image.clone(), *frame_size, corners),
             None => self.picture_canvas(loc, stripped, p.msg_service_bg, corners, true),
         };
+        // `historyGroupRadialSize` in a small part.
+        let radial = if small { lg(GROUP_RADIAL_SIZE) } else { thumb };
         // A GIF on its way: the radial and how much came, as photos.
         let overlay = match (&playing, self.document_state(doc)) {
+            _ if let Some(bytes) = uploading => Some(
+                div()
+                    .absolute()
+                    .left(gpui::px((w - radial) / 2.))
+                    .top(gpui::px((h - radial) / 2.))
+                    .child(radial_circle(
+                        radial,
+                        bytes,
+                        size,
+                        (p.msg_date_img_bg, p.history_file_thumb_icon_fg),
+                        window,
+                    ))
+                    .children(self.upload_cancel(doc))
+                    .into_any_element(),
+            ),
             (Some(playing), _) if playing.buffering => Some(
                 div()
                     .absolute()
@@ -2496,7 +2544,11 @@ impl MainView {
         let video_file = doc.kind == DocKind::Video;
         // On its way to the disk: how much came, and the cancel button.
         let state = self.document_state(doc);
-        let download = video_file && playing.is_none() && !small && state != DocState::Loaded;
+        let download = video_file
+            && playing.is_none()
+            && !small
+            && state != DocState::Loaded
+            && uploading.is_none();
         let mute = video_file && playing.as_ref().is_some_and(|p| p.frame.is_some());
         let corner = (!small).then(|| {
             if download {
@@ -2528,13 +2580,13 @@ impl MainView {
         });
         // `Gif::needCornerStatusDisplay`: "GIF" shows under the mouse only.
         let shown = !gif
+            || uploading.is_some()
             || self.media_ui.last_self.get()
             || (self.media_ui.hovered.is_some()
                 && self.media_ui.hovered == self.media_ui.item.get());
         let corner = corner.filter(|_| shown);
-        let gif = gif || playing.is_some();
-        // `historyGroupRadialSize` in a small part.
-        let thumb = if small { lg(GROUP_RADIAL_SIZE) } else { thumb };
+        let gif = gif || playing.is_some() || uploading.is_some();
+        let thumb = radial;
         div()
             .relative()
             .w(gpui::px(w))
@@ -2612,13 +2664,10 @@ impl MainView {
                     self.render_photo(&shown, (cw, ch), cell_corners, window)
                 }
                 MediaView::Document { doc, spoiler } => {
-                    let shown = DocRef {
-                        thumbs: if *spoiler {
-                            Vec::new()
-                        } else {
-                            doc.thumbs.clone()
-                        },
-                        ..doc.clone()
+                    let shown = if *spoiler {
+                        hidden_video(doc)
+                    } else {
+                        doc.clone()
                     };
                     // A part not as wide as the album is small (`_smallGroupPart`):
                     // no autoplay, no status, a smaller play button.
@@ -2648,13 +2697,29 @@ impl MainView {
             .clone()
             .map(|b| (format!("stripped:doc:{}", doc.id), b));
         let corners = Corners::all(gpui::px(side / 2.));
-        let playing = self.video_frame(doc, (side, side));
+        let key = self.media_ui.item.get();
+        let once_layer = self.media_ui.once_layer.get();
+        let ring_fg = p.history_video_message_progress_fg;
+        let heard = key.and_then(|key| self.round_heard(key, doc.id, once_layer, ring_fg));
+        // (Until its first picture with the sound is there, the one without goes on.)
+        let (heard_frame, heard) = match heard {
+            Some(h) => (h.frame, Some((h.left, h.ring))),
+            None => (None, None),
+        };
+        let playing = match &heard_frame {
+            Some(_) => None,
+            None => self.video_frame(doc, (side, side)),
+        };
+        let muted = heard.is_none() && playing.as_ref().is_some_and(|p| p.frame.is_some());
+        let unread = self.media_ui.unread.get();
         // `Gif::updateStatusText`: a round video playing by itself (muted,
         // looped) keeps its duration; only the round player (a click, with
         // the sound) counts down.
-        let shown = doc.duration.floor() as i64;
+        let shown = (heard.as_ref()).map_or(doc.duration.floor() as i64, |(left, _)| *left);
         let poster = self.media_ui.posters.get(&doc.file().key());
-        let picture = match (playing.as_ref().and_then(|p| p.frame.as_ref()), poster) {
+        let frame = heard_frame.as_ref();
+        let frame = frame.or_else(|| playing.as_ref().and_then(|p| p.frame.as_ref()));
+        let picture = match (frame, poster) {
             (Some((image, size)), _) => frame_canvas(image.clone(), *size, corners),
             (None, Some(image)) => {
                 let side = crate::round::SIDE;
@@ -2706,7 +2771,29 @@ impl MainView {
             .children(glow.map(|(_, rim)| {
                 super::transcripts::glow_rim(rim, Corners::all(gpui::px(side / 2.)), None)
             }))
+            .children(muted.then(|| {
+                let badge = lg(ROUND_MUTE_SIZE);
+                div()
+                    .absolute()
+                    .left(gpui::px(((side - badge) / 2.).round()))
+                    .top(gpui::px(lg(DATE_IMG_DELTA)))
+                    .size(gpui::px(badge))
+                    .rounded_full()
+                    .bg(c(p.msg_date_img_bg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(Icon::VideoMute, p.history_file_thumb_icon_fg, window))
+            }))
+            .children(heard.map(|(_, ring)| ring))
             .children(radial)
+            .children(match key {
+                // (Seen from a layer it only plays.)
+                Some(key) if !once_layer && uploading.is_none() => self
+                    .round_zone(key, doc)
+                    .or_else(|| self.voice_click(key, doc, (side, side))),
+                _ => None,
+            })
             .children(self.upload_cancel(doc))
             .child(
                 date_pill(
@@ -2717,7 +2804,18 @@ impl MainView {
                     true,
                 )
                 .top_auto()
-                .bottom(gpui::px(0.)),
+                .bottom(gpui::px(0.))
+                .when(unread, |d| {
+                    d.flex().items_start().child(
+                        div()
+                            .flex_none()
+                            .ml(gpui::px(lg(MEDIA_UNREAD_SKIP)))
+                            .mt(gpui::px(lg(MEDIA_UNREAD_TOP)))
+                            .size(gpui::px(lg(MEDIA_UNREAD_SIZE)))
+                            .rounded_full()
+                            .bg(c(p.msg_service_fg)),
+                    )
+                }),
             )
             .into_any_element()
     }
@@ -3084,9 +3182,8 @@ impl MainView {
         };
         // Files may be downloaded (`Data::AutoDownload`); voice messages and
         // music are streamed, never downloaded first.
-        let state = if matches!(doc.kind, DocKind::File | DocKind::Audio)
-            || self.media_ui.uploading.contains(&doc.file().key())
-        {
+        let uploading = self.media_ui.uploading.contains(&doc.file().key());
+        let state = if matches!(doc.kind, DocKind::File | DocKind::Audio) || uploading {
             self.document_state(doc)
         } else {
             DocState::Idle
@@ -3188,13 +3285,15 @@ impl MainView {
                 );
         } else {
             let circle: AnyElement = match state {
-                DocState::Loading(bytes) if doc.kind != DocKind::Audio => radial_circle(
-                    thumb,
-                    bytes,
-                    doc.size.max(0) as usize,
-                    (file_bg, icon_fg),
-                    window,
-                ),
+                DocState::Loading(bytes) if doc.kind != DocKind::Audio || uploading => {
+                    radial_circle(
+                        thumb,
+                        bytes,
+                        doc.size.max(0) as usize,
+                        (file_bg, icon_fg),
+                        window,
+                    )
+                }
                 // `isSongWithCover`: music with a thumbnail shows it in the
                 // circle (`DrawThumbnailAsSongCover`, darkened by
                 // `songCoverOverlayFg`) with `historyFileThumbPlay` over it.
@@ -3294,7 +3393,7 @@ impl MainView {
             }
             // `drawCornerDownload`: music streams, its download is a small
             // button at the corner of the play one.
-            if doc.kind == DocKind::Audio && state != DocState::Loaded {
+            if doc.kind == DocKind::Audio && state != DocState::Loaded && !uploading {
                 let glyph = match state {
                     DocState::Loading(_) => Icon::HistoryAudioCancel,
                     _ => Icon::HistoryAudioDownload,
@@ -3545,6 +3644,9 @@ impl MainView {
         time_w: f32,
         window: &Window,
     ) -> (f32, f32) {
+        if doc.kind == DocKind::Round {
+            return (lg(MAX_VIDEO_MESSAGE_SIZE), lg(MAX_VIDEO_MESSAGE_SIZE));
+        }
         let info_skip = lg(super::MSG_DATE_SPACE) + time_w - lg(super::MSG_DATE_DELTA_X);
         let w = self.file_max_width(doc, (item, false), info_skip, window);
         (
@@ -3567,7 +3669,10 @@ impl MainView {
         self.media_ui.unread.set(false);
         self.media_ui.transcript.set(None);
         self.media_ui.once_layer.set(true);
-        let bubble = self.render_file(doc, size, (out, true, false), window);
+        let bubble = match doc.kind {
+            DocKind::Round => self.render_round(doc, size.0, window),
+            _ => self.render_file(doc, size, (out, true, false), window),
+        };
         self.media_ui.once_layer.set(false);
         bubble
     }
@@ -4680,7 +4785,7 @@ fn page_box_padding((top, bottom): (bool, bool)) -> (f32, f32, f32, f32) {
 }
 
 /// A playing video's frame, cropped to cover the media's place.
-fn frame_canvas(
+pub(super) fn frame_canvas(
     image: Arc<RenderImage>,
     (w, h): (u32, u32),
     corners: Corners<Pixels>,

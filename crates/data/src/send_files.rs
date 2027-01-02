@@ -5,6 +5,7 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::*;
 
@@ -48,8 +49,6 @@ impl UploadSource {
 
 /// Files past this go with `upload.saveBigFilePart` (the API asks for it from 10 MB).
 const BIG: u64 = 10 * 1024 * 1024;
-/// Bytes sent and not answered yet.
-const IN_FLIGHT: usize = 512 * 1024;
 
 /// `Uploader::Entry::setDocSize`: the size of a part, so that there are no more parts
 /// than the server takes.
@@ -70,25 +69,137 @@ pub fn part_size(size: u64) -> usize {
     }
 }
 
-/// Reads one part; the file must still be as long as it was.
-async fn read_part(source: &UploadSource, at: u64, len: usize) -> Result<Vec<u8>> {
-    match source {
-        UploadSource::Bytes(bytes) => {
-            let at = at as usize;
-            Ok(bytes[at..at + len].to_vec())
+/// A file being read part by part.
+enum Opened {
+    Bytes(Arc<[u8]>),
+    /// Kept open: it stays the same file whatever happens to its name.
+    File(Arc<std::sync::Mutex<std::fs::File>>),
+}
+
+impl Opened {
+    async fn open(source: &UploadSource) -> Result<Self> {
+        Ok(match source {
+            UploadSource::Bytes(bytes) => Opened::Bytes(bytes.clone()),
+            UploadSource::File { path, .. } => {
+                let path = path.clone();
+                let file = blocking(move || std::fs::File::open(path)).await?;
+                Opened::File(Arc::new(std::sync::Mutex::new(file)))
+            }
+        })
+    }
+
+    /// One part; the file must still be as long as it was.
+    async fn part(&self, at: u64, len: usize) -> Result<Vec<u8>> {
+        match self {
+            Opened::Bytes(bytes) => {
+                let at = at as usize;
+                Ok(bytes[at..at + len].to_vec())
+            }
+            Opened::File(file) => {
+                let file = file.clone();
+                blocking(move || {
+                    let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+                    file.seek(SeekFrom::Start(at))?;
+                    let mut part = vec![0; len];
+                    file.read_exact(&mut part)?;
+                    Ok(part)
+                })
+                .await
+            }
         }
-        UploadSource::File { path, .. } => {
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut file = std::fs::File::open(path)?;
-                file.seek(SeekFrom::Start(at))?;
-                let mut part = vec![0; len];
-                file.read_exact(&mut part)?;
-                Ok(part)
-            })
-            .await
-            .map_err(|e| Error::Io(std::io::Error::other(format!("read task: {e}"))))?
-            .map_err(Error::Io)
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    read: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(read)
+        .await
+        .map_err(|e| Error::Io(std::io::Error::other(format!("read task: {e}"))))?
+        .map_err(Error::Io)
+}
+
+/// How much is on its way: more while the answers come quickly, less when they don't, so
+/// that on a slow line messages don't wait behind a file (tdesktop adds and removes upload
+/// sessions by the same times, `kFastRequestThreshold`, `kSlowRequestThreshold`).
+struct Window {
+    bytes: usize,
+}
+
+impl Window {
+    const LEAST: usize = 64 * 1024;
+    /// `kMaxUploadPerSession`.
+    const START: usize = 1024 * 1024;
+    const MOST: usize = 4 * 1024 * 1024;
+    const FAST: Duration = Duration::from_secs(1);
+    const SLOW: Duration = Duration::from_secs(3);
+
+    fn new() -> Self {
+        Window { bytes: Self::START }
+    }
+
+    /// How many parts may be on their way: one at least.
+    fn parts(&self, part: usize) -> usize {
+        (self.bytes / part).max(1)
+    }
+
+    fn answered(&mut self, part: usize, took: Duration) {
+        if took < Self::FAST {
+            self.bytes = (self.bytes + part / 4).min(Self::MOST);
+        } else if took > Self::SLOW {
+            self.bytes = (self.bytes / 2).max(Self::LEAST);
+        }
+    }
+}
+
+/// The right to hand out parts. Files of an album take it one after another, each gives it
+/// to the next once its own parts are all on their way (`chooseEntryForNextRequest`).
+pub type Turn = tokio::sync::OwnedMutexGuard<()>;
+
+/// A part is sent again after the server's own errors and a lost connection: an hour of
+/// uploading isn't thrown away for one of them.
+const RETRIES: u32 = 6;
+
+fn worth_retrying(error: &ApiError) -> bool {
+    match error {
+        ApiError::Rpc(e) => e.code >= 500 || e.code < 0,
+        e => e.is_network(),
+    }
+}
+
+async fn send_part(
+    client: &Client,
+    (file_id, file_part): (i64, i32),
+    big: Option<i32>,
+    bytes: Vec<u8>,
+) -> Result<()> {
+    use tdr_tl::Serializable;
+    let bytes = bytes.into();
+    let body = match big {
+        Some(file_total_parts) => functions::upload::SaveBigFilePart {
+            file_id,
+            file_part,
+            file_total_parts,
+            bytes,
+        }
+        .to_bytes(),
+        None => functions::upload::SaveFilePart {
+            file_id,
+            file_part,
+            bytes,
+        }
+        .to_bytes(),
+    };
+    let mut attempt = 0;
+    loop {
+        match client.invoke_raw(&body).await {
+            Ok(_) => return Ok(()),
+            Err(e) if attempt < RETRIES && worth_retrying(&e) => {
+                tracing::debug!("upload part {file_part}: {e}");
+                tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e.into()),
         }
     }
 }
@@ -101,54 +212,54 @@ pub async fn upload(
     name: &str,
     progress: &(dyn Fn(u64) + Send + std::marker::Sync),
 ) -> Result<Uploaded> {
+    upload_in_turn(client, source, name, progress, None).await
+}
+
+async fn upload_in_turn(
+    client: &Client,
+    source: &UploadSource,
+    name: &str,
+    progress: &(dyn Fn(u64) + Send + std::marker::Sync),
+    mut turn: Option<Turn>,
+) -> Result<Uploaded> {
     let file_id = i64::from_le_bytes(tdr_crypto_random());
     let size = source.size();
     let part = part_size(size);
     let total = size.div_ceil(part as u64).max(1) as i32;
-    let big = size > BIG;
-    let parallel = (IN_FLIGHT / part).max(2);
+    let big = (size > BIG).then_some(total);
+    let opened = Opened::open(source).await?;
+    let mut window = Window::new();
     let mut running = tokio::task::JoinSet::new();
     let mut next = 0i32;
     let mut sent = 0u64;
     loop {
-        while running.len() < parallel && next < total {
+        while running.len() < window.parts(part) && next < total {
             let at = next as u64 * part as u64;
             let len = (size - at).min(part as u64) as usize;
-            let bytes = read_part(source, at, len).await?;
+            let bytes = opened.part(at, len).await?;
             let client = client.clone();
             let file_part = next;
             next += 1;
             running.spawn(async move {
-                if big {
-                    client
-                        .invoke(&functions::upload::SaveBigFilePart {
-                            file_id,
-                            file_part,
-                            file_total_parts: total,
-                            bytes: bytes.into(),
-                        })
-                        .await
-                } else {
-                    client
-                        .invoke(&functions::upload::SaveFilePart {
-                            file_id,
-                            file_part,
-                            bytes: bytes.into(),
-                        })
-                        .await
-                }
-                .map(|_| len)
+                let since = std::time::Instant::now();
+                send_part(&client, (file_id, file_part), big, bytes).await?;
+                Ok::<_, Error>((len, since.elapsed()))
             });
+        }
+        if next >= total {
+            turn = None;
         }
         let Some(done) = running.join_next().await else {
             break;
         };
-        sent += done
-            .map_err(|e| Error::Io(std::io::Error::other(format!("upload task: {e}"))))??
-            as u64;
+        let (len, took) =
+            done.map_err(|e| Error::Io(std::io::Error::other(format!("upload task: {e}"))))??;
+        window.answered(part, took);
+        sent += len as u64;
         progress(sent);
     }
-    Ok(Uploaded(if big {
+    drop(turn);
+    Ok(Uploaded(if big.is_some() {
         types::InputFileBig {
             id: file_id,
             parts: total,
@@ -327,12 +438,13 @@ pub fn uploaded_media(
     })
 }
 
-/// Uploads a file with its thumbnail.
+/// Uploads a file with its thumbnail; `turn` goes to the next one as soon as it can.
 pub async fn upload_out(
     client: &Client,
     file: &OutFile,
     grouped: bool,
     progress: &(dyn Fn(u64) + Send + std::marker::Sync),
+    turn: Option<Turn>,
 ) -> Result<OutMedia> {
     let thumb = match &file.thumb {
         Some(bytes) => {
@@ -341,7 +453,7 @@ pub async fn upload_out(
         }
         None => None,
     };
-    let uploaded = upload(client, &file.source, &file.name, progress).await?;
+    let uploaded = upload_in_turn(client, &file.source, &file.name, progress, turn).await?;
     Ok(uploaded_media(file, uploaded, thumb, grouped))
 }
 
@@ -611,6 +723,43 @@ mod tests {
     }
 
     #[test]
+    fn the_window_follows_the_line() {
+        let mut window = Window::new();
+        const PART: usize = 512 * 1024;
+        assert_eq!(window.parts(PART), 2);
+        for _ in 0..100 {
+            window.answered(PART, Duration::from_millis(200));
+        }
+        assert_eq!(window.parts(PART), 8);
+        // Neither fast nor slow: it stays.
+        window.answered(PART, Duration::from_secs(2));
+        assert_eq!(window.parts(PART), 8);
+        for _ in 0..100 {
+            window.answered(PART, Duration::from_secs(4));
+        }
+        assert_eq!(window.parts(PART), 1);
+        assert_eq!(window.parts(32 * 1024), 2);
+    }
+
+    #[tokio::test]
+    async fn a_file_is_read_by_parts_and_notices_the_end() {
+        let path = std::env::temp_dir().join(format!("tdr-upload-{}", std::process::id()));
+        std::fs::write(&path, b"0123456789").unwrap();
+        let source = UploadSource::File {
+            path: path.clone(),
+            size: 12,
+        };
+        let opened = Opened::open(&source).await.unwrap();
+        assert_eq!(opened.part(8, 2).await.unwrap(), b"89");
+        assert_eq!(opened.part(0, 4).await.unwrap(), b"0123");
+        // It became shorter than it was when it was chosen.
+        assert!(opened.part(8, 4).await.is_err());
+        drop(opened);
+        std::fs::remove_file(&path).unwrap();
+        assert!(Opened::open(&source).await.is_err());
+    }
+
+    #[test]
     fn silent_videos_stay_videos_in_albums() {
         let video = |nosound| OutAttribute::Video {
             duration: 1.5,
@@ -646,20 +795,5 @@ mod tests {
         .into();
         assert_eq!(sent_ids(&updates), [(7, 100), (8, 101)]);
         assert!(sent_ids(&enums::Updates::TooLong).is_empty());
-    }
-
-    #[tokio::test]
-    async fn files_are_read_in_parts() {
-        let path = std::env::temp_dir().join(format!("tdr-upload-{}", random_id()));
-        std::fs::write(&path, b"0123456789").unwrap();
-        let source = UploadSource::File {
-            path: path.clone(),
-            size: 10,
-        };
-        assert_eq!(read_part(&source, 4, 3).await.unwrap(), b"456");
-        // It became shorter since it was chosen.
-        assert!(read_part(&source, 8, 5).await.is_err());
-        std::fs::remove_file(&path).unwrap();
-        assert!(read_part(&source, 0, 1).await.is_err());
     }
 }

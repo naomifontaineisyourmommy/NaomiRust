@@ -29,7 +29,7 @@ mod stretch;
 mod wasapi;
 
 pub use decoder::Decoder;
-pub use player::{Options, Player};
+pub use player::{Options, Player, lone_starts};
 pub use tdr_devices::DEFAULT_ID;
 
 /// The slowest and the fastest speed (`Media::kSpeedMin`, `kSpeedMax`).

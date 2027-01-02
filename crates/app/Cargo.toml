@@ -52,13 +52,16 @@ qrcode = { version = "0.14.1", default-features = false }
 ttf-parser = "0.25"
 
 [target."cfg(windows)".dependencies]
-# Same version and a subset of the features GPUI enables: no extra build.
+# Same version and the features GPUI enables (`Media`, the system's player, is ours).
 windows = { version = "0.61", features = [
+    "Media",
+    "Storage_Streams",
     "Win32_Globalization",
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_SystemInformation",
+    "Win32_System_WinRT",
     "Win32_System_Ole",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
