@@ -22,6 +22,7 @@ members = [
     "crates/speech",
     "crates/devices",
     "crates/voice",
+    "crates/attach",
     "crates/app",
     "xtask",
 ]
@@ -53,6 +54,7 @@ tdr-math = { path = "crates/math" }
 tdr-webm = { path = "crates/webm" }
 tdr-devices = { path = "crates/devices" }
 tdr-voice = { path = "crates/voice" }
+tdr-attach = { path = "crates/attach" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

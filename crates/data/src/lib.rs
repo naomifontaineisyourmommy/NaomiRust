@@ -38,6 +38,7 @@ pub mod rich;
 pub mod saved;
 pub mod search;
 mod send;
+pub mod send_files;
 pub mod service_action;
 pub mod speech_models;
 pub mod star_ref;
