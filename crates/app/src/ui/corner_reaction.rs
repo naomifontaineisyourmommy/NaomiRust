@@ -445,6 +445,15 @@ impl MainView {
 
     /// Timers and animations of the buttons; true while something moves.
     pub(super) fn tick_corner(&mut self) -> bool {
+        if self.layers.any() {
+            // It is drawn over everything (`deferred`), a layer included, and the mouse
+            // doesn't leave the message under one: gone without fading.
+            let ui = &mut self.corner_ui;
+            ui.pending = None;
+            ui.current = None;
+            ui.hiding.clear();
+            return false;
+        }
         let now = Instant::now();
         if let Some((peer, msg_id, at)) = self.corner_ui.pending {
             if now >= at + SHOW_DELAY {
