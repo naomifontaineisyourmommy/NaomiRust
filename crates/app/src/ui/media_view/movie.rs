@@ -59,6 +59,8 @@ pub struct Movie {
     /// The clock waits for pictures.
     held: bool,
     finished: bool,
+    /// A step back: the clock goes to the picture that comes.
+    back: bool,
 }
 
 impl Movie {
@@ -90,6 +92,7 @@ impl Movie {
             playing: true,
             held: true,
             finished: false,
+            back: false,
         }
     }
 
@@ -137,6 +140,13 @@ impl Movie {
                 state.ended,
             )
         };
+        if self.back
+            && !self.fresh
+            && let Some(picture) = &self.current
+        {
+            self.back = false;
+            self.clock.seek(picture.at);
+        }
         if self.clock.interrupted() {
             // Another sound began.
             self.playing = false;
@@ -242,6 +252,7 @@ impl Movie {
     /// The pictures alone: the one of the moment `to` comes first.
     fn go(&mut self, to: Duration) {
         self.fresh = true;
+        self.back = false;
         let mut state = self.shared.state.lock().unwrap();
         state.queue.clear();
         state.ended = false;
@@ -270,6 +281,7 @@ impl Movie {
             self.finished = false;
             self.clock.seek(to);
             self.go(to);
+            self.back = true;
         }
     }
 }
