@@ -3098,7 +3098,9 @@ pub fn start_demo(
                     id,
                     text,
                     entities,
+                    change,
                 } => {
+                    send_files::demo_change(peer, id, &change);
                     let new = message_text(&text, &describe_entities(&entities));
                     demo_edited.insert((peer, id), new);
                     let _ = up_tx.send(Update::Edited {
@@ -3652,6 +3654,7 @@ pub fn start_demo(
                     m.community = Some(card);
                 }
                 for m in &mut messages {
+                    send_files::demo_changed(peer, m);
                     if let Some((text, entities)) = demo_edited.get(&(peer, m.id)) {
                         m.text = text.clone();
                         m.entities = entities.clone();

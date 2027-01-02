@@ -237,11 +237,16 @@ impl MainView {
         // (The mouse doesn't leave the message under it while files are dragged.)
         self.corner_clear();
         let photos_first = self.send_way().images_as_photos;
+        // A message takes one file only.
+        let edits = self.editing.is_some() || self.send_files.replacing();
+        let one = paths.len() == 1 && !paths[0].is_dir();
         let d = &mut self.send_files.drop;
         d.size = (bounds.size.width.into(), bounds.size.height.into());
         d.photos_first = photos_first;
         if d.in_box != in_box || d.paths != paths {
-            let found = dragged(&paths).map(|what| areas(what, box_way.filter(|_| in_box)));
+            let found = dragged(&paths)
+                .filter(|_| one || !edits)
+                .map(|what| areas(what, box_way.filter(|_| in_box)));
             let dim = Simple::new(0., 0., 0., anim::linear);
             d.areas = (found.unwrap_or_default().into_iter())
                 .map(|area| (area, dim))
@@ -404,6 +409,9 @@ impl MainView {
             return;
         };
         let paths = unfold(paths);
+        if (pick == Pick::Edit || self.send_files.replacing()) && paths.len() != 1 {
+            return;
+        }
         if !paths.is_empty() {
             self.send_files.photos = photos.filter(|_| pick == Pick::Open);
             self.send_files.insert.clear();
@@ -417,11 +425,7 @@ impl MainView {
             return Some(Pick::Add);
         }
         if self.editing.is_some() {
-            self.show_toast(
-                "Sorry, you can't attach new media while editing a message.",
-                None,
-            );
-            return None;
+            return self.may_edit_media().then_some(Pick::Edit);
         }
         self.may_attach().then_some(Pick::Open)
     }

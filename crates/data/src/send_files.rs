@@ -379,7 +379,7 @@ pub struct OutFile {
 
 /// An `InputMedia` ready to be sent.
 #[derive(Debug, Clone)]
-pub struct OutMedia(enums::InputMedia);
+pub struct OutMedia(pub(crate) enums::InputMedia);
 
 impl OutMedia {
     /// Of a file that was never uploaded (the demo's sends).
@@ -479,7 +479,8 @@ pub async fn upload_album_media(
     known_media(&answer, spoiler).ok_or(Error::Unsupported("an album's file the server lost"))
 }
 
-fn known_media(media: &enums::MessageMedia, spoiler: bool) -> Option<OutMedia> {
+/// Media the server has, to be sent again.
+pub(crate) fn known_media(media: &enums::MessageMedia, spoiler: bool) -> Option<OutMedia> {
     Some(OutMedia(match media {
         enums::MessageMedia::Photo(m) => {
             let Some(enums::Photo::Photo(photo)) = &m.photo else {
@@ -511,7 +512,17 @@ fn known_media(media: &enums::MessageMedia, spoiler: bool) -> Option<OutMedia> {
                     file_reference: document.file_reference.clone(),
                 }
                 .into(),
-                video_cover: None,
+                video_cover: match &m.video_cover {
+                    Some(enums::Photo::Photo(cover)) => Some(
+                        types::InputPhoto {
+                            id: cover.id,
+                            access_hash: cover.access_hash,
+                            file_reference: cover.file_reference.clone(),
+                        }
+                        .into(),
+                    ),
+                    _ => None,
+                },
                 video_timestamp: m.video_timestamp,
                 ttl_seconds: m.ttl_seconds,
                 query: None,

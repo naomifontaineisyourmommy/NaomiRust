@@ -27,20 +27,20 @@ struct Kept {
 
 /// The local copies of an account whose view is gone.
 #[derive(Default)]
-pub(crate) struct KeptUploads(Vec<Kept>);
+pub(crate) struct KeptUploads(Vec<Kept>, Vec<(MediaEdit, UploadState)>);
 
 impl KeptUploads {
     /// What came while nobody showed it.
     pub(crate) fn apply(&mut self, update: &Update) {
         match update {
             Update::MediaProgress { key, loaded } => {
-                if let Some(kept) = self.of_key(key) {
-                    kept.upload.loaded = *loaded;
+                if let Some(upload) = self.of_key(key) {
+                    upload.loaded = *loaded;
                 }
             }
             Update::SendFiles(Answer::Size { key, size }) => {
-                if let Some(kept) = self.of_key(key) {
-                    kept.upload.size = *size;
+                if let Some(upload) = self.of_key(key) {
+                    upload.size = *size;
                 }
             }
             Update::SendFiles(Answer::Sent(ids)) => {
@@ -62,17 +62,19 @@ impl KeptUploads {
                     }
                 }
             }
+            Update::SendFiles(Answer::Edited { peer, id, .. }) => {
+                self.1.retain(|(e, _)| !e.is_of(*peer, *id));
+            }
             _ => {}
         }
     }
 
-    fn of_key(&mut self, key: &str) -> Option<&mut Kept> {
-        (self.0.iter_mut()).find(|k| {
-            let view = k.item.media_view.as_deref();
-            view.and_then(crate::bridge::send_files::upload_key)
-                .as_deref()
-                == Some(key)
-        })
+    fn of_key(&mut self, key: &str) -> Option<&mut UploadState> {
+        let ours =
+            |view: &MediaView| crate::bridge::send_files::upload_key(view).as_deref() == Some(key);
+        let copy = (self.0.iter_mut()).find(|k| k.item.media_view.as_deref().is_some_and(ours));
+        let edit = (self.1.iter_mut()).find(|(e, _)| ours(&e.view));
+        copy.map(|k| &mut k.upload).or(edit.map(|(_, u)| u))
     }
 
     /// The chat and the copy of what is uploaded now (`currentUploadId`).
@@ -108,10 +110,14 @@ impl MainView {
                 upload: self.media_ui.upload_state(view),
             });
         }
-        if !kept.is_empty() {
+        let edits: Vec<_> = (self.send_files.edits.iter())
+            .filter(|e| !e.done)
+            .map(|e| (e.clone(), self.media_ui.upload_state(&e.view)))
+            .collect();
+        if !kept.is_empty() || !edits.is_empty() {
             let commands = self.commands.clone();
             self.accounts.update(cx, |a, _| {
-                a.keep_uploads(&commands, KeptUploads(kept));
+                a.keep_uploads(&commands, KeptUploads(kept, edits));
             });
         }
     }
@@ -137,6 +143,11 @@ impl MainView {
             }
             self.send_files.echoes.insert(item.id, echo);
             self.pending_sends.push((peer, item, at));
+        }
+        for (edit, upload) in kept.1 {
+            self.next_local_id = self.next_local_id.min(edit.local - 1);
+            self.media_ui.restore_upload(&edit.view, upload);
+            self.send_files.edits.push(edit);
         }
     }
 
@@ -175,16 +186,19 @@ impl MainView {
 
     /// The items of a local copy's menu.
     pub(in crate::ui) fn local_copy_entries(&self, peer: PeerKey, id: i32, e: &mut Vec<Entry>) {
+        let cancel = MenuAction::SendFiles(SendFilesAct::CancelUpload(peer, id));
+        let cancel = Entry::action("Cancel Upload", Icon::MenuCancel, cancel);
         let Some(echo) = self.send_files.echoes.get(&id) else {
+            if self.send_files.edits_media(peer, id) {
+                e.push(cancel);
+            }
             return;
         };
         if echo.failed {
             let delete = MenuAction::Message(crate::ui::MessageAct::Delete(id));
             e.push(Entry::action("Delete", Icon::MenuDelete, delete));
         } else if echo.sent.is_none() {
-            let act = SendFilesAct::CancelUpload(peer, id);
-            let act = MenuAction::SendFiles(act);
-            e.push(Entry::action("Cancel Upload", Icon::MenuCancel, act));
+            e.push(cancel);
         }
     }
 
@@ -337,7 +351,7 @@ mod tests {
 
     #[test]
     fn uploads_go_on_while_another_account_is_shown() {
-        let mut all = KeptUploads(vec![kept(-1, 10), kept(-2, 20), kept(-3, 30)]);
+        let mut all = KeptUploads(vec![kept(-1, 10), kept(-2, 20), kept(-3, 30)], Vec::new());
         let view = all.0[1].item.media_view.clone().unwrap();
         let key = crate::bridge::send_files::upload_key(&view).unwrap();
         all.apply(&Update::MediaProgress { key, loaded: 3 });

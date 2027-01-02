@@ -78,6 +78,14 @@
   (`ask_stop_uploads`). The tray's "Quit" comes back through `Accounts::quit`.
 - In the demo a file called `fail...` isn't sent. Dropping is checked with a small window of another
   process that never takes the focus and starts `DoDragDrop` when it is pressed.
+- A message being edited (`send_files/edit.rs`): the same box with `SendBox::edit`, one file and "Save".
+  The file goes through the same queue (`Sending::edit`), then `edit_message` with a `MediaChange`.
+- While it is uploaded the message itself shows the new media: `show_media_edits` lays it over every
+  history that comes and keeps what the server has in `MediaEdit::before`; a cancelled or refused
+  edit puts that back. `Answer::Edited` comes before the history with the real media, so the
+  edit is only marked `done` and goes with that history. Such a message can't be edited meanwhile.
+- `Command::Edit` with `MediaChange::spoiler` sends the message's own media again (`known_media`);
+  an old file reference is refreshed once.
 - The box moves when its content changes: take the next click's place from a fresh shot.
 
 ## Решения
@@ -99,3 +107,5 @@
   переделывает их в MP4; это задача 5 из `ROADMAP.md`.
 - 02.01.2027. Часть файла при ошибке сервера или обрыве связи отправляется заново до шести раз,
   прежде чем отправка считается неудачной.
+- 02.01.2027. Спойлер и место подписи у медиа правимого сообщения меняются правым щелчком по синей
+  кнопке. В оригинале это же меню открывается при наведении на неё.

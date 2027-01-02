@@ -330,7 +330,7 @@ impl MainView {
                     )
                     .child(inner)
                     .children(play)
-                    .children(self.render_controls(i, (w, h), window, cx)),
+                    .children(self.render_controls((i, false), (w, h), window, cx)),
             );
         }
         // The mouse is followed wherever it goes.

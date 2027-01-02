@@ -5,6 +5,7 @@
 use tdr_storage::{PeerKey, PeerKind};
 use tdr_tl::{enums, functions, types};
 
+use crate::send_files::{OutMedia, known_media};
 use crate::{Applied, OutEntity, Result, Sync, convert, describe, out_entity, tdr_crypto_random};
 
 /// `MaxSelectedItems`, and the most ids in one request.
@@ -19,6 +20,17 @@ pub struct OutForward {
     pub drop_author: bool,
     /// And without the captions (`ForwardOptions::NoNamesAndCaptions`).
     pub drop_captions: bool,
+}
+
+/// What an edit changes besides the text.
+#[derive(Debug, Clone, Default)]
+pub struct MediaChange {
+    /// A file uploaded for it, in place of what it has.
+    pub media: Option<OutMedia>,
+    /// Its own media goes under a spoiler, or comes out.
+    pub spoiler: Option<bool>,
+    /// The caption goes above the media, or under it.
+    pub invert: Option<bool>,
 }
 
 impl Sync {
@@ -168,6 +180,7 @@ impl Sync {
         id: i32,
         text: &str,
         entities: &[OutEntity],
+        change: MediaChange,
     ) -> Result<Applied> {
         let Some(input) = convert::input_peer(peer, self.store.access_hash(peer)?) else {
             return Ok(Applied::default());
@@ -178,8 +191,14 @@ impl Sync {
             .and_then(|row| describe::parse::<enums::Message>(&row.raw));
         let mut out: Vec<enums::MessageEntity> = entities.iter().map(out_entity).collect();
         let mut invert_media = false;
+        let mut media = change.media;
+        // Its own media is sent again only when its spoiler changes.
+        let own = change.spoiler.filter(|_| media.is_none());
         if let Some(enums::Message::Message(m)) = old {
             invert_media = m.invert_media;
+            if let (Some(spoiler), Some(own)) = (own, &m.media) {
+                media = known_media(own, spoiler);
+            }
             let kept = kept_entities(&m.message, text, m.entities.as_deref().unwrap_or_default());
             for e in kept {
                 match e {
@@ -213,25 +232,44 @@ impl Sync {
                 }
             }
         }
-        let updates = self
+        let mut request = functions::messages::EditMessage {
+            transcribed: false,
+            transcription_timestamps: None,
+            no_webpage: false,
+            invert_media: change.invert.unwrap_or(invert_media),
+            peer: input,
+            id,
+            message: Some(text.to_string()),
+            media: media.map(|m| m.0),
+            reply_markup: None,
+            entities: (!out.is_empty()).then_some(out),
+            schedule_date: None,
+            schedule_repeat_period: None,
+            quick_reply_shortcut_id: None,
+            rich_message: None,
+        };
+        let updates = match self
             .client
-            .invoke(&functions::messages::EditMessage {
-                transcribed: false,
-                transcription_timestamps: None,
-                no_webpage: false,
-                invert_media,
-                peer: input,
-                id,
-                message: Some(text.to_string()),
-                media: None,
-                reply_markup: None,
-                entities: (!out.is_empty()).then_some(out),
-                schedule_date: None,
-                schedule_repeat_period: None,
-                quick_reply_shortcut_id: None,
-                rich_message: None,
-            })
-            .await?;
+            .invoke(&request)
+            .await
+            .map_err(crate::Error::from)
+        {
+            // The cached message is asked for again, once.
+            Err(e) if own.is_some() && crate::media::is_file_reference_error(&e) => {
+                self.fetch_messages(peer, &[id]).await?;
+                let fresh = self
+                    .store
+                    .message(peer, id)?
+                    .and_then(|row| describe::parse::<enums::Message>(&row.raw));
+                if let Some(enums::Message::Message(m)) = fresh
+                    && let (Some(spoiler), Some(fresh)) = (own, &m.media)
+                {
+                    request.media = known_media(fresh, spoiler).map(|m| m.0);
+                }
+                self.client.invoke(&request).await?
+            }
+            answer => answer?,
+        };
         self.feed(updates).await
     }
 

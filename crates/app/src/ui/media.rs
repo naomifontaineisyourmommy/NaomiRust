@@ -914,8 +914,13 @@ impl MainView {
 
     /// The local copy of a message with a file went away (sent or failed).
     pub(super) fn forget_upload(&mut self, item: &crate::bridge::MessageItem) {
-        let view = item.media_view.as_deref();
-        if let Some(key) = view.and_then(crate::bridge::send_files::upload_key)
+        if let Some(view) = item.media_view.as_deref() {
+            self.forget_upload_of(view);
+        }
+    }
+
+    pub(super) fn forget_upload_of(&mut self, view: &MediaView) {
+        if let Some(key) = crate::bridge::send_files::upload_key(view)
             && (self.media_ui.uploading.remove(&key)
                 | self.media_ui.upload_files.remove(&key).is_some())
         {
