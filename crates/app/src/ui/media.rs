@@ -805,17 +805,17 @@ impl MainView {
     /// The local copy of a message with a file went away (sent or failed).
     pub(super) fn forget_upload(&mut self, item: &crate::bridge::MessageItem) {
         let view = item.media_view.as_deref();
-        if let Some(key) = view.and_then(crate::bridge::send_files::upload_key) {
-            if self.media_ui.uploading.remove(&key) {
-                self.media_ui.upload_files.remove(&key);
-                self.media_ui.progress.remove(&key);
-                self.media_ui.videos_asked.borrow_mut().remove(&key);
-                if let Some(image) = self.media_ui.posters.remove(&key) {
-                    crate::video::replaced(image);
-                }
-                self.media_ui.streams.borrow_mut().remove(&key);
-                drop(self.media_ui.players.borrow_mut().remove(&key));
+        if let Some(key) = view.and_then(crate::bridge::send_files::upload_key)
+            && self.media_ui.uploading.remove(&key)
+        {
+            self.media_ui.upload_files.remove(&key);
+            self.media_ui.progress.remove(&key);
+            self.media_ui.videos_asked.borrow_mut().remove(&key);
+            if let Some(image) = self.media_ui.posters.remove(&key) {
+                crate::video::replaced(image);
             }
+            self.media_ui.streams.borrow_mut().remove(&key);
+            drop(self.media_ui.players.borrow_mut().remove(&key));
         }
     }
 

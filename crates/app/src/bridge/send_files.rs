@@ -107,15 +107,14 @@ impl State {
     /// `Uploader::cancel`: whether the key was ours.
     pub fn cancel(&mut self, key: &str) -> bool {
         let all = self.queue.iter().map(|(_, stops)| stops);
-        for (_, stop) in all.chain(&self.running).flatten().filter(|(k, _)| {
-            k.as_deref() == Some(key) // A key stands once.
-        }) {
-            stop.stop();
-            self.queue
-                .retain(|(_, stops)| !stops.iter().all(|(_, s)| s.stopped()));
-            return true;
-        }
-        false
+        let mut all = all.chain(&self.running).flatten();
+        let Some((_, stop)) = all.find(|(k, _)| k.as_deref() == Some(key)) else {
+            return false;
+        };
+        stop.stop();
+        self.queue
+            .retain(|(_, stops)| !stops.iter().all(|(_, s)| s.stopped()));
+        true
     }
 
     /// The next one to upload, if nothing is uploaded now.
