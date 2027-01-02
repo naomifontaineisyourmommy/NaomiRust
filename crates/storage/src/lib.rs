@@ -1406,6 +1406,14 @@ impl Writer<'_> {
         let Some(oldest) = rows.iter().map(|m| m.id).min() else {
             if complete && offset_id != 0 {
                 self.mark_complete(peer, offset_id)?;
+            } else if complete {
+                // An empty chat: all of it is known.
+                self.tx
+                    .prepare_cached(
+                        "UPDATE dialogs SET history_complete = 1, cached_from = 0
+                         WHERE kind = ?1 AND id = ?2 AND top_message = 0",
+                    )?
+                    .execute(params![peer.kind as i64, peer.id])?;
             }
             return Ok(());
         };
@@ -1776,6 +1784,29 @@ mod tests {
         assert_eq!(h.cached_from, Some(50));
         s.write(|w| w.extend_history(a, 50, true, &[])).unwrap();
         assert!(s.history(a, 50).unwrap().complete);
+
+        // A chat where nothing was written yet is whole, and stays so with its first
+        // message.
+        let b = PeerKey::user(2);
+        s.write(|w| {
+            w.put_dialog(&DialogRow {
+                peer: b,
+                top_date: 0,
+                ..dialog(0)
+            })?;
+            w.extend_history(b, 0, true, &[])
+        })
+        .unwrap();
+        let h = s.history(b, 10).unwrap();
+        assert!(h.complete && h.messages.is_empty());
+        s.write(|w| {
+            let m = msg(b, 7, 7, true, "hi");
+            w.put_message(&m)?;
+            w.message_arrived(&m)
+        })
+        .unwrap();
+        let h = s.history(b, 10).unwrap();
+        assert_eq!((h.messages.len(), h.complete), (1, true));
 
         // The chat list says the top moved without us seeing it: the segment restarts.
         s.write(|w| {

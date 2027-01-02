@@ -197,6 +197,16 @@ pub struct Gift {
     pub unique: Option<Unique>,
 }
 
+impl Gift {
+    /// How many of its kind are left and how many there were.
+    pub fn availability(&self) -> Option<(i64, i64)> {
+        if let Some(u) = &self.unique {
+            return (u.total > 0).then(|| (i64::from(u.total - u.issued), i64::from(u.total)));
+        }
+        (self.total > 0).then(|| (i64::from(self.left), i64::from(self.total)))
+    }
+}
+
 /// `Api::GiftsFilter`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct GiftsFilter {
@@ -616,6 +626,9 @@ pub enum PostsOf {
     /// Our own that ran out.
     Archive,
     Album(i32),
+    /// Not stories: pictures and videos a mini app shows itself with
+    /// (`Info::Media::BotPreviews`).
+    Previews,
 }
 
 /// `Data::StoryAlbum`.
@@ -661,6 +674,13 @@ pub async fn posts(
     let limit = POSTS_PAGE;
     let offset_id = after;
     let answer = match of {
+        PostsOf::Previews => {
+            let enums::InputPeer::User(user) = peer else {
+                return Ok(Posts::default());
+            };
+            let bot = crate::profile::input_user(&user);
+            return previews(client, bot).await;
+        }
         PostsOf::Saved => {
             let request = f::GetPinnedStories {
                 peer,
@@ -720,6 +740,28 @@ pub async fn posts(
         list,
         total: a.count,
         next: more.then_some(last),
+    })
+}
+
+/// A bot's previews (`bots.getPreviewMedias`), all at once.
+async fn previews(client: &Client, bot: enums::InputUser) -> Result<Posts> {
+    let request = functions::bots::GetPreviewMedias { bot };
+    let answer = client.invoke(&request).await?;
+    let list: Vec<Post> = (1..)
+        .zip(&answer)
+        .filter_map(|(id, enums::BotPreviewMedia::BotPreviewMedia(p))| {
+            Some(Post {
+                id,
+                date: p.date,
+                media: crate::media::media_view(&p.media)?,
+                pinned: false,
+            })
+        })
+        .collect();
+    Ok(Posts {
+        total: list.len() as i32,
+        list,
+        next: None,
     })
 }
 

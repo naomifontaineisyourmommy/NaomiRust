@@ -279,6 +279,7 @@ pub fn message_row(message: &enums::Message) -> Option<MessageRow> {
     match message {
         enums::Message::Message(m) => {
             let text = m.message.clone();
+            crate::web_pages::note(message, peer_key(&m.peer_id), m.id);
             Some(MessageRow {
                 peer: peer_key(&m.peer_id),
                 id: m.id,

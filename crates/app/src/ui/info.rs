@@ -224,6 +224,10 @@ impl Entry {
     fn posts(&self) -> Option<(PeerKey, PostsOf)> {
         match self.page {
             InfoPage::Posts(peer, PostsOf::Archive) => Some((peer, PostsOf::Archive)),
+            // `Info::Media::BotPreviews` under a bot's details.
+            InfoPage::Profile(ProfileKey {
+                peer, topic: None, ..
+            }) => Some((peer, PostsOf::Previews)),
             InfoPage::Posts(peer, _) | InfoPage::Mine(ProfileKey { peer, .. }) => {
                 Some(match self.album {
                     0 => (peer, PostsOf::Saved),
@@ -697,7 +701,7 @@ impl MainView {
         }
     }
 
-    fn send_profile(&self, request: Request) {
+    pub(super) fn send_profile(&self, request: Request) {
         let _ = self.commands.send(Command::Profile(request));
     }
 
@@ -963,6 +967,10 @@ impl MainView {
                 }
             }
             InfoPage::Profile(key) if key.topic.is_none() => {
+                let of = (key.peer, PostsOf::Previews);
+                if (self.info.posts.get(&of)).is_some_and(|p| p.next && !p.loading) {
+                    self.ask_posts(of, true);
+                }
                 self.more_people(key.peer, MembersOf::Recent);
             }
             _ => {}
@@ -1002,6 +1010,7 @@ impl MainView {
                     }
                 }
                 let (gifts, posts) = (view.info.gifts > 0, view.info.stories);
+                let previews = view.bot && view.info.main_app;
                 let full = view.info.full;
                 self.info.views.insert(key, view);
                 if self.info.qr_for == Some(key.peer) {
@@ -1009,7 +1018,7 @@ impl MainView {
                 }
                 // The pinned gifts are in the header, the posts' count in its row.
                 if full
-                    && (gifts || posts)
+                    && (gifts || posts || previews)
                     && self.info.watched.contains(&key)
                     && self.info.asked_lists.insert(key.peer)
                 {
@@ -1020,6 +1029,9 @@ impl MainView {
                     if posts {
                         self.ask_posts((key.peer, PostsOf::Saved), false);
                     }
+                    if previews {
+                        self.ask_posts((key.peer, PostsOf::Previews), false);
+                    }
                 }
             }
             Answer::Counts(key, counts) => {
@@ -1028,6 +1040,7 @@ impl MainView {
                     view.counted = true;
                 }
             }
+            Answer::Stars(answer) => self.stars_answered(answer, cx),
             Answer::Collections(peer, list) => {
                 self.info.collections.insert(peer, list);
             }
@@ -1441,7 +1454,7 @@ impl MainView {
         }
     }
 
-    fn know_chat(&mut self, chat: &DialogItem) {
+    pub(super) fn know_chat(&mut self, chat: &DialogItem) {
         if self.chat_item(chat.peer).is_none() {
             self.extra_chats.insert(chat.peer, chat.clone());
         }

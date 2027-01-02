@@ -109,7 +109,7 @@ impl MainView {
             Outgoing::Document {
                 caption, entities, ..
             } => (caption.clone(), entities.clone()),
-            Outgoing::Found { .. } => Default::default(),
+            Outgoing::Found { .. } | Outgoing::Dice { .. } => Default::default(),
         };
         let reply = self.reply_line_for_echo(peer);
         let reply_to = self.take_reply_for_send(peer);

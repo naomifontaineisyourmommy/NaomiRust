@@ -129,6 +129,8 @@ pub enum Request {
         peer: PeerKey,
         on: bool,
     },
+    /// Stars and affiliate programs.
+    Stars(super::stars::Request),
     DeleteContact(PeerKey),
     AddContact {
         peer: PeerKey,
@@ -138,6 +140,19 @@ pub enum Request {
     },
     /// A task's answer (the loop's own).
     Got(Arc<Got>),
+}
+
+impl Request {
+    /// A person whose full info came.
+    pub fn of_person(&self) -> Option<PeerKey> {
+        match self {
+            Self::Got(got) => match **got {
+                Got::User(peer, _) => Some(peer),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 /// An answer of a message's poll.
@@ -200,6 +215,7 @@ pub enum Got {
     },
     Bought(BoughtItem, Option<(Bought, Vec<PeerRow>)>),
     TonConfig(profile::TonConfig),
+    Stars(super::stars::Got),
     /// Only to be kept.
     Peers(Vec<PeerRow>),
 }
@@ -316,6 +332,7 @@ pub enum Answer {
     /// `None`: it isn't told.
     Bought(BoughtItem, Option<Box<Bought>>),
     TonConfig(profile::TonConfig),
+    Stars(super::stars::Answer),
     /// Similar channels or bots, and how many Premium shows.
     Similar {
         peer: PeerKey,
@@ -841,6 +858,7 @@ async fn received(
         | Got::Collections(..)
         | Got::Music { .. }
         | Got::TonConfig(..)
+        | Got::Stars(..)
         | Got::Bought(..) => {}
         Got::Members {
             peer,
@@ -1086,6 +1104,12 @@ pub(super) fn demo(
         }
         Request::Posts { peer, of, .. } => {
             let list = match of {
+                PostsOf::Previews => {
+                    let channel = PeerKey::user(4);
+                    let mut list = super::gifts::demo_posts(channel, sent.values().flatten());
+                    list.truncate(9);
+                    list
+                }
                 PostsOf::Saved => super::gifts::demo_posts(peer, sent.values().flatten()),
                 // Our own archive has what Alice shows.
                 _ if peer.id == 3 => {
@@ -1102,6 +1126,7 @@ pub(super) fn demo(
                 next: false,
             }));
         }
+        Request::Stars(request) => super::stars::demo(request, chats, tx),
         Request::Collections(peer) => {
             let list = super::gifts::demo_collections(peer);
             let _ = tx.send(Update::Profile(Answer::Collections(peer, list)));
@@ -1477,6 +1502,12 @@ fn demo_view(
         privacy_policy: bot.then(|| "https://telegram.org/privacy-tpa".into()),
         help: bot,
         settings: bot,
+        main_app: bot,
+        star_ref: bot.then(|| super::stars::demo_star_ref(key.peer)),
+        invite: profile::BotInvite {
+            group_admin: bot,
+            ..Default::default()
+        },
         members: (item.kind == ChatKind::Group).then_some(14),
         add_members: item.kind == ChatKind::Group,
         view_members: item.kind == ChatKind::Group,

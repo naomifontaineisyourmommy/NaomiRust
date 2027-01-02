@@ -60,9 +60,122 @@ fn post_grid(width: f32, zoom: i32) -> (usize, f32, f32) {
     crate::ui::media_list::grid(width, MediaKind::Video, step)
 }
 
+fn preview_grid(width: f32, total: usize) -> (usize, f32, f32) {
+    let (most, side, left) = post_grid(width, 0);
+    let count = most.min(total.clamp(1, 4));
+    if count == most {
+        return (most, side, left);
+    }
+    let skip = lg(SKIP);
+    let left = lg(crate::ui::media_list::GRID_LEFT);
+    let side = ((width - 2. * left + skip) / count as f32).floor() - skip;
+    let left = ((width - (side + skip) * count as f32 + skip) / 2.).floor();
+    (count, side, left)
+}
+
+/// `infoProfileTabsStrip`.
+const TABS_HEIGHT: f32 = 62.;
+const TAB_HEIGHT: f32 = 36.;
+const TAB_SIDE: f32 = 20.;
+const TAB_ACTIVE_SKIP: f32 = 4.;
+
+impl PostList {
+    fn count(&self) -> usize {
+        (self.total.max(0) as usize).max(self.list.len())
+    }
+}
+
 impl MainView {
-    fn post_columns(&self, width: f32) -> (usize, f32, f32) {
+    fn post_columns(&self, of: PostsOf, total: usize, width: f32) -> (usize, f32, f32) {
+        if of == PostsOf::Previews {
+            // `BotPreviewProvider::fillSections`: four at most, fewer are wider.
+            return preview_grid(width, total);
+        }
         post_grid(width, self.info.zoom())
+    }
+
+    /// `Info::Profile::TabsStrip` with the only tab of a bot's pictures.
+    pub(super) fn preview_tab(&self, width: f32, window: &Window) -> AnyElement {
+        let p = self.palette();
+        let font = scale::font(13.);
+        let text = "Preview";
+        let own = text_width(window, text, 13., FontWeight::SEMIBOLD).ceil() + 1.;
+        let (w, h) = (own + 2. * lg(TAB_SIDE), lg(TAB_HEIGHT));
+        let light = gpui::Hsla::from(c(p.window_bg)).l >= 0.5;
+        let line = 1. / scale::get();
+        // `PaintIslandOutline`: brighter at the top, almost gone at the sides.
+        let side = |from: f32, to: f32, angle: f32| {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .rounded_full()
+                .bg(gpui::linear_gradient(
+                    angle,
+                    gpui::linear_color_stop(gpui::white().opacity(from), 0.),
+                    gpui::linear_color_stop(gpui::white().opacity(to), 0.5),
+                ))
+        };
+        let shadow = gpui::BoxShadow {
+            color: gpui::black().opacity(0.18),
+            offset: gpui::point(px(0.), px(2.)),
+            blur_radius: px(8.),
+            spread_radius: gpui::px(0.),
+        };
+        let island = div()
+            .relative()
+            .w(gpui::px(w))
+            .h(gpui::px(h))
+            .rounded_full()
+            .bg(c(p.window_bg))
+            .shadow(vec![shadow])
+            .when(light, |d| {
+                d.border(gpui::px(line))
+                    .border_color(gpui::black().opacity(0.08))
+            })
+            .when(!light, |d| {
+                d.child(side(40. / 255., 0., 180.))
+                    .child(side(20. / 255., 0., 0.))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(gpui::px(line))
+                            .left(gpui::px(line))
+                            .w(gpui::px(w - 2. * line))
+                            .h(gpui::px(h - 2. * line))
+                            .rounded_full()
+                            .bg(c(p.window_bg)),
+                    )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(px(TAB_ACTIVE_SKIP))
+                    .left(px(TAB_ACTIVE_SKIP))
+                    .w(gpui::px(w - 2. * lg(TAB_ACTIVE_SKIP)))
+                    .h(gpui::px(h - 2. * lg(TAB_ACTIVE_SKIP)))
+                    .rounded_full()
+                    .bg(c(p.light_button_bg_over))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .whitespace_nowrap()
+                    .text_color(c(p.light_button_fg))
+                    .child(text),
+            );
+        div()
+            .flex_none()
+            .w(gpui::px(width))
+            .h(px(TABS_HEIGHT))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(font.size)
+            .line_height(font.line_height())
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(island)
+            .into_any_element()
     }
 
     pub(super) fn ask_posts(&mut self, (peer, of): (PeerKey, PostsOf), more: bool) {
@@ -206,7 +319,8 @@ impl MainView {
                 .text_color(c(self.palette().window_sub_text_fg))
                 .children(mine.then_some("Your stories will be here."));
         }
-        let (count, side, left) = self.post_columns(width);
+        let of = entry.posts().map_or(PostsOf::Saved, |(_, of)| of);
+        let (count, side, left) = self.post_columns(of, posts.count(), width);
         let skip = lg(SKIP);
         let step = (side * RATIO).floor() + skip;
         let rows = posts.list.len().div_ceil(count);
@@ -280,7 +394,7 @@ impl MainView {
         let appear = (ms(shown?) / DATE_MS).min(1.);
         let leave = ((ms(stood) - DATE_STAYS) / DATE_MS).clamp(0., 1.);
         crate::repaint::after_ms(16);
-        let (count, side, _) = self.post_columns(width);
+        let (count, side, _) = self.post_columns(of.1, posts.count(), width);
         let step = (side * RATIO).floor() + lg(SKIP);
         let first = (offset.max(0.) / step).floor() as usize * count;
         let day = crate::present::day_of(posts.list.get(first)?.date)?;
@@ -418,5 +532,7 @@ mod tests {
     fn five_in_the_layer() {
         assert_eq!(post_grid(lg(392.), 0).0, 5);
         assert_eq!(post_grid(10., 0).0, 1);
+        assert_eq!(preview_grid(lg(392.), 9).0, 4);
+        assert_eq!(preview_grid(lg(392.), 2).0, 2);
     }
 }

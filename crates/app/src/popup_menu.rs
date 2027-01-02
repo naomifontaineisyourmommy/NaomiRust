@@ -106,6 +106,8 @@ pub enum MenuAction {
     /// "Share to" with this link.
     ShareLink(String),
     Panel(PanelAct),
+    /// A program of a mini app.
+    StarRef(crate::ui::StarRefAct),
     /// The emoji panel's recent emoji: remove one, reset all (asks first).
     EmojiRemoveRecent(u16),
     /// Our emoji status for some seconds.

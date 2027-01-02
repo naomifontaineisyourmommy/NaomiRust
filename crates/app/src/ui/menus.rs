@@ -1150,6 +1150,7 @@ impl MainView {
                 }
             }
             MenuAction::ShareLink(link) => self.share_link(link, window, cx),
+            MenuAction::StarRef(act) => self.star_ref_act(act, window, cx),
             MenuAction::OpenUrl(url) => cx.open_url(&url),
             MenuAction::StatusFor(id, seconds) => self.set_status(Some(id), Some(seconds), window, cx),
             MenuAction::EmojiRemoveRecent(emoji) => self.emoji_remove_recent(emoji),

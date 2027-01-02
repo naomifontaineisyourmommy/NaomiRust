@@ -594,6 +594,7 @@ fn same_kind(real: &crate::bridge::MessageItem, echo: &crate::bridge::MessageIte
     match (real.media_view.as_deref(), echo.media_view.as_deref()) {
         (_, None) => true,
         (Some(V::Document { doc: a, .. }), Some(V::Document { doc: b, .. })) => a.kind == b.kind,
+        (Some(V::Dice { emoji: a, .. }), Some(V::Dice { emoji: b, .. })) => a == b,
         _ => false,
     }
 }

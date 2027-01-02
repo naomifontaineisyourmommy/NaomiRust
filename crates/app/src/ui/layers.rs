@@ -90,6 +90,16 @@ pub(super) enum LayerBox {
     Status,
     /// Stars given or received (`GiftedCreditsBox`).
     GiftedStars,
+    /// A transaction of Stars, a subscription, the packages and the friends to give
+    /// them to (`ui/stars.rs`).
+    StarEntry,
+    StarSubscription,
+    StarPackages,
+    StarFriends,
+    /// A program of a mini app, its link and leaving it (`ui/star_ref.rs`).
+    StarRefJoin,
+    StarRefLink,
+    StarRefRevoke,
     /// The QR code of a profile.
     Qr(tdr_data::tdr_storage::PeerKey),
     /// "Open this link?" (`Layers::open_link`).
@@ -197,6 +207,19 @@ pub(super) enum Page {
     Calls,
     /// "Telegram Premium" (`Settings::Premium`, its own top bar).
     Premium,
+    /// "Telegram Stars" (`Settings::Credits`, `ui/stars.rs`).
+    Stars,
+    /// "Stars Balance" (`Info::BotEarn`, `ui/star_chart.rs`).
+    StarsStats,
+    /// "Affiliate Programs" (`Info::BotStarRef::Join`, `ui/star_ref.rs`).
+    Affiliate,
+}
+
+impl Page {
+    /// It has a cover in place of the top bar.
+    pub fn covered(self) -> bool {
+        matches!(self, Self::Premium | Self::Stars | Self::Affiliate)
+    }
 }
 
 /// `LayerStackWidget::BackgroundWidget::Action`.
@@ -220,6 +243,8 @@ pub(super) struct Layers {
     pub ai_editor_open: bool,
     /// The box "Share to" was opened from (`LayerOption::KeepOther`).
     under_share: Option<LayerBox>,
+    /// The packages stand over the list of friends and go back to it.
+    pub(super) packages_from_friends: bool,
     /// Still drawn while they fade out.
     special_drawn: Option<Special>,
     layer_drawn: Option<LayerBox>,
@@ -407,6 +432,10 @@ impl Layers {
 
     /// Closes the box; a box shown over the Transcription box goes back to it
     /// (the layer stack keeps one box here).
+    pub(super) fn layer_shown(&self, layer: LayerBox) -> bool {
+        self.layer == Some(layer)
+    }
+
     pub fn hide_layer(&mut self) {
         if self.layer == Some(LayerBox::Share)
             && let Some(under) = self.under_share.take()
@@ -447,6 +476,11 @@ impl Layers {
             Some(LayerBox::GiftValue | LayerBox::GiftTraits | LayerBox::ShortInfo)
         ) {
             self.start(Action::ShowLayer(LayerBox::Gift));
+            return;
+        }
+        if self.layer == Some(LayerBox::StarPackages) && self.packages_from_friends {
+            self.packages_from_friends = false;
+            self.start(Action::ShowLayer(LayerBox::StarFriends));
             return;
         }
         if self.layer == Some(LayerBox::AiToneIcon) {
@@ -1523,6 +1557,13 @@ impl MainView {
                 LayerBox::Status => self.render_status_box(window, cx),
                 LayerBox::GiftedStars => self.render_gifted_stars(window, cx),
                 LayerBox::Bought => self.render_bought(window, cx),
+                LayerBox::StarEntry => self.render_star_entry(window, cx),
+                LayerBox::StarSubscription => self.render_star_subscription(window, cx),
+                LayerBox::StarPackages => self.render_star_packages(window, cx),
+                LayerBox::StarFriends => self.render_star_friends(window, cx),
+                LayerBox::StarRefJoin => self.render_star_ref_join(window, cx),
+                LayerBox::StarRefLink => self.render_star_ref_link(window, cx),
+                LayerBox::StarRefRevoke => self.render_star_ref_revoke(window, cx),
                 LayerBox::Rating(peer) => self.render_rating_box(peer, window, cx),
                 LayerBox::WalletCard(peer) => self.render_wallet_card(peer, window, cx),
                 LayerBox::PollOption => self.render_poll_option(window, cx),

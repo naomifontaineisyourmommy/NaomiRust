@@ -34,8 +34,11 @@ pub mod saved;
 pub mod search;
 pub mod service_action;
 pub mod speech_models;
+pub mod star_ref;
+pub mod stars;
 pub mod stickers;
 pub mod stories;
+mod web_pages;
 
 use std::time::{Duration, Instant};
 
@@ -228,6 +231,8 @@ pub struct Applied {
     pub transcriptions: Vec<(i64, bool, String)>,
     /// Polls that changed ([`Sync::apply_poll`] for all their messages).
     pub polls: Vec<PollUpdate>,
+    /// How many Stars we have now.
+    pub stars_balance: Option<stars::Amount>,
     /// Cloud drafts seen while applying; turned into `draft_changes` by `Sync`.
     cloud_drafts: Vec<(PeerKey, drafts::CloudDraft, bool)>,
     /// What users do in chats now (`updateUserTyping` and the like).
@@ -243,6 +248,7 @@ impl Applied {
         self.lost_tops.extend(other.lost_tops);
         self.transcriptions.extend(other.transcriptions);
         self.polls.extend(other.polls);
+        self.stars_balance = other.stars_balance.or(self.stars_balance);
         self.deleted += other.deleted;
         self.deleted_channel_messages
             .extend(other.deleted_channel_messages);
@@ -2194,7 +2200,9 @@ impl Sync {
             // The short answer has no message object: a formatted one is fetched, so
             // it shows its formatting and its reply (the row keeps the TL object).
             let mut row = row;
-            if (replies || sent.entities.as_ref().is_some_and(|e| !e.is_empty()))
+            if (replies
+                || sent.media.is_some()
+                || sent.entities.as_ref().is_some_and(|e| !e.is_empty()))
                 && let Ok(Some(full)) = self.fetch_message(peer, sent.id).await
             {
                 row = full;
@@ -2914,6 +2922,30 @@ fn apply_update(
             let peer = PeerKey::channel(x.channel_id);
             for id in &x.messages {
                 read_contents(w, peer, *id, applied)?;
+            }
+        }
+        // `Session::processWebpage`: the preview of a sent link is ready.
+        U::StarsBalance(x) => {
+            let balance = stars::Amount::of(&x.balance);
+            if !balance.ton {
+                applied.stars_balance = Some(balance);
+            }
+        }
+        U::WebPage(_) | U::ChannelWebPage(_) => {
+            let webpage = match u {
+                U::WebPage(x) => &x.webpage,
+                U::ChannelWebPage(x) => &x.webpage,
+                _ => return Ok(()),
+            };
+            if let Some(id) = web_pages::id_of(webpage) {
+                for (peer, message) in web_pages::waiting(id) {
+                    if patch_message(w, peer, message, |m| web_pages::put(m, webpage))? {
+                        applied.edited += 1;
+                    }
+                }
+                if !matches!(webpage, enums::WebPage::Pending(_)) {
+                    web_pages::done(id);
+                }
             }
         }
         U::ChannelMessageViews(x) => {
@@ -4202,6 +4234,24 @@ impl Sync {
                     unread_mark: false,
                     unread_reactions: 0,
                 }),
+                // Nothing was ever written in it.
+                None if offset == 0 && start_reached && !self.store.has_dialog(peer)? => {
+                    Some(DialogRow {
+                        peer,
+                        top_message: 0,
+                        top_date: 0,
+                        pinned: false,
+                        folder_id: 0,
+                        unread_count: 0,
+                        pts: None,
+                        read_inbox_max_id: 0,
+                        read_outbox_max_id: 0,
+                        mute_until: None,
+                        unread_mentions: 0,
+                        unread_mark: false,
+                        unread_reactions: 0,
+                    })
+                }
                 _ => None,
             };
             let extend_from = made_row.as_ref().map_or(offset, |r| r.top_message);
@@ -4228,6 +4278,20 @@ impl Sync {
             from_cache,
             fetched,
         })
+    }
+
+    /// Asks again for the last messages whose link previews never came. `true`: some
+    /// are complete now.
+    pub async fn finish_previews(&mut self, peer: PeerKey, limit: usize) -> Result<bool> {
+        let ids: Vec<i32> = (self.store.history(peer, limit)?.messages.iter())
+            .filter(|m| web_pages::unfinished(m))
+            .map(|m| m.id)
+            .take(100)
+            .collect();
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        Ok(!self.fetch_messages(peer, &ids).await?.is_empty())
     }
 
     /// Reloads the chat list if a `differenceTooLong` made it stale.

@@ -72,6 +72,18 @@ pub(super) struct GiftCards {
     pub(super) stars: Option<(i64, Option<PeerKey>, bool)>,
 }
 
+impl GiftCards {
+    /// A box opens: its picture plays again.
+    pub(super) fn restart(&self) {
+        self.started.borrow_mut().remove(&i32::MIN);
+        self.started.borrow_mut().remove(&(i32::MIN + 1));
+    }
+
+    pub(super) fn started(&self) -> Started {
+        self.started.clone()
+    }
+}
+
 /// A sticker that plays once; then its last frame stays, or its first.
 /// `after`: when it begins, in milliseconds (until then there is nothing).
 pub(super) fn once(

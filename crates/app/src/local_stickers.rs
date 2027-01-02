@@ -16,7 +16,7 @@ macro_rules! tgs {
 /// Far from the server's ids.
 const FIRST: i64 = -7_300_000;
 
-const LIST: [(&str, &[u8]); 11] = [
+const LIST: [(&str, &[u8]); 12] = [
     ("winners", tgs!("dice__winners")),
     ("cake", tgs!("demo__cake")),
     ("dice_idle", tgs!("dice__dice_idle")),
@@ -28,6 +28,7 @@ const LIST: [(&str, &[u8]); 11] = [
     ("slot_0_idle", tgs!("dice__slot_0_idle")),
     ("slot_1_idle", tgs!("dice__slot_1_idle")),
     ("slot_2_idle", tgs!("dice__slot_2_idle")),
+    ("starref_link", tgs!("starref_link")),
 ];
 
 /// The id of the sticker `name`, loaded the first time it is asked for.

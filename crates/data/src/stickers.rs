@@ -589,6 +589,19 @@ pub enum Outgoing {
     },
     /// A GIF the bot found (`ApiWrap::sendInlineResult`, without "via").
     Found { query_id: i64, id: String },
+    /// A dice whose result the server throws (`Api::SendDice`); `typed`: it was the
+    /// text of the field.
+    Dice { emoji: String, typed: bool },
+}
+
+/// `emojies_send_dice`.
+const DICE: [&str; 6] = ["🎲", "🎯", "🎰", "⚽", "🏀", "🎳"];
+
+/// The dice a text is, when it is nothing else.
+pub fn dice(text: &str) -> Option<&str> {
+    let text = text.trim();
+    DICE.contains(&text.trim_end_matches('\u{fe0f}'))
+        .then_some(text)
 }
 
 impl Sync {
@@ -609,6 +622,45 @@ impl Sync {
         let reply_to = reply_to.map(crate::input_reply);
         let client = self.client.clone();
         let updates = match what {
+            Outgoing::Dice { emoji, typed } => {
+                if *typed {
+                    self.drafts.message_sent(peer);
+                }
+                let updates = client
+                    .invoke(&functions::messages::SendMedia {
+                        transcribed: false,
+                        transcription_timestamps: None,
+                        silent: options.silent,
+                        background: false,
+                        clear_draft: *typed,
+                        noforwards: false,
+                        update_stickersets_order: false,
+                        invert_media: false,
+                        allow_paid_floodskip: false,
+                        peer: input,
+                        reply_to,
+                        media: types::InputMediaDice {
+                            emoticon: emoji.clone(),
+                        }
+                        .into(),
+                        message: String::new(),
+                        random_id,
+                        reply_markup: None,
+                        entities: None,
+                        schedule_date: None,
+                        schedule_repeat_period: None,
+                        send_as,
+                        quick_reply_shortcut: None,
+                        effect: None,
+                        allow_paid_stars: None,
+                        suggested_post: None,
+                    })
+                    .await?;
+                if *typed {
+                    self.store.write(|w| w.set_draft(peer, None))?;
+                }
+                updates
+            }
             Outgoing::Found { query_id, id } => {
                 client
                     .invoke(&functions::messages::SendInlineBotResult {
@@ -686,4 +738,17 @@ pub fn sticker(doc: &enums::Document) -> Option<DocRef> {
 /// A GIF's document for the panel: an animation or a GIF picture.
 pub fn gif(doc: &enums::Document) -> Option<DocRef> {
     doc_ref(doc, false, false, false).filter(|d| d.kind == crate::media::DocKind::Gif)
+}
+
+#[cfg(test)]
+mod dice_tests {
+    #[test]
+    fn only_a_lone_dice_is_thrown() {
+        assert_eq!(super::dice(" 🎰\n"), Some("🎰"));
+        assert_eq!(super::dice("⚽\u{fe0f}"), Some("⚽\u{fe0f}"));
+        assert_eq!(super::dice("🎳"), Some("🎳"));
+        assert_eq!(super::dice("🎲🎲"), None);
+        assert_eq!(super::dice("🎉"), None);
+        assert_eq!(super::dice(""), None);
+    }
 }

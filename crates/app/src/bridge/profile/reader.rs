@@ -54,6 +54,7 @@ pub fn takes(request: &Request) -> bool {
             | Request::Music { .. }
             | Request::Bought(_)
             | Request::TonConfig
+            | Request::Stars(_)
     )
 }
 
@@ -240,6 +241,10 @@ impl Reader {
             Request::TonConfig => self.spawn(back, async move {
                 or_log("ton config", profile::ton_config(&client).await).map(Got::TonConfig)
             }),
+            Request::Stars(request) => {
+                let job = crate::bridge::stars::run(request, store, client);
+                self.spawn(back, async move { job.await.map(Got::Stars) });
+            }
             Request::QrBackdrops => self.spawn(back, async move {
                 let found = profile::share_backdrops(&client).await;
                 Some(Got::QrBackdrops(or_log("qr backdrops", found)?))
@@ -581,6 +586,23 @@ impl Reader {
                 self.answer(Answer::Bought(item, found));
             }
             Got::TonConfig(config) => self.answer(Answer::TonConfig(config)),
+            Got::Stars(got) => {
+                if matches!(got, crate::bridge::stars::Got::Recipients(_)) {
+                    // We are one of them, and our own chat may not be loaded.
+                    let me = store.meta_i64("self_id").ok().flatten();
+                    let row = me.and_then(|id| store.peer(PeerKey::user(id)).ok().flatten());
+                    self.answer(Answer::Known(items_of(store, row.as_slice())));
+                }
+                let know = |rows: Vec<PeerRow>| {
+                    let items = items_of(store, &rows);
+                    self.answer(Answer::Known(items.clone()));
+                    self.keep(Got::Peers(rows));
+                    items
+                };
+                for answer in crate::bridge::stars::answers(got, know) {
+                    self.answer(Answer::Stars(answer));
+                }
+            }
             Got::QrBackdrops(list) => self.answer(Answer::QrBackdrops(list)),
             Got::Traits(kind, traits, docs) => {
                 docs.iter().for_each(crate::bridge::know_document);

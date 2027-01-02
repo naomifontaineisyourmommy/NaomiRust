@@ -129,6 +129,7 @@ async fn main() -> Result<()> {
         ["probe", "posts-left", query] => probe_posts_left(query).await,
         ["probe", "stories"] => probe_stories().await,
         ["probe", "gifts"] => probe_gifts(None).await,
+        ["probe", "stars"] => probe_stars().await,
         ["probe", "gifts", username] => probe_gifts(Some(username)).await,
         ["probe", "profile", username] => probe_profile(username).await,
         ["probe", "saved-chats"] => probe_saved_chats().await,
@@ -2005,6 +2006,86 @@ async fn probe_premium() -> Result<()> {
     }
     let bot = tdr_data::premium::bot_username(&client).await?;
     println!("the config's bot: {}", bot.as_deref().unwrap_or("none"));
+    Ok(())
+}
+
+/// "My Stars": kinds of transactions, packages, statistics and affiliate programs
+/// (counts only; nothing is bought or joined).
+async fn probe_stars() -> Result<()> {
+    use tdr_data::star_ref::{self, Sort};
+    use tdr_data::stars::{self, Flow, Other};
+    let client = logged_in()?;
+    let status = stars::load(&client).await?;
+    println!("status read, subscriptions: {}", status.subscriptions.len());
+    let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+    for flow in [Flow::All, Flow::Incoming, Flow::Outgoing] {
+        let (mut offset, mut count, mut pages) = (String::new(), 0, 0);
+        loop {
+            let page = stars::history(&client, flow, &offset).await?;
+            count += page.history.len();
+            pages += 1;
+            if flow == Flow::All {
+                for e in &page.history {
+                    let other = match e.other {
+                        Other::Peer(_) => "peer".to_string(),
+                        other => format!("{other:?}"),
+                    };
+                    let known = e
+                        .peer()
+                        .is_none_or(|p| page.peers.iter().any(|r| r.key == p));
+                    let (title, about) = e.row(None);
+                    let kind = format!(
+                        "{} {other}{}{}{}{}{}{}{}, title: {}, about: {}, peer known: {known}",
+                        if e.incoming { "in" } else { "out" },
+                        if e.unique().is_some() { " unique" } else { "" },
+                        if e.gift.is_some() { " star-gift" } else { "" },
+                        if e.converted() { " converted" } else { "" },
+                        if e.resale { " resale" } else { "" },
+                        if e.reaction { " reaction" } else { "" },
+                        if e.commission > 0 { " commission" } else { "" },
+                        if e.photo.is_some() || !e.media.is_empty() {
+                            " picture"
+                        } else {
+                            ""
+                        },
+                        !title.is_empty(),
+                        !about.is_empty(),
+                    );
+                    *kinds.entry(kind).or_default() += 1;
+                }
+            }
+            match page.next.filter(|_| pages < 10) {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        println!("{flow:?}: {count} in {pages} pages");
+    }
+    for (kind, count) in kinds {
+        println!("  {count} x {kind}");
+    }
+    let packages = stars::packages(&client, None).await?;
+    let hidden = packages.iter().filter(|p| p.extended).count();
+    println!("packages: {}, {hidden} under More Options", packages.len());
+    println!("frequent: {}", stars::frequent(&client).await?.len());
+    let stats = stars::stats(&client, true).await?;
+    println!(
+        "statistics: graph of {} bytes, a rate: {}",
+        stats.graph.map_or(0, |g| g.len()),
+        stats.rate > 0.
+    );
+    let me = tdr_tl::enums::InputPeer::InputPeerSelf;
+    for sort in [Sort::Profitability, Sort::Revenue, Sort::Date] {
+        let page = star_ref::suggested(&client, me.clone(), sort, "").await?;
+        println!(
+            "programs by {sort:?}: {}, more: {}",
+            page.list.len(),
+            page.next.is_some()
+        );
+    }
+    let (joined, _) = star_ref::connected(&client, me).await?;
+    println!("joined: {}", joined.len());
+    println!("recipients: {}", star_ref::recipients(&client).await?.len());
     Ok(())
 }
 

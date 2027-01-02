@@ -533,7 +533,7 @@ pub fn photo_ref(photo: &enums::Photo) -> Option<PhotoRef> {
 }
 
 /// `Session::photoFromWeb`: a bot's picture on its own server.
-fn web_photo(document: &enums::WebDocument) -> Option<PhotoRef> {
+pub(crate) fn web_photo(document: &enums::WebDocument) -> Option<PhotoRef> {
     // The ones without a proxy would be asked from their own servers.
     let enums::WebDocument::WebDocument(d) = document else {
         return None;

@@ -59,6 +59,8 @@ pub(super) struct Cards {
     hello: Vec<i64>,
     /// The box about a giveaway.
     info: Option<GiveawayInfo>,
+    /// "Send a dice to any chat": its emoji and since when it is shown.
+    dice_toast: Option<(String, Instant)>,
 }
 
 /// A card in a bubble.
@@ -799,7 +801,7 @@ impl MainView {
         let known: Option<Vec<(i64, u64)>> = (layers.iter())
             .map(|(index, _, after)| Some((self.dice_sticker(emoji, *index)?, *after)))
             .collect();
-        let text = format!("Send a {emoji} emoji to any chat to try your luck.");
+        let thrown = emoji.to_string();
         let view = self.me.clone();
         let started = self.card_started();
         if forwarded && known.is_some() {
@@ -829,11 +831,100 @@ impl MainView {
             )
             .on_click(move |_, _, cx| {
                 let _ = view.update(cx, |this, cx| {
-                    this.show_toast(&text, None);
+                    this.cards.dice_toast = Some((thrown.clone(), Instant::now()));
                     cx.notify();
                 });
             })
             .into_any_element()
+    }
+
+    /// `Api::SendDice`: the server throws it, ours turns until then.
+    pub(super) fn send_dice(&mut self, emoji: String, typed: bool) {
+        use tdr_data::{media::MediaView, stickers::Outgoing};
+        let view = MediaView::Dice {
+            emoji: emoji.clone(),
+            value: 0,
+        };
+        let what = Outgoing::Dice { emoji, typed };
+        self.send_media(what, view, Default::default());
+    }
+
+    /// What a click on a dice says (`MediaDice::makeHandler`, `historyDiceToast`).
+    pub(super) fn render_dice_toast(&mut self, window: &mut Window) -> Option<AnyElement> {
+        const SHOWN: f32 = 3000.;
+        const FADE: f32 = 200.;
+        const PADDING: [f32; 4] = [19., 13., 19., 12.];
+        let (emoji, since) = self.cards.dice_toast.clone()?;
+        let ms = since.elapsed().as_secs_f32() * 1000.;
+        let level = (ms / FADE).min((SHOWN + FADE - ms) / FADE).min(1.);
+        if level < 0. || (ms > FADE && level == 0.) {
+            self.cards.dice_toast = None;
+            return None;
+        }
+        window.request_animation_frame();
+        let p = self.palette();
+        let text = format!("Send a {emoji} emoji to any chat to try your luck.");
+        let mut runs = vec![Run::new(text)];
+        let chat = self.selected.and_then(|k| self.chat_item(k));
+        if chat.is_some_and(|c| {
+            matches!(c.compose, crate::bridge::Compose::Field)
+                && (c.rights.send)
+                    .of(tdr_data::describe::SendKind::Other)
+                    .is_none()
+        }) {
+            let view = self.me.clone();
+            runs[0].text.push(' ');
+            runs.push(
+                Run::new("Send")
+                    .bold()
+                    .link(c(p.mediaview_text_link_fg), move |_, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if let Some((emoji, _)) = this.cards.dice_toast.take() {
+                                this.send_dice(emoji, false);
+                            }
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+        let [pl, pt, pr, pb] = PADDING.map(lg);
+        let area = window.viewport_size();
+        let most = f32::from(area.width) - lg(26.) - pl - pr;
+        let room = (words::natural_width(&runs, FONT, window).ceil() + 1.)
+            .min(lg(640.) - pl - pr)
+            .min(most)
+            .max(0.);
+        let lines = Lines {
+            size: FONT,
+            height: scale::font(FONT).height * 100. / lg(100.),
+            room,
+            centered: false,
+            similar: false,
+        };
+        let plate = div()
+            .id("dice-toast")
+            .occlude()
+            .pl(gpui::px(pl))
+            .pt(gpui::px(pt))
+            .pr(gpui::px(pr))
+            .pb(gpui::px(pb))
+            .opacity(level)
+            .rounded(px(8.))
+            .bg(c(p.toast_bg))
+            .text_color(c(p.toast_fg))
+            .child(words::text("dice-toast-text", &runs, lines, window));
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(plate)
+                .into_any_element(),
+        )
     }
 
     /// The box about a giveaway (`GiveawayInfoBox`).

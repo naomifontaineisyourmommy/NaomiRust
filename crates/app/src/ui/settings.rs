@@ -56,6 +56,8 @@ pub(super) enum Lead {
     /// `settingsButtonNoIcon`: the text at 22, padding (22, 10, 22, 8).
     None,
     Icon(Icon),
+    /// `settingsCreditsButton`: a little lower than the other rows.
+    Credits(Icon),
     /// The gradient star: Premium or Stars.
     Star {
         credits: bool,
@@ -155,10 +157,14 @@ impl MainView {
             .is_some_and(|h| h.as_ref() == id);
         let font = scale::font(ROW_FONT);
         // The paddings and the line are rounded each on its own.
-        let padded = lg(ROW_TEXT_TOP) + lg(ROW_LINE);
+        let text_top = match lead {
+            Lead::Credits(_) => 8.,
+            _ => ROW_TEXT_TOP,
+        };
+        let padded = lg(text_top) + lg(ROW_LINE);
         let (text_left, row_height) = match lead {
             Lead::None => (ROW_NO_ICON_LEFT, padded + lg(ROW_NO_ICON_BOTTOM)),
-            _ => (ROW_TEXT_LEFT, padded + lg(ROW_TEXT_TOP)),
+            _ => (ROW_TEXT_LEFT, padded + lg(text_top)),
         };
         let lead_el = match lead {
             Lead::None => div(),
@@ -171,7 +177,7 @@ impl MainView {
                 .flex()
                 .items_center()
                 .child(icon(Icon::TrayPlane, NAOMI_ICON_COLOR, window)),
-            Lead::Icon(glyph) => div()
+            Lead::Icon(glyph) | Lead::Credits(glyph) => div()
                 .absolute()
                 .left(px(ROW_ICON_LEFT))
                 .top_0()
@@ -244,7 +250,7 @@ impl MainView {
             div()
                 .absolute()
                 .right(px(ROW_RIGHT))
-                .top(px(ROW_TEXT_TOP))
+                .top(px(text_top))
                 .h(px(20.))
                 .w(gpui::px(label_w))
                 .flex()
@@ -270,7 +276,7 @@ impl MainView {
                     .absolute()
                     .left(px(text_left))
                     .right(px(ROW_RIGHT + 60.))
-                    .top(px(ROW_TEXT_TOP))
+                    .top(px(text_top))
                     .h(px(20.))
                     .flex()
                     .items_center()
@@ -327,6 +333,10 @@ impl MainView {
             "settings-naomi" => self.open_settings_page(Page::Naomi),
             "settings-devices" => self.open_settings_page(Page::Calls),
             "settings-premium" => self.open_settings_page(Page::Premium),
+            "settings-stars" => self.open_settings_page(Page::Stars),
+            "stars-stats" => self.open_settings_page(Page::StarsStats),
+            "stars-gift" => self.open_star_friends(cx),
+            "stars-earn" => self.open_settings_page(Page::Affiliate),
             "calls-transcription" => self.open_transcription_box(),
             "calls-output" => self.open_device_box(tdr_devices::Kind::Playback),
             "calls-input" => self.open_device_box(tdr_devices::Kind::Capture),
@@ -365,6 +375,9 @@ impl MainView {
             }
             "naomi-hide-news" => {
                 crate::app_settings::set_hide_news(!crate::app_settings::hide_news());
+            }
+            "naomi-hide-affiliate" => {
+                crate::app_settings::set_hide_affiliate(!crate::app_settings::hide_affiliate());
             }
             "naomi-menu-muted" => {
                 crate::app_settings::set_menu_skips_muted(!crate::app_settings::menu_skips_muted());
@@ -447,6 +460,14 @@ impl MainView {
                  this on, the menu doesn't show it.",
             ),
             (
+                "naomi-hide-affiliate",
+                "Hide affiliate programs",
+                crate::app_settings::hide_affiliate(),
+                "Mini apps pay Stars for users who come by your link. With this on, \
+                 \"Affiliate Program\" in a bot's profile and \"Earn Stars from Mini \
+                 Apps\" in My Stars are not shown.",
+            ),
+            (
                 "naomi-menu-muted",
                 "Skip muted chats in menu counters",
                 crate::app_settings::menu_skips_muted(),
@@ -507,6 +528,9 @@ impl MainView {
             Page::Naomi => self.naomi_content(width, window, cx),
             Page::Calls => self.calls_content(width, window, cx),
             Page::Premium => self.premium_content(width, window, cx),
+            Page::Stars => self.stars_content(width, window, cx),
+            Page::StarsStats => self.stats_content(width, window, cx),
+            Page::Affiliate => self.affiliate_content(width, window, cx),
         }
     }
 
@@ -517,6 +541,9 @@ impl MainView {
             Page::Naomi => "NaomiRust Settings",
             Page::Calls => "Speakers and Camera",
             Page::Premium => "Telegram Premium",
+            Page::Stars => "Telegram Stars",
+            Page::StarsStats => "Stars Balance",
+            Page::Affiliate => "Affiliate Programs",
         }
     }
 
@@ -629,8 +656,12 @@ impl MainView {
         if from == page {
             return;
         }
-        if page == Page::Premium {
-            self.premium_opened();
+        match page {
+            Page::Premium => self.premium_opened(),
+            Page::Stars => self.stars_opened(),
+            Page::StarsStats => self.stats_opened(),
+            Page::Affiliate => self.programs_opened(),
+            _ => {}
         }
         self.layers.pages.borrow_mut().push(page);
         self.start_page_slide(from, true);
@@ -1022,7 +1053,7 @@ impl MainView {
                 "settings-stars",
                 Lead::Star { credits: true },
                 "My Stars",
-                None,
+                self.stars_label(),
                 cx,
             ))
             .child(row(
@@ -1149,11 +1180,11 @@ impl MainView {
         });
         // Under the Premium cover the top bar keeps the page it came from.
         let bar_page = match (page, self.page_slide_state()) {
-            (Page::Premium, Some((from, ..))) => from,
+            (page, Some((from, ..))) if page.covered() => from,
             _ => page,
         };
         let extra = FrameExtra {
-            overlay: self.premium_cover(width, false, window, cx),
+            overlay: self.page_covers(width, false, window, cx),
             bottom: self.premium_subscribe(width, window, cx),
         };
         self.info_layer_frame(
@@ -1204,6 +1235,35 @@ impl MainView {
             .children(self.render_scrollbar(Area::Settings, cx))
     }
 
+    /// The covers of the pages that have them, two while one slides over another.
+    fn page_covers(
+        &self,
+        width: f32,
+        section: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let current = self.layers.page();
+        let leaving = self.page_slide_state().map(|(from, ..)| from);
+        let pages = leaving.into_iter().chain([current]);
+        let covers: Vec<AnyElement> = (pages)
+            .filter_map(|page| match page {
+                Page::Premium => self.premium_cover(width, section, window, cx),
+                Page::Stars | Page::Affiliate => self.light_cover(page, width, section, window, cx),
+                _ => None,
+            })
+            .collect();
+        (!covers.is_empty()).then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w_full()
+                .children(covers)
+                .into_any_element()
+        })
+    }
+
     /// Settings as a section (`Info::WrapWidget` in one column): the top bar with the
     /// back arrow, "Settings", search and "⋮"; the content under it, `width` wide.
     pub(super) fn render_settings_section(
@@ -1220,7 +1280,7 @@ impl MainView {
         let main = page == Page::Main;
         let content = self.settings_pages(width, window, cx);
         let bar_page = match (page, self.page_slide_state()) {
-            (Page::Premium, Some((from, ..))) => from,
+            (page, Some((from, ..))) if page.covered() => from,
             _ => page,
         };
         let title_font = scale::font(SECTION_TITLE_FONT);
@@ -1325,7 +1385,7 @@ impl MainView {
                     }),
             )
             .children(self.premium_subscribe(width, window, cx))
-            .children(self.premium_cover(width, true, window, cx))
+            .children(self.page_covers(width, true, window, cx))
             .into_any_element()
     }
 
@@ -1379,6 +1439,10 @@ impl MainView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .relative()
             .child(top_bar)
+            // The statistics are an info section: its bar has a line under it.
+            .when(self.layers.page() == Page::StarsStats, |d| {
+                d.child(div().flex_none().h(gpui::px(lg(1.))).bg(c(p.shadow_fg)))
+            })
             .child(self.settings_scroll_area(content, false, cx))
             .children(extra.bottom)
             .child(div().flex_none().h(px(BOX_RADIUS)))

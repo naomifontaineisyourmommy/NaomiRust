@@ -22,6 +22,8 @@ static ALL_MEDIA_IN_DOWNLOADS: AtomicBool = AtomicBool::new(true);
 static HIDE_THIRD_PARTY_VERIFICATION: AtomicBool = AtomicBool::new(false);
 /// "Hide News in main menu". Off by default.
 static HIDE_NEWS: AtomicBool = AtomicBool::new(false);
+/// "Hide affiliate programs" of mini apps. Off by default.
+static HIDE_AFFILIATE: AtomicBool = AtomicBool::new(false);
 /// "Skip muted chats in menu counters": the accounts' unread counters in the
 /// main menu. Off by default.
 static MENU_SKIPS_MUTED: AtomicBool = AtomicBool::new(false);
@@ -98,6 +100,7 @@ pub fn load(demo: bool) {
                 HIDE_THIRD_PARTY_VERIFICATION.store(on, Ordering::Relaxed);
             }
             "hide_news" => HIDE_NEWS.store(on, Ordering::Relaxed),
+            "hide_affiliate_programs" => HIDE_AFFILIATE.store(on, Ordering::Relaxed),
             "menu_skips_muted" => MENU_SKIPS_MUTED.store(on, Ordering::Relaxed),
             "open_links_silently" => OPEN_LINKS_SILENTLY.store(on, Ordering::Relaxed),
             "show_download_sizes" => SHOW_DOWNLOAD_SIZES.store(on, Ordering::Relaxed),
@@ -122,7 +125,8 @@ fn save() {
         "highlight_mono={}\nignore_empty_drafts={}\ntranscript_glow={}\n\
          all_media_in_downloads={}\nhide_third_party_verification={}\nhide_news={}\n\
          menu_skips_muted={}\nopen_links_silently={}\nshow_download_sizes={}\nshare_files={}\n\
-         interface_scale={}\nanimated_card_stickers={}\n",
+         interface_scale={}\nanimated_card_stickers={}\n\
+         hide_affiliate_programs={}\n",
         u8::from(highlight_mono()),
         u8::from(keep_local_drafts()),
         u8::from(transcript_glow()),
@@ -135,6 +139,7 @@ fn save() {
         u8::from(share_files()),
         interface_scale(),
         u8::from(animated_card_stickers()),
+        u8::from(hide_affiliate()),
     );
     if let Err(e) = tdr_api::write_atomic(&path(), text.as_bytes()) {
         tracing::error!("settings: {e}");
@@ -203,6 +208,15 @@ pub fn hide_news() -> bool {
 
 pub fn set_hide_news(on: bool) {
     HIDE_NEWS.store(on, Ordering::Relaxed);
+    save();
+}
+
+pub fn hide_affiliate() -> bool {
+    HIDE_AFFILIATE.load(Ordering::Relaxed)
+}
+
+pub fn set_hide_affiliate(on: bool) {
+    HIDE_AFFILIATE.store(on, Ordering::Relaxed);
     save();
 }
 

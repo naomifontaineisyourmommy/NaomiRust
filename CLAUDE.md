@@ -673,3 +673,14 @@
 - `tdr probe message-types [seconds]` counts kinds of messages in all chats and which are not drawn
   (names of kinds and counts only). Never send greetings, start bots, toggle checklists or share
   anything on the real account in checks.
+- Large missing parts and the order of work on them (for several agents at once): `docs/ROADMAP.md`.
+- Link previews made by the server after sending come by `updateWebPage` (`tdr_data::web_pages`); dice are
+  `Outgoing::Dice` (a lone emoji of the config's list), their toast is `render_dice_toast`.
+- Telegram Stars: `tdr_data::stars` (`Entry`: every kind of transaction, its title and about),
+  `bridge/stars.rs`, `ui/stars.rs` (the page, packages, friends, boxes of transactions), `ui/star_chart.rs`
+  (the statistics). Affiliate programs: `tdr_data::star_ref`, `ui/star_ref.rs`, hidden by
+  `app_settings::hide_affiliate`. Demo: `--settings=stars`. `tdr probe stars` prints counts only. Never buy
+  Stars, join or leave programs, or change subscriptions on the real account in checks.
+- Updates of the bridge reach `MainView` while `Accounts` is being updated: a handler of an answer
+  (`profile_answered` and what it calls) must never read `self.accounts`, it panics.
+- A `deferred` element loses the list's mask: `InList` in `ui/corner_reaction.rs` gives it back.

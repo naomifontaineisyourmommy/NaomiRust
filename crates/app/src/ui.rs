@@ -94,6 +94,10 @@ mod send_flight;
 mod settings;
 mod share_box;
 mod skeleton;
+mod star_chart;
+mod star_ref;
+pub(crate) use star_ref::StarRefAct;
+mod stars;
 mod status_panel;
 mod stickers_panel;
 mod stories;
@@ -1170,6 +1174,8 @@ pub struct MainView {
     info: info::InfoUi,
     polls: polls::PollsUi,
     gift_cards: gift_card::GiftCards,
+    stars: stars::StarsUi,
+    star_ref: star_ref::StarRefUi,
     cards: cards::Cards,
     status: status_panel::StatusUi,
     /// The userpic beside the messages the mouse went down on.
@@ -1461,6 +1467,14 @@ impl MainView {
                         item_ix: this.messages.len(),
                         offset_in_item: px(0.),
                     });
+                    if let Some(emoji) = tdr_data::stickers::dice(text).filter(|_| tags.is_empty())
+                    {
+                        this.send_flight = None;
+                        this.send_dice(emoji.to_string(), true);
+                        this.send_forwards(peer);
+                        cx.notify();
+                        return;
+                    }
                     // In a thread every message replies to its root, or under it.
                     let root = this.thread.as_ref().and_then(|t| t.root);
                     let draft = this.reply_line_for_echo(peer);
@@ -1537,7 +1551,7 @@ impl MainView {
         if accounts.read(cx).is_demo() && std::env::args().any(|a| a == "--about") {
             layers.show_layer(layers::LayerBox::About);
         }
-        // `--demo --settings[=naomi|calls|premium]`: Settings at once (that
+        // `--demo --settings[=naomi|calls|premium|stars]`: Settings at once (that
         // page too); `--transcription`: the Transcription box.
         if accounts.read(cx).is_demo()
             && let Some(arg) = std::env::args().find(|a| a.starts_with("--settings"))
@@ -1547,6 +1561,7 @@ impl MainView {
                 "--settings=naomi" => Some(layers::Page::Naomi),
                 "--settings=calls" => Some(layers::Page::Calls),
                 "--settings=premium" => Some(layers::Page::Premium),
+                "--settings=stars" => Some(layers::Page::Stars),
                 _ => None,
             };
             layers.pages.borrow_mut().extend(page);
@@ -1645,6 +1660,8 @@ impl MainView {
             info_bar: Default::default(),
             polls: Default::default(),
             gift_cards: Default::default(),
+            stars: Default::default(),
+            star_ref: Default::default(),
             cards: Default::default(),
             status: Default::default(),
             info: info::InfoUi::new(accounts.read(cx).is_demo()),
@@ -9457,6 +9474,7 @@ impl MainView {
             .children(self.render_drag_capture(cx))
             .children(self.render_status_panel(window, cx))
             .children(self.render_menu(window, cx))
+            .children(self.render_dice_toast(window))
             .children(self.text_ui.toast.as_ref().and_then(|t| {
                 let size = window.viewport_size();
                 let title = lg(TITLE_HEIGHT);

@@ -248,7 +248,7 @@ impl MainView {
     /// The only button of a box, as wide as it; `room`: the box's width and what is left
     /// beside, over and under the button.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn box_wide_button(
+    pub(in crate::ui) fn box_wide_button(
         &self,
         id: &'static str,
         label: &'static str,
@@ -341,7 +341,7 @@ impl MainView {
     }
 
     /// `TableLayout`: labels and values with lines between them.
-    pub(super) fn gift_table(
+    pub(in crate::ui) fn gift_table(
         &self,
         width: f32,
         rows: Vec<(&'static str, AnyElement)>,
@@ -426,7 +426,7 @@ impl MainView {
     }
 
     /// `defaultTableSmallButton` after a value.
-    fn small_pill(
+    pub(in crate::ui) fn small_pill(
         &self,
         id: &'static str,
         text: String,
@@ -458,7 +458,7 @@ impl MainView {
         }
     }
 
-    pub(super) fn person_value(
+    pub(in crate::ui) fn person_value(
         &self,
         id: &'static str,
         peer: PeerKey,
@@ -664,6 +664,58 @@ impl MainView {
         let owner = unique.owner.or(self.info.gift_box.owner);
         (owner.is_none() || owner != self.me_peer()).then_some(())?;
         Some((price, price.button_in_grams()?))
+    }
+
+    /// The header of a transaction's box with a unique gift.
+    pub(in crate::ui) fn unique_head(
+        &self,
+        u: &Unique,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = self.palette();
+        let sub = scale::font(13.);
+        let (subtitle, subtitle_h) = self.cover_subtitle(u, window, cx);
+        let height = lg(SUBTITLE_TOP) + subtitle_h + lg(COVER_BOTTOM);
+        let slug = u.slug.clone();
+        let white = p.video_play_icon_fg;
+        let menu = self.icon_button(
+            "stars-gift-menu",
+            Icon::MenuDots,
+            (40., 48.),
+            None,
+            ((0., 4.), 40.),
+            (white, white),
+            window,
+            cx,
+            move |this, window, _| {
+                this.open_gift_menu(Place::Layer, slug.clone(), window.mouse_position(), true);
+            },
+        );
+        self.unique_cover(width, height, &u.backdrop, u.model.doc, u.symbol.doc)
+            .child(
+                self.cover_line(TITLE_TOP, 16., FontWeight::SEMIBOLD)
+                    .gap(px(5.))
+                    .text_color(c(white))
+                    .child(u.title.clone())
+                    .child(
+                        div()
+                            .text_size(sub.size)
+                            .text_color(gpui::rgb(u.backdrop.text))
+                            .child(format!("#{}", present::count_decimal(u.num))),
+                    ),
+            )
+            .child(subtitle)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .flex()
+                    .child(menu)
+                    .child(self.cover_close("stars-gift-close", window, cx)),
+            )
     }
 
     /// What stands under a gift's name: the price, who released it, or the model

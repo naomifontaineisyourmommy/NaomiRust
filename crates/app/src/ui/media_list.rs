@@ -53,7 +53,7 @@ const BORDER: f32 = 1.;
 /// `infoMediaMinGridSize`.
 const LIST_LEFT: f32 = 14.;
 const GRID_SKIP: f32 = 2.;
-const GRID_LEFT: f32 = 3.;
+pub(in crate::ui) const GRID_LEFT: f32 = 3.;
 const GRID_MIN: f32 = 82.;
 /// `overviewVideoStatus*`.
 const VIDEO_STATUS_MARGIN: f32 = 3.;

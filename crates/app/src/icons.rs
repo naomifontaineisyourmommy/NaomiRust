@@ -110,6 +110,7 @@ pub enum Icon {
     MenuSoundOff,
     MenuSoundSelect,
     MenuShareOff,
+    MenuSharing,
     MenuArchiveOpen,
     MenuNewWindow,
     MenuCollapse,
@@ -202,6 +203,8 @@ pub enum Icon {
     MenuSearchCheck,
     MenuZoomIn,
     MenuEarn,
+    SettingsGift,
+    SettingsEarn,
     MenuUnique,
     MenuPalette,
     MenuAllMedia,
@@ -301,6 +304,22 @@ pub enum Icon {
     ConnectingRight,
     ConnectingLeftShadow,
     ConnectingRightShadow,
+    // Stars, programs of mini apps and what a bot's profile has.
+    MenuBot,
+    Menu2svOff,
+    MenuAntispam,
+    MenuTransparent,
+    MenuSimple,
+    LinksCopy,
+    SmallStar,
+    TransferArrow,
+    IntroDropdown,
+    SettingsPlus,
+    DeviceIos,
+    DeviceAndroid,
+    Fragment,
+    FoldersChannels,
+    MiniSubscribers,
     // The main menu (`menuIcon*`, `settingsIconAdd`) and the menu button's dot.
     MenuProfile,
     MenuGroups,
@@ -594,6 +613,8 @@ impl Icon {
             Icon::MenuEditStarsAdd => svg_bytes!("menu__edit_stars_add", 24, 24),
             Icon::MenuSearchCheck => svg_bytes!("menu__search_check", 24, 24),
             Icon::MenuEarn => Source::Png(icon_bytes!("menu__earn")),
+            Icon::SettingsGift => Source::Png(icon_bytes!("settings__gift")),
+            Icon::SettingsEarn => Source::Png(icon_bytes!("settings__earn")),
             Icon::MenuUnique => Source::Png(icon_bytes!("menu__unique")),
             Icon::MenuPalette => Source::Png(icon_bytes!("menu__palette")),
             Icon::MenuAllMedia => Source::Png(icon_bytes!("menu__all_media")),
@@ -612,6 +633,7 @@ impl Icon {
             Icon::MenuShortcut => Source::Png(icon_bytes!("menu__shortcut")),
             Icon::VideoTooltip => Source::Png(icon_bytes!("calls__video_tooltip")),
             Icon::InputSendRound => Source::Png(icon_bytes!("chat__input_send_round")),
+            Icon::MenuSharing => Source::Png(icon_bytes!("menu__share2")),
             Icon::MenuShareOff => svg_bytes!("menu__share_off", 24, 24),
             Icon::AiStar1 => svg_bytes!("chat__ai_star1", 20, 20),
             Icon::AiStar2 => svg_bytes!("chat__ai_star2", 20, 20),
@@ -707,6 +729,23 @@ impl Icon {
             Icon::ConnectingRight => Source::Png(icon_bytes!("connecting_right")),
             Icon::ConnectingLeftShadow => Source::Png(icon_bytes!("connecting_left_shadow")),
             Icon::ConnectingRightShadow => Source::Png(icon_bytes!("connecting_right_shadow")),
+            Icon::MenuBot => Source::Png(icon_bytes!("menu__bot")),
+            Icon::Menu2svOff => Source::Png(icon_bytes!("menu__2sv_off")),
+            Icon::MenuAntispam => Source::Png(icon_bytes!("menu__antispam")),
+            Icon::MenuTransparent => Source::Png(icon_bytes!("menu__affiliate_transparent")),
+            Icon::MenuSimple => Source::Png(icon_bytes!("menu__affiliate_simple")),
+            Icon::LinksCopy => Source::Png(icon_bytes!("info__edit__links_copy")),
+            Icon::SmallStar => Source::Png(icon_bytes!("payments__small_star")),
+            Icon::TransferArrow => Source::Png(icon_bytes!("mediaview__next")),
+            Icon::IntroDropdown => Source::Png(icon_bytes!("intro_country_dropdown")),
+            Icon::SettingsPlus => Source::Png(icon_bytes!("settings__plus")),
+            Icon::DeviceIos => Source::Png(icon_bytes!("settings__devices__device_phone_ios")),
+            Icon::DeviceAndroid => {
+                Source::Png(icon_bytes!("settings__devices__device_phone_android"))
+            }
+            Icon::Fragment => Source::Png(icon_bytes!("fragment")),
+            Icon::FoldersChannels => Source::Png(icon_bytes!("folders__folders_channels")),
+            Icon::MiniSubscribers => Source::Png(icon_bytes!("chat__mini_subscribers")),
             Icon::MenuProfile => Source::Png(icon_bytes!("menu__profile")),
             Icon::MenuGroups => Source::Png(icon_bytes!("menu__groups")),
             Icon::MenuChannel => Source::Png(icon_bytes!("menu__channel")),
@@ -1272,6 +1311,92 @@ pub fn premium_star_image(
         image
     });
     (image, device / scale, PAD as f32 / scale)
+}
+
+/// `GenerateStars`: `count` Stars one behind another with a gap between them,
+/// `height` logical pixels high. The image and its logical width.
+pub fn star_pile(
+    count: usize,
+    height: f32,
+    (from, to, stroke): (Color, Color, Color),
+    scale: f32,
+) -> (Arc<RenderImage>, f32) {
+    use resvg::tiny_skia::{BlendMode, Pixmap, PixmapPaint, Transform};
+    type Piles = HashMap<(usize, u32, u32), Arc<RenderImage>>;
+    static CACHE: LazyLock<Mutex<Piles>> = LazyLock::new(Default::default);
+    /// `kOutlineWidth`, `kStrokeWidth`, `kShift` (device pixels).
+    const OUTLINE: f32 = 0.6;
+    const STROKE: f32 = 3.;
+    const SHIFT: u32 = 3;
+    let h = (height * scale).round().max(1.) as u32;
+    let count = count.max(1);
+    let w = h + SHIFT * (count as u32 - 1);
+    let key = (count, h, from.rgba());
+    let cached = CACHE.lock().unwrap().get(&key).cloned();
+    let image = cached.unwrap_or_else(|| {
+        let hex = |c: Color| format!("#{:06x}", c.rgba() >> 8);
+        let gradient = format!(
+            "<linearGradient id='Gradient2' x1='0' x2='1' y1='1' y2='0'>\
+             <stop offset='0' stop-color='{}'/><stop offset='1' stop-color='{}'/>\
+             </linearGradient>",
+            hex(from),
+            hex(to)
+        );
+        let svg = include_str!("../../../assets/tdesktop-icons/settings__star.svg")
+            .replace("#fff", "url(#Gradient2)")
+            .replace("gradientPlaceholder", &gradient)
+            .replace("stroke=\"none\"", &format!("stroke=\"{}\"", hex(stroke)))
+            .replace("stroke-width=\"1\"", &format!("stroke-width=\"{STROKE}\""));
+        let side = h as f32 - 2. * OUTLINE;
+        // A star in a square of the pile's height, moved by parts of a pixel.
+        let star = |dx: f32, dy: f32| {
+            let mut out = Pixmap::new(h, h)?;
+            let options = resvg::usvg::Options::default();
+            let tree = resvg::usvg::Tree::from_str(&svg, &options).ok()?;
+            let (vw, vh) = (tree.size().width(), tree.size().height());
+            let at = Transform::from_translate(OUTLINE + dx, OUTLINE + dy)
+                .pre_scale(side / (vw + 2. * STROKE), side / (vh + 2. * STROKE))
+                .pre_translate(STROKE, STROKE);
+            resvg::render(&tree, at, &mut out.as_mut());
+            Some(out)
+        };
+        let mut cut = Vec::new();
+        if count > 1 {
+            for dx in [-OUTLINE, 0., OUTLINE] {
+                for dy in [-OUTLINE, 0., OUTLINE] {
+                    cut.extend(star(dx, dy));
+                }
+            }
+        }
+        let mut out = Pixmap::new(w, h);
+        if let (Some(out), Some(star)) = (&mut out, star(0., 0.)) {
+            let clear = PixmapPaint {
+                blend_mode: BlendMode::DestinationOut,
+                ..PixmapPaint::default()
+            };
+            for i in (0..count as u32).rev() {
+                let x = (i * SHIFT) as i32;
+                let at = Transform::identity();
+                for hole in &cut {
+                    out.draw_pixmap(x, 0, hole.as_ref(), &clear, at, None);
+                }
+                out.draw_pixmap(x, 0, star.as_ref(), &PixmapPaint::default(), at, None);
+            }
+        }
+        let mut bitmap = image::RgbaImage::new(w, h);
+        if let Some(out) = out {
+            for (to, px) in bitmap.pixels_mut().zip(out.pixels()) {
+                let c = px.demultiply();
+                // GPUI expects BGRA.
+                *to = image::Rgba([c.blue(), c.green(), c.red(), c.alpha()]);
+            }
+        }
+        let frame = image::Frame::new(bitmap);
+        let image = Arc::new(RenderImage::new(smallvec::smallvec![frame]));
+        CACHE.lock().unwrap().insert(key, image.clone());
+        image
+    });
+    (image, w as f32 / scale)
 }
 
 /// A forum topic's icon (`ForumTopicIconFrame`): the colored bubble of its

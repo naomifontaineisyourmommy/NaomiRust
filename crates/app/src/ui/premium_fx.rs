@@ -16,7 +16,7 @@ use std::f32::consts::{PI, TAU};
 use std::sync::LazyLock;
 use std::time::Instant;
 
-use gpui::{Bounds, IntoElement, Pixels, Rgba, Styled, Window};
+use gpui::{Bounds, Pixels, Rgba, Styled, Window};
 use resvg::tiny_skia::{
     FillRule, FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke,
     Transform,
@@ -700,6 +700,7 @@ fn render_star(
     (w, h): (usize, usize),
     colors: (Rgba, Rgba),
     alpha: f32,
+    golden: bool,
 ) -> Option<Pixmap> {
     let model = &*MODEL;
     let mut out = Pixmap::new(w as u32, h as u32)?;
@@ -799,6 +800,7 @@ fn render_star(
             let bary = weights(t, found.0 as f32 + 0.5, found.1 as f32 + 0.5, 1. / area(t));
             let mut normal = [0.; 3];
             let mut uv = [0.; 2];
+            let mut place = [0.; 3];
             for k in 0..3 {
                 let v = &model.vertices[id * 3 + k];
                 let share = bary[k] * t[k][2] / near;
@@ -807,6 +809,29 @@ fn render_star(
                 }
                 uv[0] += v.uv[0] * share;
                 uv[1] += v.uv[1] * share;
+                let at = model.positions[v.position as usize];
+                for (sum, part) in place.iter_mut().zip(at) {
+                    *sum += part * share;
+                }
+            }
+            let cover = covered as f32 / (SAMPLES * SAMPLES) as f32;
+            if golden {
+                let flat = normal[2];
+                let normal = normalize(rotate(normal));
+                let fleck = model.flecks(
+                    (uv[0] - 0.7 * star.shimmer) * 2.,
+                    (uv[1] + 0.7 * star.shimmer) * 2.,
+                );
+                let edge = model.border(uv);
+                let rgb = golden_pixel(place, normal, flat, edge, fleck, (c1, c2));
+                let to = |v: f32| (v.clamp(0., 1.) * alpha * cover * 255. + 0.5) as u8;
+                let [r, g, b] = rgb.map(to);
+                if let Some(color) =
+                    resvg::tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, to(1.))
+                {
+                    pixels[y * w + x] = color;
+                }
+                continue;
             }
             let normal = normalize(rotate(normal));
             let fleck = model.flecks((uv[0] - star.shimmer) * 2., (uv[1] + star.shimmer) * 2.);
@@ -823,7 +848,6 @@ fn render_star(
                 (shine(bumped, light_normal, 128) + shine(bumped, light2, 128)) * NORMAL_SPEC;
             let mix = (uv[0] - 1.).hypot(uv[1]);
             let opacity = normal[2].clamp(1. - DIFFUSE, 1.) * alpha;
-            let cover = covered as f32 / (SAMPLES * SAMPLES) as f32;
             let rgb: [f32; 3] = std::array::from_fn(|i| {
                 ((c1[i] + (c2[i] - c1[i]) * mix + spec + glint).max(0.) * opacity).min(1.) * cover
             });
@@ -843,16 +867,65 @@ fn render_star(
     Some(out)
 }
 
+/// `goldenStar()` of `premium_star.frag`: the color of a point of the star, by its
+/// place in the model, its normal (turned, and its own depth `flat`), the lines'
+/// texture and the flecks' normal map.
+fn golden_pixel(
+    place: [f32; 3],
+    norm: [f32; 3],
+    flat: f32,
+    edge: f32,
+    fleck: [f32; 3],
+    (c1, c2): ([f32; 3], [f32; 3]),
+) -> [f32; 3] {
+    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let pos = place.map(|v| v / 100. + 0.5);
+    let to = |l: [f32; 3]| normalize([l[0] - pos[0], l[1] - pos[1], l[2] - pos[2]]);
+    let line = edge * flat.clamp(0., 1.);
+    let share = ((pos[0] - 1.).hypot(pos[1] - 1.) - 0.05 * line).clamp(0., 1.);
+    let eye = to([0.; 3]);
+    let spec = |light: [f32; 3], k: f32| {
+        // reflect(-light, norm)
+        let l = to(light);
+        let d = 2. * dot(norm, l);
+        let r = std::array::from_fn(|i| d * norm[i] - l[i]);
+        (k * dot(eye, r).max(0.).powi(2)).clamp(0., 1.)
+    };
+    let diffuse = dot(norm, to([-3., -3., 20.])).max(0.);
+    let mut shine = line * spec([-1., 0.7, 0.2], 2.) / 6.
+        + line * spec([8., 0.7, 0.5], 2.) / 6.
+        + spec([-3., -3., 0.5], 2.) / 4.
+        + spec([4., 3., 2.5], 1.5) / 6.
+        + spec([-33., 0.5, 30.], 2.) / 12.;
+    shine = shine.clamp(0., 0.7);
+    let soft = mix(0.8, 1., line) / 8.;
+    for light in [[10., 0.5, 3.3], [-10., 0.5, 3.7], [0.5, 12., 1.5]] {
+        shine += soft * spec(light, 2.);
+    }
+    let shine = shine.clamp(0., 0.9);
+    let fleck = normalize(fleck.map(|v| 1. - v));
+    let flecks = spec([1.2, -0.2, 0.5], 2.) * flat.abs() * fleck[2];
+    let flecks = flecks.clamp(0.2, 0.3) - 0.2;
+    std::array::from_fn(|i| {
+        let base = mix(c1[i], c2[i], share) * (0.8 + 0.3 * diffuse);
+        let bright = mix(1.8, 2., line) * c1[i];
+        mix(mix(base, bright, shine), bright, flecks)
+    })
+}
+
 // ----- The Premium cover -----
 
 /// `kStar3dScale`, `kStarParticlesFieldScale`, `kParticleCount`.
 const STAR_SCALE: f32 = 2.;
 const FIELD_SCALE: f32 = 3.;
 const COVER_PARTICLES: usize = 100;
+/// `kGlyphParticleCount`.
+const GOLDEN_PARTICLES: usize = 75;
 /// The page comes in for this long before the star turns (`showFinished`).
 const SHOW_MS: f32 = 200.;
 
 struct Cover {
+    golden: bool,
     clock: Clock,
     random: Random,
     star: Star,
@@ -927,11 +1000,37 @@ pub(super) fn cover_canvas(
     opacity: f32,
     star_colors: (Rgba, Rgba),
     particle_color: Rgba,
-) -> impl IntoElement {
+) -> gpui::Canvas<()> {
+    let look = Look {
+        star: star_colors,
+        particles: (particle_color, particle_color),
+        golden: false,
+    };
+    any_cover(star, opacity, look)
+}
+
+/// The same with the golden star and its own particles (`star3dGolden`).
+pub(super) fn golden_cover(star: (f32, f32, f32, f32), opacity: f32) -> gpui::Canvas<()> {
+    let look = Look {
+        star: (gpui::rgb(0xfec846), gpui::rgb(0xec920a)),
+        particles: (gpui::rgb(0xfa5416), gpui::rgb(0xffc837)),
+        golden: true,
+    };
+    any_cover(star, opacity, look)
+}
+
+#[derive(Clone, Copy)]
+struct Look {
+    star: (Rgba, Rgba),
+    particles: (Rgba, Rgba),
+    golden: bool,
+}
+
+fn any_cover(star: (f32, f32, f32, f32), opacity: f32, look: Look) -> gpui::Canvas<()> {
     gpui::canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            paint_cover(bounds, star, opacity, star_colors, particle_color, window);
+            paint_cover(bounds, star, opacity, look, window);
             window.on_mouse_event(|e: &gpui::MouseMoveEvent, phase, window, _| {
                 if phase == gpui::DispatchPhase::Capture && drag_star(e.position) {
                     window.refresh();
@@ -954,8 +1053,7 @@ fn paint_cover(
     bounds: Bounds<Pixels>,
     (left, top, width, height): (f32, f32, f32, f32),
     opacity: f32,
-    star_colors: (Rgba, Rgba),
-    particle_color: Rgba,
+    look: Look,
     window: &mut Window,
 ) {
     if opacity <= 0. {
@@ -971,11 +1069,19 @@ fn paint_cover(
     let center = ((left + width / 2.) * scale, (top + height / 2.) * scale);
     let fast = COVER.with(|c| {
         let mut c = c.borrow_mut();
+        // Each page's star has its own particles.
+        if c.as_ref().is_some_and(|c| c.golden != look.golden) {
+            *c = None;
+        }
         let cover = c.get_or_insert_with(|| Cover {
+            golden: look.golden,
             clock: Clock::new(),
             random: Random::new(),
             star: Star::default(),
-            particles: StarParticles::new(COVER_PARTICLES, false),
+            particles: match look.golden {
+                true => StarParticles::new(GOLDEN_PARTICLES, true),
+                false => StarParticles::new(COVER_PARTICLES, false),
+            },
             entered: false,
             raster: Raster::default(),
         });
@@ -991,16 +1097,17 @@ fn paint_cover(
         cover.star.tick(now, dt, &mut cover.random);
         let radius = width.min(height) * scale * FIELD_SCALE / 2. / unit;
         cover.particles.tick(now, dt, radius);
-        let color = (particle_color, particle_color);
-        (cover.particles).paint(&mut out, now, center, radius, unit, 1., color, opacity);
+        let colors = look.particles;
+        (cover.particles).paint(&mut out, now, center, radius, unit, 1., colors, opacity);
         let side = |v: f32| ((v * scale * STAR_SCALE).round() as usize).max(1);
         let (sw, sh) = (side(width), side(height));
         let image = render_star(
             &mut cover.raster,
             &cover.star,
             (sw, sh),
-            star_colors,
+            look.star,
             opacity,
+            look.golden,
         );
         if let Some(image) = image {
             out.draw_pixmap(
@@ -1165,6 +1272,121 @@ pub(super) fn cocoon_stars(side: f32, colors: (Rgba, Rgba)) -> gpui::Canvas<()> 
     )
 }
 
+// ----- `Ui::Premium::ColoredMiniStars`, `MiniStarsType::BiStars` -----
+
+struct FlyingStar {
+    birth: f32,
+    death: f32,
+    angle: f32,
+    size: f32,
+    sin: f32,
+}
+
+struct FlyingStars {
+    clock: Clock,
+    random: Random,
+    next_birth: f32,
+    list: Vec<FlyingStar>,
+}
+
+thread_local! {
+    static FLYING: RefCell<HashMap<&'static str, FlyingStars>> = RefCell::new(HashMap::new());
+}
+
+impl FlyingStars {
+    fn tick(&mut self) -> f32 {
+        // `_availableAngles`.
+        const ANGLES: [(f32, f32); 4] = [(-10., 40.), (150., 40.), (195., 50.), (-65., 50.)];
+        self.clock.tick();
+        let now = self.clock.now;
+        self.list.retain(|s| now <= s.death);
+        if now > self.next_birth {
+            let r = &mut self.random;
+            self.next_birth = now + 30. + r.unit() * 40.;
+            let (from, length) = ANGLES[r.index(ANGLES.len())];
+            let side = if r.unit() < 0.5 { -1. } else { 1. };
+            self.list.push(FlyingStar {
+                birth: now,
+                death: now + 1500. + r.unit() * 500.,
+                angle: (from + r.unit() * length).to_radians(),
+                size: 5. + r.unit() * 5.,
+                sin: side * (0.1 + r.unit() * 1.9),
+            });
+        }
+        now
+    }
+}
+
+/// Stars flying out of the middle to the sides; the canvas is `setSize`'s rectangle,
+/// the colors go from its left to its right.
+pub(super) fn mini_stars(key: &'static str, colors: (Rgba, Rgba)) -> gpui::Canvas<()> {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let scale = window.scale_factor();
+            let device = |v: Pixels| (f32::from(v) * scale).round();
+            let (w, h) = (device(bounds.size.width), device(bounds.size.height));
+            let Some(mut out) = Pixmap::new(w.max(1.) as u32, h.max(1.) as u32) else {
+                return;
+            };
+            FLYING.with(|all| {
+                let mut all = all.borrow_mut();
+                let stars = all.entry(key).or_insert_with(|| FlyingStars {
+                    clock: Clock::new(),
+                    random: Random::new(),
+                    next_birth: 0.,
+                    list: Vec::new(),
+                });
+                let now = stars.tick();
+                for s in &stars.list {
+                    let progress = (now - s.birth) / (s.death - s.birth);
+                    let appear = (progress / 0.2).clamp(0., 1.);
+                    let left = 1. - (progress - 0.8).clamp(0., 1.) / 0.2;
+                    let (sin, cos) = s.angle.sin_cos();
+                    let far = 0.5 + progress;
+                    // The rectangle is a third of the size, the way two thirds of it.
+                    let x = w / 2. + w / 4.5 * cos * far;
+                    let y = h / 2. + h / 4.5 * sin * far;
+                    let bend = 1. + 0.1 * (s.sin * progress * TAU).sin();
+                    let side = s.size * scale * appear;
+                    let wide = cos.abs() >= sin.abs();
+                    let sw = side * if wide { left } else { 1. } / bend;
+                    let sh = side * if wide { 1. } else { left } * bend;
+                    if sw < 0.5 || sh < 0.5 {
+                        continue;
+                    }
+                    let color = mix_rgb(colors.0, colors.1, (x / w).clamp(0., 1.));
+                    let paint = paint_of(color, left * appear);
+                    let at = Transform::from_translate(x - sw / 2., y - sh / 2.).pre_scale(sw, sh);
+                    if let Some(path) = &*STAR_PATH {
+                        out.fill_path(path, &paint, FillRule::EvenOdd, at, None);
+                    }
+                }
+            });
+            crate::repaint::after_ms(CALM_MS);
+            let origin = (device(bounds.origin.x), device(bounds.origin.y));
+            crate::vector::paint_animated(key, origin, &out, window);
+        },
+    )
+}
+
+/// The icon's star in a square of side 1.
+static STAR_PATH: LazyLock<Option<resvg::tiny_skia::Path>> = LazyLock::new(|| {
+    fn first(group: &resvg::usvg::Group) -> Option<resvg::tiny_skia::Path> {
+        group.children().iter().find_map(|node| match node {
+            resvg::usvg::Node::Path(p) => p.data().clone().transform(p.abs_transform()),
+            resvg::usvg::Node::Group(g) => first(g),
+            _ => None,
+        })
+    }
+    let svg = include_str!("../../../../assets/tdesktop-icons/settings__star.svg")
+        .replace("gradientPlaceholder", "");
+    let options = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_str(&svg, &options).ok()?;
+    let size = tree.size();
+    first(tree.root())?.transform(Transform::from_scale(1. / size.width(), 1. / size.height()))
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1187,7 +1409,15 @@ mod tests {
     fn star_is_drawn_in_the_middle() {
         let mut raster = Raster::default();
         let star = Star::default();
-        let image = render_star(&mut raster, &star, (168, 162), (white(), white()), 1.).unwrap();
+        let image = render_star(
+            &mut raster,
+            &star,
+            (168, 162),
+            (white(), white()),
+            1.,
+            false,
+        )
+        .unwrap();
         let alpha = |x, y| image.pixel(x, y).unwrap().alpha();
         assert!(alpha(84, 81) > 200);
         assert_eq!(alpha(2, 2), 0);
@@ -1197,7 +1427,15 @@ mod tests {
             yaw: 90.,
             ..Star::default()
         };
-        let thin = render_star(&mut raster, &side, (168, 162), (white(), white()), 1.).unwrap();
+        let thin = render_star(
+            &mut raster,
+            &side,
+            (168, 162),
+            (white(), white()),
+            1.,
+            false,
+        )
+        .unwrap();
         let width = |i: &Pixmap| {
             (0..168)
                 .filter(|&x| i.pixel(x, 75).unwrap().alpha() > 0)
@@ -1279,8 +1517,11 @@ mod tests {
                 ..Star::default()
             };
             let colors = (gpui::rgb(0x6b93ff), gpui::rgb(0x976fff));
-            let image = render_star(&mut raster, &star, (210, 203), colors, 1.).unwrap();
+            let image = render_star(&mut raster, &star, (210, 203), colors, 1., false).unwrap();
             image.save_png(format!("{folder}/star{i}.png")).unwrap();
+            let gold = (gpui::rgb(0xfec846), gpui::rgb(0xec920a));
+            let image = render_star(&mut raster, &star, (210, 203), gold, 1., true).unwrap();
+            image.save_png(format!("{folder}/gold{i}.png")).unwrap();
         }
         println!("{:?} a frame with its file", started.elapsed() / 6);
     }

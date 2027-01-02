@@ -13,6 +13,7 @@ use tdr_data::profile::{Birthday, BoughtItem};
 use tdr_data::tdr_storage::PeerKey;
 use tdr_theme::Color;
 
+use super::words::{self, Lines, Run};
 use super::{Entry, InfoPage, MediaKind, Place};
 use crate::bridge::profile::{ProfileKey, ProfileView, Request};
 use crate::icons::{Icon, icon};
@@ -185,7 +186,11 @@ impl MainView {
         if let Some(channel) = self.personal_channel(place, view, width, window, cx) {
             blocks.push(block(vec![channel]));
         }
-        let details = self.details(place, entry, view, width, window, cx);
+        let mut details = self.details(place, entry, view, width, window, cx);
+        let app = view.bot && view.info.main_app && key.topic.is_none();
+        if app {
+            details.push(self.open_app_button(place, width, cx));
+        }
         // Something of them may be known before the full info.
         let waits = no_details && details.len() < 2;
         if waits {
@@ -194,7 +199,25 @@ impl MainView {
             blocks.push(block(details));
         }
         // The text about the verification stands on the divider after them.
-        let note = (self.verified_note(place, view, width, window, cx)).map(|n| (blocks.len(), n));
+        let mut notes: Vec<(usize, AnyElement)> = Vec::new();
+        if app {
+            let runs = [
+                Run::new("By launching this mini app, you agree to the "),
+                self.url_link(
+                    "Terms of Service for Mini Apps",
+                    "https://telegram.org/tos/mini-apps",
+                    cx,
+                ),
+                Run::new("."),
+            ];
+            notes.push((
+                blocks.len(),
+                self.note_text("note-app", &runs, width, window),
+            ));
+        }
+        if let Some(note) = self.verified_note(place, view, width, window, cx) {
+            notes.push((blocks.len(), note));
+        }
         let shared = self.shared_rows(place, view, width, window, cx);
         if no_rows {
             blocks.extend(self.profile_skeleton(entry, (false, true), width));
@@ -206,11 +229,14 @@ impl MainView {
             if !manage.is_empty() {
                 blocks.push(block(manage));
             }
-            blocks.extend(
-                (self.action_blocks(place, view, width, window, cx))
-                    .into_iter()
-                    .map(block),
-            );
+            if let Some((row, note)) = self.affiliate_row(place, view, width, window, cx) {
+                blocks.push(block(vec![row]));
+                notes.push((blocks.len(), note));
+            }
+            for (rows, note) in self.action_blocks(place, view, width, window, cx) {
+                blocks.push(block(rows));
+                notes.extend(note.map(|note| (blocks.len(), note)));
+            }
             if view.item.kind == ChatKind::Group
                 && let Some(members) =
                     self.members_block(place, entry, key.peer, width, viewport, window, cx)
@@ -218,19 +244,120 @@ impl MainView {
                 blocks.push(members);
             }
         }
-        let (at, mut note) = match note {
-            Some((at, note)) => (at, Some(note)),
-            None => (0, None),
-        };
+        let of = (key.peer, PostsOf::Previews);
+        let previews = (self.info.posts.get(&of))
+            .is_some_and(|p| p.loaded && !p.list.is_empty() && key.topic.is_none());
+        if previews {
+            let tabs = self.preview_tab(width, window);
+            let list = self.posts_list(place, entry, width, viewport, window, cx);
+            blocks.push(div().flex().flex_col().child(tabs).child(list));
+        }
+        let mut notes = notes.into_iter().peekable();
         for (i, one) in blocks.into_iter().enumerate() {
-            if i == at && note.is_some() {
-                body = body.children(note.take());
-            } else if i > 0 {
+            let mut noted = false;
+            while let Some((_, note)) = notes.next_if(|(at, _)| *at == i) {
+                body = body.child(note);
+                noted = true;
+            }
+            if i > 0 && !noted {
                 body = body.child(self.settings_divider());
             }
             body = body.child(one);
         }
-        body.children(note)
+        body.children(notes.map(|(_, note)| note))
+    }
+
+    /// A text on the divider after a block (`AddDividerText`).
+    fn note_text(&self, id: &'static str, runs: &[Run], width: f32, window: &Window) -> AnyElement {
+        let p = self.palette();
+        let lines = Lines {
+            size: LABEL_FONT,
+            height: 18.,
+            room: width - 2. * lg(22.),
+            centered: false,
+            similar: false,
+        };
+        div()
+            .flex_none()
+            .w(gpui::px(width))
+            .px(px(22.))
+            .pt(px(8.))
+            .pb(px(12.))
+            .bg(c(p.box_divider_bg))
+            .text_color(c(p.window_sub_text_fg))
+            .child(words::text(id, runs, lines, window))
+            .into_any_element()
+    }
+
+    /// `infoOpenApp`.
+    fn open_app_button(&self, place: Place, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let id = match place {
+            Place::Side => "open-app-side",
+            _ => "open-app",
+        };
+        div()
+            .flex_none()
+            .px(px(16.))
+            .pt(px(12.))
+            .pb(px(12.))
+            .child(self.pill_button(
+                id,
+                "Open App",
+                (width - 2. * lg(16.), 40., 20.),
+                cx,
+                |this, _, _| this.open_mini_app(),
+            ))
+            .into_any_element()
+    }
+
+    /// `addStarRef`: what the bot pays for users one brings.
+    fn affiliate_row(
+        &self,
+        place: Place,
+        view: &ProfileView,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(AnyElement, AnyElement)> {
+        let program = (view.info.star_ref.clone())
+            .filter(|p| p.commission > 0 && !crate::app_settings::hide_affiliate())?;
+        let p = self.palette();
+        let font = scale::font(FONT);
+        let percent = program.percent();
+        let note = format!(
+            "Share a link to {} with your friends and earn {percent} of their spending there.",
+            view.item.name
+        );
+        let row = self.info_row(
+            place,
+            "affiliate",
+            Some(Icon::MenuSharing),
+            "Affiliate Program".into(),
+            (p.window_bold_fg, ROW_LEFT, FontWeight::NORMAL),
+            width,
+            window,
+            cx,
+            move |this, _, cx| this.open_star_ref(program.clone(), cx),
+        );
+        let row = div()
+            .relative()
+            .flex_none()
+            .child(row)
+            .child(
+                div()
+                    .absolute()
+                    .right(px(24.))
+                    .top_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .text_size(font.size)
+                    .text_color(c(p.window_active_text_fg))
+                    .child(percent),
+            )
+            .into_any_element();
+        let note = self.note_text("note-affiliate", &[Run::new(note)], width, window);
+        Some((row, note))
     }
 
     /// `AddBotVerifiedNote`: who verified it and why, on a divider.
@@ -586,7 +713,11 @@ impl MainView {
                 ));
             }
             if !view.about.0.is_empty() {
-                rows.push(about(self, if view.bot { "About" } else { "Bio" }, cx));
+                rows.push(about(
+                    self,
+                    if view.bot { "Description" } else { "Bio" },
+                    cx,
+                ));
             }
             if let Some(name) = view.info.usernames.first() {
                 let text = format!("@{name}");
@@ -1100,7 +1231,7 @@ impl MainView {
     }
 
     /// A row that lights up under the mouse and ripples (`SettingsButton`).
-    pub(super) fn hovered_row(
+    pub(in crate::ui) fn hovered_row(
         &self,
         id: SharedString,
         width: f32,
@@ -1421,7 +1552,7 @@ impl MainView {
             .map_or(0, |(list, total)| (*total).max(list.len() as i32));
         if similar > 0 && matches!(view.item.kind, ChatKind::Channel | ChatKind::Bot) {
             let (glyph, one, many) = if view.bot {
-                (Icon::MenuProfile, "similar bot", "similar bots")
+                (Icon::MenuBot, "similar bot", "similar bots")
             } else {
                 (Icon::MenuChannel, "similar channel", "similar channels")
             };
@@ -1502,7 +1633,7 @@ impl MainView {
         width: f32,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Vec<Vec<AnyElement>> {
+    ) -> Vec<(Vec<AnyElement>, Option<AnyElement>)> {
         let p = self.palette();
         let peer = view.key.peer;
         let look = (p.window_bold_fg, ROW_LEFT, FontWeight::NORMAL);
@@ -1510,6 +1641,7 @@ impl MainView {
         let later = |this: &mut Self, _: &mut Window, _: &mut Context<Self>| {
             this.show_toast("This is not available yet.", None);
         };
+        let mut blocks = Vec::new();
         let mut rows = Vec::new();
         match view.item.kind {
             ChatKind::Group => {}
@@ -1597,21 +1729,29 @@ impl MainView {
             ChatKind::Bot => {
                 let invite = view.info.invite;
                 if !invite.no_groups {
-                    rows.push(self.info_row(
+                    // `addInviteToGroupAction`.
+                    let (name, able) = match (invite.group_admin, invite.channel_admin) {
+                        (true, true) => ("Add to Group or Channel", Some("group or channel")),
+                        (false, true) => ("Add to Channel", Some("channel")),
+                        (true, false) => ("Add to Group", Some("group")),
+                        (false, false) => ("Add to Group", None),
+                    };
+                    let note = able.map(|able| {
+                        let runs = [Run::new(format!("This bot is able to manage a {able}."))];
+                        self.note_text("note-invite", &runs, width, window)
+                    });
+                    let row = self.info_row(
                         place,
                         "invite",
                         Some(Icon::InfoAddMember),
-                        if invite.channel_admin {
-                            "Add to Group or Channel".into()
-                        } else {
-                            "Add to Group".into()
-                        },
+                        name.into(),
                         look,
                         width,
                         window,
                         cx,
                         later,
-                    ));
+                    );
+                    blocks.push((vec![row], note));
                 }
                 for (shown, name, glyph) in [
                     (view.info.help, "Bot Help", Icon::MenuInfo),
@@ -1648,7 +1788,7 @@ impl MainView {
                 rows.push(self.info_row(
                     place,
                     "policy",
-                    Some(Icon::MenuLock),
+                    Some(Icon::Menu2svOff),
                     "Bot Privacy Policy".into(),
                     look,
                     width,
@@ -1656,6 +1796,8 @@ impl MainView {
                     cx,
                     move |this, window, cx| this.open_hidden_url(&policy, window, cx),
                 ));
+                // `infoBlockButtonSkip`.
+                rows.push(div().flex_none().h(px(8.)).into_any_element());
                 rows.push(self.info_row(
                     place,
                     "report",
@@ -1690,11 +1832,10 @@ impl MainView {
                 move |this, window, cx| this.ask_block(peer, on, window, cx),
             ));
         }
-        if rows.is_empty() {
-            Vec::new()
-        } else {
-            vec![rows]
+        if !rows.is_empty() {
+            blocks.push((rows, None));
         }
+        blocks
     }
 
     // ----- What the actions do -----

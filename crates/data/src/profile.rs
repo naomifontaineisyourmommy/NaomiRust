@@ -309,6 +309,10 @@ pub struct Profile {
     /// "help", "settings": the bot has these commands.
     pub help: bool,
     pub settings: bool,
+    /// It has a mini app of its own (`bot_has_main_app`).
+    pub main_app: bool,
+    /// Its affiliate program.
+    pub star_ref: Option<crate::star_ref::Program>,
     pub members: Option<i32>,
     pub admins: i32,
     /// `canViewMembers`.
@@ -469,6 +473,7 @@ pub fn profile(row: &PeerRow, full: &Option<(i32, Vec<u8>)>) -> Profile {
                 out.collectible_names = bought(u.usernames.as_deref());
                 out.collectible = collectible(u.emoji_status.as_ref());
                 out.invite.no_groups = u.bot_nochats;
+                out.main_app = u.bot_has_main_app;
             }
             if let Some(enums::UserFull::UserFull(f)) = describe::parse(full) {
                 user_details(&mut out, &f);
@@ -601,6 +606,7 @@ fn user_details(out: &mut Profile, f: &types::UserFull) {
     out.gifts = f.stargifts_count.unwrap_or(0);
     out.unofficial = f.unofficial_security_risk;
     out.stories = f.stories_pinned_available;
+    out.star_ref = (f.starref_program.as_ref()).and_then(crate::star_ref::program);
     out.invite.group_admin = f.bot_group_admin_rights.is_some();
     out.invite.channel_admin = f.bot_broadcast_admin_rights.is_some();
     let rating = |enums::StarsRating::StarsRating(r): &enums::StarsRating| Rating {
@@ -1164,7 +1170,7 @@ pub fn input_channel(store: &tdr_storage::Storage, peer: PeerKey) -> Option<enum
     (peer.kind == PeerKind::Channel).then(|| channel.into())
 }
 
-fn input_user(u: &types::InputPeerUser) -> enums::InputUser {
+pub(crate) fn input_user(u: &types::InputPeerUser) -> enums::InputUser {
     enums::InputUser::InputUser(types::InputUser {
         user_id: u.user_id,
         access_hash: u.access_hash,

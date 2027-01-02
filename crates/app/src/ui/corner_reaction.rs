@@ -291,6 +291,75 @@ impl Corner {
     }
 }
 
+/// A deferred element drawn and pressed only inside the list: deferring loses its mask.
+struct InList {
+    child: AnyElement,
+    /// Asked only once it is laid out: rows are made while the list is borrowed.
+    list: gpui::ListState,
+}
+
+impl gpui::IntoElement for InList {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl gpui::Element for InList {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> (gpui::LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) {
+        let mask = gpui::ContentMask {
+            bounds: self.list.viewport_bounds(),
+        };
+        window.with_content_mask(Some(mask), |window| self.child.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) {
+        let mask = gpui::ContentMask {
+            bounds: self.list.viewport_bounds(),
+        };
+        window.with_content_mask(Some(mask), |window| self.child.paint(window, cx));
+    }
+}
+
 impl MainView {
     /// The visible part of the history (the column's direction depends on it).
     fn corner_visible(&self) -> Option<(f32, f32)> {
@@ -772,26 +841,29 @@ impl MainView {
                         });
                     })
             });
-        deferred(
-            div()
-                .id(("corner-active", msg_id as u64))
-                .absolute()
-                .left(gpui::px(left - pad))
-                .top(gpui::px(top - pad))
-                .w(gpui::px(w + 2. * pad))
-                .h(gpui::px(inner_h + 2. * pad))
-                .opacity(opacity)
-                .when(current, |d| {
-                    d.on_hover(move |over, _, cx| {
-                        let over = *over;
-                        let _ = active_view.update(cx, |this, cx| {
-                            this.corner_hovered(peer, msg_id, false, over);
-                            cx.notify();
-                        });
-                    })
+        let button = div()
+            .id(("corner-active", msg_id as u64))
+            .absolute()
+            .left(gpui::px(left - pad))
+            .top(gpui::px(top - pad))
+            .w(gpui::px(w + 2. * pad))
+            .h(gpui::px(inner_h + 2. * pad))
+            .opacity(opacity)
+            .when(current, |d| {
+                d.on_hover(move |over, _, cx| {
+                    let over = *over;
+                    let _ = active_view.update(cx, |this, cx| {
+                        this.corner_hovered(peer, msg_id, false, over);
+                        cx.notify();
+                    });
                 })
-                .child(inner),
-        )
+            })
+            .child(inner);
+        // Over the messages, but never out of their list.
+        deferred(InList {
+            child: button.into_any_element(),
+            list: self.messages_state.clone(),
+        })
         .with_priority(1)
         .into_any_element()
     }

@@ -32,6 +32,7 @@ pub mod polls;
 pub mod profile;
 pub mod search;
 pub mod service_message;
+pub mod stars;
 pub mod stickers;
 pub mod stories;
 
@@ -5371,8 +5372,12 @@ async fn send_online(
 
 /// `History::shouldBeInChatList`: not a basic group upgraded to a supergroup, and
 /// not a group or channel we are not in (one opened by a link has its row, for its
-/// history, but no place in the list).
+/// history, but no place in the list), and not a chat without messages.
 fn in_chat_list(d: &DialogView) -> bool {
+    let empty = d.dialog.top_message == 0 && d.dialog.peer.kind != PeerKind::Chat;
+    if empty && !d.dialog.pinned {
+        return false;
+    }
     d.peer.as_ref().is_none_or(|p| {
         let info = describe::peer_info(p);
         !info.migrated && (p.key.kind == PeerKind::User || !info.left)
@@ -6243,6 +6248,10 @@ async fn after_applied(
     folders: &mut Folders,
     tx: &mpsc::UnboundedSender<Update>,
 ) -> anyhow::Result<()> {
+    if let Some(balance) = applied.stars_balance {
+        let answer = profile::Answer::Stars(stars::Answer::Balance(balance));
+        let _ = tx.send(Update::Profile(answer));
+    }
     for update in &applied.polls {
         let me = sync.store().meta_i64("self_id").ok().flatten();
         if let Some((view, at)) = polls::changed(update, me.unwrap_or(0)) {
@@ -6574,6 +6583,9 @@ async fn run(
                         polls::ask(client.clone(), input, request, self_tx.clone(), tx.clone());
                     }
                     Command::Profile(request) => {
+                        // The full info of the person whose chat is open: what stands
+                        // over its messages (a bot's text, a greeting) comes from it.
+                        let about = request.of_person().filter(|p| open == Some(*p));
                         let changed = profile::handle(
                             request,
                             &mut sync,
@@ -6586,6 +6598,14 @@ async fn run(
                         .await?;
                         if changed {
                             send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
+                        }
+                        if let Some(peer) = about
+                            && !matches!(shown, Shown::Thread { .. })
+                        {
+                            send_history(sync.store(), peer, &shown, None, &tx)?;
+                            if let Some(item) = chat_info(sync.store(), peer) {
+                                let _ = tx.send(Update::ChatInfo(Box::new(item)));
+                            }
                         }
                     }
                     Command::StoriesLoaded(loaded) => {
@@ -7245,6 +7265,11 @@ async fn run(
                                 Ok(_) => send_history(sync.store(), peer, &shown, None, &tx)?,
                                 Err(e) => error!("history: {e}"),
                             }
+                        }
+                        match sync.finish_previews(peer, HISTORY).await {
+                            Ok(true) => send_history(sync.store(), peer, &shown, None, &tx)?,
+                            Ok(false) => {}
+                            Err(e) => error!("previews: {e}"),
                         }
                         // A private chat's status, fresh from the server.
                         if let Err(e) = sync.refresh_user(peer).await {
@@ -8145,7 +8170,8 @@ async fn run(
                         if let Err(e) = sync.request_dialog_entry(peer).await {
                             error!("dialog entry: {e}");
                         }
-                        let all = sync.store().dialogs(0, usize::MAX >> 1)?;
+                        let mut all = sync.store().dialogs(0, usize::MAX >> 1)?;
+                        all.retain(in_chat_list);
                         if let Some(pos) = all.iter().position(|d| d.dialog.peer == peer) {
                             shown_dialogs = shown_dialogs.max(pos + 1);
                         }
@@ -11923,7 +11949,15 @@ pub fn start_demo(
                     };
                     let mut item = local_echo(next_id, caption, entities, demo_author(true), None);
                     item.sending = false;
-                    item.media_view = Some(Arc::new(sending.view.clone()));
+                    item.media_view = Some(Arc::new(match &sending.view {
+                        tdr_data::media::MediaView::Dice { emoji, .. } => {
+                            tdr_data::media::MediaView::Dice {
+                                emoji: emoji.clone(),
+                                value: 1 + next_id % 6,
+                            }
+                        }
+                        view => view.clone(),
+                    }));
                     history.push(item);
                 }
                 Command::Stickers(request) => {
