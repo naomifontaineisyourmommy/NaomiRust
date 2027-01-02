@@ -17,12 +17,13 @@ use tdr_attach::{
     AlbumType, FileType, Media, PrepareError, PreparedFile, Refusal, SendFilesWay, list, restrict,
 };
 use tdr_data::describe::SendBans;
+use tdr_data::media::{DocKind, DocRef, MediaView};
 use tdr_data::send_files::{OutOptions, file_size_limit, random_id};
 use tdr_data::tdr_storage::PeerKey;
 
 use super::gif_caption_box::CaptionLook;
 use super::layers::{LayerBox, TITLE_FONT, TITLE_POSITION};
-use super::media::{MAX_MEDIA_SIZE, format_size, paint_cover, sizes_layout};
+use super::media::{MAX_MEDIA_SIZE, file_name, format_size, paint_cover, sizes_layout};
 use super::{MainView, c};
 use crate::bridge::send_files::{Answer, Part, Request, Sending, local_view, picture, refused};
 use crate::bridge::{Command, FailedText};
@@ -30,6 +31,7 @@ use crate::icons::{Icon, icon};
 use crate::one_line::one_line;
 use crate::popup_menu::{Entry, MenuAction, PopupMenu};
 use crate::scale::{self, lg, px};
+use crate::stream::StreamFile;
 use crate::text_input::{FieldMenu, Submit, SubmitEmpty, TagSpan, TextInput};
 
 mod album;
@@ -79,6 +81,8 @@ const FILE_BUTTON_SKIP: f32 = -1.;
 /// attachPreviewLayout, attachPreviewThumbLayout: thumbnail, skip, name, status.
 const FILE_LAYOUT: [f32; 4] = [44., 11., 6., 27.];
 const THUMB_LAYOUT: [f32; 4] = [64., 10., 7., 37.];
+/// The GIFs playing in the box, among the local copies.
+const GIF_ID: i64 = -(1 << 50);
 /// boxWidth, boxPadding of "File Too Large".
 const ABOUT_WIDTH: f32 = 320.;
 const ABOUT_PADDING: [f32; 4] = [24., 14., 24., 8.];
@@ -130,6 +134,8 @@ type Shown = (Arc<RenderImage>, (u32, u32));
 struct Chosen {
     file: PreparedFile,
     picture: Option<Shown>,
+    /// A GIF's file: it plays in the box and while it is sent.
+    gif: Option<Arc<StreamFile>>,
 }
 
 /// The open box.
@@ -156,6 +162,8 @@ struct SendBox {
     insert: String,
     /// Pictures hidden under spoilers, by the pictures they are made of.
     blurred: HashMap<gpui::ImageId, Arc<RenderImage>>,
+    /// The files of GIFs, by their pictures.
+    gifs: HashMap<gpui::ImageId, Arc<StreamFile>>,
     dragging: Option<album::Dragging>,
     settling: Option<album::Settling>,
     emoji_at: Rc<Cell<Bounds<Pixels>>>,
@@ -247,10 +255,15 @@ fn choose(path: &Path, width: u32, large: bool, premium: bool) -> Result<Chosen,
 }
 
 fn chosen(mut file: PreparedFile) -> Chosen {
-    let preview = file.preview.take().map(Arc::unwrap_or_clone);
+    let gif = (file.path.as_ref())
+        .filter(|_| file.goes_as_gif(false))
+        .and_then(|path| std::fs::read(path).ok())
+        .map(StreamFile::complete);
+    let cover = (file.preview.take()).map(|p| picture(Arc::unwrap_or_clone(p)));
     Chosen {
+        gif,
         file,
-        picture: preview.map(picture),
+        picture: cover,
     }
 }
 
@@ -434,7 +447,8 @@ impl MainView {
         b.cancel_drag();
         let mut files = b.files.clone();
         let mut pictures = b.pictures.clone();
-        for Chosen { file, picture } in chosen {
+        for Chosen { file, picture, gif } in chosen {
+            b.gifs.extend(picture.as_ref().map(|p| p.0.id).zip(gif));
             match pick {
                 Pick::Replace(at) if at < files.len() => {
                     files[at] = file;
@@ -480,8 +494,13 @@ impl MainView {
         waiting: usize,
         cx: &mut Context<Self>,
     ) -> bool {
-        let (files, pictures): (Vec<_>, Vec<_>) =
-            chosen.into_iter().map(|c| (c.file, c.picture)).unzip();
+        let mut gifs = HashMap::new();
+        let (files, pictures): (Vec<_>, Vec<_>) = (chosen.into_iter())
+            .map(|c| {
+                gifs.extend(c.picture.as_ref().map(|p| p.0.id).zip(c.gif));
+                (c.file, c.picture)
+            })
+            .unzip();
         if files.is_empty() {
             return false;
         }
@@ -556,6 +575,7 @@ impl MainView {
             caption_above: false,
             insert: std::mem::take(&mut self.send_files.insert),
             blurred: HashMap::new(),
+            gifs,
             dragging: None,
             settling: None,
             emoji_at: Rc::default(),
@@ -664,6 +684,7 @@ impl MainView {
         self.text_ui.menu = None;
         let (peer, way, remember) = (b.peer, b.way, b.remember);
         let (mut files, pictures) = (b.files.clone(), b.pictures.clone());
+        let gifs = b.gifs.clone();
         let (silent, above) = (b.silent, b.caption_above);
         for file in &mut files {
             file.spoiler &= way.images_as_photos;
@@ -704,8 +725,15 @@ impl MainView {
                 let key = shown.then(|| {
                     let mut item = self.echo_item(peer, &caption, &entities, reply.clone());
                     let id = i64::from(item.id) - (1 << 40);
-                    let view = local_view(id, &files[i], way.images_as_photos, way.large_photos);
+                    let sent_as = (way.images_as_photos, way.large_photos);
+                    let view = local_view(id, &files[i], sent_as, album.is_some());
                     self.upload_started(&view, pictures[i].clone());
+                    if let MediaView::Document { doc, .. } = &view
+                        && doc.kind == DocKind::Gif
+                        && let Some(file) = pictures[i].as_ref().and_then(|p| gifs.get(&p.0.id))
+                    {
+                        self.give_stream(doc, file);
+                    }
                     let echo = Echo {
                         random_id,
                         ..Default::default()
@@ -744,6 +772,14 @@ impl MainView {
         if !echoes.is_empty() {
             self.push_echoes(peer, echoes);
         }
+    }
+
+    /// A file at hand plays without being asked for.
+    fn give_stream(&self, doc: &DocRef, file: &Arc<StreamFile>) {
+        let mut streams = self.media_ui.streams.borrow_mut();
+        let entry = (streams.entry(doc.file().key()))
+            .or_insert_with(|| (file.clone(), std::time::Instant::now()));
+        entry.1 = std::time::Instant::now();
     }
 
     pub(super) fn send_files_answer(&mut self, answer: Answer, cx: &mut Context<Self>) {
@@ -1177,7 +1213,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let media = |i: usize| match b.files[i].kind {
-            FileType::Photo => b.way.images_as_photos,
+            FileType::Photo | FileType::Video => b.way.images_as_photos,
             // An animated picture is shown as one.
             FileType::None => b.pictures[i].is_some(),
             _ => false,
@@ -1213,10 +1249,18 @@ impl MainView {
         let p = self.palette();
         let file = &b.files[i];
         let full = lg(PREVIEW);
-        let (iw, ih) = (file.original.0.max(1) as f32, file.original.1.max(1) as f32);
-        let w = (iw / window.scale_factor())
-            .min(full)
-            .max(lg(MEDIA_MIN_WIDTH));
+        let (mut iw, mut ih) = (file.original.0.max(1) as f32, file.original.1.max(1) as f32);
+        let mut natural_w = iw / window.scale_factor();
+        // `_animated`: small videos are made larger.
+        let video = file.kind == FileType::Video;
+        if (video || file.kind == FileType::None) && !whole {
+            let grow = (full / iw).min(lg(MEDIA_MAX_HEIGHT) / ih);
+            if grow > 1. {
+                (iw, ih) = (iw * grow, ih * grow);
+            }
+            natural_w = iw;
+        }
+        let w = natural_w.min(full).max(lg(MEDIA_MIN_WIDTH));
         let natural = (w * ih / iw).round();
         let h = if whole {
             natural
@@ -1229,6 +1273,20 @@ impl MainView {
         } else {
             Corners::default()
         };
+        let hidden = b.hides(i);
+        let moving = (b.gifs.get(&picture.0.id)).filter(|_| !whole && !hidden);
+        let moving = moving.and_then(|stream| {
+            let view = local_view(GIF_ID - picture.0.id.0 as i64, file, (true, false), false);
+            let MediaView::Document { doc, .. } = &view else {
+                return None;
+            };
+            self.give_stream(doc, stream);
+            let size = doc.size.max(0) as usize;
+            self.gif_cell_of(doc, (doc.file(), size), (w, h), corners)
+        });
+        // A GIF plays, whatever moves otherwise has the button.
+        let gif = b.gifs.contains_key(&picture.0.id) && !whole;
+        let play = (video && !gif && !hidden).then(|| self.render_play((w, h), window));
         div()
             .relative()
             .flex_none()
@@ -1243,10 +1301,32 @@ impl MainView {
                     .top(gpx(((frame - h) / 2.).round()))
                     .w(gpx(w))
                     .h(gpx(h))
-                    .child(b.thumb(i, picture, corners)),
+                    .child(moving.unwrap_or_else(|| b.thumb(i, picture, corners)))
+                    .children(play),
             )
             .children(self.render_controls(i, (full, frame), window, cx))
             .into_any_element()
+    }
+
+    /// `AlbumThumbnail::paintPlayVideo`, in the middle of a picture.
+    fn render_play(&self, (w, h): (f32, f32), window: &Window) -> gpui::Div {
+        let p = self.palette();
+        let side = lg(FILE_LAYOUT[0]);
+        div()
+            .absolute()
+            .left(gpx(((w - side) / 2.).round()))
+            .top(gpx(((h - side) / 2.).round()))
+            .size(gpx(side))
+            .rounded_full()
+            .bg(c(p.msg_date_img_bg))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(
+                Icon::HistoryFilePlay,
+                p.history_file_thumb_icon_fg,
+                window,
+            ))
     }
 
     /// `AttachControls` over a picture: its menu and the cross (roundedBg is radialBg).
@@ -1326,7 +1406,8 @@ impl MainView {
         let mut entries = vec![Entry::action("Replace attachment", Icon::MenuReplace, act)];
         let open = self.send_files.open.as_ref();
         if let Some(b) = open.filter(|b| b.way.images_as_photos)
-            && let Some(file) = b.files.get(i).filter(|f| f.kind == FileType::Photo)
+            && let Some(file) =
+                (b.files.get(i)).filter(|f| matches!(f.kind, FileType::Photo | FileType::Video))
         {
             entries.push(Entry::checked(
                 "Hide with Spoiler",
@@ -1348,11 +1429,17 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette();
+        let song = file.kind == FileType::Music;
         let [thumb, skip, name_top, status_top] = match picture {
-            Some(_) => THUMB_LAYOUT,
-            None => FILE_LAYOUT,
+            Some(_) if !song => THUMB_LAYOUT,
+            _ => FILE_LAYOUT,
         };
-        let status = if file.path.is_none() && file.original.0 > 0 {
+        // `FormatSongName`.
+        let name = match local_view(0, file, (false, false), false) {
+            MediaView::Document { doc, .. } => file_name(&doc),
+            _ => file.name.clone(),
+        };
+        let status = if file.path.is_none() && file.original.0 > 0 && !song {
             format!("{}x{}", file.original.0, file.original.1)
         } else {
             format_size(file.size as i64)
@@ -1364,6 +1451,25 @@ impl MainView {
             _ => Icon::HistoryFileDocument,
         };
         let left = match picture {
+            // `PrepareSongCoverForThumbnail`.
+            Some(picture) if song => div()
+                .relative()
+                .size_full()
+                .child(cover(picture, Corners::all(px(thumb / 2.))))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .rounded_full()
+                        .bg(c(p.song_cover_overlay_fg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(glyph, p.history_file_thumb_icon_fg, window)),
+                )
+                .into_any_element(),
             Some(picture) => cover(picture, Corners::all(px(RADIUS_SMALL))),
             None => div()
                 .size_full()
@@ -1463,7 +1569,7 @@ impl MainView {
                 line(name_top)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(p.history_file_name_in_fg))
-                    .child(one_line(file.name.clone()).middle()),
+                    .child(one_line(name).middle()),
             )
             .child(
                 line(status_top)

@@ -96,6 +96,11 @@ impl PreparedFile {
             && self.size <= MAX_GIF_SIZE
     }
 
+    /// Whether it is sent as a GIF: never in an album, and only an MP4 can be one.
+    pub fn goes_as_gif(&self, grouped: bool) -> bool {
+        self.is_gif() && !grouped && self.mime == "video/mp4"
+    }
+
     /// `canUseHighQualityPhoto`: larger than photos are usually sent.
     pub fn can_be_large(&self) -> bool {
         let side = photo::side_limit(false);

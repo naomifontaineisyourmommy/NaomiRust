@@ -189,9 +189,10 @@ impl SendBox {
         });
     }
 
-    /// Whether a file is hidden: only photos are.
-    fn hides(&self, i: usize) -> bool {
-        self.way.images_as_photos && self.files[i].spoiler && self.files[i].kind == FileType::Photo
+    /// Whether a file is hidden: only photos and videos are.
+    pub(super) fn hides(&self, i: usize) -> bool {
+        let media = matches!(self.files[i].kind, FileType::Photo | FileType::Video);
+        self.way.images_as_photos && self.files[i].spoiler && media
     }
 
     /// Hides a picture or shows it again.
@@ -293,6 +294,8 @@ impl MainView {
                 .w(gpx((w - 2. * shrink).max(0.)))
                 .h(gpx((h - 2. * shrink).max(0.)))
                 .child(b.thumb(i, picture, corners));
+            let video = b.files[i].kind == FileType::Video && !b.hides(i);
+            let play = video.then(|| self.render_play((w, h), window));
             let whole = block.clone();
             root = root.child(
                 div()
@@ -326,6 +329,7 @@ impl MainView {
                         }),
                     )
                     .child(inner)
+                    .children(play)
                     .children(self.render_controls(i, (w, h), window, cx)),
             );
         }

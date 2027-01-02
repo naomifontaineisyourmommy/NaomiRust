@@ -6,8 +6,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tdr_attach::{FileType, Media, PreparedFile, photo};
-use tdr_data::media::{DocKind, DocRef, MediaView, PhotoRef, SizeRef};
-use tdr_data::send_files::{self, OutFile, OutItem, OutMedia, OutOptions};
+use tdr_data::media::{DocKind, DocRef, FileLoc, MediaView, PhotoRef, SizeRef};
+use tdr_data::send_files::{self, OutFile, OutItem, OutMedia, OutOptions, Turn};
 use tdr_data::tdr_tl::enums::InputPeer;
 
 use super::files::PicJob;
@@ -143,9 +143,13 @@ impl State {
 }
 
 /// Encodes what is uploaded, off the async threads.
-async fn encode(part: &Part, compress: bool, large: bool) -> Result<OutFile, String> {
+async fn encode(
+    part: &Part,
+    (compress, large): (bool, bool),
+    grouped: bool,
+) -> Result<OutFile, String> {
     let file = part.file.clone();
-    tokio::task::spawn_blocking(move || tdr_attach::outgoing(&file, compress, large))
+    tokio::task::spawn_blocking(move || tdr_attach::outgoing(&file, compress, large, grouped))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| refused(&e))
@@ -184,13 +188,14 @@ async fn upload_part(
     client: &tdr_api::Client,
     album: Option<InputPeer>,
     part: &Part,
-    (compress, large): (bool, bool),
+    way: (bool, bool),
     tx: &mpsc::UnboundedSender<Update>,
+    turn: Turn,
 ) -> Result<OutMedia, String> {
-    let file = encode(part, compress, large).await?;
+    let file = encode(part, way, album.is_some()).await?;
     tell_size(tx, &part.key, &file);
     let progress = |loaded: u64| report(tx, &part.key, loaded);
-    let media = send_files::upload_out(client, &file, album.is_some(), &progress)
+    let media = send_files::upload_out(client, &file, album.is_some(), &progress, Some(turn))
         .await
         .map_err(|e| format!("Not sent: {e}"))?;
     match album {
@@ -199,6 +204,49 @@ async fn upload_part(
             .map_err(|e| format!("Not sent: {e}")),
         None => Ok(media),
     }
+}
+
+/// Uploads the files of a message: an album's next one starts when all of the one before
+/// is on its way.
+async fn upload_all(
+    client: &tdr_api::Client,
+    album: Option<InputPeer>,
+    (sending, stops): (&Sending, &Stops),
+    tx: &mpsc::UnboundedSender<Update>,
+) -> Result<Vec<(usize, OutMedia)>, String> {
+    let way = (sending.compress, sending.large);
+    let turns = Arc::new(tokio::sync::Mutex::new(()));
+    let mut running = tokio::task::JoinSet::new();
+    let mut all = Vec::new();
+    let mut take = |done: Result<Result<Option<_>, String>, tokio::task::JoinError>| {
+        all.extend(done.map_err(|e| e.to_string())??);
+        Ok::<_, String>(())
+    };
+    for (i, (part, (_, stop))) in sending.parts.iter().zip(stops).enumerate() {
+        let turn = turns.clone().lock_owned().await;
+        while let Some(done) = running.try_join_next() {
+            take(done)?;
+        }
+        if stop.stopped() {
+            continue;
+        }
+        let (client, album, tx) = (client.clone(), album.clone(), tx.clone());
+        let (part, stop) = (part.clone(), stop.clone());
+        running.spawn(async move {
+            tokio::select! {
+                biased;
+                () = stop.wake.notified() => Ok(None),
+                media = upload_part(&client, album, &part, way, &tx, turn) => {
+                    media.map(|media| Some((i, media)))
+                }
+            }
+        });
+    }
+    while let Some(done) = running.join_next().await {
+        take(done)?;
+    }
+    all.sort_by_key(|(i, _)| *i);
+    Ok(all)
 }
 
 /// Uploads the next message of the queue.
@@ -214,27 +262,8 @@ fn start(
     let (client, back, tx) = (sync.client().clone(), back.clone(), tx.clone());
     let input = sync.input_peer(sending.peer);
     tokio::spawn(async move {
-        let way = (sending.compress, sending.large);
         let album = input.filter(|_| sending.parts.len() > 1);
-        let mut result = Ok(Vec::new());
-        for (i, (part, (_, stop))) in sending.parts.iter().zip(&stops).enumerate() {
-            if stop.stopped() {
-                continue;
-            }
-            let media = tokio::select! {
-                biased;
-                () = stop.wake.notified() => continue,
-                media = upload_part(&client, album.clone(), part, way, &tx) => media,
-            };
-            match (media, &mut result) {
-                (Ok(media), Ok(all)) => all.push((i, media)),
-                (Err(e), _) => {
-                    result = Err(e);
-                    break;
-                }
-                _ => {}
-            }
-        }
+        let result = upload_all(&client, album, (&sending, &stops), &tx).await;
         let done = Uploaded { sending, result };
         let _ = back.send(Command::SendFiles(Request::Uploaded(Box::new(done))));
     });
@@ -350,23 +379,19 @@ async fn handle_request(
     }
 }
 
-/// The file we have is the sent document's (`Data::Document::setDataAndCache`): it isn't
-/// downloaded to be opened.
-fn keep(
-    file: &PreparedFile,
-    loc: tdr_data::media::FileLoc,
-    pics: &std::sync::mpsc::Sender<PicJob>,
-) {
-    if file.size > CACHED_BYTES {
-        return;
-    }
+/// The file we have is the sent document's (`DocumentData::setLocation`,
+/// `setDataAndCache`): it isn't downloaded to be opened.
+fn keep(file: &PreparedFile, loc: FileLoc, pics: &std::sync::mpsc::Sender<PicJob>) {
     let (path, content, pics) = (file.path.clone(), file.content.clone(), pics.clone());
+    let size = file.size;
     tokio::task::spawn_blocking(move || {
-        let bytes = match (content, path) {
+        let bytes = match (content, &path) {
+            _ if size > CACHED_BYTES => Vec::new(),
             (Some(content), _) => content.to_vec(),
             (None, Some(path)) => std::fs::read(path).unwrap_or_default(),
             (None, None) => Vec::new(),
         };
+        let key = loc.key();
         if !bytes.is_empty() {
             let _ = pics.send(PicJob::MediaDownloaded {
                 loc,
@@ -374,12 +399,21 @@ fn keep(
                 bytes,
             });
         }
+        if let Some(path) = path {
+            let _ = pics.send(PicJob::SentFile { key, path, size });
+        }
     });
 }
 
 /// How a file looks in the chat before the server has it: the local copy (and the demo's
-/// sent message). Its files have DC 0, its picture stands under [`picture_key`].
-pub fn local_view(id: i64, file: &PreparedFile, compress: bool, large: bool) -> MediaView {
+/// sent message). Its files have DC 0, its picture stands under [`picture_key`]. `grouped`:
+/// it is a part of an album.
+pub fn local_view(
+    id: i64,
+    file: &PreparedFile,
+    (compress, large): (bool, bool),
+    grouped: bool,
+) -> MediaView {
     if compress && file.kind == FileType::Photo {
         let (w, h) = photo::shown_size(file.original, photo::side_limit(large));
         return MediaView::Photo {
@@ -401,7 +435,26 @@ pub fn local_view(id: i64, file: &PreparedFile, compress: bool, large: bool) -> 
             spoiler: file.spoiler,
         };
     }
-    let picture = matches!(file.media, Media::Image { .. });
+    let (mut kind, mut duration) = (DocKind::File, 0.);
+    let (mut title, mut performer) = Default::default();
+    match &file.media {
+        Media::Image { animated: true } => kind = DocKind::Gif,
+        Media::Song {
+            duration_ms,
+            title: name,
+            performer: by,
+        } => {
+            (kind, duration) = (DocKind::Audio, (duration_ms / 1000) as f64);
+            (title, performer) = (name.clone(), by.clone());
+        }
+        Media::Video { duration_ms, .. } if compress => {
+            let gif = file.goes_as_gif(grouped);
+            kind = if gif { DocKind::Gif } else { DocKind::Video };
+            duration = *duration_ms as f64 / 1000.;
+        }
+        _ => {}
+    }
+    let picture = file.original.0 > 0;
     let (w, h) = photo::shown_size(file.original, 320);
     MediaView::Document {
         doc: DocRef {
@@ -412,13 +465,13 @@ pub fn local_view(id: i64, file: &PreparedFile, compress: bool, large: bool) -> 
             size: file.size as i64,
             mime: file.mime.clone(),
             name: file.name.clone(),
-            kind: DocKind::File,
+            kind,
             w: file.original.0 as i32,
             h: file.original.1 as i32,
-            duration: 0.,
+            duration,
             waveform: Vec::new(),
-            performer: String::new(),
-            title: String::new(),
+            performer,
+            title,
             sticker: None,
             alt: String::new(),
             thumbs: if picture {
@@ -431,7 +484,8 @@ pub fn local_view(id: i64, file: &PreparedFile, compress: bool, large: bool) -> 
             } else {
                 Vec::new()
             },
-            stripped: None,
+            // (As of a photo.)
+            stripped: file.spoiler.then(Vec::new),
             small_video: None,
             once: false,
             raw: None,
@@ -462,6 +516,20 @@ pub fn picture_key(view: &MediaView) -> Option<String> {
 /// A decoded picture as GPUI draws it.
 pub fn picture(image: image::RgbaImage) -> (Arc<RenderImage>, (u32, u32)) {
     super::files::bgra_image(image)
+}
+
+/// What was sent in the demo, by its ids: it is played for real.
+static DEMO_FILES: std::sync::LazyLock<std::sync::Mutex<HashMap<i64, PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(super) fn demo_file(loc: &FileLoc) -> Option<Arc<crate::stream::StreamFile>> {
+    let FileLoc::Demo { id, .. } = loc else {
+        return None;
+    };
+    let path = DEMO_FILES.lock().unwrap().get(id).cloned()?;
+    Some(crate::stream::StreamFile::complete(
+        std::fs::read(path).ok()?,
+    ))
 }
 
 /// The demo: files are encoded, their upload is made up (two seconds each), and the
@@ -515,7 +583,11 @@ fn demo_request(
         let mut message = local_echo(*next_id, &item.caption, &item.entities, author, None);
         // (The demo's even files are downloaded.)
         let id = 900_000 + 2 * i64::from(*next_id);
-        let view = local_view(id, &part.file, sending.compress, sending.large);
+        let way = (sending.compress, sending.large);
+        let view = local_view(id, &part.file, way, sending.parts.len() > 1);
+        if let Some(path) = &part.file.path {
+            DEMO_FILES.lock().unwrap().insert(id, path.clone());
+        }
         message.media_view = Some(Arc::new(view));
         message.sending = false;
         message.grouped_id = album;
@@ -540,7 +612,9 @@ fn demo_start(
         let mut media = Vec::new();
         let mut failed = None;
         for (i, (part, (_, stop))) in sending.parts.iter().zip(&stops).enumerate() {
-            let file = match tdr_attach::outgoing(&part.file, sending.compress, sending.large) {
+            let grouped = sending.parts.len() > 1;
+            let way = (sending.compress, sending.large);
+            let file = match tdr_attach::outgoing(&part.file, way.0, way.1, grouped) {
                 Ok(file) => file,
                 Err(e) => {
                     failed = Some(refused(&e));
@@ -597,7 +671,7 @@ mod tests {
     }
 
     fn media(part: &Part) -> OutMedia {
-        OutMedia::demo(&tdr_attach::outgoing(&part.file, true, false).unwrap())
+        OutMedia::demo(&tdr_attach::outgoing(&part.file, true, false, false).unwrap())
     }
 
     #[test]
@@ -636,7 +710,7 @@ mod tests {
 
     #[test]
     fn a_text_file_looks_like_a_file() {
-        let view = local_view(5, &part("a").file, true, false);
+        let view = local_view(5, &part("a").file, (true, false), false);
         assert!(matches!(&view, MediaView::Document { doc, .. } if doc.size == 4));
         assert_eq!(upload_key(&view).unwrap(), "demo:5:0x0");
         assert_eq!(picture_key(&view), None);

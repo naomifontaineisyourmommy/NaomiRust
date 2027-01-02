@@ -314,7 +314,12 @@ mod tests {
             badge: Default::default(),
         };
         let mut item = crate::bridge::local_echo(id, "", &[], author, None);
-        item.media_view = Some(Arc::new(local_view(i64::from(id), &file, true, false)));
+        item.media_view = Some(Arc::new(local_view(
+            i64::from(id),
+            &file,
+            (true, false),
+            false,
+        )));
         Kept {
             peer: PeerKey::user(1),
             item,

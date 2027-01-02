@@ -113,6 +113,20 @@ pub fn extension(name: &str) -> String {
     }
 }
 
+/// `FileLoadTask::CheckForSong`: files read as music.
+pub fn may_be_song(name: &str, mime: &str) -> bool {
+    matches!(
+        extension(name).as_str(),
+        "mp3" | "m4a" | "aac" | "ogg" | "flac" | "opus" | "oga"
+    ) || matches!(mime, "audio/aac" | "audio/ogg" | "audio/flac")
+}
+
+/// `FileLoadTask::IsVideoFile`.
+pub fn may_be_video(name: &str, mime: &str) -> bool {
+    matches!(extension(name).as_str(), "mp4" | "mov" | "m4v" | "webm")
+        || matches!(mime, "video/mp4" | "video/quicktime")
+}
+
 /// `Core::DetectNameType`.
 pub fn name_type(name: &str) -> NameType {
     let extension = extension(name);
