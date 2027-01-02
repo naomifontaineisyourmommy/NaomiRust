@@ -14,7 +14,7 @@ use crate::bridge::MessageItem;
 pub enum Media {
     Photo(PhotoRef),
     /// A GIF or a video.
-    Film(DocRef),
+    Film(Box<DocRef>),
 }
 
 /// One picture; several of one message differ by `part`.
@@ -119,7 +119,7 @@ fn is_film(doc: &DocRef) -> bool {
 fn shown(view: &MediaView) -> Option<Media> {
     match view {
         MediaView::Photo { photo, .. } => Some(Media::Photo(photo.clone())),
-        MediaView::Document { doc, .. } if is_film(doc) => Some(Media::Film(doc.clone())),
+        MediaView::Document { doc, .. } if is_film(doc) => Some(Media::Film(Box::new(doc.clone()))),
         _ => None,
     }
 }
@@ -150,7 +150,7 @@ pub fn inner_items(peer: PeerKey, message: &Arc<MessageItem>) -> Vec<Item> {
         }) => items.iter().filter_map(shown).collect(),
         // `WebPage::replaceAttachLink`: a photo with texts opens the link instead.
         Some(MediaView::WebPage(page)) => match (&page.document, &page.photo) {
-            (Some(doc), _) if is_film(doc) => vec![Media::Film(doc.clone())],
+            (Some(doc), _) if is_film(doc) => vec![Media::Film(Box::new(doc.clone()))],
             (None, Some(photo)) if page_is_photo(page) => vec![Media::Photo(photo.clone())],
             _ => Vec::new(),
         },
