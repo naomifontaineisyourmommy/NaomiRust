@@ -50,6 +50,8 @@ pub struct Movie {
     clock: tdr_audio::Player,
     /// Without a sound track.
     silent: bool,
+    /// It and the music or a voice message pause each other.
+    exclusive: bool,
     length: Duration,
     current: Option<Picture>,
     /// The first picture after a seek is awaited: it shows at once.
@@ -64,7 +66,13 @@ pub struct Movie {
 }
 
 impl Movie {
-    pub fn start(file: Arc<StreamFile>, length: Duration, max_side: u32, from: Duration) -> Movie {
+    pub fn start(
+        file: Arc<StreamFile>,
+        length: Duration,
+        max_side: u32,
+        from: Duration,
+        exclusive: bool,
+    ) -> Movie {
         let shared = Arc::new(Shared::default());
         if !from.is_zero() {
             shared.state.lock().unwrap().seek = Some(from);
@@ -80,14 +88,14 @@ impl Movie {
             from,
             paused: true,
             at_least: Some(length),
-            // (Tests run side by side: they would pause each other.)
-            exclusive: !cfg!(test),
+            exclusive,
             ..Default::default()
         };
         Movie {
             shared,
             clock: tdr_audio::Player::file(file, options),
             silent: false,
+            exclusive,
             length,
             current: None,
             fresh: true,
@@ -108,12 +116,19 @@ impl Movie {
             paused: true,
             volume: self.clock.volume(),
             speed: self.clock.speed(),
-            exclusive: !cfg!(test),
+            exclusive: self.exclusive,
             ..Default::default()
         };
         self.silent = true;
         self.held = true;
         self.clock = tdr_audio::Player::sound(tdr_audio::Silence::new(self.length), options);
+    }
+
+    pub fn set_exclusive(&mut self, exclusive: bool) {
+        if self.exclusive != exclusive {
+            self.exclusive = exclusive;
+            self.clock.set_exclusive(exclusive);
+        }
     }
 
     /// The picture of this moment. Returns when to look again and the pictures shown
@@ -445,7 +460,7 @@ mod tests {
         let file = StreamFile::complete(bytes);
         let length = Duration::from_secs(20);
         // From the middle, as another quality goes on.
-        let mut movie = Movie::start(file, length, 320, length / 2);
+        let mut movie = Movie::start(file, length, 320, length / 2, false);
         movie.set_speed(2.);
         wait_for(&mut movie, |m| m.position() > length / 2 && !m.held);
         assert!(!movie.silent, "{:?}", movie.clock.error());
@@ -464,7 +479,7 @@ mod tests {
     fn a_video_is_sought_and_stepped_through() {
         let bytes = include_bytes!("../../../../webm/tests/data/test.mp4").to_vec();
         let file = StreamFile::complete(bytes);
-        let mut movie = Movie::start(file, Duration::from_secs(1), 320, Duration::ZERO);
+        let mut movie = Movie::start(file, Duration::from_secs(1), 320, Duration::ZERO, false);
         movie.pause();
         wait_for(&mut movie, |m| m.shown().is_some());
         let half = movie.length() / 2;

@@ -16,11 +16,11 @@ use tdr_data::describe::PeerKind as ChatKind;
 use tdr_data::tdr_storage::{PeerKey, PeerKind};
 use tdr_theme::{Color, Palette};
 
-use super::controls::{self, Play};
+use super::controls;
+use super::film::{Film, Shower, Step};
 use super::geometry::{Geometry, Shown};
-use super::movie::Movie;
+use super::quality::Quality;
 use super::{Item, Over, RING_AFTER, TITLE_HEIGHT, TOAST_MS, Turned, Viewer, items, thumbs};
-use crate::bridge::Command;
 use crate::icons::{self, Icon};
 use crate::one_line::one_line;
 use crate::popup_menu::{MenuAction, MenuColors, MenuEvent};
@@ -44,12 +44,8 @@ const TITLE_BUTTON: f32 = 44.;
 const CAPTION_PADDING: (f32, f32) = (11., 6.);
 const CAPTION_MARGIN: f32 = 11.;
 const CAPTION_RADIUS: f32 = 6.;
-/// A GIF is decoded at most this big (`kMaxDisplayImageSize`), a video at the window's
-/// size or this one.
-const FILM_SIDE_MAX: i32 = 4096;
-const MOVIE_SIDE: f32 = 1920.;
 /// `radialSize`, `radialLine`.
-const RING: (f32, f32) = (50., 3.);
+pub(super) const RING: (f32, f32) = (50., 3.);
 
 /// Where the controls are, for the mouse.
 #[derive(Default)]
@@ -122,7 +118,7 @@ fn pixels(image: &RenderImage) -> Option<image::RgbaImage> {
 }
 
 /// Paints a part of the turning ring, at its center.
-fn ring_image(side: f32, progress: f32, color: Color) -> Option<Arc<RenderImage>> {
+pub(super) fn ring_image(side: f32, progress: f32, color: Color) -> Option<Arc<RenderImage>> {
     let line = scale::device(RING.1);
     let mut pixmap = tiny_skia::Pixmap::new(side as u32, side as u32)?;
     let mut paint = tiny_skia::Paint::default();
@@ -167,10 +163,7 @@ impl Viewer {
     fn best(&mut self, item: &Item, cx: &gpui::App) -> Option<(Arc<RenderImage>, (u32, u32))> {
         let key = item.file()?.key();
         let film = self.film.as_ref().filter(|f| f.sent == key);
-        let frame = film.and_then(|f| {
-            let frame = f.play.as_ref().and_then(Play::shown);
-            frame.or_else(|| f.before.clone())
-        });
+        let frame = film.and_then(Film::shown);
         match frame {
             Some(frame) => Some(frame),
             None => self.still(item, cx),
@@ -209,57 +202,33 @@ impl Viewer {
 
     /// Plays the GIF or the video: asks for its file once, then goes on with its frames.
     fn play_film(&mut self, item: &Item, window: &Window, cx: &mut Context<Self>) {
-        let (speed, paused_by_line) = (self.playing_speed(), self.slide.is_some());
-        let Some(film) = self.film.as_mut().filter(|_| item.film().is_some()) else {
+        let speed = self.playing_speed();
+        let (Some(film), Some(doc)) = (self.film.as_mut(), item.film()) else {
             return;
         };
-        let doc = film.chosen.clone();
-        if film.file.is_none() {
-            // The chat may have it already.
-            film.file = (self.main.upgrade()).and_then(|m| m.read(cx).playing_file(&film.key));
-        }
-        let Some(file) = film.file.clone() else {
-            if !std::mem::replace(&mut film.asked, true) {
-                let _ = self.commands.send(Command::StreamVideo {
-                    loc: doc.file(),
-                    origin: Some((item.peer, item.id)),
-                    size: doc.size.max(0) as usize,
-                });
-            }
-            self.tick_in(33, cx);
-            return;
+        let view = window.viewport_size();
+        let by = Shower {
+            main: &self.main,
+            commands: &self.commands,
+            volume: self.volume,
+            speed,
+            side: f32::from(view.width.max(view.height)) * window.scale_factor(),
+            exclusive: true,
         };
-        let side = doc.w.max(doc.h).clamp(2, FILM_SIDE_MAX) as u32;
-        let volume = f64::from(self.volume);
-        let play = film.play.get_or_insert_with(|| {
-            if !item.is_video() {
-                return Play::Loop(crate::video::Player::start(file, side));
-            }
-            let view = window.viewport_size();
-            let most = f32::from(view.width.max(view.height)) * window.scale_factor();
-            let side = side.min(most.max(MOVIE_SIDE) as u32);
-            let length = Duration::from_secs_f64(doc.duration.max(0.));
-            let mut movie = Movie::start(file, length, side, film.from);
-            movie.set_volume(volume);
-            movie.set_speed(speed);
-            if film.paused {
-                movie.pause();
-            }
-            Play::Movie(movie)
-        });
-        let (next, old) = play.advance();
-        self.dropped.extend(old);
-        if play.shown().is_some() {
-            self.dropped.extend(film.before.take().map(|b| b.0));
-        }
-        if play.failed() && Some(doc.id) != item.film().map(|sent| sent.id) {
+        let next = match film.advance(item, &by, &mut self.dropped, cx) {
+            Step::In(next) => next,
             // (`inappPlaybackFailed`: of no use, the sent file goes on.)
-            self.play_sent();
-            self.tick_in(16, cx);
-            return;
-        }
-        if !paused_by_line {
-            self.follow_speed(cx);
+            Step::Failed if film.key != film.sent => {
+                self.play_sent();
+                self.tick_in(16, cx);
+                return;
+            }
+            Step::Failed => None,
+        };
+        if self.slide.is_none()
+            && let Some(height) = film.follow_speed(doc, self.quality, speed)
+        {
+            self.set_quality(Quality::auto(height), cx);
         }
         match next {
             Some(wait) if wait.as_millis() <= 16 => window.request_animation_frame(),
@@ -272,13 +241,8 @@ impl Viewer {
     fn loading(&mut self, item: &Item, key: &str) -> Option<f32> {
         let total = item.bytes().max(1) as f32;
         if let Some(film) = self.film.as_mut().filter(|f| f.sent == key) {
-            let total = film.chosen.size.max(1) as f32;
-            let waits = match &film.play {
-                Some(play) => play.waits_long(&mut film.waits),
-                None => !self.failed.contains(&film.key),
-            };
-            let loaded = film.file.as_ref().map_or(0, |f| f.loaded());
-            return waits.then_some(loaded as f32 / total);
+            let gone = film.play.is_none() && self.failed.contains(&film.key);
+            return film.loading().filter(|_| !gone);
         }
         let loaded = self.progress.get(key).copied().unwrap_or(0) as f32;
         (self.wanted.contains(key)).then_some(loaded / total)
@@ -1276,6 +1240,11 @@ impl Render for Viewer {
         let root = div().size_full().font_family("Open Sans");
         if self.main.upgrade().is_none() {
             window.remove_window();
+            return root.into_any_element();
+        }
+        // `displayDocument` with `_showAsPip`: it was stepped to.
+        if super::pip::instead() && self.has_bar() {
+            self.switch_to_pip(window, cx);
             return root.into_any_element();
         }
         let dark = (self.main.upgrade()).is_some_and(|m| m.read(cx).is_dark());

@@ -165,7 +165,7 @@ struct Shared {
     changed: Condvar,
     /// Reads of the file give up.
     cancel: Arc<AtomicBool>,
-    exclusive: bool,
+    exclusive: AtomicBool,
     group: u32,
     on_change: Option<Box<dyn Fn() + Send + Sync>>,
 }
@@ -220,7 +220,7 @@ pub fn lone_starts() -> u64 {
 
 /// Pauses the other exclusive players.
 fn take_over(shared: &Arc<Shared>) {
-    if !shared.exclusive {
+    if !shared.exclusive.load(Ordering::Relaxed) {
         return;
     }
     if shared.group == 0 {
@@ -244,7 +244,9 @@ fn take_over(shared: &Arc<Shared>) {
     for other in others {
         {
             let mut state = other.lock();
-            if state.paused || state.ended || state.stop {
+            // (It may have stopped being exclusive meanwhile.)
+            let exclusive = other.exclusive.load(Ordering::Relaxed);
+            if !exclusive || state.paused || state.ended || state.stop {
                 continue;
             }
             state.paused = true;
@@ -300,7 +302,7 @@ impl Player {
             }),
             changed: Condvar::new(),
             cancel: Arc::default(),
-            exclusive: options.exclusive,
+            exclusive: options.exclusive.into(),
             group: options.group,
             on_change: options.on_change,
         });
@@ -342,6 +344,26 @@ impl Player {
         state.interrupted = false;
         drop(state);
         self.shared.poke();
+    }
+
+    /// Changes `Options::exclusive`, the sound goes on. One that sounds pauses the
+    /// others at once, a paused one when it plays.
+    pub fn set_exclusive(&self, exclusive: bool) {
+        if self.shared.exclusive.swap(exclusive, Ordering::Relaxed) == exclusive {
+            return;
+        }
+        if !exclusive {
+            let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+            active.retain(|w| !std::ptr::eq(w.as_ptr(), Arc::as_ptr(&self.shared)));
+            return;
+        }
+        let sounds = {
+            let state = self.shared.lock();
+            !state.paused && !state.ended
+        };
+        if sounds {
+            take_over(&self.shared);
+        }
     }
 
     pub fn seek(&self, to: Duration) {

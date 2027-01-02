@@ -7,10 +7,15 @@
 
 mod clipboard;
 mod controls;
+mod film;
 mod geometry;
 mod items;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod movie;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pip;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pip_place;
 mod quality;
 mod speed;
 mod thumbs;
@@ -26,7 +31,7 @@ use gpui::{
     TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
     WindowOptions, point, size,
 };
-use tdr_data::media::{DocRef, FileLoc, PhotoRef};
+use tdr_data::media::{FileLoc, PhotoRef};
 use tdr_data::media_view::{Kind, Portrait};
 use tdr_data::tdr_storage::{PeerKey, PeerKind};
 use tokio::sync::mpsc::UnboundedSender;
@@ -38,7 +43,8 @@ use crate::bridge::media_view::{self as data, Answer, Request};
 use crate::icons::Icon;
 use crate::popup_menu::{Entry, MenuAction, PopupMenu};
 use crate::scale::lg;
-use controls::{Play, Slide};
+use controls::Slide;
+use film::Film;
 use geometry::{Geometry, Shown};
 use items::Item;
 pub(super) use items::page_is_photo;
@@ -103,6 +109,7 @@ enum Over {
     Sound,
     Volume,
     FullVideo,
+    Pip,
     Speed,
     SpeedMenu,
     Bar,
@@ -141,6 +148,7 @@ impl Placement {
 #[derive(Default)]
 pub(super) struct MediaViewUi {
     window: Option<WindowHandle<Viewer>>,
+    pip: Option<WindowHandle<pip::Pip>>,
 }
 
 /// Whose media is paged through.
@@ -155,32 +163,19 @@ enum Feed {
     Portraits(PeerKey),
 }
 
-/// The GIF or the video shown.
-struct Film {
-    /// The item's own file.
-    sent: String,
-    /// What plays: it, or the same in another quality.
-    chosen: DocRef,
-    key: String,
-    /// Where it begins.
-    from: Duration,
-    paused: bool,
-    /// The last frame of the quality before, until the first one comes.
-    before: Option<(Arc<RenderImage>, (u32, u32))>,
-    speed: quality::Speed,
-    file: Option<Arc<crate::stream::StreamFile>>,
-    play: Option<Play>,
-    /// It waits for the download since then.
-    waits: Option<Instant>,
-    /// The bridge was asked for it.
-    asked: bool,
-}
-
 /// What to show.
 struct Opening {
     items: Vec<Item>,
     index: usize,
     feed: Option<Feed>,
+    going: Option<Going>,
+}
+
+/// A video that goes on in another window.
+struct Going {
+    film: Film,
+    quality: Quality,
+    rotation: i32,
 }
 
 struct Picture {
@@ -330,6 +325,7 @@ impl MainView {
                     topic,
                     kind,
                 }),
+                going: None,
             })
         } else {
             let items = items::inner_items(origin.0, &message);
@@ -337,6 +333,7 @@ impl MainView {
                 items,
                 index,
                 feed: None,
+                going: None,
             })
         };
         let Some(opening) = opening else {
@@ -363,6 +360,7 @@ impl MainView {
             items: vec![item],
             index: 0,
             feed: Some(Feed::Chat { peer, topic, kind }),
+            going: None,
         };
         self.show_media_view(opening, window, cx);
         true
@@ -385,6 +383,7 @@ impl MainView {
             items: vec![items::portrait_item(peer, portrait, 0)],
             index: 0,
             feed: Some(Feed::Portraits(peer)),
+            going: None,
         };
         self.show_media_view(opening, window, cx);
     }
@@ -404,9 +403,19 @@ impl MainView {
                 film.file = Some(file.clone());
             }
         });
+        self.in_pip(cx, |pip, _, _| pip.came(key, file));
     }
 
     fn show_media_view(&mut self, opening: Opening, window: &mut Window, cx: &mut Context<Self>) {
+        // `_showAsPip`: after one video others open so too, until it is enlarged.
+        let video = opening.items.get(opening.index).is_some_and(Item::is_video);
+        if video && pip::instead() {
+            if let Some(handle) = self.media_view.window.take() {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+            self.open_pip(opening, window, cx);
+            return;
+        }
         let mut opening = Some(opening);
         if let Some(handle) = self.media_view.window {
             let shown = handle.update(cx, |viewer, window, cx| {
@@ -564,6 +573,9 @@ impl MainView {
                 }
             }
         });
+        if loaded.is_none() {
+            self.in_pip(cx, |pip, window, cx| pip.not_loaded(key, window, cx));
+        }
     }
 }
 
@@ -622,9 +634,10 @@ impl Viewer {
         let same = (self.items.get(self.index))
             .zip(opening.items.get(opening.index))
             .is_some_and(|(a, b)| a.peer == b.peer && a.media_id() == b.media_id());
-        if same && self.feed == opening.feed {
+        if same && self.feed == opening.feed && opening.going.is_none() {
             return;
         }
+        let going = opening.going;
         self.items = opening.items;
         self.feed = opening.feed;
         self.first = self.feed.is_none().then_some(0);
@@ -635,6 +648,12 @@ impl Viewer {
         };
         self.asked.clear();
         self.thumbs.clear();
+        if let (Some(going), Some(item)) = (going, self.items.get(opening.index)) {
+            self.rotations.insert(item.media_id(), going.rotation);
+            self.quality = going.quality;
+            let old = self.film.replace(going.film).and_then(Film::let_go);
+            self.dropped.extend(old);
+        }
         self.show(opening.index);
     }
 
@@ -664,35 +683,10 @@ impl Viewer {
         }
         self.stop_boost();
         self.hide_speed_menu();
-        if let Some(film) = self.film.take() {
-            let shown = film.play.and_then(|p| p.shown());
-            self.dropped.extend(shown.or(film.before).map(|s| s.0));
-        }
-        if let (Some(doc), Some(sent)) = (doc, sent) {
-            // `initialPlaybackVideoQuality`: what is here already plays as it was sent.
-            self.quality = if crate::downloads::known(&sent) {
-                Quality {
-                    manual: true,
-                    height: doc.w.min(doc.h).max(0) as u32,
-                    original: true,
-                }
-            } else {
-                Quality::decode(crate::app_settings::video_quality())
-            };
-            let chosen = quality::choose(&doc, self.quality).clone();
-            self.film = Some(Film {
-                sent,
-                key: chosen.file().key(),
-                chosen,
-                from: Duration::ZERO,
-                paused: false,
-                before: None,
-                speed: quality::Speed::default(),
-                file: None,
-                play: None,
-                waits: None,
-                asked: false,
-            });
+        self.dropped.extend(self.film.take().and_then(Film::let_go));
+        if let Some(doc) = doc {
+            self.quality = film::first_quality(&doc);
+            self.film = Some(Film::new(&doc, self.quality));
         }
     }
 
@@ -705,7 +699,8 @@ impl Viewer {
         crate::app_settings::set_video_quality(quality.encode());
         let doc = (self.current()).and_then(|i| i.film());
         if let Some(chosen) = doc.map(|doc| quality::choose(doc, quality).clone()) {
-            self.play_file(chosen);
+            let film = self.film.take();
+            self.film = film.map(|f| f.switched(chosen, &mut self.dropped));
             cx.notify();
         }
     }
@@ -713,77 +708,9 @@ impl Viewer {
     /// The file as it was sent, when another quality can't be played.
     fn play_sent(&mut self) {
         if let Some(doc) = self.current().and_then(|i| i.film()).cloned() {
-            self.quality = Quality {
-                manual: true,
-                height: doc.w.min(doc.h).max(0) as u32,
-                original: true,
-            };
-            self.play_file(doc);
-        }
-    }
-
-    fn play_file(&mut self, chosen: DocRef) {
-        let key = chosen.file().key();
-        let Some(film) = self.film.take_if(|f| f.key != key) else {
-            return;
-        };
-        let (mut from, mut paused, mut before) = (film.from, film.paused, film.before);
-        if let Some(play) = film.play {
-            if let Play::Movie(movie) = &play
-                && !movie.failed()
-            {
-                (from, paused) = (movie.position(), !movie.playing());
-            }
-            if let Some(frame) = play.shown() {
-                self.dropped.extend(before.replace(frame).map(|b| b.0));
-            }
-        }
-        self.film = Some(Film {
-            sent: film.sent,
-            key,
-            chosen,
-            from,
-            paused,
-            before,
-            speed: quality::Speed::default(),
-            file: None,
-            play: None,
-            waits: None,
-            asked: false,
-        });
-    }
-
-    /// Without a quality chosen by hand the speed of the download decides.
-    fn follow_speed(&mut self, cx: &mut Context<Self>) {
-        let speed = self.playing_speed();
-        if self.quality.manual {
-            return;
-        }
-        let Some(doc) = self.current().and_then(|i| i.film()).cloned() else {
-            return;
-        };
-        let Some(film) = self.film.as_mut().filter(|_| !doc.qualities.is_empty()) else {
-            return;
-        };
-        let (Some(file), Some(play)) = (&film.file, &film.play) else {
-            return;
-        };
-        if file.is_complete() {
-            return;
-        }
-        let Some(coming) = film.speed.measure(Instant::now(), file.loaded()) else {
-            return;
-        };
-        let course = quality::Course {
-            coming,
-            waits: play.waits_long(&mut film.waits),
-            ahead: file.ahead(),
-            length: film.chosen.duration,
-            speed,
-        };
-        let height = quality::switch(&doc, &film.chosen, course);
-        if let Some(height) = height.filter(|h| *h != self.quality.height) {
-            self.set_quality(Quality::auto(height), cx);
+            self.quality = film::sent_quality(&doc);
+            let film = self.film.take();
+            self.film = film.map(|f| f.switched(doc, &mut self.dropped));
         }
     }
 
@@ -1219,6 +1146,7 @@ impl Viewer {
                 crate::app_settings::set_video_volume(self.volume);
             }
             Over::FullVideo => self.toggle_full_video(cx),
+            Over::Pip => self.switch_to_pip(window, cx),
             Over::Header => self.act(ViewAct::ViewAll, window, cx),
             Over::Name => {
                 if let Some((_, Some(peer))) = self.from.clone() {
@@ -1402,6 +1330,32 @@ impl Viewer {
                 window.activate_window();
                 let _ = main.update(cx, |main, cx| f(main, window, cx));
             });
+        });
+    }
+
+    /// `switchToPip`: the video goes on in a small window over the others.
+    fn switch_to_pip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_bar() {
+            return;
+        }
+        self.stop_boost();
+        let rotation = self.rotation();
+        let Some(film) = self.film.take() else {
+            return;
+        };
+        pip::set_instead(true);
+        let opening = Opening {
+            items: std::mem::take(&mut self.items),
+            index: std::mem::take(&mut self.index),
+            feed: self.feed.take(),
+            going: Some(Going {
+                film,
+                quality: self.quality,
+                rotation,
+            }),
+        };
+        self.leave(true, window, cx, move |main, window, cx| {
+            main.open_pip(opening, window, cx);
         });
     }
 
