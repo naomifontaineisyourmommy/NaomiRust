@@ -118,6 +118,21 @@ impl Rounds {
         size.map_or(0., |s| s.amount.value())
     }
 
+    /// (It is asked while the list lays its messages out: only what is known already.)
+    fn side(&self, key: Key, max: f32) -> f32 {
+        let usual = lg(SIDE).min(max);
+        let amount = self.amount(key);
+        if amount <= 0. {
+            return usual;
+        }
+        let limit = if self.limit > 0. {
+            self.limit
+        } else {
+            lg(PLAYING_SIDE)
+        };
+        (usual + (limit.min(max) - usual) * amount).round()
+    }
+
     fn resize(&mut self, key: Key, to: f32, animate: bool) {
         let from = self.amount(key);
         self.sizes.retain(|s| s.key != key);
@@ -330,16 +345,10 @@ impl Playing {
 impl MainView {
     /// How wide a round video of the open chat is, in a place `max` wide.
     pub(in crate::ui) fn round_side(&self, key: Key, max: f32) -> f32 {
-        let usual = lg(SIDE).min(max);
-        let amount = self.player.rounds.amount(key);
-        if amount <= 0. {
-            return usual;
-        }
-        let big = self.round_limit().min(max);
-        (usual + (big - usual) * amount).round()
+        self.player.rounds.side(key, max)
     }
 
-    /// `SideLimit`.
+    /// `SideLimit`. Never while a message is drawn: the list is borrowed then.
     fn round_limit(&self) -> f32 {
         let height = f32::from(self.messages_state.viewport_bounds().size.height);
         if height > 0. {
@@ -641,6 +650,20 @@ impl MainView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_played_one_is_bigger() {
+        let key = |id| (PeerKey::user(7), id);
+        let mut rounds = Rounds::default();
+        assert_eq!(rounds.side(key(1), 1_000.), lg(SIDE));
+        rounds.resize(key(1), 1., false);
+        // Before the first frame has found how much room there is.
+        assert_eq!(rounds.side(key(1), 1_000.), lg(PLAYING_SIDE));
+        rounds.limit = lg(280.);
+        assert_eq!(rounds.side(key(1), 1_000.), lg(280.).round());
+        assert_eq!(rounds.side(key(1), 200.), 200.);
+        assert_eq!(rounds.side(key(2), 1_000.), lg(SIDE));
+    }
 
     #[test]
     fn places_on_the_ring() {
