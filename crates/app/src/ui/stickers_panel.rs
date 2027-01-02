@@ -2,6 +2,7 @@
 //! and the installed sets, the trending sets while there are none, the search (stickers of
 //! the found emoji, the server's, sets as tiles), the footer with the sets' icons.
 
+use crate::ui::EmojiLayer;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1000,7 +1001,7 @@ impl MainView {
             true,
         ));
         self.layers
-            .show_layer(super::layers::LayerBox::RemoveEmojiSet);
+            .show_layer(super::layers::LayerBox::Emoji(EmojiLayer::RemoveSet));
     }
 
     /// `ToggleFavedSticker`: in the list at once, then on the server.

@@ -2,6 +2,9 @@
 //! (`HistoryInner::showContextMenu`, `PhoneClickHandler`, `BankCardClickHandler`,
 //! `FormattedDateClickHandler`), and the "click to copy" hint of one-line code.
 
+use crate::text_input::TextInput;
+use crate::ui::{EmojiAct, MessageAct, SettingsAct};
+use gpui::Entity;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -137,7 +140,7 @@ impl MainView {
                     Entry::checked(
                         "Hide with Spoiler",
                         Icon::MenuSpoiler,
-                        MenuAction::TogglePhoneSpoiler,
+                        MenuAction::Settings(SettingsAct::TogglePhoneSpoiler),
                         hidden,
                     ),
                 ]
@@ -172,7 +175,7 @@ impl MainView {
                     Entry::action(
                         "Unmute",
                         Icon::MenuUnmute,
-                        MenuAction::ChatMute(peer, false),
+                        MenuAction::Chat(ChatAct::Mute(peer, false)),
                     )
                     .with_shortcut(&crate::present::mute_for_tiny(left)),
                 );
@@ -188,7 +191,7 @@ impl MainView {
                         Entry::attention(
                             "Mute forever",
                             Icon::MenuMute,
-                            MenuAction::ChatMute(peer, true),
+                            MenuAction::Chat(ChatAct::Mute(peer, true)),
                         ),
                     ],
                 ));
@@ -216,7 +219,7 @@ impl MainView {
                 entries.push(Entry::action(
                     "Search",
                     Icon::MenuSearch,
-                    MenuAction::ForumSearch(peer),
+                    MenuAction::Chat(ChatAct::ForumSearch(peer)),
                 ));
             }
         }
@@ -293,7 +296,7 @@ impl MainView {
                 Entry::attention(
                     "Delete and leave",
                     Icon::MenuDelete,
-                    MenuAction::ChatLeave(peer),
+                    MenuAction::Chat(ChatAct::Leave(peer)),
                 )
             } else {
                 // Deleting a conversation comes later.
@@ -309,7 +312,7 @@ impl MainView {
                     "Leave group"
                 },
                 Icon::MenuLeave,
-                MenuAction::ChatLeave(peer),
+                MenuAction::Chat(ChatAct::Leave(peer)),
             ));
         }
         self.open_popup(PopupMenu::new(entries, true, at).top_right_origin());
@@ -330,7 +333,7 @@ impl MainView {
             .map(|(code, name)| Entry::Action {
                 label: name.into(),
                 icon: (code == current).then_some(Icon::PlayerCheck),
-                action: MenuAction::SpeechVariant(base.clone(), code),
+                action: MenuAction::Settings(SettingsAct::SpeechVariant(base.clone(), code)),
                 attention: false,
                 check: None,
                 shortcut: None,
@@ -352,18 +355,18 @@ impl MainView {
             entries.push(Entry::action(
                 "Add Account",
                 Icon::MenuAddAccount,
-                MenuAction::AddAccount,
+                MenuAction::Settings(SettingsAct::AddAccount),
             ));
         }
         entries.push(Entry::action(
             "Edit profile",
             Icon::MenuEdit,
-            MenuAction::EditProfile,
+            MenuAction::Settings(SettingsAct::EditProfile),
         ));
         entries.push(Entry::attention(
             "Log out",
             Icon::MenuLeave,
-            MenuAction::LogOut,
+            MenuAction::Settings(SettingsAct::LogOut),
         ));
         self.text_ui.menu = Some(OpenMenu {
             menu: PopupMenu::new(entries, true, at).top_right_origin(),
@@ -450,7 +453,7 @@ impl MainView {
                 label,
                 Some(shortcut),
                 selected,
-                MenuAction::FieldFormat(tag),
+                MenuAction::Field(FieldAct::Format(tag)),
             )
         };
         let formatting = vec![
@@ -462,19 +465,24 @@ impl MainView {
             format("Monospace", "Ctrl+Shift+M", Tag::Code),
             format("Spoiler", "Ctrl+Shift+P", Tag::Spoiler),
             Entry::Separator,
-            Entry::item("Create link", Some("Ctrl+K"), true, MenuAction::FieldLink),
+            Entry::item(
+                "Create link",
+                Some("Ctrl+K"),
+                true,
+                MenuAction::Field(FieldAct::Link),
+            ),
             Entry::item(
                 "Date",
                 Some("Ctrl+Shift+D"),
                 selected,
-                MenuAction::FieldDate,
+                MenuAction::Field(FieldAct::Date),
             ),
             Entry::Separator,
             Entry::item(
                 "Clear formatting",
                 Some("Ctrl+Shift+N"),
                 selected && tagged,
-                MenuAction::FieldClearFormat,
+                MenuAction::Field(FieldAct::ClearFormat),
             ),
         ];
         let mut entries = vec![
@@ -482,19 +490,39 @@ impl MainView {
                 "Undo",
                 Some("Ctrl+Z"),
                 input.can_undo(),
-                MenuAction::FieldUndo,
+                MenuAction::Field(FieldAct::Undo),
             ),
             Entry::item(
                 "Redo",
                 Some("Ctrl+Y"),
                 input.can_redo(),
-                MenuAction::FieldRedo,
+                MenuAction::Field(FieldAct::Redo),
             ),
             Entry::Separator,
-            Entry::item("Cut", Some("Ctrl+X"), selected, MenuAction::FieldCut),
-            Entry::item("Copy", Some("Ctrl+C"), selected, MenuAction::FieldCopy),
-            Entry::item("Paste", Some("Ctrl+V"), can_paste, MenuAction::FieldPaste),
-            Entry::item("Delete", None, selected, MenuAction::FieldDelete),
+            Entry::item(
+                "Cut",
+                Some("Ctrl+X"),
+                selected,
+                MenuAction::Field(FieldAct::Cut),
+            ),
+            Entry::item(
+                "Copy",
+                Some("Ctrl+C"),
+                selected,
+                MenuAction::Field(FieldAct::Copy),
+            ),
+            Entry::item(
+                "Paste",
+                Some("Ctrl+V"),
+                can_paste,
+                MenuAction::Field(FieldAct::Paste),
+            ),
+            Entry::item(
+                "Delete",
+                None,
+                selected,
+                MenuAction::Field(FieldAct::Delete),
+            ),
             Entry::Separator,
             Entry::submenu("Formatting", true, formatting),
             Entry::Separator,
@@ -502,7 +530,7 @@ impl MainView {
                 "Select All",
                 Some("Ctrl+A"),
                 !input.is_empty(),
-                MenuAction::FieldSelectAll,
+                MenuAction::Field(FieldAct::SelectAll),
             ),
         ];
         if !rich {
@@ -597,7 +625,7 @@ impl MainView {
                 e.push(Entry::action(
                     "Quote & Reply",
                     Icon::MenuReply,
-                    MenuAction::QuoteReply,
+                    MenuAction::Message(MessageAct::QuoteReply),
                 ));
             }
             e.push(Entry::action(
@@ -609,14 +637,14 @@ impl MainView {
             e.push(Entry::action(
                 "Reply",
                 Icon::MenuReply,
-                MenuAction::Reply(key.0, key.1),
+                MenuAction::Message(MessageAct::Reply(key.0, key.1)),
             ));
         }
         if can_edit {
             e.push(Entry::action(
                 "Edit",
                 Icon::MenuEdit,
-                MenuAction::Edit(key.1),
+                MenuAction::Message(MessageAct::Edit(key.1)),
             ));
         }
         e.extend(self.poll_entries(key, item));
@@ -625,13 +653,13 @@ impl MainView {
                 Entry::action(
                     "Unpin",
                     Icon::MenuUnpin,
-                    MenuAction::PinMessage(key.0, key.1, true),
+                    MenuAction::Message(MessageAct::Pin(key.0, key.1, true)),
                 )
             } else {
                 Entry::action(
                     "Pin",
                     Icon::MenuPin,
-                    MenuAction::PinMessage(key.0, key.1, false),
+                    MenuAction::Message(MessageAct::Pin(key.0, key.1, false)),
                 )
             });
         }
@@ -643,14 +671,14 @@ impl MainView {
             e.push(Entry::action(
                 "Save Image",
                 Icon::MenuDownload,
-                MenuAction::SaveArticlePhoto(item.id, Box::new(photo)),
+                MenuAction::Message(MessageAct::SaveArticlePhoto(item.id, Box::new(photo))),
             ));
         }
         if !upon_selected && link_copy.is_none() && !item.text.is_empty() {
             e.push(Entry::action(
                 "Copy Text",
                 Icon::MenuCopy,
-                MenuAction::CopyText(key.0, key.1),
+                MenuAction::Message(MessageAct::CopyText(key.0, key.1)),
             ));
         }
         if let Some((label, text)) = link_copy {
@@ -664,21 +692,21 @@ impl MainView {
             e.push(Entry::action(
                 "Forward",
                 Icon::MenuForward,
-                MenuAction::Forward(key.1),
+                MenuAction::Message(MessageAct::Forward(key.1)),
             ));
         }
         if marks.can_delete {
             e.push(Entry::action(
                 "Delete",
                 Icon::MenuDelete,
-                MenuAction::Delete(key.1),
+                MenuAction::Message(MessageAct::Delete(key.1)),
             ));
         }
         if self.can_be_selected(item) {
             e.push(Entry::action(
                 "Select",
                 Icon::MenuSelect,
-                MenuAction::Select(key.1),
+                MenuAction::Message(MessageAct::Select(key.1)),
             ));
         }
         // `MaybeAddWhenEditedForwardedAction`.
@@ -720,7 +748,7 @@ impl MainView {
             e.push(Entry::WideSeparator);
             e.push(Entry::Title {
                 text: text.into(),
-                action: MenuAction::OpenEmojiSet(id, access_hash),
+                action: MenuAction::Emoji(EmojiAct::OpenSet(id, access_hash)),
             });
         }
         if panel_menu.is_some() {
@@ -756,7 +784,7 @@ impl MainView {
             e.push(Entry::action(
                 "Reply",
                 Icon::MenuReply,
-                MenuAction::Reply(peer, item.id),
+                MenuAction::Message(MessageAct::Reply(peer, item.id)),
             ));
         }
         if !self.select.contains(item.id) {
@@ -764,39 +792,39 @@ impl MainView {
                 e.push(Entry::action(
                     "Select",
                     Icon::MenuSelect,
-                    MenuAction::Select(item.id),
+                    MenuAction::Message(MessageAct::Select(item.id)),
                 ));
                 e.push(Entry::action(
                     "Select up to this message",
                     Icon::MenuSelect,
-                    MenuAction::SelectUpTo(item.id),
+                    MenuAction::Message(MessageAct::SelectUpTo(item.id)),
                 ));
             }
         } else {
             e.push(Entry::action(
                 "Copy Selected as Text",
                 Icon::MenuCopy,
-                MenuAction::CopyMessages,
+                MenuAction::Message(MessageAct::CopySelected),
             ));
             if self.select.can_forward() {
                 e.push(Entry::action(
                     "Forward Selected",
                     Icon::MenuForward,
-                    MenuAction::ForwardSelected,
+                    MenuAction::Message(MessageAct::ForwardSelected),
                 ));
             }
             if self.select.can_delete() {
                 e.push(Entry::action(
                     "Delete Selected",
                     Icon::MenuDelete,
-                    MenuAction::DeleteSelected,
+                    MenuAction::Message(MessageAct::DeleteSelected),
                 ));
             }
         }
         e.push(Entry::action(
             "Clear Selection",
             Icon::MenuSelect,
-            MenuAction::ClearSelection,
+            MenuAction::Message(MessageAct::ClearSelection),
         ));
         e
     }
@@ -1096,50 +1124,21 @@ impl MainView {
             .field_target
             .take()
             .unwrap_or_else(|| self.input.clone());
-        let field = |window: &mut Window, cx: &mut Context<Self>| {
-            window.focus(&input.focus_handle(cx));
-            input.clone()
-        };
         match action {
+            MenuAction::Field(act) => self.field_act(act, input, window, cx),
+            MenuAction::Message(act) => self.message_act(act, window, cx),
+            MenuAction::Poll(act) => self.poll_act(act, window, cx),
+            MenuAction::Chat(act) => self.chat_act(act, window, cx),
+            MenuAction::Live(act) => self.live_act(act, window, cx),
+            MenuAction::Ai(act) => self.tone_act(act, window, cx),
+            MenuAction::Emoji(act) => self.emoji_act(act, window, cx),
+            MenuAction::Profile(act) => self.profile_act(act, window, cx),
+            MenuAction::Community(act) => self.community_act(act, window, cx),
+            MenuAction::Archive(act) => self.archive_act(act, window, cx),
+            MenuAction::Download(act) => self.download_act(act, window, cx),
+            MenuAction::Settings(act) => self.settings_act(act, window, cx),
             MenuAction::None => {}
             MenuAction::Panel(act) => self.panel_act(act, window, cx),
-            MenuAction::FieldUndo => field(window, cx).update(cx, |i, cx| i.undo(cx)),
-            MenuAction::FieldRedo => field(window, cx).update(cx, |i, cx| i.redo(cx)),
-            MenuAction::FieldCut => field(window, cx).update(cx, |i, cx| i.cut_selection(cx)),
-            MenuAction::FieldCopy => field(window, cx).update(cx, |i, cx| i.copy_selection(cx)),
-            MenuAction::FieldPaste => field(window, cx).update(cx, |i, cx| i.paste_text(cx)),
-            MenuAction::FieldDelete => field(window, cx).update(cx, |i, cx| i.delete_selection(cx)),
-            MenuAction::FieldSelectAll => {
-                field(window, cx).update(cx, |i, cx| i.select_all_text(cx))
-            }
-            MenuAction::FieldFormat(tag) => field(window, cx).update(cx, |i, cx| i.toggle(tag, cx)),
-            MenuAction::FieldClearFormat => {
-                field(window, cx).update(cx, |i, cx| i.clear_format(cx))
-            }
-            MenuAction::SpellReplace(range, word, with) => {
-                field(window, cx).update(cx, |i, cx| i.replace_word(range, &word, &with, cx))
-            }
-            MenuAction::SpellAdd(word) => {
-                crate::spelling::add(word);
-                field(window, cx).update(cx, |i, cx| i.recheck_spelling(cx));
-            }
-            MenuAction::SpellRemove(word) => {
-                crate::spelling::remove(word);
-                field(window, cx).update(cx, |i, cx| i.recheck_spelling(cx));
-            }
-            MenuAction::SpellIgnore(word) => {
-                crate::spelling::ignore(word);
-                field(window, cx).update(cx, |i, cx| i.recheck_spelling(cx));
-            }
-            // Links and dates in the field come later (their boxes).
-            MenuAction::FieldLink | MenuAction::FieldDate => {
-                field(window, cx);
-            }
-            MenuAction::CopyText(peer, id) => {
-                if let Some(tagged) = self.message_text((peer, id)) {
-                    crate::clipboard::copy(tagged, cx);
-                }
-            }
             MenuAction::CopySelected => {
                 self.copy_selected_text(cx);
             }
@@ -1152,115 +1151,18 @@ impl MainView {
             MenuAction::ShareLink(link) => self.share_link(link, window, cx),
             MenuAction::StarRef(act) => self.star_ref_act(act, window, cx),
             MenuAction::OpenUrl(url) => cx.open_url(&url),
-            MenuAction::StatusFor(id, seconds) => self.set_status(Some(id), Some(seconds), window, cx),
-            MenuAction::EmojiRemoveRecent(emoji) => self.emoji_remove_recent(emoji),
-            MenuAction::EmojiRemoveRecentCustom(id) => self.emoji_remove_recent_custom(id),
-            MenuAction::OpenEmojiSet(id, access_hash) => {
-                self.open_emoji_set_box(tdr_data::emoji_sets::SetRef::Id(id, access_hash));
-            }
-            MenuAction::EmojiResetRecent => {
-                self.layers
-                    .show_layer(super::layers::LayerBox::ResetRecentEmoji);
-            }
-            MenuAction::AddAccount => self.add_account_clicked(window, cx),
-            MenuAction::ArchiveInMenu(in_menu) => self.set_archive_in_menu(in_menu),
-            MenuAction::ChatMute(peer, mute) => {
-                self.set_chat_muted(peer, mute);
-                let _ = self.commands.send(Command::SetMuted { peer, mute });
-            }
-            MenuAction::ChatLeave(peer) => {
-                self.layers.show_layer(super::layers::LayerBox::Leave(peer));
-            }
-            MenuAction::SpeechVariant(base, code) => crate::speech::set_variant(&base, &code),
-            MenuAction::LiveAutoDetect => self.live_pick(None),
-            MenuAction::LivePick(base, variant) => self.live_pick(Some((base, variant))),
-            MenuAction::LiveEnhance => self.live_enhance(None, cx),
-            MenuAction::LiveAllStyles => self.live_all_styles(cx),
-            MenuAction::AiSetHotkey => self.ai_open_hotkey(),
-            MenuAction::AiBindTone(slug) => self.ai_toggle_bind(&slug),
-            MenuAction::AiEditTone(key) => self.open_edit_style(&key, cx),
-            MenuAction::AiDeleteTone(key) => self.ai_ask_delete(&key),
-            MenuAction::LiveTone(key) => {
-                let tone = self
-                    .ai
-                    .tones
-                    .iter()
-                    .find(|t| t.key() == key)
-                    .map(tdr_data::ai_compose::Tone::as_ref);
-                if tone.is_some() {
-                    self.live_enhance(tone, cx);
-                }
-            }
-            MenuAction::TogglePhoneSpoiler => {
-                let hidden = self
-                    .accounts
-                    .read(cx)
-                    .active()
-                    .and_then(|s| s.me.as_ref())
-                    .is_some_and(|m| m.phone_hidden);
-                let _ = self.commands.send(Command::SetPhoneHidden(!hidden));
-                // Turned on: the number is covered at once, even if it was shown.
-                self.hide_phone_spoiler();
-            }
-            MenuAction::LogOut => {
-                let id = self.accounts.read(cx).registry.active;
-                self.layers.show_layer(super::layers::LayerBox::LogOut(id));
-            }
-            // Contacts, calendar export, profiles and notifications come later.
-            MenuAction::Reply(peer, msg_id) => self.start_reply(peer, msg_id, window, cx),
-            MenuAction::RetractVote(peer, id, poll) => self.retract_vote((peer, id), poll),
-            MenuAction::StopPoll(peer, id, poll) => self.ask_stop_poll((peer, id), poll),
-            MenuAction::PinMessage(peer, id, unpin) => self.show_pin_box(peer, id, unpin),
-            MenuAction::QuoteReply => self.quote_reply(window, cx),
-            MenuAction::Edit(id) => self.edit_message(id, window, cx),
-            MenuAction::Forward(id) => self.forward_message(id, window, cx),
-            MenuAction::Delete(id) => self.ask_delete_message(id),
-            MenuAction::Select(id) => self.select_message(id, window, cx),
-            MenuAction::SelectUpTo(id) => self.select_up_to(id, window, cx),
-            MenuAction::CopyMessages => {
-                self.copy_selected_messages(cx);
-                self.clear_messages_selection(window, cx);
-            }
-            MenuAction::ForwardSelected => self.forward_selected(window, cx),
             MenuAction::MediaRow(id, key, act) => {
                 self.media_row_action(id, key, act, window, cx);
             }
             MenuAction::InfoList(place, act) => self.info_list_act(place, act, window, cx),
             MenuAction::Search(act) => self.search_act(act, window, cx),
-            MenuAction::CancelDownload(key) => self.cancel_file_download(&key),
-            MenuAction::ShowInFolder(path) => cx.reveal_path(&path),
-            MenuAction::SaveAs(id) => self.save_message_as(id, window, cx),
-            MenuAction::SaveArticlePhoto(id, photo) => {
-                self.save_article_photo(id, &photo, window, cx);
-            }
-            MenuAction::DeleteAllDownloads => self.delete_all_downloads_chosen(),
-            MenuAction::DeleteSelected => self.ask_delete_selected(window, cx),
-            MenuAction::ClearSelection => {
-                self.clear_messages_selection(window, cx);
-            }
-            MenuAction::ArchiveSearch => self.search_in_archive(window, cx),
-            MenuAction::Ungroup(peer) => {
-                self.layers.show_layer(super::layers::LayerBox::Ungroup(peer));
-            }
             MenuAction::ViewProfile(peer) => self.show_peer_info(peer, cx),
-            MenuAction::InfoAddContact(peer) => self.add_contact(peer),
-            MenuAction::InfoDeleteContact(peer) => self.ask_delete_contact(peer),
-            MenuAction::InfoBlock(peer, on) => self.ask_block(peer, on, window, cx),
-            MenuAction::InfoLinked(peer) => self.linked_from_menu(peer, window, cx),
-            MenuAction::CommunityInfo(peer) => self.show_community(peer),
-            MenuAction::CommunitySearch(peer) => self.search_in_community(peer, window, cx),
-            MenuAction::ForumSearch(peer) => self.search_in_forum(peer, window, cx),
             MenuAction::AddContact
             | MenuAction::AddToCalendar
             | MenuAction::ToggleNotifications
-            | MenuAction::TrayShow
-            | MenuAction::TrayHide
-            | MenuAction::TrayQuit
+            | MenuAction::Tray(_)
             | MenuAction::SetReminder
-            | MenuAction::ArchiveStub
-            | MenuAction::ChatStub
-            // "Edit profile" comes with the profile section.
-            | MenuAction::EditProfile => {}
+            | MenuAction::ChatStub => {}
         }
     }
 
@@ -1445,15 +1347,21 @@ fn spelling_entries(
         return if crate::spelling::in_dictionary(&word) {
             vec![item(
                 "Remove from Dictionary",
-                MenuAction::SpellRemove(word),
+                MenuAction::Field(FieldAct::SpellRemove(word)),
             )]
         } else {
             Vec::new()
         };
     }
     let mut out = vec![
-        item("Add to Dictionary", MenuAction::SpellAdd(word.clone())),
-        item("Ignore word", MenuAction::SpellIgnore(word.clone())),
+        item(
+            "Add to Dictionary",
+            MenuAction::Field(FieldAct::SpellAdd(word.clone())),
+        ),
+        item(
+            "Ignore word",
+            MenuAction::Field(FieldAct::SpellIgnore(word.clone())),
+        ),
     ];
     if !found.suggestions.is_empty() {
         out.push(Entry::Separator);
@@ -1461,8 +1369,111 @@ fn spelling_entries(
     out.extend(found.suggestions.into_iter().map(|with| {
         item(
             &with,
-            MenuAction::SpellReplace(range.clone(), word.clone(), with.clone()),
+            MenuAction::Field(FieldAct::SpellReplace(
+                range.clone(),
+                word.clone(),
+                with.clone(),
+            )),
         )
     }));
     out
+}
+
+/// The message field's menu.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum FieldAct {
+    // The message field's menu.
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    Delete,
+    SelectAll,
+    Format(crate::text_input::Tag),
+    ClearFormat,
+    Link,
+    Date,
+    /// "Spelling": a suggestion instead of the word at its place, the
+    /// dictionary, "Ignore word".
+    SpellReplace(std::ops::Range<usize>, String, String),
+    SpellAdd(String),
+    SpellRemove(String),
+    SpellIgnore(String),
+}
+
+impl MainView {
+    pub(in crate::ui) fn field_act(
+        &mut self,
+        act: FieldAct,
+        input: Entity<TextInput>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let field = |window: &mut Window, cx: &mut Context<Self>| {
+            window.focus(&input.focus_handle(cx));
+            input.clone()
+        };
+        match act {
+            FieldAct::Undo => field(window, cx).update(cx, |i, cx| i.undo(cx)),
+            FieldAct::Redo => field(window, cx).update(cx, |i, cx| i.redo(cx)),
+            FieldAct::Cut => field(window, cx).update(cx, |i, cx| i.cut_selection(cx)),
+            FieldAct::Copy => field(window, cx).update(cx, |i, cx| i.copy_selection(cx)),
+            FieldAct::Paste => field(window, cx).update(cx, |i, cx| i.paste_text(cx)),
+            FieldAct::Delete => field(window, cx).update(cx, |i, cx| i.delete_selection(cx)),
+            FieldAct::SelectAll => field(window, cx).update(cx, |i, cx| i.select_all_text(cx)),
+            FieldAct::Format(tag) => field(window, cx).update(cx, |i, cx| i.toggle(tag, cx)),
+            FieldAct::ClearFormat => field(window, cx).update(cx, |i, cx| i.clear_format(cx)),
+            FieldAct::SpellReplace(range, word, with) => {
+                field(window, cx).update(cx, |i, cx| i.replace_word(range, &word, &with, cx))
+            }
+            FieldAct::SpellAdd(word) => {
+                crate::spelling::add(word);
+                field(window, cx).update(cx, |i, cx| i.recheck_spelling(cx));
+            }
+            FieldAct::SpellRemove(word) => {
+                crate::spelling::remove(word);
+                field(window, cx).update(cx, |i, cx| i.recheck_spelling(cx));
+            }
+            FieldAct::SpellIgnore(word) => {
+                crate::spelling::ignore(word);
+                field(window, cx).update(cx, |i, cx| i.recheck_spelling(cx));
+            }
+            // Links and dates in the field come later (their boxes).
+            FieldAct::Link | FieldAct::Date => {
+                field(window, cx);
+            }
+        }
+    }
+}
+
+/// A chat's menu.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ChatAct {
+    /// The chat's "⋮" menu: "Mute forever" (`true`) / "Unmute", leaving it, and
+    /// the items that come later.
+    Mute(PeerKey, bool),
+    Leave(PeerKey),
+    /// "Search" of a forum's "⋮".
+    ForumSearch(PeerKey),
+}
+
+impl MainView {
+    pub(in crate::ui) fn chat_act(
+        &mut self,
+        act: ChatAct,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match act {
+            ChatAct::Mute(peer, mute) => {
+                self.set_chat_muted(peer, mute);
+                let _ = self.commands.send(Command::SetMuted { peer, mute });
+            }
+            ChatAct::Leave(peer) => {
+                self.layers.show_layer(super::layers::LayerBox::Leave(peer));
+            }
+            ChatAct::ForumSearch(peer) => self.search_in_forum(peer, window, cx),
+        }
+    }
 }

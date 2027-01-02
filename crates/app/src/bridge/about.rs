@@ -325,11 +325,11 @@ pub fn of_chat(store: &Storage, peer: PeerKey, empty: bool) -> Vec<MessageItem> 
 }
 
 /// A demo bot's.
-pub fn demo_bot(author: &Author) -> MessageItem {
+pub fn demo_bot(author: &Author, media: Option<tdr_data::media::MediaView>) -> MessageItem {
     description(
         "Send a picture, and I'll turn it into a sticker.\n\nThis text is long enough to take \
          more than one line of the bubble. Ask @demo_bot for help.",
-        None,
+        media,
         true,
         author,
     )

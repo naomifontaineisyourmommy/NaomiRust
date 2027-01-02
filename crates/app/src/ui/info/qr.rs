@@ -3,6 +3,7 @@
 //! and symbols, or emoji, that drift round the card and can be dragged. The code
 //! blooms out of its middle, the plane flies into its circle and flies on.
 
+use crate::ui::ProfileLayer;
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -634,7 +635,8 @@ impl MainView {
         if theme.is_some_and(|t| t.backdrop.is_some()) && self.info.qr_backdrops.is_empty() {
             self.send_profile(Request::QrBackdrops);
         }
-        self.layers.show_layer(LayerBox::Qr(peer));
+        self.layers
+            .show_layer(LayerBox::Profile(ProfileLayer::Qr(peer)));
     }
 
     /// Our own code, from Settings: the profile may not be known yet.
@@ -879,7 +881,7 @@ impl MainView {
 
     fn qr_peer(&self) -> Option<PeerKey> {
         match self.layers.current() {
-            Some(LayerBox::Qr(peer)) => Some(peer),
+            Some(LayerBox::Profile(ProfileLayer::Qr(peer))) => Some(peer),
             _ => None,
         }
     }

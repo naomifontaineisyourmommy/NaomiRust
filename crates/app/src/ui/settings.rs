@@ -9,6 +9,7 @@ use gpui::{
 
 use super::layers::{BOX_RADIUS, Page, TITLE_FONT, box_shadow};
 use super::{MainView, TITLE_HEIGHT, c, text_width};
+use crate::bridge::Command;
 use crate::icons::{self, Icon, icon, icon_width};
 use crate::one_line::one_line;
 use crate::scale::{self, lg, px};
@@ -2104,3 +2105,47 @@ struct FrameExtra {
 /// `slideDuration` and how far the old page moves aside.
 const PAGE_SLIDE: std::time::Duration = std::time::Duration::from_millis(240);
 const PAGE_SLIDE_SHIFT: f32 = 0.25;
+
+/// The menus of Settings.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SettingsAct {
+    /// The phone number's "Hide with Spoiler" in Settings.
+    TogglePhoneSpoiler,
+    // Settings' "⋮" menu.
+    AddAccount,
+    EditProfile,
+    LogOut,
+    /// A speech model's variant chosen in the Transcription box (base, code).
+    SpeechVariant(String, String),
+}
+
+impl MainView {
+    pub(in crate::ui) fn settings_act(
+        &mut self,
+        act: SettingsAct,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match act {
+            SettingsAct::AddAccount => self.add_account_clicked(window, cx),
+            SettingsAct::SpeechVariant(base, code) => crate::speech::set_variant(&base, &code),
+            SettingsAct::TogglePhoneSpoiler => {
+                let hidden = self
+                    .accounts
+                    .read(cx)
+                    .active()
+                    .and_then(|s| s.me.as_ref())
+                    .is_some_and(|m| m.phone_hidden);
+                let _ = self.commands.send(Command::SetPhoneHidden(!hidden));
+                // Turned on: the number is covered at once, even if it was shown.
+                self.hide_phone_spoiler();
+            }
+            // It comes with the profile section.
+            SettingsAct::EditProfile => {}
+            SettingsAct::LogOut => {
+                let id = self.accounts.read(cx).registry.active;
+                self.layers.show_layer(super::layers::LayerBox::LogOut(id));
+            }
+        }
+    }
+}

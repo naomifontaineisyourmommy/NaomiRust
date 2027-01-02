@@ -12,7 +12,7 @@ use gpui::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::popup_menu::{Entry, MenuAction, MenuColors, MenuEvent, PopupMenu};
+use crate::popup_menu::{Entry, MenuAction, MenuColors, MenuEvent, PopupMenu, TrayAct};
 use crate::tray::TrayEvent;
 
 /// The theme the menu follows (the main window keeps it current).
@@ -31,9 +31,9 @@ impl TrayMenu {
     fn on_event(&mut self, event: MenuEvent, window: &mut gpui::Window, cx: &mut Context<Self>) {
         let area = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
         match self.menu.handle(event, area, window) {
-            Some(MenuAction::TrayShow) => self.chosen = Some(TrayEvent::Show),
-            Some(MenuAction::TrayHide) => self.chosen = Some(TrayEvent::Hide),
-            Some(MenuAction::TrayQuit) => self.chosen = Some(TrayEvent::Quit),
+            Some(MenuAction::Tray(TrayAct::Show)) => self.chosen = Some(TrayEvent::Show),
+            Some(MenuAction::Tray(TrayAct::Hide)) => self.chosen = Some(TrayEvent::Hide),
+            Some(MenuAction::Tray(TrayAct::Quit)) => self.chosen = Some(TrayEvent::Quit),
             // Notifications come later.
             _ => {}
         }
@@ -155,12 +155,12 @@ pub fn open(
     let entries = vec![
         // The window on screen: it goes to the tray; in the tray: it comes back.
         if window_shown {
-            action("Minimize to Tray", MenuAction::TrayHide)
+            action("Minimize to Tray", MenuAction::Tray(TrayAct::Hide))
         } else {
-            action("Open Telegram", MenuAction::TrayShow)
+            action("Open Telegram", MenuAction::Tray(TrayAct::Show))
         },
         action("Disable notifications", MenuAction::ToggleNotifications),
-        action("Quit Telegram", MenuAction::TrayQuit),
+        action("Quit Telegram", MenuAction::Tray(TrayAct::Quit)),
     ];
     // The menu's size, to place the window (`prepareGeometryFor` in the work
     // area); the menu measures itself exactly inside it.

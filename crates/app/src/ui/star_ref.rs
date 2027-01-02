@@ -173,7 +173,8 @@ impl MainView {
             joined: Some(joined),
             sent: false,
         });
-        self.layers.show_layer(LayerBox::StarRefLink);
+        self.layers
+            .show_layer(LayerBox::StarRef(StarRefLayer::Link));
     }
 
     /// Answers come while `Accounts` is being updated: nothing here may read it.
@@ -217,7 +218,8 @@ impl MainView {
                             sent: false,
                         });
                         ui.choosing = false;
-                        self.layers.show_layer(LayerBox::StarRefJoin);
+                        self.layers
+                            .show_layer(LayerBox::StarRef(StarRefLayer::Join));
                     }
                     _ => {}
                 }
@@ -228,7 +230,7 @@ impl MainView {
                     ui.joined.retain(|j| j.program.bot != bot);
                     ui.joined.insert(0, joined.clone());
                 }
-                if self.layers.current() == Some(LayerBox::StarRefJoin) {
+                if self.layers.current() == Some(LayerBox::StarRef(StarRefLayer::Join)) {
                     self.show_link(joined, to);
                 }
             }
@@ -272,7 +274,8 @@ impl MainView {
             StarRefAct::Leave(link) => {
                 let found = self.star_ref.joined.iter().find(|j| j.link == link);
                 self.star_ref.revoking = found.cloned();
-                self.layers.show_layer(LayerBox::StarRefRevoke);
+                self.layers
+                    .show_layer(LayerBox::StarRef(StarRefLayer::Revoke));
             }
         }
     }
@@ -1156,5 +1159,29 @@ impl MainView {
             )
             .child(rows)
             .child(skip())
+    }
+}
+
+/// The boxes of affiliate programs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StarRefLayer {
+    /// A program of a mini app, its link and leaving it (`ui/star_ref.rs`).
+    Join,
+    Link,
+    Revoke,
+}
+
+impl MainView {
+    pub(in crate::ui) fn render_star_ref_layer(
+        &self,
+        layer: StarRefLayer,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match layer {
+            StarRefLayer::Join => self.render_star_ref_join(window, cx),
+            StarRefLayer::Link => self.render_star_ref_link(window, cx),
+            StarRefLayer::Revoke => self.render_star_ref_revoke(window, cx),
+        }
     }
 }

@@ -980,7 +980,7 @@ impl MainView {
         let mut entries = vec![Entry::Action {
             label: "Auto-Detect".into(),
             icon: check(automatic),
-            action: MenuAction::LiveAutoDetect,
+            action: MenuAction::Live(LiveAct::AutoDetect),
             attention: false,
             check: None,
             shortcut: None,
@@ -992,7 +992,7 @@ impl MainView {
                 entries.push(Entry::Action {
                     label: crate::speech::language_name(&base).into(),
                     icon: check(base == current),
-                    action: MenuAction::LivePick(base.clone(), None),
+                    action: MenuAction::Live(LiveAct::Pick(base.clone(), None)),
                     attention: false,
                     check: None,
                     shortcut: None,
@@ -1006,7 +1006,7 @@ impl MainView {
                 .map(|code| Entry::Action {
                     label: crate::speech::variant_name(code).into(),
                     icon: check(base == current && code.eq_ignore_ascii_case(&variant)),
-                    action: MenuAction::LivePick(base.clone(), Some(code.clone())),
+                    action: MenuAction::Live(LiveAct::Pick(base.clone(), Some(code.clone()))),
                     attention: false,
                     check: None,
                     shortcut: None,
@@ -1042,15 +1042,25 @@ impl MainView {
             "All Styles",
             None,
             true,
-            MenuAction::LiveAllStyles,
+            MenuAction::Live(LiveAct::AllStyles),
         )];
         for tone in self.ai.tones.iter().filter(|t| !t.title.is_empty()) {
             entries.push(
-                Entry::item(&tone.title, None, true, MenuAction::LiveTone(tone.key()))
-                    .with_emoji((tone.emoji_id != 0).then_some(tone.emoji_id)),
+                Entry::item(
+                    &tone.title,
+                    None,
+                    true,
+                    MenuAction::Live(LiveAct::Tone(tone.key())),
+                )
+                .with_emoji((tone.emoji_id != 0).then_some(tone.emoji_id)),
             );
         }
-        entries.push(Entry::item("Enhance", None, true, MenuAction::LiveEnhance));
+        entries.push(Entry::item(
+            "Enhance",
+            None,
+            true,
+            MenuAction::Live(LiveAct::Enhance),
+        ));
         self.open_popup(PopupMenu::new(entries, false, at).bottom_left_origin());
     }
 
@@ -1368,5 +1378,46 @@ impl MainView {
             panel.fixed = Some(original);
         }
         cx.notify();
+    }
+}
+
+/// The live text's menus: the language, the styles.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum LiveAct {
+    /// The live text's language menu: "Auto-Detect", a language (and its
+    /// variant); its styles menu's "Enhance".
+    AutoDetect,
+    Pick(String, Option<String>),
+    Enhance,
+    /// The live text's "All Styles" (the AI Editor).
+    AllStyles,
+    /// The live text in a style (its key).
+    Tone(String),
+}
+
+impl MainView {
+    pub(in crate::ui) fn live_act(
+        &mut self,
+        act: LiveAct,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match act {
+            LiveAct::AutoDetect => self.live_pick(None),
+            LiveAct::Pick(base, variant) => self.live_pick(Some((base, variant))),
+            LiveAct::Enhance => self.live_enhance(None, cx),
+            LiveAct::AllStyles => self.live_all_styles(cx),
+            LiveAct::Tone(key) => {
+                let tone = self
+                    .ai
+                    .tones
+                    .iter()
+                    .find(|t| t.key() == key)
+                    .map(tdr_data::ai_compose::Tone::as_ref);
+                if tone.is_some() {
+                    self.live_enhance(tone, cx);
+                }
+            }
+        }
     }
 }

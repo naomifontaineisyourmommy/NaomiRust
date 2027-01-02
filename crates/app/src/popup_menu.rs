@@ -97,10 +97,31 @@ pub enum PanelAct {
     CaptionSpoiler,
 }
 
-/// What an item does. Items of features that do not exist yet do nothing (they are
+/// The tray's menu: show or hide the window, quit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TrayAct {
+    Show,
+    Hide,
+    Quit,
+}
+
+/// What an item does: one variant per part of the app, whose own actions stand in its
+/// module (`ui/...`), and a few common ones. Items of features that do not exist yet do nothing (they are
 /// listed in docs/ARCHITECTURE.md).
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuAction {
+    Field(crate::ui::FieldAct),
+    Message(crate::ui::MessageAct),
+    Poll(crate::ui::PollAct),
+    Chat(crate::ui::ChatAct),
+    Live(crate::ui::LiveAct),
+    Ai(crate::ui::ToneAct),
+    Emoji(crate::ui::EmojiAct),
+    Profile(crate::ui::ProfileAct),
+    Community(crate::ui::CommunityAct),
+    Archive(crate::ui::ArchiveAct),
+    Download(crate::ui::DownloadAct),
+    Settings(crate::ui::SettingsAct),
     /// A submenu's row: opens the submenu.
     None,
     /// "Share to" with this link.
@@ -108,50 +129,6 @@ pub enum MenuAction {
     Panel(PanelAct),
     /// A program of a mini app.
     StarRef(crate::ui::StarRefAct),
-    /// The emoji panel's recent emoji: remove one, reset all (asks first).
-    EmojiRemoveRecent(u16),
-    /// Our emoji status for some seconds.
-    StatusFor(i64, i32),
-    /// A custom emoji leaves the recent ones.
-    EmojiRemoveRecentCustom(i64),
-    EmojiResetRecent,
-    /// Opens an emoji set's box (id, access hash).
-    OpenEmojiSet(i64, i64),
-    // The message field's menu.
-    FieldUndo,
-    FieldRedo,
-    FieldCut,
-    FieldCopy,
-    FieldPaste,
-    FieldDelete,
-    FieldSelectAll,
-    FieldFormat(crate::text_input::Tag),
-    FieldClearFormat,
-    FieldLink,
-    FieldDate,
-    /// "Spelling": a suggestion instead of the word at its place, the
-    /// dictionary, "Ignore word".
-    SpellReplace(std::ops::Range<usize>, String, String),
-    SpellAdd(String),
-    SpellRemove(String),
-    SpellIgnore(String),
-    /// Reply to this message of this chat.
-    Reply(PeerKey, i32),
-    QuoteReply,
-    Edit(i32),
-    /// Pin (or with `true` unpin) a message (`PinMessageBox`).
-    PinMessage(PeerKey, i32, bool),
-    /// Of a message, its poll.
-    RetractVote(PeerKey, i32, i64),
-    StopPoll(PeerKey, i32, i64),
-    Forward(i32),
-    Delete(i32),
-    Select(i32),
-    /// "Select up to this message".
-    SelectUpTo(i32),
-    /// All the selected messages.
-    CopyMessages,
-    ForwardSelected,
     /// A row of a media list (`ui/media_list.rs`).
     MediaRow(
         crate::ui::ListId,
@@ -162,79 +139,17 @@ pub enum MenuAction {
     InfoList(crate::ui::Place, crate::ui::ListAct),
     /// The search's menus (`ui/search.rs`).
     Search(crate::ui::SearchAct),
-    /// A document's download: stop it, its file, "Save As..." (a message).
-    CancelDownload(String),
-    ShowInFolder(std::path::PathBuf),
-    SaveAs(i32),
-    /// "Save Image" over an article's photo.
-    SaveArticlePhoto(i32, Box<tdr_data::media::PhotoRef>),
-    /// "Delete all files" (the Downloads).
-    DeleteAllDownloads,
-    DeleteSelected,
-    ClearSelection,
     AddContact,
     AddToCalendar,
     SetReminder,
     ViewProfile(PeerKey),
-    /// A profile's "More" menu.
-    InfoAddContact(PeerKey),
-    InfoDeleteContact(PeerKey),
-    /// Block or unblock.
-    InfoBlock(PeerKey, bool),
-    /// The discussion of a channel, the channel of a group.
-    InfoLinked(PeerKey),
     ToggleNotifications,
-    /// The message's whole text.
-    CopyText(PeerKey, i32),
     CopySelected,
     /// Copy this, then show this toast (if any).
     Copy(String, Option<&'static str>),
     OpenUrl(String),
-    /// The archive's menu: "Move to main menu" (`true`) / "Move to chat list".
-    ArchiveInMenu(bool),
-    /// The phone number's "Hide with Spoiler" in Settings.
-    TogglePhoneSpoiler,
-    /// The chat's "⋮" menu: "Mute forever" (`true`) / "Unmute", leaving it, and
-    /// the items that come later.
-    ChatMute(PeerKey, bool),
-    ChatLeave(PeerKey),
     ChatStub,
-    /// A community's menus: "Ungroup", "View community info", "Search".
-    Ungroup(PeerKey),
-    CommunityInfo(PeerKey),
-    CommunitySearch(PeerKey),
-    /// "Search" of a forum's "⋮".
-    ForumSearch(PeerKey),
-    /// The archive menu's other items (a new window, collapsing, marking read, its
-    /// settings and the hint box come later).
-    ArchiveStub,
-    /// "Search" of the open archive.
-    ArchiveSearch,
-    // Settings' "⋮" menu.
-    AddAccount,
-    EditProfile,
-    LogOut,
-    /// A speech model's variant chosen in the Transcription box (base, code).
-    SpeechVariant(String, String),
-    /// The live text's language menu: "Auto-Detect", a language (and its
-    /// variant); its styles menu's "Enhance".
-    LiveAutoDetect,
-    LivePick(String, Option<String>),
-    LiveEnhance,
-    /// The live text's "All Styles" (the AI Editor).
-    LiveAllStyles,
-    /// The live text in a style (its key).
-    LiveTone(String),
-    /// A style's menu (`ai_compose::tones`): "Set apply hotkey…", "Apply
-    /// with {keys}" (its slug), "Edit Style" and delete / remove (its key).
-    AiSetHotkey,
-    AiBindTone(String),
-    AiEditTone(String),
-    AiDeleteTone(String),
-    /// The tray menu's first item: show or hide the window.
-    TrayShow,
-    TrayHide,
-    TrayQuit,
+    Tray(TrayAct),
 }
 
 /// The phone number's owner in a phone menu (`ResolvePhoneAction`).

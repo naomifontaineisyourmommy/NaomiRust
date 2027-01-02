@@ -336,7 +336,8 @@ impl MainView {
             touched: false,
             remember: false,
         });
-        self.layers.show_layer(LayerBox::DeleteMessages);
+        self.layers
+            .show_layer(LayerBox::Message(MessageLayer::Delete));
         cx.notify();
     }
 
@@ -349,7 +350,8 @@ impl MainView {
             touched: false,
             remember: false,
         });
-        self.layers.show_layer(LayerBox::DeleteMessages);
+        self.layers
+            .show_layer(LayerBox::Message(MessageLayer::Delete));
     }
 
     pub(super) fn delete_confirmed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -560,7 +562,8 @@ impl MainView {
             focus_pending: true,
         });
         let _ = self.commands.send(Command::ForwardTargets);
-        self.layers.show_layer(LayerBox::Forward);
+        self.layers
+            .show_layer(LayerBox::Message(MessageLayer::Forward));
         cx.notify();
     }
 
@@ -1024,7 +1027,8 @@ impl MainView {
         if input.text() == editing.was.0 && input.tags() == editing.was.1 {
             self.end_editing(cx);
         } else {
-            self.layers.show_layer(LayerBox::CancelEdit);
+            self.layers
+                .show_layer(LayerBox::Message(MessageLayer::CancelEdit));
         }
         cx.notify();
         true
@@ -1231,6 +1235,107 @@ impl MainView {
             )
             .into_any_element(),
         )
+    }
+}
+
+/// The boxes about chosen messages.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MessageLayer {
+    /// "Do you want to delete this message?" (`MainView::deleting`).
+    Delete,
+    /// "Forward to…" (`MainView::forward_box`).
+    Forward,
+    /// "Forward Messages" (`MainView::forward_options`).
+    ForwardOptions,
+    /// "Cancel editing?".
+    CancelEdit,
+    /// Pin or unpin a message (`PinMessageBox`).
+    Pin {
+        peer: tdr_data::tdr_storage::PeerKey,
+        id: i32,
+        unpin: bool,
+    },
+}
+
+impl MainView {
+    pub(in crate::ui) fn render_message_layer(
+        &mut self,
+        layer: MessageLayer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match layer {
+            MessageLayer::Delete => self.render_delete_box(window, cx),
+            MessageLayer::Forward => self.render_forward_box(window, cx),
+            MessageLayer::ForwardOptions => self.render_forward_options(window, cx),
+            MessageLayer::CancelEdit => self.render_cancel_edit(window, cx),
+            MessageLayer::Pin { peer, id, unpin } => {
+                self.render_pin_box(peer, id, unpin, window, cx)
+            }
+        }
+    }
+}
+
+/// The menu of a message and of the selected ones.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MessageAct {
+    /// Reply to this message of this chat.
+    Reply(PeerKey, i32),
+    QuoteReply,
+    Edit(i32),
+    /// Pin (or with `true` unpin) a message (`PinMessageBox`).
+    Pin(PeerKey, i32, bool),
+    Forward(i32),
+    Delete(i32),
+    Select(i32),
+    /// "Select up to this message".
+    SelectUpTo(i32),
+    /// All the selected messages.
+    CopySelected,
+    ForwardSelected,
+    /// "Save Image" over an article's photo.
+    SaveArticlePhoto(i32, Box<tdr_data::media::PhotoRef>),
+    DeleteSelected,
+    ClearSelection,
+    /// The message's whole text.
+    CopyText(PeerKey, i32),
+}
+
+impl MainView {
+    pub(in crate::ui) fn message_act(
+        &mut self,
+        act: MessageAct,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match act {
+            MessageAct::CopyText(peer, id) => {
+                if let Some(tagged) = self.message_text((peer, id)) {
+                    crate::clipboard::copy(tagged, cx);
+                }
+            }
+            // Contacts, calendar export, profiles and notifications come later.
+            MessageAct::Reply(peer, msg_id) => self.start_reply(peer, msg_id, window, cx),
+            MessageAct::Pin(peer, id, unpin) => self.show_pin_box(peer, id, unpin),
+            MessageAct::QuoteReply => self.quote_reply(window, cx),
+            MessageAct::Edit(id) => self.edit_message(id, window, cx),
+            MessageAct::Forward(id) => self.forward_message(id, window, cx),
+            MessageAct::Delete(id) => self.ask_delete_message(id),
+            MessageAct::Select(id) => self.select_message(id, window, cx),
+            MessageAct::SelectUpTo(id) => self.select_up_to(id, window, cx),
+            MessageAct::CopySelected => {
+                self.copy_selected_messages(cx);
+                self.clear_messages_selection(window, cx);
+            }
+            MessageAct::ForwardSelected => self.forward_selected(window, cx),
+            MessageAct::SaveArticlePhoto(id, photo) => {
+                self.save_article_photo(id, &photo, window, cx);
+            }
+            MessageAct::DeleteSelected => self.ask_delete_selected(window, cx),
+            MessageAct::ClearSelection => {
+                self.clear_messages_selection(window, cx);
+            }
+        }
     }
 }
 

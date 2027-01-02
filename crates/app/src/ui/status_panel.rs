@@ -2,6 +2,7 @@
 //! (`Info::Profile::EmojiStatusPanel`), and the box a click on another person's
 //! status opens (ours: without tdesktop's list of the Premium features).
 
+use crate::ui::EmojiAct;
 use std::cell::{Cell as StdCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -767,7 +768,7 @@ impl MainView {
                                 &format!("Set Status for {name}"),
                                 None,
                                 true,
-                                MenuAction::StatusFor(id, *seconds),
+                                MenuAction::Emoji(EmojiAct::StatusFor(id, *seconds)),
                             )
                         })
                         .collect();

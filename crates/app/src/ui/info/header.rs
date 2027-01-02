@@ -1,6 +1,7 @@
 //! The profile's header (`Info::Profile::TopBar`): the photo, the name and the
 //! status that go into the bar as the page is scrolled, the buttons under them.
 
+use crate::ui::{ChatAct, ProfileAct};
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
     Rgba, StatefulInteractiveElement, Styled, Window, canvas, div, point, prelude::FluentBuilder,
@@ -1502,7 +1503,7 @@ impl MainView {
                 e.push(MenuEntry::action(
                     "Add to contacts",
                     Icon::MenuInvite,
-                    MenuAction::InfoAddContact(peer),
+                    MenuAction::Profile(ProfileAct::AddContact(peer)),
                 ));
             }
             e.push(stub("Share this contact", Icon::MenuShare));
@@ -1525,7 +1526,7 @@ impl MainView {
                 e.push(MenuEntry::action(
                     label,
                     Icon::MenuDiscussion,
-                    MenuAction::InfoLinked(peer),
+                    MenuAction::Profile(ProfileAct::Linked(peer)),
                 ));
             }
         }
@@ -1541,7 +1542,7 @@ impl MainView {
                 (true, false) => "Stop and block bot",
                 (true, true) => "Restart bot",
             };
-            let action = MenuAction::InfoBlock(peer, !v.info.blocked);
+            let action = MenuAction::Profile(ProfileAct::Block(peer, !v.info.blocked));
             e.push(if v.info.blocked {
                 MenuEntry::action(label, Icon::MenuBlock, action)
             } else {
@@ -1551,7 +1552,7 @@ impl MainView {
                 e.push(MenuEntry::attention(
                     "Delete contact",
                     Icon::MenuDelete,
-                    MenuAction::InfoDeleteContact(peer),
+                    MenuAction::Profile(ProfileAct::DeleteContact(peer)),
                 ));
             }
         }
@@ -1568,7 +1569,7 @@ impl MainView {
                 e.push(MenuEntry::attention(
                     label,
                     Icon::MenuLeave,
-                    MenuAction::ChatLeave(peer),
+                    MenuAction::Chat(ChatAct::Leave(peer)),
                 ));
             }
         }

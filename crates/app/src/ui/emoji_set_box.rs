@@ -5,6 +5,7 @@
 //! without Premium. Opened from a set's title in the emoji panel, by
 //! `t.me/addemoji/<name>` links and from a message's menu.
 
+use crate::ui::EmojiLayer;
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Window, canvas, div, point, prelude::FluentBuilder,
@@ -76,7 +77,7 @@ impl MainView {
             link_over: None,
             over: None,
         });
-        self.layers.show_layer(LayerBox::EmojiSet);
+        self.layers.show_layer(LayerBox::Emoji(EmojiLayer::Set));
     }
 
     pub(super) fn emoji_set_loaded(&mut self, set: SetRef, found: Option<EmojiSet>) {
@@ -594,7 +595,8 @@ impl MainView {
                     this.layers.hide_layer();
                 } else if installed {
                     this.emoji_set_removing = Some((r.clone(), title.clone(), stickers));
-                    this.layers.show_layer(LayerBox::RemoveEmojiSet);
+                    this.layers
+                        .show_layer(LayerBox::Emoji(EmojiLayer::RemoveSet));
                 } else if premium_set && !premium {
                     this.show_premium();
                 } else if stickers {

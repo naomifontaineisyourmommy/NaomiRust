@@ -250,7 +250,7 @@ impl MainView {
                 e.push(Entry::action(
                     "Cancel Download",
                     Icon::MenuCancel,
-                    MenuAction::CancelDownload(key.clone()),
+                    MenuAction::Download(DownloadAct::Cancel(key.clone())),
                 ));
                 return;
             }
@@ -258,7 +258,7 @@ impl MainView {
                 e.push(Entry::action(
                     "Show in Folder",
                     Icon::MenuShowInFolder,
-                    MenuAction::ShowInFolder(path.clone()),
+                    MenuAction::Download(DownloadAct::ShowInFolder(path.clone())),
                 ));
             }
         }
@@ -266,7 +266,7 @@ impl MainView {
             e.push(Entry::action(
                 "Save As...",
                 Icon::MenuDownload,
-                MenuAction::SaveAs(item.id),
+                MenuAction::Download(DownloadAct::SaveAs(item.id)),
             ));
         }
     }
@@ -357,7 +357,8 @@ impl MainView {
             cx.open_with_system(&path);
         } else {
             self.downloads_ui.launch = Some(path);
-            self.layers.show_layer(LayerBox::LaunchFile);
+            self.layers
+                .show_layer(LayerBox::Downloads(DownloadsLayer::Launch));
         }
         cx.notify();
     }
@@ -539,14 +540,16 @@ impl MainView {
         }
         if !ids.is_empty() {
             self.downloads_ui.deleting = Some((ids, false));
-            self.layers.show_layer(LayerBox::DeleteDownloads);
+            self.layers
+                .show_layer(LayerBox::Downloads(DownloadsLayer::Delete));
         }
     }
 
     fn ask_delete_all_downloads(&mut self) {
         let ids = self.downloads_ui.items.iter().map(|i| i.started).collect();
         self.downloads_ui.deleting = Some((ids, true));
-        self.layers.show_layer(LayerBox::DeleteDownloads);
+        self.layers
+            .show_layer(LayerBox::Downloads(DownloadsLayer::Delete));
     }
 
     pub(super) fn delete_all_downloads_chosen(&mut self) {
@@ -772,7 +775,7 @@ impl MainView {
         let e = vec![Entry::action(
             "Delete all files",
             Icon::MenuDelete,
-            MenuAction::DeleteAllDownloads,
+            MenuAction::Download(DownloadAct::DeleteAll),
         )];
         self.open_menu(e, at, super::menus::MenuTag::Other);
     }
@@ -1042,6 +1045,56 @@ impl MainView {
         }
         self.downloads_ui.bar.clear_if_finished();
         cx.notify();
+    }
+}
+
+/// The questions of the Downloads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DownloadsLayer {
+    /// "Do you want to delete this file?" (the Downloads).
+    Delete,
+    /// "Are you sure you want to open it?" (`LaunchWithWarning`).
+    Launch,
+}
+
+impl MainView {
+    pub(in crate::ui) fn render_downloads_layer(
+        &self,
+        layer: DownloadsLayer,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match layer {
+            DownloadsLayer::Delete => self.render_delete_downloads(window, cx),
+            DownloadsLayer::Launch => self.render_launch_file(window, cx),
+        }
+    }
+}
+
+/// Files: in a message's menu and in the Downloads.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DownloadAct {
+    /// A document's download: stop it, its file, "Save As..." (a message).
+    Cancel(String),
+    ShowInFolder(std::path::PathBuf),
+    SaveAs(i32),
+    /// "Delete all files" (the Downloads).
+    DeleteAll,
+}
+
+impl MainView {
+    pub(in crate::ui) fn download_act(
+        &mut self,
+        act: DownloadAct,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match act {
+            DownloadAct::Cancel(key) => self.cancel_file_download(&key),
+            DownloadAct::ShowInFolder(path) => cx.reveal_path(&path),
+            DownloadAct::SaveAs(id) => self.save_message_as(id, window, cx),
+            DownloadAct::DeleteAll => self.delete_all_downloads_chosen(),
+        }
     }
 }
 

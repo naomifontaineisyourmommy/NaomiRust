@@ -3,6 +3,7 @@
 //! (`Dialogs::InnerWidget`'s filtered state), the media tabs (`ui/media_list.rs`)
 //! and the menus of its rows. The data side is `bridge/search.rs`.
 
+use crate::ui::{ChatAct, CommunityAct, SearchLayer};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -1754,7 +1755,9 @@ impl MainView {
                 let open = &mut ui.expanded[part as usize];
                 *open = !*open;
             }
-            Link::ClearRecent => self.layers.show_layer(LayerBox::ClearRecent),
+            Link::ClearRecent => self
+                .layers
+                .show_layer(LayerBox::Search(SearchLayer::ClearRecent)),
             Link::Filter => {
                 let (now, archive) = (ui.filter, !ui.not_archive);
                 let mut e = vec![
@@ -2784,7 +2787,7 @@ impl MainView {
             e.push(Entry::action(
                 "Ungroup",
                 Icon::MenuExpand,
-                MenuAction::Ungroup(key),
+                MenuAction::Community(CommunityAct::Ungroup(key)),
             ));
         } else if grouped {
             // Neither archived nor unarchived.
@@ -2818,7 +2821,11 @@ impl MainView {
         // `addToggleMuteSubmenu`: a forum's topics have their own.
         if !d.is_saved && !r.forum {
             e.push(if community.map_or(d.muted, |c| c.muted) {
-                Entry::action("Unmute", Icon::MenuUnmute, MenuAction::ChatMute(key, false))
+                Entry::action(
+                    "Unmute",
+                    Icon::MenuUnmute,
+                    MenuAction::Chat(ChatAct::Mute(key, false)),
+                )
             } else {
                 Entry::action_submenu(
                     "Mute notifications",
@@ -2830,7 +2837,7 @@ impl MainView {
                         Entry::attention(
                             "Mute forever",
                             Icon::MenuMute,
-                            MenuAction::ChatMute(key, true),
+                            MenuAction::Chat(ChatAct::Mute(key, true)),
                         ),
                     ],
                 )
@@ -2879,7 +2886,7 @@ impl MainView {
             PeerKind::Chat => e.push(Entry::attention(
                 "Delete and leave",
                 Icon::MenuDelete,
-                MenuAction::ChatLeave(key),
+                MenuAction::Chat(ChatAct::Leave(key)),
             )),
             PeerKind::Channel if !r.left => e.push(Entry::attention(
                 if group {
@@ -2888,7 +2895,7 @@ impl MainView {
                     "Leave channel"
                 },
                 Icon::MenuLeave,
-                MenuAction::ChatLeave(key),
+                MenuAction::Chat(ChatAct::Leave(key)),
             )),
             PeerKind::Channel => {}
         }
@@ -2914,8 +2921,12 @@ impl MainView {
             }
             SearchAct::RemoveRecent(peer) => send(Request::RemoveRecent(peer)),
             SearchAct::RemoveTop { peer, app } => send(Request::RemoveTop { peer, app }),
-            SearchAct::ClearRecent => self.layers.show_layer(LayerBox::ClearRecent),
-            SearchAct::DisableTop => self.layers.show_layer(LayerBox::DisableTop),
+            SearchAct::ClearRecent => self
+                .layers
+                .show_layer(LayerBox::Search(SearchLayer::ClearRecent)),
+            SearchAct::DisableTop => self
+                .layers
+                .show_layer(LayerBox::Search(SearchLayer::DisableTop)),
             SearchAct::Filter(filter) => {
                 self.search_ui.filter = filter;
                 self.ask_messages_again(cx);

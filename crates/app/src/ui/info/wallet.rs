@@ -4,6 +4,7 @@
 mod card;
 mod motion;
 
+use crate::ui::ProfileLayer;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -499,7 +500,9 @@ impl MainView {
             return div().into_any_element();
         };
         let p = self.palette();
-        let shows = self.layers.shows(LayerBox::WalletCard(peer));
+        let shows = self
+            .layers
+            .shows(LayerBox::Profile(ProfileLayer::WalletCard(peer)));
         let finished = {
             let mut fx = self.info.wallet.borrow_mut();
             if shows && (fx.peer != Some(peer) || fx.closing.is_some()) {

@@ -99,7 +99,8 @@ impl MainView {
     pub(super) fn open_transcription_box(&mut self) {
         crate::speech::refresh();
         self.dictation.scroll = gpui::ScrollHandle::new();
-        self.layers.show_layer(LayerBox::Transcription);
+        self.layers
+            .show_layer(LayerBox::Speech(SpeechLayer::Transcription));
     }
 
     /// A row's text: one line, `size` px.
@@ -787,7 +788,7 @@ impl MainView {
                 )))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.dictation.info_started = Instant::now();
-                    this.layers.show_layer(LayerBox::DictationInfo);
+                    this.layers.show_layer(LayerBox::Speech(SpeechLayer::About));
                     cx.notify();
                 })),
             cx,
@@ -866,7 +867,10 @@ impl MainView {
                     PLAIN_ROW_HEIGHT,
                     width,
                     cx,
-                    |this| this.layers.show_layer(LayerBox::DeleteSpeechModels),
+                    |this| {
+                        this.layers
+                            .show_layer(LayerBox::Speech(SpeechLayer::DeleteModels))
+                    },
                 )
                 .child(
                     div()
@@ -1277,4 +1281,37 @@ fn paint_progress(
         arc,
         window,
     );
+}
+
+/// The Transcription box and the boxes over it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SpeechLayer {
+    /// "Transcription" (`DictationBox`, `ui/dictation.rs`).
+    Transcription,
+    /// "Private by Design" (`DictationInfoBox`), over the Transcription box.
+    About,
+    /// "Delete the downloaded speech models?", over the Transcription box.
+    DeleteModels,
+}
+
+impl SpeechLayer {
+    /// The box it stands over.
+    pub(in crate::ui) fn under(self) -> Option<LayerBox> {
+        (self != Self::Transcription).then_some(LayerBox::Speech(Self::Transcription))
+    }
+}
+
+impl MainView {
+    pub(in crate::ui) fn render_speech_layer(
+        &mut self,
+        layer: SpeechLayer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match layer {
+            SpeechLayer::Transcription => self.render_transcription_box(window, cx),
+            SpeechLayer::About => self.render_dictation_info(window, cx),
+            SpeechLayer::DeleteModels => self.render_delete_speech_models(window, cx),
+        }
+    }
 }

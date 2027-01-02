@@ -1,6 +1,7 @@
 //! "Send GIF with caption" (`SendGifWithCaptionBox`): the GIF, its "⋮" menu ("Hide with
 //! Spoiler"), the caption with the emoji panel of its own, "Send" with the send menu.
 
+use crate::ui::EmojiLayer;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -118,7 +119,8 @@ impl MainView {
             emoji_at: Rc::default(),
             emoji_over: false,
         });
-        self.layers.show_layer(LayerBox::GifCaption);
+        self.layers
+            .show_layer(LayerBox::Emoji(EmojiLayer::GifCaption));
     }
 
     /// `PremiumLimits::captionLengthCurrent`.
@@ -181,7 +183,7 @@ impl MainView {
 
     /// The box is gone: what was written without sending is the field's again.
     pub(super) fn gif_caption_settled(&mut self, cx: &mut Context<Self>) {
-        let shown = |b: Option<LayerBox>| b == Some(LayerBox::GifCaption);
+        let shown = |b: Option<LayerBox>| b == Some(LayerBox::Emoji(EmojiLayer::GifCaption));
         if self.gif_caption.is_none() || shown(self.layers.current()) {
             return;
         }

@@ -1135,7 +1135,7 @@ impl MainView {
             self.info.gift_box.values.remove(&slug);
             self.send_profile(Request::Value(slug));
         }
-        self.layers.show_layer(LayerBox::GiftValue);
+        self.layers.show_layer(LayerBox::Gift(GiftLayer::Value));
     }
 
     pub(in crate::ui) fn render_gift_value(
@@ -1382,7 +1382,7 @@ impl MainView {
         if !state.traits.contains_key(&kind) {
             self.send_profile(Request::Traits(kind));
         }
-        self.layers.show_layer(LayerBox::GiftTraits);
+        self.layers.show_layer(LayerBox::Gift(GiftLayer::Traits));
     }
 
     pub(in crate::ui) fn render_gift_traits(
@@ -1935,7 +1935,7 @@ impl MainView {
         if peer.kind == PeerKind::User && !self.info.gift_box.photos.contains_key(&peer) {
             self.send_profile(Request::Photos(peer));
         }
-        self.layers.show_layer(LayerBox::ShortInfo);
+        self.layers.show_layer(LayerBox::Gift(GiftLayer::ShortInfo));
     }
 
     pub(in crate::ui) fn render_short_info(
@@ -2226,6 +2226,39 @@ fn wrapped(text: &str, size: f32, room: f32, window: &Window) -> Vec<String> {
         }
     }
     lines
+}
+
+/// A gift and the boxes over it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum GiftLayer {
+    /// A gift of a profile and the boxes over it (`ui/info/gift_box.rs`).
+    Gift,
+    Value,
+    Traits,
+    ShortInfo,
+}
+
+impl GiftLayer {
+    /// The box it stands over.
+    pub(in crate::ui) fn under(self) -> Option<LayerBox> {
+        (self != Self::Gift).then_some(LayerBox::Gift(Self::Gift))
+    }
+}
+
+impl MainView {
+    pub(in crate::ui) fn render_gift_layer(
+        &self,
+        layer: GiftLayer,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match layer {
+            GiftLayer::Gift => self.render_gift_box(window, cx),
+            GiftLayer::Value => self.render_gift_value(window, cx),
+            GiftLayer::Traits => self.render_gift_traits(window, cx),
+            GiftLayer::ShortInfo => self.render_short_info(window, cx),
+        }
+    }
 }
 
 #[cfg(test)]

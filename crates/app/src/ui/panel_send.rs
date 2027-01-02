@@ -2,6 +2,7 @@
 //! (`SendMenu::FillSendMenu` with the stickers' and GIFs' own actions), the menu of a
 //! set's title.
 
+use crate::ui::EmojiLayer;
 use std::sync::Arc;
 
 use gpui::{App, Bounds, Context, Focusable, Pixels, Point, Window};
@@ -168,7 +169,8 @@ impl MainView {
                     act("Add to Favorites", Icon::MenuFavorite, PanelAct::Fave)
                 });
                 if doc.set.is_some()
-                    && self.layers.current() != Some(super::layers::LayerBox::EmojiSet)
+                    && self.layers.current()
+                        != Some(super::layers::LayerBox::Emoji(EmojiLayer::Set))
                 {
                     entries.push(act(
                         "View Sticker Set",
@@ -385,7 +387,7 @@ impl MainView {
 
     /// A sticker chosen in its set's box: the box goes.
     pub(super) fn after_box_choice(&mut self) {
-        if self.layers.current() == Some(super::layers::LayerBox::EmojiSet) {
+        if self.layers.current() == Some(super::layers::LayerBox::Emoji(EmojiLayer::Set)) {
             self.layers.hide_all();
         }
     }

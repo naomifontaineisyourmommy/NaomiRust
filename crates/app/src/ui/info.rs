@@ -3,7 +3,7 @@
 //! open chat. Each place has its own stack of pages.
 
 pub(in crate::ui) mod body;
-mod gift_box;
+pub(super) mod gift_box;
 mod gifts;
 mod header;
 mod music;
@@ -42,7 +42,7 @@ use tdr_data::tdr_storage::{PeerKey, PeerKind};
 
 use super::layers::{BOX_RADIUS, Special, box_shadow};
 use super::media_list::{self, ListId, MediaKind, MediaList, message_row};
-use super::{Area, MainView, c};
+use super::{Area, GiftLayer, MainView, c};
 use crate::anim::{self, Simple};
 use crate::bridge::profile::{Answer, MediaPage, MemberItem, ProfileKey, ProfileView, Request};
 use crate::bridge::search::FoundItem;
@@ -347,7 +347,7 @@ pub(super) struct InfoUi {
     watched: Vec<ProfileKey>,
     /// How large the cells of photos and videos are.
     zoom: Cell<Option<i32>>,
-    /// Whom the open question is about (`LayerBox::InfoBlock`, `InfoDeleteContact`).
+    /// Whom the open question is about (`LayerBox::Profile(ProfileLayer::Block)`, `InfoDeleteContact`).
     pub(super) asked: Option<PeerKey>,
 }
 
@@ -741,7 +741,7 @@ impl MainView {
             }
         }
         let code = match self.layers.current_box() {
-            Some(super::layers::LayerBox::Qr(peer)) => Some(peer),
+            Some(super::layers::LayerBox::Profile(ProfileLayer::Qr(peer))) => Some(peer),
             _ => self.info.qr_for,
         };
         for peer in [self.info.gift_box.short, code].into_iter().flatten() {
@@ -858,7 +858,8 @@ impl MainView {
         }
         // The short profile over a gift is closed.
         if self.info.gift_box.short.is_some()
-            && self.layers.current_box() != Some(super::layers::LayerBox::ShortInfo)
+            && self.layers.current_box()
+                != Some(super::layers::LayerBox::Gift(GiftLayer::ShortInfo))
         {
             self.info.gift_box.short = None;
             self.watch_profiles();
@@ -1945,22 +1946,16 @@ impl MainView {
             InfoPage::Posts(..) => self.posts_page(place, entry, width, viewport, window, cx),
             InfoPage::Common(peer) => self.chats_page(
                 place,
-                false,
+                "chat",
                 self.info.common.get(peer).map(Vec::as_slice),
                 width,
                 viewport.1,
                 window,
                 cx,
             ),
-            InfoPage::Similar(peer) => self.chats_page(
-                place,
-                true,
-                self.info.similar.get(peer).map(|s| s.0.as_slice()),
-                width,
-                viewport.1,
-                window,
-                cx,
-            ),
+            InfoPage::Similar(peer) => {
+                self.similar_page(place, *peer, width, viewport.1, window, cx)
+            }
         };
         let height = entry.height.clone();
         let measure = canvas(
@@ -2253,6 +2248,69 @@ impl MainView {
                 )
             })
             .into_any_element()
+    }
+}
+
+/// The boxes of a profile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ProfileLayer {
+    /// A phone number or a username bought on Fragment (`info/nft.rs`).
+    Bought,
+    /// What a rating is made of.
+    Rating(tdr_data::tdr_storage::PeerKey),
+    /// A person's public wallet.
+    WalletCard(tdr_data::tdr_storage::PeerKey),
+    /// The QR code of a profile.
+    Qr(tdr_data::tdr_storage::PeerKey),
+    /// "Do you want to block ...?" (`MainView::info.asked`).
+    Block,
+    /// "Are you sure you want to delete ... from your contact list?".
+    DeleteContact,
+}
+
+impl MainView {
+    pub(in crate::ui) fn render_profile_layer(
+        &self,
+        layer: ProfileLayer,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match layer {
+            ProfileLayer::Block => self.render_info_question(true, window, cx),
+            ProfileLayer::DeleteContact => self.render_info_question(false, window, cx),
+            ProfileLayer::Bought => self.render_bought(window, cx),
+            ProfileLayer::Rating(peer) => self.render_rating_box(peer, window, cx),
+            ProfileLayer::WalletCard(peer) => self.render_wallet_card(peer, window, cx),
+            ProfileLayer::Qr(peer) => self.render_qr_box(peer, window, cx),
+        }
+    }
+}
+
+/// A profile's "More" menu.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ProfileAct {
+    /// A profile's "More" menu.
+    AddContact(PeerKey),
+    DeleteContact(PeerKey),
+    /// Block or unblock.
+    Block(PeerKey, bool),
+    /// The discussion of a channel, the channel of a group.
+    Linked(PeerKey),
+}
+
+impl MainView {
+    pub(in crate::ui) fn profile_act(
+        &mut self,
+        act: ProfileAct,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match act {
+            ProfileAct::AddContact(peer) => self.add_contact(peer),
+            ProfileAct::DeleteContact(peer) => self.ask_delete_contact(peer),
+            ProfileAct::Block(peer, on) => self.ask_block(peer, on, window, cx),
+            ProfileAct::Linked(peer) => self.linked_from_menu(peer, window, cx),
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 //! What is in a profile (`Info::Profile::InnerWidget`): the details, what was
 //! shared, the actions and a group's members, in tdesktop's order.
 
+use crate::ui::ProfileLayer;
 use chrono::{Datelike, Timelike};
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
@@ -1855,7 +1856,8 @@ impl MainView {
 
     pub(in crate::ui) fn ask_delete_contact(&mut self, peer: PeerKey) {
         self.info.asked = Some(peer);
-        self.layers.show_layer(LayerBox::InfoDeleteContact);
+        self.layers
+            .show_layer(LayerBox::Profile(ProfileLayer::DeleteContact));
     }
 
     /// `Window::PeerMenuBlockUserBox`; bots and unblocking don't ask.
@@ -1869,7 +1871,8 @@ impl MainView {
         let bot = (self.info.views.get(&ProfileKey::of(peer))).is_some_and(|v| v.bot);
         if on && !bot {
             self.info.asked = Some(peer);
-            self.layers.show_layer(LayerBox::InfoBlock);
+            self.layers
+                .show_layer(LayerBox::Profile(ProfileLayer::Block));
             return;
         }
         self.send_profile(Request::Block { peer, on });

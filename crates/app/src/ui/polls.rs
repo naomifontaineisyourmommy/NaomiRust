@@ -1411,11 +1411,11 @@ impl MainView {
         let mut e = Vec::new();
         if let (Some(poll), retract, stop) = self.poll_menu(item) {
             if retract {
-                let act = MenuAction::RetractVote(key.0, key.1, poll);
+                let act = MenuAction::Poll(PollAct::Retract(key.0, key.1, poll));
                 e.push(Entry::action("Retract vote", Icon::MenuRetractVote, act));
             }
             if stop {
-                let act = MenuAction::StopPoll(key.0, key.1, poll);
+                let act = MenuAction::Poll(PollAct::Stop(key.0, key.1, poll));
                 e.push(Entry::action("Stop poll", Icon::MenuStopPoll, act));
             }
         }
@@ -1548,7 +1548,7 @@ impl MainView {
         .detach();
         self.polls.at = Some(at);
         self.polls.field = Some(field);
-        self.layers.show_layer(LayerBox::PollOption);
+        self.layers.show_layer(LayerBox::Poll(PollLayer::Option));
         cx.notify();
     }
 
@@ -1620,7 +1620,7 @@ impl MainView {
 
     pub(super) fn ask_stop_poll(&mut self, key: (PeerKey, i32), poll: i64) {
         self.polls.at = Some((key.0, key.1, poll));
-        self.layers.show_layer(LayerBox::StopPoll);
+        self.layers.show_layer(LayerBox::Poll(PollLayer::Stop));
     }
 
     pub(super) fn render_stop_poll(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1910,6 +1910,50 @@ impl Fireworks {
             if let Some(path) = path {
                 out.fill_path(&path, &paint, tiny_skia::FillRule::Winding, at, None);
             }
+        }
+    }
+}
+
+/// The boxes of polls.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PollLayer {
+    /// An answer of ours for a poll (`ui/polls.rs`).
+    Option,
+    Stop,
+}
+
+impl MainView {
+    pub(in crate::ui) fn render_poll_layer(
+        &self,
+        layer: PollLayer,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match layer {
+            PollLayer::Option => self.render_poll_option(window, cx),
+            PollLayer::Stop => self.render_stop_poll(window, cx),
+        }
+    }
+}
+
+/// A poll's items in its message's menu.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PollAct {
+    /// Of a message, its poll.
+    Retract(PeerKey, i32, i64),
+    Stop(PeerKey, i32, i64),
+}
+
+impl MainView {
+    pub(in crate::ui) fn poll_act(
+        &mut self,
+        act: PollAct,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        match act {
+            PollAct::Retract(peer, id, poll) => self.retract_vote((peer, id), poll),
+            PollAct::Stop(peer, id, poll) => self.ask_stop_poll((peer, id), poll),
         }
     }
 }

@@ -11,497 +11,6 @@ use gpui::{Div, RenderImage, Window, div, img, prelude::*, px};
 use tdr_data::filters::FilterIcon;
 use tdr_theme::Color;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Icon {
-    // The profiles (`info.style`, `info_profile_top_bar.style`).
-    InfoAddMember,
-    InfoSearch,
-    InfoMembers,
-    InfoMediaPhoto,
-    InfoMediaVideo,
-    InfoMediaGif,
-    InfoMediaFile,
-    InfoMediaAudio,
-    InfoMediaLink,
-    InfoMediaVoice,
-    InfoCommonGroups,
-    InfoBlock,
-    InfoReport,
-    ProfileMessage,
-    ProfileSetPhoto,
-    ProfileAddStory,
-    ProfileEditInfo,
-    ProfileMute,
-    ProfileUnmute,
-    ProfileCall,
-    ProfileGift,
-    ProfileJoin,
-    ProfileReport,
-    ProfileLeave,
-    ProfileLiveStream,
-    ProfileMore,
-    ProfileManage,
-    // The Downloads bar and the media lists (`overview.style`).
-    DialogsDownloads,
-    FastToOriginal,
-    PlaylistPlay,
-    OverviewVideoPlay,
-    HistoryAudioCancel,
-    MediaFileEmpty,
-    MediaPhotoEmpty,
-    MediaVideoEmpty,
-    MediaLinkEmpty,
-    MediaAudioEmpty,
-    MediaVoiceEmpty,
-    DialogsMenu,
-    DialogsPinned,
-    NightMode,
-    Send,
-    DownArrow,
-    /// The chat list's "scroll to top" arrow: `DownArrow` flipped (`dialogsToUpAbove`).
-    UpArrow,
-    DownCircle,
-    DownShadow,
-    /// Before a group's name in the chat list.
-    ChatGroup,
-    ChatForum,
-    ChatChannel,
-    ChatBot,
-    /// The round "go to original" button of forwarded messages
-    /// (`historyGoToOriginalIcon`).
-    GoToOriginal,
-    /// The round "share" button beside channel posts (`historyFastShareIcon`).
-    FastShare,
-    /// The eye before a post's view count (`historyViewsInIcon`).
-    HistoryViews,
-    /// The comments button of posts (`historyCommentsIn`, `historyCommentsOpenIn`).
-    HistoryComments,
-    /// `historyFastCommentsIcon`: the round comments button beside media
-    /// without a bubble.
-    FastComments,
-    HistoryCommentsOpen,
-    /// The channel's "Direct Messages" button (`historyDirectMessage`).
-    MenuChatDiscuss,
-    /// The archive's userpic (`dialogsArchiveUserpic`) and its menus' icons.
-    ArchiveUserpic,
-    /// The shield at the right of "Connecting..." (`connectingProxyOff`).
-    ProxyOff,
-    /// A checked menu item's check (`mediaPlayerMenuCheck`) and the phone's
-    /// "Hide with Spoiler" (`menuIconSpoiler`).
-    PlayerCheck,
-    MenuSpoiler,
-    /// The bar over the field while replying (`historyReplyIcon`) and its cross.
-    InputReply,
-    InputReplyQuote,
-    InputEdit,
-    InputForward,
-    InputSave,
-    BoxButtonClose,
-    /// The chat's "⋮" menu (`fillHistoryActions`, `FillMuteMenu`).
-    MenuInfo,
-    MenuReport,
-    MenuColors,
-    MenuExport,
-    MenuClear,
-    MenuBoosts,
-    MenuCreatePoll,
-    MenuMute,
-    MenuMuteFor,
-    MenuSoundOff,
-    MenuSoundSelect,
-    MenuShareOff,
-    MenuSharing,
-    MenuArchiveOpen,
-    MenuNewWindow,
-    MenuCollapse,
-    MenuExpand,
-    MenuAsMessages,
-    /// The sections of an open community in the narrow list.
-    CommunityJoined,
-    CommunityViewable,
-    CommunityHidden,
-    MenuToMainMenu,
-    MenuFromMainMenu,
-    MenuMarkRead,
-    MenuMarkUnread,
-    MenuArchive,
-    MenuNews,
-    /// `dialogsSearchTagArrow`, `postsSearchArrow`.
-    MiniArrow,
-    /// `dialogsSearchTagLocked`.
-    MiniTagLock,
-    MenuUnarchive,
-    MenuBlock,
-    MenuAddToFolder,
-    MenuSearch,
-    /// The chat header's back arrow (`infoTopBarBackIcon`).
-    Back,
-    /// The shadow at the edge of a chat sliding in (`slideShadow`), stretched.
-    SlideShadow,
-    /// Send state of the last message in the chat list: sent (✓), read (✓✓).
-    DialogsSent,
-    DialogsReceived,
-    /// The same in an outgoing bubble.
-    HistorySent,
-    /// `historySendingIcon` (`dialogs/dialogs_sending`): not sent yet.
-    HistorySending,
-    HistoryReceived,
-    /// In the top right corner of a block quote (`chat/mini_quote`).
-    MiniQuote,
-    MiniQuoteFlipped,
-    /// In the top right corner of a code block (`chat/mini_copy`).
-    MiniCopy,
-    // Popup menu items (`menuIcon*`, `whenEdited`, `whenOriginal`).
-    MenuReply,
-    MenuEdit,
-    MenuPin,
-    MenuCopy,
-    MenuForward,
-    MenuDelete,
-    MenuSelect,
-    MenuInvite,
-    MenuCalendar,
-    /// The search field's calendar and "from" (`dialogsCalendar`,
-    /// `dialogsSearchFrom`), the cross of "Search messages in"
-    /// (`dialogsCancelSearchInPeer`), `menuIconChats`.
-    DialogsCalendar,
-    /// `dialogsAddStory`.
-    DialogsAddStory,
-    /// `menuIconCommunity`.
-    MenuCommunity,
-    DialogsSearchFrom,
-    DialogsCancelSearch,
-    MenuChats,
-    /// `calendarNext`, `calendarPrevious` (flipped).
-    CalendarDown,
-    CalendarUp,
-    MenuPayment,
-    MenuEdited,
-    MenuForwarded,
-    MenuNotifications,
-    /// A submenu's arrow (`defaultMenuArrow`).
-    MenuSubmenuArrow,
-    /// Folder icons (`Ui::FilterIcon`, `folders/folders_*`).
-    Folder(FilterIcon),
-    // The chat header (`topBarSearch`, `topBarCall`, `topBarInfo`, `menuToggleIcon`).
-    TopBarSearch,
-    TopBarCall,
-    TopBarProfile,
-    MenuDots,
-    // The message field (`historyAttach`, `historyAttachEmoji`, the record button).
-    InputAttach,
-    /// `historyReplaceMedia`.
-    InputReplace,
-    InputSmile,
-    InputRecord,
-    // `historyAiComposeButton` (three layers) and `historyExpandComposeButton`: SVGs.
-    AiLetters,
-    /// The AI Editor's tabs and styles (`aiComposeTab*Icon`,
-    /// `aiComposeAddStyleIcon`, `aiToneIconPreviewPlaceholder`).
-    MenuEditStars,
-    MenuEditStarsAdd,
-    MenuSearchCheck,
-    MenuZoomIn,
-    MenuEarn,
-    SettingsGift,
-    SettingsEarn,
-    MenuUnique,
-    MenuPalette,
-    MenuAllMedia,
-    MenuStealthLocked,
-    /// `giftBoxHiddenMark`.
-    GiftHidden,
-    InfoMediaStories,
-    InfoStoriesArchive,
-    ToastInfo,
-    HiddenAuthor,
-    /// `dialogsMyNotesUserpic`.
-    MyNotes,
-    MenuZoomOut,
-    AiStyleTone,
-    MenuStats,
-    MenuShare,
-    /// `menuIconShortcut`.
-    MenuShortcut,
-    /// `importantTooltipHide`'s cross (`calls/video_tooltip`).
-    VideoTooltip,
-    /// `aiComposeSendButton`'s round send arrow.
-    InputSendRound,
-    AiStar1,
-    AiStar2,
-    Expand,
-    /// Transcription's microphone (`settingsIconDictation`), also the lock's
-    /// resume icon (`historyRecordLockInput`).
-    Dictation,
-    /// The record bar's lock (`RecordBarLock`: `historyRecordLock*`), its
-    /// round resume icon, the Play Once button (`historyRecordVoiceOnce*`)
-    /// and the listen state's delete (`historyRecordDelete`).
-    RecordLockTop,
-    RecordLockTopShadow,
-    RecordLockBottom,
-    RecordLockBottomShadow,
-    RecordLockArrow,
-    RecordLockRound,
-    VoiceOnceBg,
-    VoiceOnceNumber,
-    VoiceOnceInactive,
-    RecordDelete,
-    /// `menuIconDownload`.
-    MenuDownload,
-    /// The "›" after links like "Learn More" (`textMoreIconEmoji`).
-    MoreArrow,
-    /// `infoStarsUnderstood`'s hand.
-    Understood,
-    /// The rating (`level*`, `infoRating*`): a level's shape, by its place.
-    Level(u8),
-    LevelWarning,
-    /// `levelNegativeBubble`.
-    LevelWarningLarge,
-    RatingCrown,
-    RatingGifts,
-    RatingUsers,
-    RatingRefund,
-    /// The small star and the small Gram sign of prices (`starIconEmojiSmall`,
-    /// `starIconEmoji`, `tonIconEmoji`).
-    MiniStar,
-    /// `premiumRequiredIcon`, `directMessagesIcon`: of chats that can't be written to freely.
-    ChatLocked,
-    ChatMessages,
-    PriceStar,
-    PriceGram,
-    /// `collectibleUsernamePattern`.
-    UsernamePattern,
-    /// `messagePrivacyLock`: a radio button that needs Premium.
-    RightsLock,
-    /// The info box's microphone (`settingsDictationArt`).
-    RecordFilled,
-    /// Telegram Premium's feature icons (`settingsPremiumIcon*`).
-    SettingsChat,
-    SettingsStickers,
-    SettingsEmoji,
-    SettingsPhoto,
-    SettingsStories,
-    PremiumChannelsOff,
-    PremiumStatus,
-    PremiumLike,
-    PremiumPlay,
-    PremiumSpeed,
-    PremiumVoice,
-    PremiumFiles,
-    PremiumTranslations,
-    PremiumLastSeen,
-    PremiumPrivacy,
-    PremiumMarket,
-    PremiumEffects,
-    PremiumDouble,
-    PremiumTags,
-    PremiumRich,
-    PremiumChecklist,
-    PremiumPeerColors,
-    // `Window::ConnectionState`: the box's round ends and their shadow (the body
-    // between them is drawn).
-    ConnectingLeft,
-    ConnectingRight,
-    ConnectingLeftShadow,
-    ConnectingRightShadow,
-    // Stars, programs of mini apps and what a bot's profile has.
-    MenuBot,
-    Menu2svOff,
-    MenuAntispam,
-    MenuTransparent,
-    MenuSimple,
-    LinksCopy,
-    SmallStar,
-    TransferArrow,
-    IntroDropdown,
-    SettingsPlus,
-    DeviceIos,
-    DeviceAndroid,
-    Fragment,
-    FoldersChannels,
-    MiniSubscribers,
-    // The main menu (`menuIcon*`, `settingsIconAdd`) and the menu button's dot.
-    MenuProfile,
-    MenuGroups,
-    MenuChannel,
-    MenuUserHide,
-    MenuCaptionHide,
-    MenuCaptionShow,
-    MenuReplace,
-    MenuContacts,
-    MenuPhone,
-    MenuSaved,
-    MenuSettings,
-    SettingsAdd,
-    DialogsMenuUnread,
-    DialogsMenuUnreadDot,
-    // The login screens.
-    IntroQrPlane,
-    IntroCountryDropdown,
-    /// Turned over (`intro_country_dropdown-flip_vertical`).
-    DropdownFlipped,
-    BoxBack,
-    /// `box_button_back-flip_horizontal`.
-    BoxForward,
-    // Settings (`menuIcon*`) and its top bar.
-    MenuAddAccount,
-    MenuLeave,
-    MenuQrCode,
-    MenuLock,
-    MenuChatBubble,
-    SettingsLanguage,
-    /// `expand_arrow_small-flip_vertical`: points up.
-    ExpandArrowSmall,
-    /// `info/edit/expand_arrow_small` as drawn (pointing down).
-    ExpandArrowSmallDown,
-    TabsUndo,
-    MenuShowInFolder,
-    MenuManage,
-    MenuUnmute,
-    MenuPowerUsage,
-    MenuTranslate,
-    MenuShowInChat,
-    InterfaceScale,
-    MenuShop,
-    MenuGiftPremium,
-    MenuFaq,
-    MenuEmojiObjects,
-    EmojiRecent,
-    EmojiSmile,
-    EmojiNature,
-    EmojiFood,
-    EmojiActivities,
-    EmojiTravel,
-    EmojiLove,
-    EmojiSearch,
-    EmojiSkin,
-    MenuCancel,
-    MenuRestore,
-    PremiumLock,
-    /// `emojiEmpty`: the panel's search found nothing.
-    EmojiEmpty,
-    EmojiSettings,
-    EmojiDelete,
-    EmojiDeleteBg,
-    StickersEmpty,
-    SendMediaMore,
-    MenuFavorite,
-    MenuUnfavorite,
-    MenuGif,
-    MenuStickers,
-    MenuAdd,
-    MenuLink,
-    /// `stripBubble`: the reaction strip's tail and its shadow.
-    ReactionsBubble,
-    ReactionsBubbleShadow,
-    /// `stripExpandPanel`: the round under the strip's expand arrow, the arrow.
-    ReactionsRoundBig,
-    ReactionsExpandPanel,
-    HistoryFilePlay,
-    /// `dialogsMiniPlay`: over a video's mini picture in the chat list.
-    DialogsMiniPlay,
-    /// `dialogsMiniForward`, `dialogsMiniAudioIcon`, `dialogsMiniFileIcon`:
-    /// before a forwarded / music / file message's preview.
-    MiniForward,
-    MiniAudio,
-    MiniFile,
-    /// `dialogsMiniInvoiceIcon` (`payments/payment_card-18x18`).
-    MiniInvoice,
-    /// `dialogsMiniPollIcon`.
-    MiniPoll,
-    /// `dialogsMiniGiftIcon`.
-    MiniGift,
-    /// `historyPinInIcon` / `Out`: a pinned message's mark before its time.
-    HistoryPin,
-    /// `historyTranscribeInIcon` / `Out` (`chat/voice_to_text`).
-    Transcribe,
-    /// `historyTranscribeInHide` / `Out` (`chat/voice_to_text_collapse`).
-    TranscribeHide,
-    /// `historyTranscribeLock` (`chat/mini_lock`).
-    MiniLock,
-    /// `historyUnreadReactions` corner button (`history_unread_reaction`).
-    HistoryUnreadReaction,
-    /// `dialogsUnreadReaction` (`dialogs_chatlist_reaction-18x18`).
-    DialogsUnreadReaction,
-    /// `starIconEmojiLarge` (`settings/premium/star`).
-    StarLarge,
-    /// `historyVideoDownload` (the corner status of a
-    /// video not downloaded), `historyVideoMessageMute` (a video playing muted).
-    VideoDownload,
-    VideoMute,
-    /// `topBarGroupCall`: start or join a video chat or live stream.
-    TopBarGroupCall,
-    /// `msgBotKb*Icon`: an inline button's kind at its top right.
-    BotKbUrl,
-    BotKbSwitch,
-    BotKbPayment,
-    BotKbWebview,
-    BotKbCopy,
-    /// `historyBotKeyboardShow` / `Hide`.
-    BotKeyboardShow,
-    BotKeyboardHide,
-    /// `historyPinnedShowAll`, `menuIconUnpin`.
-    PinnedShowAll,
-    MenuUnpin,
-    /// `EmptyUserpic::PaintRepliesMessages`: the Replies chat's userpic.
-    RepliesUserpic,
-    /// `historySilentToggle`: a channel's silent posts.
-    InputSilent,
-    /// A call in the chat (`HistoryView::Call`): the arrows, the call button.
-    CallArrowIn,
-    CallArrowOut,
-    CallAnswer,
-    CallCamera,
-    /// `dialogsInaccessibleUserpic`: a deleted account's userpic.
-    InaccessibleUserpic,
-    /// `historyReplyChannel` / `Group` / `User`: before an external reply's name.
-    ReplyChannel,
-    ReplyGroup,
-    ReplyUser,
-    /// tdesktop's tray plane (`tray_monochrome.svg`): our settings section.
-    TrayPlane,
-    /// `youtubeIcon`: its background and its arrow.
-    YoutubePlayBg,
-    YoutubePlay,
-    /// `videoIcon`: other video link previews.
-    VideoPlayBg,
-    VideoPlay,
-    HistoryFileDocument,
-    HistoryFileImage,
-    HistoryFileCancel,
-    HistoryAudioDownload,
-    HistoryFileDownload,
-    MapPoint,
-    MapPointInner,
-    PollChoiceRight,
-    PollChoiceWrong,
-    PollSelectCheck,
-    PollAdd,
-    QuizExplain,
-    MenuRetractVote,
-    MenuStopPoll,
-    /// `defaultTabbedSearchBack`: out of a chosen emoji group.
-    EmojiBack,
-    SmallClose,
-    MenuDiscussion,
-    MenuNetwork,
-    InfoClose,
-    /// `dialogsVerifiedIcon` (two layers), `dialogsPremiumIcon`.
-    VerifiedStar,
-    VerifiedCheck,
-    PremiumStar,
-    /// `defaultCheckboxIcon`, `boxFieldSearchIcon`.
-    CheckboxCheck,
-    BoxSearch,
-    // The start screen's cover (`introCoverLeft/Right`, the plane's four layers).
-    IntroLeft,
-    IntroRight,
-    IntroPlaneTrace,
-    IntroPlaneInner,
-    IntroPlaneOuter,
-    IntroPlaneTop,
-}
-
 /// Where an icon's mask comes from.
 enum Source {
     /// Grayscale masks @1x, @2x, @3x.
@@ -515,20 +24,83 @@ enum Source {
 macro_rules! icon_bytes {
     ($name:literal) => {
         [
-            include_bytes!(concat!("../../../assets/tdesktop-icons/", $name, ".png")).as_slice(),
-            include_bytes!(concat!("../../../assets/tdesktop-icons/", $name, "@2x.png")).as_slice(),
-            include_bytes!(concat!("../../../assets/tdesktop-icons/", $name, "@3x.png")).as_slice(),
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../assets/tdesktop-icons/",
+                $name,
+                ".png"
+            ))
+            .as_slice(),
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../assets/tdesktop-icons/",
+                $name,
+                "@2x.png"
+            ))
+            .as_slice(),
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../assets/tdesktop-icons/",
+                $name,
+                "@3x.png"
+            ))
+            .as_slice(),
         ]
     };
 }
 
-macro_rules! svg_bytes {
+macro_rules! svg_file {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/tdesktop-icons/",
+            $name,
+            ".svg"
+        ))
+        .as_slice()
+    };
+}
+
+/// Makes [`Icon`] of the table in `icons/table.rs`: a name and where its mask comes from
+/// (`png`, `svg` or `sized`, a PNG at another style size).
+macro_rules! icons {
+    ($($(#[$doc:meta])* $name:ident = $kind:ident($($source:tt)*),)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Icon {
+            $($(#[$doc])* $name,)*
+            /// Folder icons (`Ui::FilterIcon`, `folders/folders_*`).
+            Folder(FilterIcon),
+            /// The rating (`level*`, `infoRating*`): a level's shape, by its place.
+            Level(u8),
+        }
+
+        impl Icon {
+            pub(super) fn source(self) -> Source {
+                match self {
+                    $(Icon::$name => $kind!($($source)*),)*
+                    Icon::Folder(f) => Source::Png(folder_files(f)),
+                    Icon::Level(level) => Source::Svg(level_file(level), 26, 26),
+                }
+            }
+        }
+    };
+}
+
+macro_rules! png {
+    ($name:literal) => {
+        Source::Png(icon_bytes!($name))
+    };
+}
+
+macro_rules! sized {
     ($name:literal, $w:literal, $h:literal) => {
-        Source::Svg(
-            include_bytes!(concat!("../../../assets/tdesktop-icons/", $name, ".svg")).as_slice(),
-            $w,
-            $h,
-        )
+        Source::PngSized(icon_bytes!($name), $w, $h)
+    };
+}
+
+macro_rules! svg {
+    ($name:literal, $w:literal, $h:literal) => {
+        Source::Svg(svg_file!($name), $w, $h)
     };
 }
 
@@ -569,424 +141,30 @@ fn folder_files(icon: FilterIcon) -> [&'static [u8]; 3] {
     }
 }
 
-impl Icon {
-    fn source(self) -> Source {
-        match self {
-            Icon::Folder(f) => Source::Png(folder_files(f)),
-            Icon::InfoAddMember => Source::Png(icon_bytes!("info__info_add_member")),
-            Icon::InfoSearch => Source::Png(icon_bytes!("info__info_search")),
-            Icon::InfoMembers => Source::Png(icon_bytes!("info__info_members")),
-            Icon::InfoMediaPhoto => Source::Png(icon_bytes!("info__info_media_photo")),
-            Icon::InfoMediaVideo => Source::Png(icon_bytes!("info__info_media_video")),
-            Icon::InfoMediaGif => Source::Png(icon_bytes!("info__info_media_gif")),
-            Icon::InfoMediaFile => Source::Png(icon_bytes!("info__info_media_file")),
-            Icon::InfoMediaAudio => Source::Png(icon_bytes!("info__info_media_audio")),
-            Icon::InfoMediaLink => Source::Png(icon_bytes!("info__info_media_link")),
-            Icon::InfoMediaVoice => Source::Png(icon_bytes!("info__info_media_voice")),
-            Icon::InfoCommonGroups => Source::Png(icon_bytes!("info__info_common_groups")),
-            Icon::InfoBlock => Source::Png(icon_bytes!("info__info_block")),
-            Icon::InfoReport => Source::Png(icon_bytes!("info__info_report")),
-            Icon::ProfileMore => Source::Png(icon_bytes!("profile__profile_more")),
-            Icon::ProfileManage => Source::Png(icon_bytes!("profile__profile_manage")),
-            Icon::ProfileMessage => svg_bytes!("profile__message", 23, 23),
-            Icon::ProfileSetPhoto => svg_bytes!("photo_editor__camera", 24, 24),
-            Icon::ProfileAddStory => svg_bytes!("profile__add_story", 23, 23),
-            Icon::ProfileEditInfo => svg_bytes!("profile__edit_info", 23, 23),
-            Icon::ProfileMute => svg_bytes!("profile__mute", 23, 23),
-            Icon::ProfileUnmute => svg_bytes!("profile__unmute", 23, 23),
-            Icon::ProfileCall => svg_bytes!("profile__call", 23, 23),
-            Icon::ProfileGift => svg_bytes!("profile__gift", 23, 23),
-            Icon::ProfileJoin => svg_bytes!("profile__join", 23, 23),
-            Icon::ProfileReport => svg_bytes!("profile__report", 23, 23),
-            Icon::ProfileLeave => svg_bytes!("profile__leave", 23, 23),
-            Icon::ProfileLiveStream => svg_bytes!("profile__live_stream", 23, 23),
-            Icon::TopBarSearch => Source::Png(icon_bytes!("top_bar_search")),
-            Icon::TopBarCall => Source::Png(icon_bytes!("top_bar_call")),
-            Icon::TopBarProfile => Source::Png(icon_bytes!("top_bar_profile")),
-            Icon::MenuDots => Source::Png(icon_bytes!("title_menu_dots")),
-            Icon::InputAttach => Source::Png(icon_bytes!("chat__input_attach")),
-            Icon::InputReplace => Source::Png(icon_bytes!("chat__input_replace")),
-            Icon::InputSmile => Source::Png(icon_bytes!("chat__input_smile_face")),
-            Icon::InputRecord => Source::Png(icon_bytes!("chat__input_record")),
-            Icon::AiLetters => svg_bytes!("chat__ai_letters", 20, 20),
-            Icon::MenuEditStars => svg_bytes!("menu__edit_stars", 24, 24),
-            Icon::MenuEditStarsAdd => svg_bytes!("menu__edit_stars_add", 24, 24),
-            Icon::MenuSearchCheck => svg_bytes!("menu__search_check", 24, 24),
-            Icon::MenuEarn => Source::Png(icon_bytes!("menu__earn")),
-            Icon::SettingsGift => Source::Png(icon_bytes!("settings__gift")),
-            Icon::SettingsEarn => Source::Png(icon_bytes!("settings__earn")),
-            Icon::MenuUnique => Source::Png(icon_bytes!("menu__unique")),
-            Icon::MenuPalette => Source::Png(icon_bytes!("menu__palette")),
-            Icon::MenuAllMedia => Source::Png(icon_bytes!("menu__all_media")),
-            Icon::MenuStealthLocked => Source::Png(icon_bytes!("menu__stealth_locked")),
-            Icon::GiftHidden => Source::Png(icon_bytes!("chat__mini_gift_hidden")),
-            Icon::InfoMediaStories => Source::Png(icon_bytes!("info__info_media_stories")),
-            Icon::MyNotes => Source::Png(icon_bytes!("dialogs__avatar_notes")),
-            Icon::HiddenAuthor => Source::Png(icon_bytes!("dialogs__avatar_hidden")),
-            Icon::ToastInfo => Source::Png(icon_bytes!("toast__info")),
-            Icon::InfoStoriesArchive => Source::Png(icon_bytes!("info__info_stories_archive")),
-            Icon::MenuZoomIn => svg_bytes!("menu__zoom_in", 24, 24),
-            Icon::MenuZoomOut => svg_bytes!("menu__zoom_out", 24, 24),
-            Icon::AiStyleTone => svg_bytes!("chat__ai_style_tone", 48, 48),
-            Icon::MenuStats => Source::Png(icon_bytes!("menu__stats")),
-            Icon::MenuShare => Source::Png(icon_bytes!("menu__share")),
-            Icon::MenuShortcut => Source::Png(icon_bytes!("menu__shortcut")),
-            Icon::VideoTooltip => Source::Png(icon_bytes!("calls__video_tooltip")),
-            Icon::InputSendRound => Source::Png(icon_bytes!("chat__input_send_round")),
-            Icon::MenuSharing => Source::Png(icon_bytes!("menu__share2")),
-            Icon::MenuShareOff => svg_bytes!("menu__share_off", 24, 24),
-            Icon::AiStar1 => svg_bytes!("chat__ai_star1", 20, 20),
-            Icon::AiStar2 => svg_bytes!("chat__ai_star2", 20, 20),
-            Icon::Expand => svg_bytes!("menu__rich__expand", 20, 20),
-            Icon::Dictation => Source::Png(icon_bytes!("voice_lock__input_mic_s")),
-            Icon::RecordLockTop => Source::Png(icon_bytes!("voice_lock__record_lock_top")),
-            Icon::RecordLockTopShadow => {
-                Source::Png(icon_bytes!("voice_lock__record_lock_top_shadow"))
-            }
-            Icon::RecordLockBottom => Source::Png(icon_bytes!("voice_lock__record_lock_bottom")),
-            Icon::RecordLockBottomShadow => {
-                Source::Png(icon_bytes!("voice_lock__record_lock_bottom_shadow"))
-            }
-            Icon::RecordLockArrow => Source::Png(icon_bytes!("voice_lock__voice_arrow")),
-            Icon::RecordLockRound => Source::Png(icon_bytes!("voice_lock__input_round_s")),
-            Icon::VoiceOnceBg => Source::Png(icon_bytes!("voice_lock__audio_once_bg")),
-            Icon::VoiceOnceNumber => Source::Png(icon_bytes!("voice_lock__audio_once_number")),
-            Icon::VoiceOnceInactive => Source::Png(icon_bytes!("chat__audio_once")),
-            Icon::RecordDelete => Source::Png(icon_bytes!("voice_lock__recorded_delete")),
-            Icon::MenuDownload => Source::Png(icon_bytes!("menu__download")),
-            Icon::DialogsDownloads => Source::Png(icon_bytes!("dialogs__dialogs_downloads")),
-            Icon::FastToOriginal => Source::Png(icon_bytes!("fast_to_original")),
-            Icon::PlaylistPlay => Source::Png(icon_bytes!("player__playlist_play")),
-            Icon::OverviewVideoPlay => Source::Png(icon_bytes!("overview_video_play")),
-            Icon::HistoryAudioCancel => Source::Png(icon_bytes!("history_audio_cancel")),
-            Icon::MediaFileEmpty => Source::Png(icon_bytes!("info__info_media_file_empty")),
-            Icon::MediaPhotoEmpty => Source::Png(icon_bytes!("info__info_media_photo_empty")),
-            Icon::MediaVideoEmpty => Source::Png(icon_bytes!("info__info_media_video_empty")),
-            Icon::MediaLinkEmpty => Source::Png(icon_bytes!("info__info_media_link_empty")),
-            Icon::MediaAudioEmpty => Source::Png(icon_bytes!("info__info_media_audio_empty")),
-            Icon::MediaVoiceEmpty => Source::Png(icon_bytes!("info__info_media_voice_empty")),
-            Icon::MoreArrow => Source::Png(icon_bytes!("dialogs__dialogs_topic_arrow")),
-            Icon::Level(shape) => match shape {
-                1 => svg_bytes!("levels__level1_inner", 26, 26),
-                2 => svg_bytes!("levels__level2_inner", 26, 26),
-                3 => svg_bytes!("levels__level3_inner", 26, 26),
-                4 => svg_bytes!("levels__level4_inner", 26, 26),
-                5 => svg_bytes!("levels__level5_inner", 26, 26),
-                6 => svg_bytes!("levels__level6_inner", 26, 26),
-                7 => svg_bytes!("levels__level7_inner", 26, 26),
-                8 => svg_bytes!("levels__level8_inner", 26, 26),
-                9 => svg_bytes!("levels__level9_inner", 26, 26),
-                10 => svg_bytes!("levels__level10_inner", 26, 26),
-                11 => svg_bytes!("levels__level20_inner", 26, 26),
-                12 => svg_bytes!("levels__level30_inner", 26, 26),
-                13 => svg_bytes!("levels__level40_inner", 26, 26),
-                14 => svg_bytes!("levels__level50_inner", 26, 26),
-                15 => svg_bytes!("levels__level60_inner", 26, 26),
-                16 => svg_bytes!("levels__level70_inner", 26, 26),
-                17 => svg_bytes!("levels__level80_inner", 26, 26),
-                _ => svg_bytes!("levels__level90_inner", 26, 26),
-            },
-            Icon::LevelWarning => svg_bytes!("levels__level_warning", 18, 18),
-            Icon::LevelWarningLarge => svg_bytes!("levels__level_warning", 28, 28),
-            Icon::RatingCrown => svg_bytes!("limits__filled_rating_crown", 24, 24),
-            Icon::RatingGifts => svg_bytes!("menu__rating_gifts", 24, 24),
-            Icon::RatingUsers => svg_bytes!("menu__users_stars", 24, 24),
-            Icon::RatingRefund => svg_bytes!("menu__rating_refund", 24, 24),
-            Icon::MiniStar => Source::Png(icon_bytes!("chat__mini_stars")),
-            Icon::ChatLocked => Source::Png(icon_bytes!("chat__large_lockedchat")),
-            Icon::ChatMessages => Source::Png(icon_bytes!("chat__large_messages")),
-            Icon::PriceStar => Source::Png(icon_bytes!("payments__premium_emoji")),
-            Icon::PriceGram => svg_bytes!("chat__mini_ton_bold", 16, 16),
-            Icon::UsernamePattern => svg_bytes!("wallet__username_pattern", 364, 200),
-            Icon::Understood => svg_bytes!("limits__filled_understood", 20, 20),
-            Icon::RightsLock => Source::Png(icon_bytes!("info__info_rights_lock")),
-            Icon::RecordFilled => Source::Png(icon_bytes!("chat__input_record_filled")),
-            Icon::SettingsChat => Source::Png(icon_bytes!("settings__chat")),
-            Icon::SettingsStickers => Source::Png(icon_bytes!("settings__stickers")),
-            Icon::SettingsEmoji => Source::Png(icon_bytes!("settings__emoji")),
-            Icon::SettingsPhoto => Source::Png(icon_bytes!("settings__photo")),
-            Icon::SettingsStories => Source::Png(icon_bytes!("settings__stories")),
-            Icon::PremiumChannelsOff => Source::Png(icon_bytes!("settings__premium__channels_off")),
-            Icon::PremiumStatus => Source::Png(icon_bytes!("settings__premium__status")),
-            Icon::PremiumLike => Source::Png(icon_bytes!("settings__premium__like")),
-            Icon::PremiumPlay => Source::Png(icon_bytes!("settings__premium__play")),
-            Icon::PremiumSpeed => Source::Png(icon_bytes!("settings__premium__speed")),
-            Icon::PremiumVoice => Source::Png(icon_bytes!("settings__premium__voice")),
-            Icon::PremiumFiles => Source::Png(icon_bytes!("settings__premium__files")),
-            Icon::PremiumTranslations => {
-                Source::Png(icon_bytes!("settings__premium__translations"))
-            }
-            Icon::PremiumLastSeen => Source::Png(icon_bytes!("settings__premium__lastseen")),
-            Icon::PremiumPrivacy => Source::Png(icon_bytes!("settings__premium__privacy")),
-            Icon::PremiumMarket => Source::Png(icon_bytes!("settings__premium__market")),
-            Icon::PremiumEffects => Source::Png(icon_bytes!("settings__premium__effects")),
-            Icon::PremiumDouble => Source::Png(icon_bytes!("settings__premium__double")),
-            Icon::PremiumTags => Source::Png(icon_bytes!("settings__premium__tags")),
-            Icon::PremiumRich => svg_bytes!("settings__premium__rich", 24, 24),
-            Icon::PremiumChecklist => svg_bytes!("settings__premium__checklist", 24, 24),
-            Icon::PremiumPeerColors => svg_bytes!("settings__premium__peer_colors", 24, 24),
-            Icon::ConnectingLeft => Source::Png(icon_bytes!("connecting_left")),
-            Icon::ConnectingRight => Source::Png(icon_bytes!("connecting_right")),
-            Icon::ConnectingLeftShadow => Source::Png(icon_bytes!("connecting_left_shadow")),
-            Icon::ConnectingRightShadow => Source::Png(icon_bytes!("connecting_right_shadow")),
-            Icon::MenuBot => Source::Png(icon_bytes!("menu__bot")),
-            Icon::Menu2svOff => Source::Png(icon_bytes!("menu__2sv_off")),
-            Icon::MenuAntispam => Source::Png(icon_bytes!("menu__antispam")),
-            Icon::MenuTransparent => Source::Png(icon_bytes!("menu__affiliate_transparent")),
-            Icon::MenuSimple => Source::Png(icon_bytes!("menu__affiliate_simple")),
-            Icon::LinksCopy => Source::Png(icon_bytes!("info__edit__links_copy")),
-            Icon::SmallStar => Source::Png(icon_bytes!("payments__small_star")),
-            Icon::TransferArrow => Source::Png(icon_bytes!("mediaview__next")),
-            Icon::IntroDropdown => Source::Png(icon_bytes!("intro_country_dropdown")),
-            Icon::SettingsPlus => Source::Png(icon_bytes!("settings__plus")),
-            Icon::DeviceIos => Source::Png(icon_bytes!("settings__devices__device_phone_ios")),
-            Icon::DeviceAndroid => {
-                Source::Png(icon_bytes!("settings__devices__device_phone_android"))
-            }
-            Icon::Fragment => Source::Png(icon_bytes!("fragment")),
-            Icon::FoldersChannels => Source::Png(icon_bytes!("folders__folders_channels")),
-            Icon::MiniSubscribers => Source::Png(icon_bytes!("chat__mini_subscribers")),
-            Icon::MenuProfile => Source::Png(icon_bytes!("menu__profile")),
-            Icon::MenuGroups => Source::Png(icon_bytes!("menu__groups")),
-            Icon::MenuChannel => Source::Png(icon_bytes!("menu__channel")),
-            Icon::MenuUserHide => Source::Png(icon_bytes!("menu__name_hide")),
-            Icon::MenuCaptionHide => Source::Png(icon_bytes!("menu__caption_hide")),
-            Icon::MenuCaptionShow => Source::Png(icon_bytes!("menu__caption_show")),
-            Icon::MenuReplace => Source::Png(icon_bytes!("chat__input_replace")),
-            Icon::MenuContacts => Source::Png(icon_bytes!("menu__name_show")),
-            Icon::MenuPhone => Source::Png(icon_bytes!("menu__phone")),
-            Icon::MenuSaved => Source::Png(icon_bytes!("menu__saved_messages")),
-            Icon::MenuSettings => Source::Png(icon_bytes!("menu__settings")),
-            Icon::SettingsAdd => Source::Png(icon_bytes!("settings__add")),
-            Icon::DialogsMenuUnread => Source::Png(icon_bytes!("dialogs__dialogs_menu_unread")),
-            Icon::DialogsMenuUnreadDot => {
-                Source::Png(icon_bytes!("dialogs__dialogs_menu_unread_dot"))
-            }
-            Icon::IntroQrPlane => Source::Png(icon_bytes!("intro_qr_plane")),
-            Icon::IntroCountryDropdown | Icon::DropdownFlipped => {
-                Source::Png(icon_bytes!("intro_country_dropdown"))
-            }
-            Icon::BoxBack | Icon::BoxForward => Source::Png(icon_bytes!("box_button_back")),
-            Icon::MenuAddAccount => Source::Png(icon_bytes!("menu__add_account")),
-            Icon::MenuLeave => Source::Png(icon_bytes!("menu__leave")),
-            Icon::MenuQrCode => Source::Png(icon_bytes!("menu__qr_code")),
-            Icon::MenuLock => Source::Png(icon_bytes!("menu__lock")),
-            Icon::MenuChatBubble => Source::Png(icon_bytes!("menu__chat_bubble")),
-            Icon::SettingsLanguage => Source::Png(icon_bytes!("settings__language")),
-            Icon::ExpandArrowSmall | Icon::ExpandArrowSmallDown => {
-                Source::Png(icon_bytes!("info_edit__expand_arrow_small"))
-            }
-            Icon::TabsUndo => svg_bytes!("menu__tabs_undo", 24, 24),
-            Icon::MenuShowInFolder => Source::Png(icon_bytes!("menu__show_in_folder")),
-            Icon::MenuManage => Source::Png(icon_bytes!("menu__manage")),
-            Icon::MenuUnmute => Source::Png(icon_bytes!("menu__unmute")),
-            Icon::MenuPowerUsage => Source::Png(icon_bytes!("menu__power_usage")),
-            Icon::MenuTranslate => Source::Png(icon_bytes!("menu__translate")),
-            Icon::MenuShowInChat => Source::Png(icon_bytes!("menu__show_in_chat")),
-            Icon::InterfaceScale => Source::Png(icon_bytes!("settings__interface_scale")),
-            Icon::MenuShop => Source::Png(icon_bytes!("menu__shop")),
-            Icon::MenuGiftPremium => Source::Png(icon_bytes!("menu__gift_premium")),
-            Icon::MenuFaq => Source::Png(icon_bytes!("menu__faq")),
-            Icon::MenuArchiveOpen => Source::Png(icon_bytes!("menu__archive_open")),
-            Icon::MenuNewWindow => Source::Png(icon_bytes!("menu__new_window")),
-            Icon::MenuCollapse => Source::Png(icon_bytes!("menu__collapse")),
-            Icon::MenuExpand => Source::Png(icon_bytes!("menu__expand")),
-            Icon::MenuAsMessages => Source::Png(icon_bytes!("menu__mode_messages")),
-            Icon::CommunityJoined => Source::Png(icon_bytes!("folders__folder_existing_chats")),
-            Icon::CommunityViewable => svg_bytes!("poll__filled__filled_poll_view", 22, 22),
-            Icon::CommunityHidden => svg_bytes!("community__requests_hidden", 22, 22),
-            Icon::MenuToMainMenu => Source::Png(icon_bytes!("menu__move_to_menu")),
-            Icon::MenuFromMainMenu => Source::Png(icon_bytes!("menu__move_from_menu")),
-            Icon::MenuMarkRead => Source::Png(icon_bytes!("menu__read")),
-            Icon::MenuMarkUnread => Source::Png(icon_bytes!("menu__unread")),
-            Icon::MenuNews => svg_bytes!("menu__news", 24, 24),
-            Icon::MiniArrow => Source::Png(icon_bytes!("dialogs__mini_arrow")),
-            Icon::MiniTagLock => Source::Png(icon_bytes!("dialogs__mini_tag_lock")),
-            Icon::MenuArchive => Source::Png(icon_bytes!("menu__archive")),
-            Icon::MenuUnarchive => Source::Png(icon_bytes!("menu__unarchive")),
-            Icon::MenuBlock => Source::Png(icon_bytes!("menu__block")),
-            Icon::MenuAddToFolder => Source::Png(icon_bytes!("menu__add_to_folder")),
-            Icon::MenuSearch => Source::Png(icon_bytes!("menu__search")),
-            Icon::MenuEmojiObjects => Source::Png(icon_bytes!("emoji__emoji_objects")),
-            Icon::EmojiRecent => Source::Png(icon_bytes!("emoji__emoji_recent")),
-            Icon::EmojiSmile => Source::Png(icon_bytes!("emoji__emoji_smile")),
-            Icon::EmojiNature => Source::Png(icon_bytes!("emoji__emoji_nature")),
-            Icon::EmojiFood => Source::Png(icon_bytes!("emoji__emoji_food")),
-            Icon::EmojiActivities => Source::Png(icon_bytes!("emoji__emoji_activities")),
-            Icon::EmojiTravel => Source::Png(icon_bytes!("emoji__emoji_travel")),
-            Icon::EmojiLove => Source::Png(icon_bytes!("emoji__emoji_love")),
-            Icon::EmojiSearch => Source::Png(icon_bytes!("emoji__emoji_search_input")),
-            Icon::EmojiSkin => Source::Png(icon_bytes!("emoji__emoji_skin")),
-            Icon::MenuCancel => Source::Png(icon_bytes!("menu__cancel")),
-            Icon::MenuRestore => Source::Png(icon_bytes!("menu__restore")),
-            Icon::PremiumLock => Source::Png(icon_bytes!("emoji__premium_lock")),
-            Icon::EmojiEmpty => Source::Png(icon_bytes!("emoji_empty")),
-            Icon::EmojiSettings => Source::Png(icon_bytes!("emoji__emoji_settings")),
-            Icon::EmojiDelete => Source::Png(icon_bytes!("emoji__emoji_delete")),
-            Icon::EmojiDeleteBg => Source::Png(icon_bytes!("emoji__emoji_delete_bg")),
-            Icon::StickersEmpty => Source::Png(icon_bytes!("stickers_empty")),
-            Icon::SendMediaMore => svg_bytes!("send_media__send_media_more", 24, 24),
-            Icon::MenuFavorite => Source::Png(icon_bytes!("menu__favorite")),
-            Icon::MenuUnfavorite => Source::Png(icon_bytes!("menu__unfavorite")),
-            Icon::MenuGif => Source::Png(icon_bytes!("menu__gif")),
-            Icon::MenuStickers => Source::Png(icon_bytes!("menu__stickers")),
-            Icon::MenuAdd => Source::Png(icon_bytes!("menu__add")),
-            Icon::MenuLink => Source::Png(icon_bytes!("menu__link")),
-            Icon::ReactionsBubble => Source::Png(icon_bytes!("chat__reactions_bubble")),
-            Icon::ReactionsBubbleShadow => {
-                Source::Png(icon_bytes!("chat__reactions_bubble_shadow"))
-            }
-            Icon::ReactionsRoundBig => Source::Png(icon_bytes!("chat__reactions_round_big")),
-            Icon::ReactionsExpandPanel => Source::Png(icon_bytes!("chat__reactions_expand_panel")),
-            Icon::HistoryFilePlay => Source::Png(icon_bytes!("history_file_play")),
-            Icon::DialogsMiniPlay => Source::Png(icon_bytes!("dialogs__dialogs_mini_play")),
-            Icon::MiniForward => Source::Png(icon_bytes!("mini_forward")),
-            Icon::TrayPlane => svg_bytes!("tray_monochrome", 20, 20),
-            Icon::InaccessibleUserpic => Source::Png(icon_bytes!("dialogs__inaccessible_userpic")),
-            Icon::VideoDownload => Source::Png(icon_bytes!("player__playlist_download")),
-            Icon::TopBarGroupCall => Source::Png(icon_bytes!("top_bar_group_call")),
-            Icon::InputSilent => Source::Png(icon_bytes!("chat__input_silent")),
-            Icon::RepliesUserpic => Source::Png(icon_bytes!("replies_userpic")),
-            Icon::PinnedShowAll => Source::Png(icon_bytes!("pinned_show_all")),
-            Icon::BotKbUrl => Source::Png(icon_bytes!("inline_button_url")),
-            Icon::BotKbSwitch => Source::Png(icon_bytes!("inline_button_switch")),
-            Icon::BotKbPayment => Source::Png(icon_bytes!("inline_button_card")),
-            Icon::BotKbWebview => Source::Png(icon_bytes!("inline_button_web")),
-            Icon::BotKbCopy => Source::Png(icon_bytes!("inline_button_copy")),
-            Icon::BotKeyboardShow => Source::Png(icon_bytes!("chat__input_bot_keyboard")),
-            Icon::BotKeyboardHide => Source::Png(icon_bytes!("chat__input_bot_keyboard_hide")),
-            Icon::MenuUnpin => Source::Png(icon_bytes!("menu__unpin")),
-            Icon::CallArrowIn => Source::Png(icon_bytes!("calls__call_arrow_in")),
-            Icon::CallArrowOut => Source::Png(icon_bytes!("calls__call_arrow_out")),
-            Icon::CallAnswer => Source::Png(icon_bytes!("calls__call_answer")),
-            Icon::CallCamera => Source::Png(icon_bytes!("calls__call_camera_active")),
-            Icon::VideoMute => Source::Png(icon_bytes!("volume_mute")),
-            Icon::ReplyChannel => Source::Png(icon_bytes!("chat__reply_type_channel")),
-            Icon::ReplyGroup => Source::Png(icon_bytes!("chat__reply_type_group")),
-            Icon::ReplyUser => Source::Png(icon_bytes!("chat__reply_type_user")),
-            Icon::MiniAudio => svg_bytes!("menu__rich__audio", 18, 18),
-            Icon::MiniFile => svg_bytes!("local_storage__documents", 18, 18),
-            Icon::MiniGift => svg_bytes!("profile__gift", 18, 18),
-            Icon::MiniPoll => svg_bytes!("dialogs__dialogs_chatlist_poll", 18, 18),
-            Icon::MiniInvoice => Source::PngSized(icon_bytes!("payments__payment_card"), 18, 18),
-            Icon::HistoryPin => Source::Png(icon_bytes!("history_pin")),
-            Icon::Transcribe => Source::Png(icon_bytes!("chat__voice_to_text")),
-            Icon::TranscribeHide => Source::Png(icon_bytes!("chat__voice_to_text_collapse")),
-            Icon::MiniLock => Source::Png(icon_bytes!("chat__mini_lock")),
-            Icon::HistoryUnreadReaction => Source::Png(icon_bytes!("history_unread_reaction")),
-            Icon::DialogsAddStory => svg_bytes!("profile__add_story", 18, 18),
-            Icon::MenuCommunity => svg_bytes!("menu__community", 24, 24),
-            Icon::DialogsUnreadReaction => svg_bytes!("dialogs__dialogs_chatlist_reaction", 18, 18),
-            Icon::StarLarge => Source::Png(icon_bytes!("settings__premium__star")),
-            Icon::YoutubePlayBg => Source::Png(icon_bytes!("media_youtube_play_bg")),
-            Icon::YoutubePlay => Source::Png(icon_bytes!("media_youtube_play")),
-            Icon::VideoPlayBg => Source::Png(icon_bytes!("media_video_play_bg")),
-            Icon::VideoPlay => Source::Png(icon_bytes!("media_video_play")),
-            Icon::HistoryFileDocument => Source::Png(icon_bytes!("history_file_document")),
-            Icon::HistoryFileImage => Source::Png(icon_bytes!("history_file_image")),
-            Icon::HistoryFileCancel => Source::Png(icon_bytes!("history_file_cancel")),
-            Icon::HistoryAudioDownload => Source::Png(icon_bytes!("history_audio_download")),
-            Icon::HistoryFileDownload => Source::Png(icon_bytes!("history_file_download")),
-            Icon::MapPoint => Source::Png(icon_bytes!("map_point")),
-            Icon::MapPointInner => Source::Png(icon_bytes!("map_point_inner")),
-            Icon::PollChoiceRight => Source::Png(icon_bytes!("poll_choice_right")),
-            Icon::PollChoiceWrong => Source::Png(icon_bytes!("poll_choice_wrong")),
-            Icon::PollSelectCheck => Source::Png(icon_bytes!("poll_select_check")),
-            Icon::PollAdd => svg_bytes!("poll__general__outline_poll_add", 18, 18),
-            Icon::QuizExplain => Source::Png(icon_bytes!("quiz_explain")),
-            Icon::MenuRetractVote => Source::Png(icon_bytes!("menu__retract_vote")),
-            Icon::MenuStopPoll => Source::Png(icon_bytes!("menu__remove")),
-            Icon::EmojiBack => Source::Png(icon_bytes!("emoji__emoji_back")),
-            Icon::SmallClose => Source::Png(icon_bytes!("simple_close")),
-            Icon::MenuDiscussion => Source::Png(icon_bytes!("menu__discussion")),
-            Icon::InfoClose => Source::Png(icon_bytes!("info__info_close")),
-            Icon::MenuNetwork => Source::Png(icon_bytes!("menu__network")),
-            Icon::CheckboxCheck => Source::Png(icon_bytes!("default_checkbox_check")),
-            Icon::BoxSearch => Source::Png(icon_bytes!("box_search")),
-            Icon::VerifiedStar => Source::Png(icon_bytes!("dialogs__dialogs_verified_star")),
-            Icon::VerifiedCheck => Source::Png(icon_bytes!("dialogs__dialogs_verified_check")),
-            Icon::PremiumStar => Source::Png(icon_bytes!("dialogs__dialogs_premium")),
-            Icon::IntroLeft => Source::Png(icon_bytes!("intro_left")),
-            Icon::IntroRight => Source::Png(icon_bytes!("intro_right")),
-            Icon::IntroPlaneTrace => Source::Png(icon_bytes!("intro_plane_trace")),
-            Icon::IntroPlaneInner => Source::Png(icon_bytes!("intro_plane_inner")),
-            Icon::IntroPlaneOuter => Source::Png(icon_bytes!("intro_plane_outer")),
-            Icon::IntroPlaneTop => Source::Png(icon_bytes!("intro_plane_top")),
-            other => Source::Png(other.files()),
-        }
-    }
+mod table;
+pub use table::Icon;
 
-    fn files(self) -> [&'static [u8]; 3] {
-        match self {
-            Icon::DialogsMenu => icon_bytes!("dialogs__dialogs_menu"),
-            Icon::DialogsPinned => icon_bytes!("dialogs__dialogs_pinned"),
-            Icon::NightMode => icon_bytes!("menu__night_mode"),
-            Icon::Send => icon_bytes!("chat__input_send"),
-            Icon::DownArrow | Icon::UpArrow => icon_bytes!("history_down_arrow"),
-            Icon::DownCircle => icon_bytes!("history_down_circle"),
-            Icon::DownShadow => icon_bytes!("history_down_shadow"),
-            Icon::ChatGroup => icon_bytes!("dialogs__dialogs_chat"),
-            Icon::ChatForum => icon_bytes!("dialogs__dialogs_forum"),
-            Icon::ChatChannel => icon_bytes!("dialogs__dialogs_channel"),
-            Icon::ChatBot => icon_bytes!("dialogs__dialogs_bot"),
-            Icon::DialogsSent => icon_bytes!("dialogs__dialogs_sent"),
-            Icon::DialogsReceived => icon_bytes!("dialogs__dialogs_received"),
-            Icon::HistorySent => icon_bytes!("history_sent"),
-            Icon::HistorySending => icon_bytes!("dialogs__dialogs_sending"),
-            Icon::HistoryReceived => icon_bytes!("history_received"),
-            Icon::GoToOriginal => icon_bytes!("filled_go_to_message"),
-            Icon::FastShare => icon_bytes!("fast_share"),
-            Icon::FastComments => icon_bytes!("fast_comments"),
-            Icon::HistoryViews => icon_bytes!("history_views"),
-            Icon::HistoryComments => icon_bytes!("history_comments"),
-            Icon::HistoryCommentsOpen => icon_bytes!("history_comments_open"),
-            Icon::MenuChatDiscuss => icon_bytes!("menu__chat_discuss"),
-            Icon::ArchiveUserpic => icon_bytes!("archive_userpic"),
-            Icon::ProxyOff => icon_bytes!("proxy_off"),
-            Icon::PlayerCheck => icon_bytes!("player__player_check"),
-            Icon::InputReply => icon_bytes!("chat__input_reply_settings"),
-            Icon::InputReplyQuote => icon_bytes!("chat__input_reply_quote"),
-            Icon::InputEdit => icon_bytes!("chat__input_edit"),
-            Icon::InputForward => icon_bytes!("chat__input_forward"),
-            Icon::InputSave => icon_bytes!("chat__input_save"),
-            Icon::BoxButtonClose => icon_bytes!("box_button_close"),
-            Icon::MenuInfo => icon_bytes!("menu__info"),
-            Icon::MenuReport => icon_bytes!("menu__report"),
-            Icon::MenuColors => icon_bytes!("menu__colors"),
-            Icon::MenuExport => icon_bytes!("menu__export"),
-            Icon::MenuClear => icon_bytes!("menu__clear"),
-            Icon::MenuBoosts => icon_bytes!("menu__boosts"),
-            Icon::MenuCreatePoll => icon_bytes!("menu__create_poll"),
-            Icon::MenuMute => icon_bytes!("menu__mute"),
-            Icon::MenuMuteFor => icon_bytes!("menu__mute_for"),
-            Icon::MenuSoundOff => icon_bytes!("menu__sound_disable"),
-            Icon::MenuSoundSelect => icon_bytes!("menu__sound_select"),
-            Icon::MenuSpoiler => icon_bytes!("menu__spoiler_on"),
-            Icon::Back => icon_bytes!("info__info_back"),
-            Icon::SlideShadow => icon_bytes!("slide_shadow"),
-            Icon::MiniQuote | Icon::MiniQuoteFlipped => icon_bytes!("chat__mini_quote"),
-            Icon::MiniCopy => icon_bytes!("chat__mini_copy"),
-            Icon::MenuReply => icon_bytes!("menu__reply"),
-            Icon::MenuEdit => icon_bytes!("menu__edit"),
-            Icon::MenuPin => icon_bytes!("menu__pin"),
-            Icon::MenuCopy => icon_bytes!("menu__copy"),
-            Icon::MenuForward => icon_bytes!("menu__forward"),
-            Icon::MenuDelete => icon_bytes!("menu__delete"),
-            Icon::MenuSelect => icon_bytes!("menu__select"),
-            Icon::MenuInvite => icon_bytes!("menu__invite"),
-            Icon::MenuCalendar => icon_bytes!("menu__calendar"),
-            Icon::DialogsCalendar => icon_bytes!("dialogs__dialogs_calendar"),
-            Icon::DialogsSearchFrom => icon_bytes!("dialogs__dialogs_search_from"),
-            Icon::DialogsCancelSearch => icon_bytes!("dialogs__dialogs_cancel_search"),
-            Icon::MenuChats => icon_bytes!("menu__chats"),
-            Icon::CalendarDown | Icon::CalendarUp => icon_bytes!("calendar_down"),
-            Icon::MenuPayment => icon_bytes!("payments__payment_card"),
-            Icon::MenuEdited => icon_bytes!("menu__edited_status"),
-            Icon::MenuForwarded => icon_bytes!("menu__forwarded_status"),
-            Icon::MenuNotifications => icon_bytes!("menu__info_notifications"),
-            Icon::MenuSubmenuArrow => icon_bytes!("menu__submenu_arrow"),
-            _ => unreachable!("icons with their own source"),
-        }
+/// A level of a rating.
+fn level_file(level: u8) -> &'static [u8] {
+    match level {
+        1 => svg_file!("levels__level1_inner"),
+        2 => svg_file!("levels__level2_inner"),
+        3 => svg_file!("levels__level3_inner"),
+        4 => svg_file!("levels__level4_inner"),
+        5 => svg_file!("levels__level5_inner"),
+        6 => svg_file!("levels__level6_inner"),
+        7 => svg_file!("levels__level7_inner"),
+        8 => svg_file!("levels__level8_inner"),
+        9 => svg_file!("levels__level9_inner"),
+        10 => svg_file!("levels__level10_inner"),
+        11 => svg_file!("levels__level20_inner"),
+        12 => svg_file!("levels__level30_inner"),
+        13 => svg_file!("levels__level40_inner"),
+        14 => svg_file!("levels__level50_inner"),
+        15 => svg_file!("levels__level60_inner"),
+        16 => svg_file!("levels__level70_inner"),
+        17 => svg_file!("levels__level80_inner"),
+        _ => svg_file!("levels__level90_inner"),
     }
 }
 

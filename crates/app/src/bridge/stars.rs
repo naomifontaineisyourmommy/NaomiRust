@@ -29,6 +29,8 @@ pub enum Request {
     },
     /// People to give Stars to.
     Frequent,
+    /// Mini apps Stars are spent in ("See Examples").
+    Examples,
     Programs {
         sort: Sort,
         offset: Option<String>,
@@ -57,6 +59,7 @@ pub enum Got {
     Packages(Option<PeerKey>, Vec<Package>),
     Stats(Option<Stats>),
     Frequent(Vec<PeerRow>, Vec<PeerRow>),
+    Examples(Vec<PeerRow>),
     Programs(Sort, bool, Option<Programs>),
     Joined(Vec<Joined>, Vec<PeerRow>),
     Recipients(Vec<PeerRow>),
@@ -84,6 +87,7 @@ pub enum Answer {
     Stats(Option<Box<Stats>>),
     /// Those written to most and all the contacts.
     Frequent(Vec<DialogItem>, Vec<DialogItem>),
+    Examples(Vec<DialogItem>),
     Programs {
         sort: Sort,
         more: bool,
@@ -150,6 +154,11 @@ pub fn run(
                     rows.filter(may_get).collect()
                 };
                 Got::Frequent(fit(or_log("frequent", top)), fit(or_log("contacts", all)))
+            }
+            Request::Examples => {
+                // Only the first page, as in the original.
+                let found = tdr_data::search::popular_apps(&client, String::new()).await;
+                Got::Examples(or_log("examples", found).unwrap_or_default().0)
             }
             Request::Programs { sort, offset } => {
                 let from = offset.clone().unwrap_or_default();
@@ -234,6 +243,20 @@ pub fn answers(got: Got, mut know: impl FnMut(Vec<PeerRow>) -> Vec<DialogItem>) 
             let (top, mut contacts) = (know(top), know(contacts));
             contacts.sort_by_cached_key(|d| d.name.to_lowercase());
             vec![Answer::Frequent(top, contacts)]
+        }
+        Got::Examples(rows) => {
+            let names: Vec<_> = (rows.iter())
+                .filter(|r| describe::peer_info(r).active_users.is_none_or(|n| n <= 0))
+                .filter_map(|r| Some((r.key, describe::username(r)?)))
+                .collect();
+            let mut list = know(rows);
+            // A bot without known users is told by its username.
+            for d in &mut list {
+                if let Some((_, name)) = names.iter().find(|(key, _)| *key == d.peer) {
+                    d.status = format!("@{name}");
+                }
+            }
+            vec![Answer::Examples(list)]
         }
         Got::Programs(sort, more, found) => {
             let found = found.unwrap_or_default();
@@ -517,6 +540,24 @@ pub(super) fn demo(request: Request, chats: &[DialogItem], tx: &mpsc::UnboundedS
             send(Answer::Frequent(
                 people.iter().take(3).cloned().collect(),
                 people,
+            ));
+        }
+        Request::Examples => {
+            let list = (0..).zip(bots().cycle().take(bots().count() * 12));
+            send(Answer::Examples(
+                list.map(|(i, d)| DialogItem {
+                    status: if i % 5 == 3 {
+                        "@demo_bot".into()
+                    } else {
+                        crate::present::count_text(
+                            12_000 + i * 7_313,
+                            "monthly user",
+                            "monthly users",
+                        )
+                    },
+                    ..d.clone()
+                })
+                .collect(),
             ));
         }
         Request::Programs { sort, .. } => {

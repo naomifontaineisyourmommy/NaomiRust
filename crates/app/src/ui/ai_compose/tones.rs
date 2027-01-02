@@ -11,6 +11,7 @@
 use super::*;
 use crate::popup_menu::{Entry, MenuAction, PopupMenu};
 use crate::toast::Toast;
+use crate::ui::AiLayer;
 use gpui::{Keystroke, Modifiers, Pixels, Point};
 use tdr_data::ai_compose::{Example, ToneRef};
 
@@ -251,14 +252,14 @@ impl MainView {
                 entries.push(Entry::action(
                     "Set apply hotkey…",
                     Icon::MenuShortcut,
-                    MenuAction::AiSetHotkey,
+                    MenuAction::Ai(ToneAct::SetHotkey),
                 ));
             } else {
                 let bound = crate::device_settings::pref(APPLY_SLUG_PREF) == tone.slug;
                 entries.push(Entry::checked(
                     &format!("Apply with {keys}"),
                     Icon::MenuShortcut,
-                    MenuAction::AiBindTone(tone.slug.clone()),
+                    MenuAction::Ai(ToneAct::Bind(tone.slug.clone())),
                     bound,
                 ));
             }
@@ -267,7 +268,7 @@ impl MainView {
             entries.push(Entry::action(
                 "Edit Style",
                 Icon::MenuEdit,
-                MenuAction::AiEditTone(key.clone()),
+                MenuAction::Ai(ToneAct::Edit(key.clone())),
             ));
         }
         entries.push(Entry::action(
@@ -282,7 +283,7 @@ impl MainView {
                 "Remove Style"
             },
             Icon::MenuDelete,
-            MenuAction::AiDeleteTone(key),
+            MenuAction::Ai(ToneAct::Delete(key)),
         ));
         self.open_popup(PopupMenu::new(entries, true, at));
     }
@@ -310,13 +311,13 @@ impl MainView {
             return;
         };
         self.ai.boxes.deleting = Some((tone, false));
-        self.layers.show_layer(LayerBox::AiDeleteTone);
+        self.layers.show_layer(LayerBox::Ai(AiLayer::DeleteTone));
     }
 
     /// "Delete Style" in "Edit Style".
     pub(super) fn ai_ask_delete_tone(&mut self, tone: Tone) {
         self.ai.boxes.deleting = Some((tone, false));
-        self.layers.show_layer(LayerBox::AiDeleteTone);
+        self.layers.show_layer(LayerBox::Ai(AiLayer::DeleteTone));
     }
 
     /// `ConfirmDeleteAiTone`: "Delete Style" (ours, for everyone) or
@@ -430,7 +431,7 @@ impl MainView {
         match result {
             Ok(tone) => {
                 if self.ai.new_style.take().is_some()
-                    && self.layers.current() == Some(LayerBox::AiNewStyle)
+                    && self.layers.current() == Some(LayerBox::Ai(AiLayer::NewStyle))
                 {
                     self.layers.hide_layer();
                 }
@@ -469,7 +470,7 @@ impl MainView {
     /// "Set apply hotkey…": the box records the keys at once.
     pub(in crate::ui) fn ai_open_hotkey(&mut self) {
         self.ai.boxes.recording = true;
-        self.layers.show_layer(LayerBox::AiHotkey);
+        self.layers.show_layer(LayerBox::Ai(AiLayer::Hotkey));
     }
 
     /// Keys before anything else sees them: the hotkey box records them,
@@ -481,7 +482,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> bool {
         let Keystroke { modifiers, key, .. } = &e.keystroke;
-        if self.layers.current() == Some(LayerBox::AiHotkey) {
+        if self.layers.current() == Some(LayerBox::Ai(AiLayer::Hotkey)) {
             if !self.ai.boxes.recording {
                 return false;
             }
@@ -756,7 +757,7 @@ impl MainView {
                 if preview.example.is_none() {
                     self.ai_another_example();
                 }
-                self.layers.show_layer(LayerBox::AiPreviewTone);
+                self.layers.show_layer(LayerBox::Ai(AiLayer::PreviewTone));
             }
             Ok(None) => {
                 self.ai.boxes.preview = None;
@@ -843,7 +844,7 @@ impl MainView {
     ) {
         match result {
             Ok(tone) => {
-                if self.layers.current() == Some(LayerBox::AiPreviewTone) {
+                if self.layers.current() == Some(LayerBox::Ai(AiLayer::PreviewTone)) {
                     self.layers.close_box();
                 }
                 self.ai.boxes.preview = None;
@@ -1037,7 +1038,7 @@ impl MainView {
                     cx,
                     move |this, _| {
                         this.ai.boxes.deleting = Some((mine.clone(), true));
-                        this.layers.show_layer(LayerBox::AiDeleteTone);
+                        this.layers.show_layer(LayerBox::Ai(AiLayer::DeleteTone));
                     },
                 )
             }
@@ -1390,6 +1391,33 @@ impl MainView {
         self.ai.boxes.deleting = None;
         self.ai.boxes.recording = false;
         self.ai.boxes.preview = None;
+    }
+}
+
+/// A writing style's menu.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ToneAct {
+    /// A style's menu (`ai_compose::tones`): "Set apply hotkey…", "Apply
+    /// with {keys}" (its slug), "Edit Style" and delete / remove (its key).
+    SetHotkey,
+    Bind(String),
+    Edit(String),
+    Delete(String),
+}
+
+impl MainView {
+    pub(in crate::ui) fn tone_act(
+        &mut self,
+        act: ToneAct,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match act {
+            ToneAct::SetHotkey => self.ai_open_hotkey(),
+            ToneAct::Bind(slug) => self.ai_toggle_bind(&slug),
+            ToneAct::Edit(key) => self.open_edit_style(&key, cx),
+            ToneAct::Delete(key) => self.ai_ask_delete(&key),
+        }
     }
 }
 

@@ -1019,10 +1019,33 @@ pub(super) fn demo(
                 }));
             }
             if matches!(item.kind, ChatKind::Channel | ChatKind::Bot) {
-                let like = all().filter(|d| d.kind == item.kind && d.peer != item.peer);
+                let mut like: Vec<DialogItem> = all()
+                    .filter(|d| d.kind == item.kind && d.peer != item.peer)
+                    .cloned()
+                    .collect();
+                if like.is_empty() {
+                    // The only bot of the demo: made-up ones like it.
+                    let names = [
+                        "Weather",
+                        "Recipes",
+                        "Reminders",
+                        "Quizzes",
+                        "Maps",
+                        "Radio",
+                    ];
+                    like = (1..)
+                        .zip(names)
+                        .map(|(i, name)| DialogItem {
+                            peer: PeerKey::user(7_000_000 + i),
+                            name: format!("{name} Help"),
+                            initials: super::initials(name),
+                            ..item.clone()
+                        })
+                        .collect();
+                }
                 let _ = tx.send(Update::Profile(Answer::Similar {
                     peer: key.peer,
-                    list: like.cloned().collect(),
+                    list: like,
                     total: 24,
                 }));
             }

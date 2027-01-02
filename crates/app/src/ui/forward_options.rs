@@ -4,6 +4,7 @@
 //! doesn't take (`GetErrorForSending`), and the "Forward Messages" box
 //! (`EditDraftOptions`'s forward section).
 
+use crate::ui::MessageLayer;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use gpui::{
@@ -426,7 +427,8 @@ impl MainView {
             scroll: gpui::ScrollHandle::new(),
         });
         self.refresh_forward_preview(cx);
-        self.layers.show_layer(LayerBox::ForwardOptions);
+        self.layers
+            .show_layer(LayerBox::Message(MessageLayer::ForwardOptions));
         cx.notify();
     }
 

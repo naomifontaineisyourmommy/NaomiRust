@@ -31,7 +31,7 @@ use crate::rich_text::{Kind, TextColors, TextEntity};
 use crate::scale::{self, lg, px};
 use crate::text_input::{Submit, Tag, TagSpan, TextInput};
 
-mod tones;
+pub(super) mod tones;
 
 /// `boxWideWidth`; the title (`boxTitlePosition`, `boxTitleHeight`).
 const BOX_WIDTH: f32 = 364.;
@@ -602,7 +602,7 @@ impl MainView {
             body_scroll: gpui::ScrollHandle::new(),
             loading_since: Instant::now(),
         });
-        self.layers.show_layer(LayerBox::AiCompose);
+        self.layers.show_layer(LayerBox::Ai(AiLayer::Compose));
         self.ai_request(cx);
         cx.notify();
     }
@@ -2190,7 +2190,7 @@ impl MainView {
             styles_scroll: gpui::ScrollHandle::new(),
             focus_pending: true,
         });
-        self.layers.show_layer(LayerBox::AiLanguage);
+        self.layers.show_layer(LayerBox::Ai(AiLayer::Language));
         cx.notify();
     }
 
@@ -2466,7 +2466,7 @@ impl MainView {
             focus_pending: true,
             icons_scroll: gpui::ScrollHandle::new(),
         });
-        self.layers.show_layer(LayerBox::AiNewStyle);
+        self.layers.show_layer(LayerBox::Ai(AiLayer::NewStyle));
         cx.notify();
     }
 
@@ -2519,7 +2519,7 @@ impl MainView {
         match result {
             Ok(tone) => {
                 if self.ai.new_style.take().is_some()
-                    && self.layers.current() == Some(LayerBox::AiNewStyle)
+                    && self.layers.current() == Some(LayerBox::Ai(AiLayer::NewStyle))
                 {
                     self.layers.hide_layer();
                 }
@@ -2632,7 +2632,7 @@ impl MainView {
             .child(div().size(px(ICON_INNER)).child(preview))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.ensure_emoji_sets();
-                this.layers.show_layer(LayerBox::AiToneIcon);
+                this.layers.show_layer(LayerBox::Ai(AiLayer::ToneIcon));
                 cx.notify();
             }));
         let check = self.ai_round_check(
@@ -2849,7 +2849,7 @@ impl MainView {
                                 if let Some(s) = &mut this.ai.new_style {
                                     s.emoji = id;
                                 }
-                                this.layers.show_layer(LayerBox::AiNewStyle);
+                                this.layers.show_layer(LayerBox::Ai(AiLayer::NewStyle));
                                 cx.notify();
                             })),
                     );
@@ -2891,7 +2891,7 @@ impl MainView {
             window,
             cx,
             |this, _, _| {
-                this.layers.show_layer(LayerBox::AiNewStyle);
+                this.layers.show_layer(LayerBox::Ai(AiLayer::NewStyle));
             },
         );
         self.box_frame(BOX_WIDTH, body, vec![cancel])
@@ -2901,7 +2901,7 @@ impl MainView {
     // ----- Cocoon -----
 
     fn open_cocoon(&mut self) {
-        self.layers.show_layer(LayerBox::Cocoon);
+        self.layers.show_layer(LayerBox::Ai(AiLayer::Cocoon));
     }
 
     /// `AboutCocoonBox`: the cover (the egg in its particles on the night
@@ -3266,14 +3266,14 @@ impl MainView {
             matches!(
                 b,
                 Some(
-                    LayerBox::AiCompose
-                        | LayerBox::AiLanguage
-                        | LayerBox::AiNewStyle
-                        | LayerBox::AiToneIcon
-                        | LayerBox::Cocoon
-                        | LayerBox::AiDeleteTone
-                        | LayerBox::AiHotkey
-                        | LayerBox::AiPreviewTone
+                    LayerBox::Ai(AiLayer::Compose)
+                        | LayerBox::Ai(AiLayer::Language)
+                        | LayerBox::Ai(AiLayer::NewStyle)
+                        | LayerBox::Ai(AiLayer::ToneIcon)
+                        | LayerBox::Ai(AiLayer::Cocoon)
+                        | LayerBox::Ai(AiLayer::DeleteTone)
+                        | LayerBox::Ai(AiLayer::Hotkey)
+                        | LayerBox::Ai(AiLayer::PreviewTone)
                 )
             )
         };
@@ -3422,6 +3422,60 @@ fn paint_spinner(bounds: Bounds<gpui::Pixels>, time: f32, color: Hsla, window: &
         gpui::Rgba::from(color),
         window,
     );
+}
+
+/// The AI Editor and the boxes over it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AiLayer {
+    /// The AI Editor (`ComposeAiBox`, `ui/ai_compose.rs`).
+    Compose,
+    /// Its language list (`ChooseLanguageBox`), over the AI Editor.
+    Language,
+    /// "New Style" (`CreateAiToneBox`), over the AI Editor.
+    NewStyle,
+    /// "Style Icon" (`ChooseToneIconBox`), over "New Style".
+    ToneIcon,
+    /// "Cocoon" (`AboutCocoonBox`), over the AI Editor.
+    Cocoon,
+    /// "Delete Style" / "Remove Style" (`ConfirmDeleteAiTone`).
+    DeleteTone,
+    /// The apply hotkey's recorder (ours: tdesktop opens Shortcuts).
+    Hotkey,
+    /// A style by its link (`PreviewAiToneBox`).
+    PreviewTone,
+}
+
+impl AiLayer {
+    /// The box it stands over.
+    pub(in crate::ui) fn under(self, layers: &crate::ui::layers::Layers) -> Option<LayerBox> {
+        match self {
+            Self::Language | Self::NewStyle | Self::Cocoon | Self::DeleteTone | Self::Hotkey => {
+                layers.ai_editor_open.then_some(LayerBox::Ai(Self::Compose))
+            }
+            Self::ToneIcon => Some(LayerBox::Ai(Self::NewStyle)),
+            Self::Compose | Self::PreviewTone => None,
+        }
+    }
+}
+
+impl MainView {
+    pub(in crate::ui) fn render_ai_layer(
+        &mut self,
+        layer: AiLayer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match layer {
+            AiLayer::Compose => self.render_ai_editor(window, cx),
+            AiLayer::Language => self.render_ai_language(window, cx),
+            AiLayer::NewStyle => self.render_ai_new_style(window, cx),
+            AiLayer::ToneIcon => self.render_ai_tone_icon(window, cx),
+            AiLayer::Cocoon => self.render_cocoon(window, cx),
+            AiLayer::DeleteTone => self.render_ai_delete_tone(window, cx),
+            AiLayer::Hotkey => self.render_ai_hotkey(window, cx),
+            AiLayer::PreviewTone => self.render_ai_preview_tone(window, cx),
+        }
+    }
 }
 
 #[cfg(test)]

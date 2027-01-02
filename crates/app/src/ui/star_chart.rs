@@ -31,8 +31,8 @@ const HANDLE: f32 = 10.;
 const HANDLE_RADIUS: f32 = 6.;
 const SMALL: f32 = 10.;
 const LEVELS: usize = 5;
-/// `kMinimumZoom`: as many days at least.
-const LEAST_DAYS: f32 = 5.;
+/// `statisticsChartFooterBetweenSide`: between the handles at least.
+const BETWEEN: f32 = 5.;
 const ZOOM_DAYS: usize = 7;
 const MAX_MS: f32 = 200.;
 
@@ -97,8 +97,9 @@ impl Chart {
         (self.from, self.till) = (first as f32 / of, (last + 1).min(count.max(1)) as f32 / of);
     }
 
-    fn least(&self) -> f32 {
-        (LEAST_DAYS / self.days.len().max(1) as f32).min(1.)
+    /// How far the handles go: the part shown is between them (`xPercentageLimits`).
+    fn between(&self) -> f32 {
+        (f32::from(self.foot.get().size.width) - 2. * lg(HANDLE)).max(1.)
     }
 
     /// The days that are (even partly) on the chart.
@@ -129,12 +130,12 @@ impl Chart {
         let Some((grip, start, from, till)) = self.drag else {
             return;
         };
-        let width = f32::from(self.foot.get().size.width).max(1.);
+        let width = self.between();
         let by = (x - start) / width;
-        let least = self.least();
+        let least = (lg(BETWEEN) / width).min(1.);
         match grip {
-            Grip::Left => self.from = (from + by).clamp(0., till - least),
-            Grip::Right => self.till = (till + by).clamp(from + least, 1.),
+            Grip::Left => self.from = (from + by).clamp(0., (till - least).max(0.)),
+            Grip::Right => self.till = (till + by).clamp((from + least).min(1.), 1.),
             Grip::Middle => {
                 let by = by.clamp(-from, 1. - till);
                 (self.from, self.till) = (from + by, till + by);
@@ -198,6 +199,10 @@ impl MainView {
                     .child(text),
             );
         };
+        let withdraw = [
+            Run::new("You can withdraw from 10 Stars using Fragment. "),
+            self.url_link("Learn more \u{203a}", super::stars::TERMS, cx),
+        ];
         let about = Run::new(
             "Stars from your total balance can be used for ads or withdrawn as rewards 21 days \
              after they are earned.",
@@ -229,7 +234,8 @@ impl MainView {
                     .gap(px(6.))
                     .text_size(big.size)
                     .line_height(big.line_height())
-                    .text_color(c(p.window_fg))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(p.window_bold_fg))
                     .child(self.star_sign(28., window))
                     .child(stats.available.text()),
             )
@@ -245,6 +251,8 @@ impl MainView {
                         d.child(to_usd(stats.available.value(), stats.rate, 3))
                     }),
             )
+            .child(self.divider_runs("stats-withdraw", &withdraw, width, window))
+            .child(skip())
     }
 
     /// `addOverview`.
@@ -302,11 +310,12 @@ impl MainView {
         let (title, dates, small) = (scale::font(14.), scale::font(12.), scale::font(SMALL));
         let shown = chart.shown();
         let (first, last) = (chart.days[shown.start], chart.days[shown.end - 1]);
-        let period = format!(
-            "{} \u{2014} {}",
-            day(first, "%-d %b %Y"),
-            day(last, "%-d %b %Y")
-        );
+        let (first, last) = (day(first, "%-d %b %Y"), day(last, "%-d %b %Y"));
+        let period = if first == last {
+            first
+        } else {
+            format!("{first} \u{2014} {last}")
+        };
         let header = div()
             .h(px(HEADER))
             .flex()
@@ -420,22 +429,29 @@ impl MainView {
         let step = own / ((till - from) * count);
         let label_w = text_width(window, "30 May", SMALL, FontWeight::NORMAL) + lg(24.);
         let every = ((label_w / step).ceil() as usize).max(2);
-        let days: Vec<_> = (shown.clone())
-            .filter(|i| i % every == every / 2)
-            .filter_map(|i| {
-                let text = day(chart.days[i], "%-d %b");
-                let w = text_width(window, &text, SMALL, FontWeight::NORMAL);
-                let x = (i as f32 + 0.5 - from * count) * step - w / 2.;
-                (x >= 0. && x + w <= own).then(|| {
-                    div()
-                        .absolute()
-                        .left(gpui::px(x))
-                        .top(px(6.))
-                        .whitespace_nowrap()
-                        .child(text)
-                })
+        let caption = |i: usize, forced: bool| {
+            let text = day(chart.days[i], "%-d %b");
+            let w = text_width(window, &text, SMALL, FontWeight::NORMAL);
+            let x = (i as f32 + 0.5 - from * count) * step - w / 2.;
+            let fits = x >= 0. && x + w <= own;
+            (fits || forced).then(|| {
+                div()
+                    .absolute()
+                    .left(gpui::px(x.clamp(0., (own - w).max(0.))))
+                    .top(px(6.))
+                    .whitespace_nowrap()
+                    .child(text)
             })
+        };
+        let mut days: Vec<_> = (shown.clone())
+            .filter(|i| i % every == every / 2)
+            .filter_map(|i| caption(i, false))
             .collect();
+        // A piece of a day or two still says which ones they are.
+        if days.is_empty() {
+            let middle = ((from + till) / 2. * count) as usize;
+            days.extend(caption(middle.min(chart.days.len() - 1), true));
+        }
         let details = selected.filter(|i| shown.contains(i)).map(|i| {
             let value = chart.values[i];
             let x = (i as f32 + 0.5 - from * count) * step;
@@ -607,8 +623,10 @@ impl MainView {
         .top_0()
         .left_0()
         .size_full();
-        let (left, right) = ((from * own).round(), (till * own).round());
         let handle = lg(HANDLE);
+        let between = own - 2. * handle;
+        let left = (from * between).round();
+        let right = (till * between).round() + 2. * handle;
         let shade = |x: f32, w: f32| {
             div()
                 .absolute()
@@ -672,16 +690,18 @@ impl MainView {
                     let chart = &mut this.stars.chart;
                     let x = f32::from(e.position.x);
                     let at = x - f32::from(chart.foot.get().origin.x);
-                    let width = f32::from(chart.foot.get().size.width).max(1.);
-                    let (left, right) = (chart.from * width, chart.till * width);
+                    let width = chart.between();
+                    let (left, right) = (chart.from * width, chart.till * width + 2. * handle);
                     // A handle is easier to take than it is wide.
                     let reach = lg(6.);
                     if at < left - reach || at > right + reach {
                         let half = (chart.till - chart.from) / 2.;
-                        let middle = (at / width).clamp(half, (1. - half).max(half));
+                        let middle = (at - handle) / width;
+                        let middle = middle.clamp(half, (1. - half).max(half));
                         (chart.from, chart.till) = (middle - half, middle + half);
                         chart.retop();
                     }
+                    let (left, right) = (chart.from * width, chart.till * width + 2. * handle);
                     let grip = if (at - left).abs() < handle + reach && at < (left + right) / 2. {
                         Grip::Left
                     } else if (right - at).abs() < handle + reach {
@@ -733,18 +753,19 @@ mod tests {
     }
 
     #[test]
-    fn a_handle_leaves_some_days() {
+    fn handles_come_close_but_do_not_meet() {
         let mut c = chart(30, "");
         c.foot.set(Bounds {
             origin: gpui::point(gpui::px(0.), gpui::px(0.)),
             size: gpui::size(gpui::px(300.), gpui::px(40.)),
         });
         c.drag = Some((Grip::Left, 230., c.from, c.till));
-        c.pull(295.);
-        assert_eq!(c.shown().len(), 5);
+        c.pull(900.);
+        assert_eq!(c.shown(), 29..30);
+        assert!(((c.till - c.from) * c.between() - lg(BETWEEN)).abs() < 0.01);
         c.drag = Some((Grip::Middle, 280., c.from, c.till));
         c.pull(-500.);
-        assert_eq!(c.shown(), 0..5);
+        assert_eq!(c.shown(), 0..1);
     }
 
     #[test]

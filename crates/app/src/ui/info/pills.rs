@@ -1,6 +1,7 @@
 //! The row under a header's buttons (`Info::Profile::PillsRow`): the song of the
 //! profile and the balance of its wallet.
 
+use crate::ui::ProfileLayer;
 use std::sync::Arc;
 
 use gpui::{
@@ -289,7 +290,8 @@ impl MainView {
                 .child(stands)
                 .child(content)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.layers.show_layer(LayerBox::WalletCard(peer));
+                    this.layers
+                        .show_layer(LayerBox::Profile(ProfileLayer::WalletCard(peer)));
                     cx.notify();
                 }))
         });

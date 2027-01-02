@@ -32,7 +32,7 @@ use crate::present;
 use crate::scale::{self, lg, px};
 use crate::text_input::TextInput;
 
-const TERMS: &str = "https://telegram.org/tos/stars";
+pub(super) const TERMS: &str = "https://telegram.org/tos/stars";
 const NOT_YET: &str = "Buying Stars is not supported yet.";
 const SKIP: f32 = 6.;
 // creditsHistoryEntriesList.item.
@@ -96,6 +96,8 @@ pub(super) struct StarsUi {
     package_for: Option<PeerKey>,
     all_packages: bool,
     friends: Option<Friends>,
+    /// "See Examples": mini apps to spend Stars in.
+    pub(super) examples: Option<Vec<DialogItem>>,
     entry: Option<Entry>,
     subscription: Option<Subscription>,
     pub(super) stats: Option<Box<Stats>>,
@@ -252,6 +254,10 @@ impl MainView {
                         |list: Vec<DialogItem>| list.into_iter().filter(|d| !d.is_saved).collect();
                     friends.list = Some((others(top), others(contacts)));
                 }
+            }
+            Answer::Examples(list) => {
+                list.iter().for_each(|d| self.know_chat(d));
+                self.stars.examples = Some(list);
             }
             other => self.star_ref_answered(other),
         }
@@ -756,6 +762,13 @@ impl MainView {
         Some(item.name.clone())
     }
 
+    fn short_name(&self, item: &DialogItem) -> String {
+        item.extra
+            .first_name
+            .clone()
+            .unwrap_or_else(|| item.name.clone())
+    }
+
     /// `PaintUserpicCallback` of a row of the history.
     fn entry_userpic(&self, e: &Entry, size: f32, window: &Window, cx: &gpui::App) -> AnyElement {
         let p = self.palette();
@@ -1025,7 +1038,8 @@ impl MainView {
                 cx,
                 move |this, _, _| {
                     this.stars.subscription = Some(clicked.clone());
-                    this.layers.show_layer(LayerBox::StarSubscription);
+                    this.layers
+                        .show_layer(LayerBox::Stars(StarsLayer::Subscription));
                 },
             )
             .child(
@@ -1128,13 +1142,16 @@ impl MainView {
     /// "Top Up Balance", or Stars as a gift for somebody.
     pub(super) fn open_packages(&mut self, gift: Option<PeerKey>) {
         self.stars.package_for = gift;
-        self.layers.packages_from_friends = self.layers.layer_shown(LayerBox::StarFriends);
+        self.layers.packages_from_friends = self
+            .layers
+            .layer_shown(LayerBox::Stars(StarsLayer::Friends));
         self.stars.all_packages = false;
         self.layers.community_scroll = Default::default();
         if !self.stars.packages.contains_key(&gift) {
             self.ask_stars(Request::Packages(gift));
         }
-        self.layers.show_layer(LayerBox::StarPackages);
+        self.layers
+            .show_layer(LayerBox::Stars(StarsLayer::Packages));
     }
 
     /// Stars one behind another (`GenerateStars`).
@@ -1288,11 +1305,9 @@ impl MainView {
                 let side = lg(GIFT_PHOTO);
                 let about = [
                     Run::new("With Stars, "),
-                    Run::new(item.name.clone()).bold(),
+                    Run::new(self.short_name(item)).bold(),
                     Run::new(" will be able to unlock content and services on Telegram.\n"),
-                    self.word_link("See Examples \u{203a}", cx, |this, _, _| {
-                        this.show_toast("This is not available yet.", None)
-                    }),
+                    self.examples_link(cx),
                 ];
                 let lines = Lines {
                     size: TEXT,
@@ -1388,7 +1403,7 @@ impl MainView {
         });
         self.layers.community_scroll = Default::default();
         self.ask_stars(Request::Frequent);
-        self.layers.show_layer(LayerBox::StarFriends);
+        self.layers.show_layer(LayerBox::Stars(StarsLayer::Friends));
     }
 
     pub(super) fn render_star_friends(
@@ -1536,7 +1551,7 @@ impl MainView {
         self.stars.entry = Some(entry);
         self.layers.community_scroll = Default::default();
         self.gift_cards.restart();
-        self.layers.show_layer(LayerBox::StarEntry);
+        self.layers.show_layer(LayerBox::Stars(StarsLayer::Entry));
     }
 
     /// An id of a transaction: a click copies it.
@@ -1849,11 +1864,6 @@ impl MainView {
         if !e.description.is_empty() && e.gift.is_none() {
             out.push(vec![Run::new(e.description.clone())]);
         }
-        let examples = |this: &Self, cx: &mut Context<Self>| {
-            this.word_link("See Examples \u{203a}", cx, |this, _, _| {
-                this.show_toast("This is not available yet.", None)
-            })
-        };
         if e.converted() && !e.resale {
             let stars = match e.amount.whole {
                 1 => "1 Star".into(),
@@ -1873,14 +1883,14 @@ impl MainView {
             if e.incoming {
                 out.push(vec![
                     Run::new("Use Stars to unlock content and services on Telegram. "),
-                    examples(self, cx),
+                    self.examples_link(cx),
                 ]);
-            } else if let Some(name) = self.entry_peer(e, cx) {
+            } else if let Some(item) = e.peer().and_then(|p| self.person_item(p, cx)) {
                 out.push(vec![
                     Run::new("With Stars, "),
-                    Run::new(name).bold(),
+                    Run::new(self.short_name(&item)).bold(),
                     Run::new(" will be able to unlock content and services on Telegram.\n"),
-                    examples(self, cx),
+                    self.examples_link(cx),
                 ]);
             }
         }
@@ -2352,5 +2362,55 @@ impl MainView {
                 cx.notify();
             }))
             .into_any_element()
+    }
+}
+
+/// The boxes of Telegram Stars.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StarsLayer {
+    /// Stars given or received (`GiftedCreditsBox`).
+    Gifted,
+    /// A transaction of Stars, a subscription, the packages and the friends to give
+    /// them to (`ui/stars.rs`).
+    Entry,
+    Subscription,
+    Packages,
+    Friends,
+    /// "See Examples": mini apps, and how they are chosen (`ui/star_examples.rs`).
+    Examples,
+    TopApps,
+}
+
+impl StarsLayer {
+    /// The box it stands over.
+    pub(in crate::ui) fn under(self, layers: &mut crate::ui::layers::Layers) -> Option<LayerBox> {
+        match self {
+            Self::Packages if layers.packages_from_friends => {
+                layers.packages_from_friends = false;
+                Some(LayerBox::Stars(Self::Friends))
+            }
+            Self::TopApps => Some(LayerBox::Stars(Self::Examples)),
+            Self::Examples => layers.under_examples.take(),
+            _ => None,
+        }
+    }
+}
+
+impl MainView {
+    pub(in crate::ui) fn render_stars_layer(
+        &mut self,
+        layer: StarsLayer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match layer {
+            StarsLayer::Gifted => self.render_gifted_stars(window, cx),
+            StarsLayer::Entry => self.render_star_entry(window, cx),
+            StarsLayer::Subscription => self.render_star_subscription(window, cx),
+            StarsLayer::Packages => self.render_star_packages(window, cx),
+            StarsLayer::Friends => self.render_star_friends(window, cx),
+            StarsLayer::Examples => self.render_star_examples(window, cx),
+            StarsLayer::TopApps => self.render_top_apps(window, cx),
+        }
     }
 }

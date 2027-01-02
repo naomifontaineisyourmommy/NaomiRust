@@ -3,6 +3,7 @@
 //! `HistoryWidget::updatePinnedViewer`), pinning and unpinning
 //! (`PinMessageBox`).
 
+use crate::ui::MessageLayer;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -439,7 +440,8 @@ impl MainView {
         self.pin_option = self
             .chat_item(peer)
             .is_some_and(|c| c.kind == PeerKind::Group);
-        self.layers.show_layer(LayerBox::Pin { peer, id, unpin });
+        self.layers
+            .show_layer(LayerBox::Message(MessageLayer::Pin { peer, id, unpin }));
     }
 
     /// `PinMessageBox`: older than the newest pin (`IsOldForPin`) it asks

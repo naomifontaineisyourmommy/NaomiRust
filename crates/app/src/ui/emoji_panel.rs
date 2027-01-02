@@ -920,7 +920,7 @@ impl MainView {
             SetButton::Remove => {
                 self.emoji_set_removing = Some((r, set.info.title.clone(), false));
                 self.layers
-                    .show_layer(super::layers::LayerBox::RemoveEmojiSet);
+                    .show_layer(super::layers::LayerBox::Emoji(EmojiLayer::RemoveSet));
             }
             SetButton::Add => {
                 let _ = self.commands.send(Command::ToggleEmojiSet {
@@ -1451,14 +1451,14 @@ impl MainView {
                     Entry::action(
                         "Remove from Recent",
                         Icon::MenuCancel,
-                        MenuAction::EmojiRemoveRecent(emoji),
+                        MenuAction::Emoji(EmojiAct::RemoveRecent(emoji)),
                     ),
                 ]
             }
             Some(Slot::Custom(id)) => vec![Entry::action(
                 "Remove from Recent",
                 Icon::MenuCancel,
-                MenuAction::EmojiRemoveRecentCustom(id),
+                MenuAction::Emoji(EmojiAct::RemoveRecentCustom(id)),
             )],
             None => return,
         };
@@ -1467,7 +1467,7 @@ impl MainView {
             Entry::attention(
                 "Reset recents",
                 Icon::MenuRestore,
-                MenuAction::EmojiResetRecent,
+                MenuAction::Emoji(EmojiAct::ResetRecent),
             ),
         ]);
         self.open_popup(PopupMenu::new(entries, true, at));
@@ -2797,4 +2797,71 @@ fn picker_size(single: (f32, f32), all: bool) -> (f32, f32) {
 /// `topColorAllSkip`: the label's padding and one line of 12 px text.
 fn color_all_skip() -> f32 {
     lg(COLOR_ALL_PADDING[1]) + scale::font(12.).height + lg(COLOR_ALL_PADDING[3])
+}
+
+/// The boxes of the emoji, stickers and GIFs panel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EmojiLayer {
+    /// "Do you want to reset recent emoji?" (the emoji panel's menu).
+    ResetRecent,
+    /// An emoji set (`MainView::emoji_set_box`).
+    Set,
+    /// "Send GIF with caption" (`MainView::gif_caption`).
+    GifCaption,
+    /// "Remove "<set>"?" (`MainView::emoji_set_removing`).
+    RemoveSet,
+}
+
+impl MainView {
+    pub(in crate::ui) fn render_emoji_layer(
+        &mut self,
+        layer: EmojiLayer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match layer {
+            EmojiLayer::ResetRecent => self.render_reset_recent_emoji(window, cx),
+            EmojiLayer::Set => self.render_emoji_set_box(window, cx),
+            EmojiLayer::GifCaption => self.render_gif_caption(window, cx),
+            EmojiLayer::RemoveSet => self.render_remove_emoji_set(window, cx),
+        }
+    }
+}
+
+/// The menus of emoji.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum EmojiAct {
+    /// The emoji panel's recent emoji: remove one, reset all (asks first).
+    RemoveRecent(u16),
+    /// Our emoji status for some seconds.
+    StatusFor(i64, i32),
+    /// A custom emoji leaves the recent ones.
+    RemoveRecentCustom(i64),
+    ResetRecent,
+    /// Opens an emoji set's box (id, access hash).
+    OpenSet(i64, i64),
+}
+
+impl MainView {
+    pub(in crate::ui) fn emoji_act(
+        &mut self,
+        act: EmojiAct,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match act {
+            EmojiAct::StatusFor(id, seconds) => {
+                self.set_status(Some(id), Some(seconds), window, cx)
+            }
+            EmojiAct::RemoveRecent(emoji) => self.emoji_remove_recent(emoji),
+            EmojiAct::RemoveRecentCustom(id) => self.emoji_remove_recent_custom(id),
+            EmojiAct::OpenSet(id, access_hash) => {
+                self.open_emoji_set_box(tdr_data::emoji_sets::SetRef::Id(id, access_hash));
+            }
+            EmojiAct::ResetRecent => {
+                self.layers
+                    .show_layer(super::layers::LayerBox::Emoji(EmojiLayer::ResetRecent));
+            }
+        }
+    }
 }

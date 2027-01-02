@@ -1307,7 +1307,8 @@ impl MainView {
     }
 
     pub(super) fn media_plan(&self, item: &MessageItem, group: &[&MessageItem]) -> Option<Plan> {
-        if item.is_article() {
+        // A bot's description is laid out like an article under its picture.
+        if item.is_article() && !crate::bridge::about::is_about(item.id) {
             return None;
         }
         if group.len() > 1 {

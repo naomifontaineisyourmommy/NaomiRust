@@ -1,6 +1,7 @@
 //! A profile's gifts (`Info::PeerGifts`): the page with its cards, its menu and the
 //! collectibles pinned round the userpic.
 
+use crate::ui::GiftLayer;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -949,7 +950,7 @@ impl MainView {
 
     pub(in crate::ui) fn open_gift(&mut self, owner: PeerKey, gift: Gift) {
         self.info.gift_box.open(owner, gift);
-        self.layers.show_layer(LayerBox::Gift);
+        self.layers.show_layer(LayerBox::Gift(GiftLayer::Gift));
     }
 
     /// A gift known by its link alone; `of`: whose it is thought to be.

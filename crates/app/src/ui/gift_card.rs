@@ -3,6 +3,7 @@
 //! (`GenerateUniqueGiftMedia`), and the box of Stars given or received
 //! (`GiftedCreditsBox`).
 
+use crate::ui::StarsLayer;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -924,7 +925,7 @@ impl MainView {
                 received,
             } => {
                 self.gift_cards.stars = Some((count, peer, received));
-                self.layers.show_layer(LayerBox::GiftedStars);
+                self.layers.show_layer(LayerBox::Stars(StarsLayer::Gifted));
             }
             Open::Premium => self.show_premium(),
             Open::Link | Open::Grams => self.show_toast("This is not available yet.", None),

@@ -437,33 +437,33 @@ impl MainView {
             entries.push(Entry::action(
                 "Search",
                 Icon::MenuSearch,
-                MenuAction::ArchiveSearch,
+                MenuAction::Archive(ArchiveAct::Search),
             ));
         } else {
             entries.push(Entry::action(
                 "Open in new window",
                 Icon::MenuNewWindow,
-                MenuAction::ArchiveStub,
+                MenuAction::Archive(ArchiveAct::Stub),
             ));
             entries.push(Entry::WideSeparator);
             if !in_menu {
                 entries.push(Entry::action(
                     "Collapse",
                     Icon::MenuCollapse,
-                    MenuAction::ArchiveStub,
+                    MenuAction::Archive(ArchiveAct::Stub),
                 ));
             }
             entries.push(if in_menu {
                 Entry::action(
                     "Move to chat list",
                     Icon::MenuFromMainMenu,
-                    MenuAction::ArchiveInMenu(false),
+                    MenuAction::Archive(ArchiveAct::InMenu(false)),
                 )
             } else {
                 Entry::action(
                     "Move to main menu",
                     Icon::MenuToMainMenu,
-                    MenuAction::ArchiveInMenu(true),
+                    MenuAction::Archive(ArchiveAct::InMenu(true)),
                 )
             });
             // `MarkAsReadMenu::AddChatListAction`: while something is unread.
@@ -471,7 +471,7 @@ impl MainView {
                 entries.push(Entry::action(
                     "Mark all chats as read",
                     Icon::MenuMarkRead,
-                    MenuAction::ArchiveStub,
+                    MenuAction::Archive(ArchiveAct::Stub),
                 ));
             }
         }
@@ -479,12 +479,12 @@ impl MainView {
         entries.push(Entry::action(
             "Archive settings",
             Icon::MenuManage,
-            MenuAction::ArchiveStub,
+            MenuAction::Archive(ArchiveAct::Stub),
         ));
         entries.push(Entry::action(
             "How does it work?",
             Icon::MenuFaq,
-            MenuAction::ArchiveStub,
+            MenuAction::Archive(ArchiveAct::Stub),
         ));
         let menu = PopupMenu::new(entries, true, at);
         let menu = if from == ArchiveMenu::TopBar {
@@ -787,6 +787,34 @@ impl MainView {
             return;
         }
         self.open_archive(cx);
+    }
+}
+
+/// The archive's menu.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ArchiveAct {
+    /// The archive's menu: "Move to main menu" (`true`) / "Move to chat list".
+    InMenu(bool),
+    /// The archive menu's other items (a new window, collapsing, marking read, its
+    /// settings and the hint box come later).
+    Stub,
+    /// "Search" of the open archive.
+    Search,
+}
+
+impl MainView {
+    pub(in crate::ui) fn archive_act(
+        &mut self,
+        act: ArchiveAct,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match act {
+            ArchiveAct::InMenu(in_menu) => self.set_archive_in_menu(in_menu),
+            ArchiveAct::Search => self.search_in_archive(window, cx),
+            // These come later.
+            ArchiveAct::Stub => {}
+        }
     }
 }
 

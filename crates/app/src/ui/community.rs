@@ -58,7 +58,8 @@ impl MainView {
     pub(super) fn show_community(&mut self, peer: PeerKey) {
         self.watch_community(peer, true);
         self.layers.community_scroll = Default::default();
-        self.layers.show_layer(LayerBox::Community(peer));
+        self.layers
+            .show_layer(LayerBox::Community(CommunityLayer::Info(peer)));
     }
 
     /// A click on the community's row: its chats take the list's place; again:
@@ -166,12 +167,12 @@ impl MainView {
             Entry::action(
                 "View community info",
                 Icon::MenuInfo,
-                MenuAction::CommunityInfo(peer),
+                MenuAction::Community(CommunityAct::Info(peer)),
             ),
             Entry::action(
                 "Search",
                 Icon::MenuSearch,
-                MenuAction::CommunitySearch(peer),
+                MenuAction::Community(CommunityAct::Search(peer)),
             ),
         ];
         self.open_popup(PopupMenu::new(entries, true, at).top_right_origin());
@@ -424,7 +425,8 @@ impl MainView {
             self.show_toast(what, None);
         } else {
             self.community_join = Some(chat.item.clone());
-            self.layers.show_layer(LayerBox::CommunityJoin);
+            self.layers
+                .show_layer(LayerBox::Community(CommunityLayer::Join));
         }
     }
 
@@ -762,4 +764,58 @@ impl MainView {
 
 fn row_id(kind: &str, peer: PeerKey) -> SharedString {
     format!("community-{kind}-{:?}-{}", peer.kind, peer.id).into()
+}
+
+/// The boxes of communities.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CommunityLayer {
+    /// A community's box (`ui/community.rs`).
+    Info(tdr_data::tdr_storage::PeerKey),
+    /// "Do you want to join ...?" (`ShowCommunityChatJoinConfirm`), over the box.
+    Join,
+    /// "Ungroup Chats" of a community's row.
+    Ungroup(tdr_data::tdr_storage::PeerKey),
+}
+
+impl MainView {
+    pub(in crate::ui) fn render_community_layer(
+        &self,
+        layer: CommunityLayer,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match layer {
+            CommunityLayer::Info(peer) => self.render_community_box(peer, window, cx),
+            CommunityLayer::Ungroup(peer) => self.render_ungroup(peer, window, cx),
+            CommunityLayer::Join => self.render_community_join(window, cx),
+        }
+    }
+}
+
+/// A community's menus.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CommunityAct {
+    /// A community's menus: "Ungroup", "View community info", "Search".
+    Ungroup(PeerKey),
+    Info(PeerKey),
+    Search(PeerKey),
+}
+
+impl MainView {
+    pub(in crate::ui) fn community_act(
+        &mut self,
+        act: CommunityAct,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match act {
+            CommunityAct::Ungroup(peer) => {
+                self.layers.show_layer(super::layers::LayerBox::Community(
+                    CommunityLayer::Ungroup(peer),
+                ));
+            }
+            CommunityAct::Info(peer) => self.show_community(peer),
+            CommunityAct::Search(peer) => self.search_in_community(peer, window, cx),
+        }
+    }
 }

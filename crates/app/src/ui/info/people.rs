@@ -5,9 +5,11 @@ use gpui::{
     AnyElement, Context, Div, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window,
     canvas, div, prelude::FluentBuilder,
 };
+use tdr_data::describe::PeerKind as ChatKind;
 use tdr_data::profile::{MembersOf, Role};
 use tdr_data::tdr_storage::PeerKey;
 
+use super::words::{self, Lines, Run};
 use super::{Entry, InfoPage, People, Place};
 use crate::bridge::DialogItem;
 use crate::bridge::profile::MemberItem;
@@ -39,6 +41,14 @@ const ROLE_SKIP: f32 = 8.;
 const ROLE_RIGHT: f32 = 18. + ROLE_SKIP;
 /// `memberTagPillPadding`.
 const ROLE_PADDING: f32 = 5.;
+/// `defaultPeerListItem.photoSize`.
+const SIMILAR_PHOTO: f32 = 46.;
+/// `similarChannelsLock*`: the fade over the last rows, the room round the button
+/// and under the text.
+const LOCK_FADE: f32 = 58.;
+const LOCK_SKIP: f32 = 12.;
+/// `recommended_channels_limit_premium`.
+const SIMILAR_PREMIUM: i32 = 100;
 /// `infoCommonGroupsListItem`: the row, the photo and its place, the name's.
 pub(super) const GROUP_ROW: f32 = 52.;
 pub(super) const GROUP_PHOTO: f32 = 40.;
@@ -130,7 +140,9 @@ impl MainView {
         let small = scale::font(STATUS_FONT);
         // Groups in common have a name alone, in the middle.
         let group = text.status.is_empty() && (list == "chat" || list.starts_with("voter"));
-        let (row_h, photo, photo_at, name_at) = if group {
+        let (row_h, photo, photo_at, name_at) = if list == "similar" {
+            (ROW, SIMILAR_PHOTO, PHOTO_AT, NAME_AT)
+        } else if group {
             (GROUP_ROW, GROUP_PHOTO, GROUP_PHOTO_AT, GROUP_NAME_AT)
         } else {
             (ROW, PHOTO, PHOTO_AT, NAME_AT)
@@ -458,14 +470,14 @@ impl MainView {
     pub(super) fn chats_page(
         &self,
         place: Place,
-        statuses: bool,
+        list: &'static str,
         chats: Option<&[DialogItem]>,
         width: f32,
         height: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let page = div().w(gpui::px(width)).flex().flex_col().py(px(8.));
+        let page = div().w(gpui::px(width)).flex().flex_col().py(px(2.));
         let Some(chats) = chats else {
             return page.h(gpui::px(height));
         };
@@ -476,7 +488,7 @@ impl MainView {
         }
         page.children(chats.iter().map(|chat| {
             let text = RowText {
-                status: if statuses {
+                status: if list == "similar" {
                     chat.status.clone()
                 } else {
                     String::new()
@@ -484,8 +496,83 @@ impl MainView {
                 online: false,
                 right: None,
             };
-            self.person_row(place, "chat", chat, text, width, window, cx)
+            self.person_row(place, list, chat, text, width, window, cx)
         }))
+    }
+
+    /// `Info::SimilarPeers`: without Premium only some of them, and how to see more.
+    pub(super) fn similar_page(
+        &self,
+        place: Place,
+        peer: PeerKey,
+        width: f32,
+        height: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (list, total) = (self.info.similar.get(&peer)).map_or((None, 0), |s| (Some(&s.0), s.1));
+        let shown = list.map_or(0, |l| l.len() as i32);
+        let chats = list.map(Vec::as_slice);
+        let page = self.chats_page(place, "similar", chats, width, height, window, cx);
+        if shown == 0 || total <= shown || self.have_premium(cx) {
+            return page;
+        }
+        let p = self.palette();
+        let channels = list.is_some_and(|l| l.iter().all(|d| d.kind == ChatKind::Channel));
+        let (button, what) = if channels {
+            ("Show more channels", "similar channels.")
+        } else {
+            ("Show more bots", "similar bots.")
+        };
+        let about = [
+            Run::new("Subscribe to "),
+            self.word_link("Telegram Premium", cx, |this, _, _| this.show_premium())
+                .bold(),
+            Run::new(" to unlock up to "),
+            Run::new(SIMILAR_PREMIUM.to_string()).bold(),
+            Run::new(format!(" {what}")),
+        ];
+        let lines = Lines {
+            size: 13.,
+            height: 18.,
+            room: width - 2. * lg(LOCK_SKIP),
+            centered: true,
+            similar: true,
+        };
+        let bg = c(p.window_bg);
+        let clear = gpui::Rgba { a: 0., ..bg };
+        let lock = div()
+            .relative()
+            .mt(px(-LOCK_FADE))
+            .flex()
+            .flex_col()
+            .child(div().h(px(LOCK_FADE)).bg(gpui::linear_gradient(
+                180.,
+                gpui::linear_color_stop(clear, 0.),
+                gpui::linear_color_stop(bg, 1.),
+            )))
+            .child(
+                div()
+                    .bg(bg)
+                    .child(self.box_wide_button(
+                        "similar-more",
+                        button,
+                        Some(Icon::PremiumLock),
+                        (width, (LOCK_SKIP, LOCK_SKIP, LOCK_SKIP)),
+                        window,
+                        cx,
+                        |this, _, _| this.show_premium(),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_center()
+                            .pb(px(LOCK_SKIP))
+                            .text_color(c(p.window_sub_text_fg))
+                            .child(words::text("similar-about", &about, lines, window)),
+                    ),
+            );
+        page.pb(gpui::px(0.)).child(lock)
     }
 
     fn empty_text(&self, text: &'static str) -> Div {

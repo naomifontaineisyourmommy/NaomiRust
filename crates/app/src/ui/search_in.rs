@@ -1473,7 +1473,7 @@ impl MainView {
             peer: group,
             query: String::new(),
         }));
-        self.layers.show_layer(LayerBox::SearchFrom);
+        self.layers.show_layer(LayerBox::Search(SearchLayer::From));
         cx.notify();
     }
 
@@ -1711,7 +1711,8 @@ impl MainView {
             month: None,
             selecting: None,
         });
-        self.layers.show_layer(LayerBox::Calendar);
+        self.layers
+            .show_layer(LayerBox::Search(SearchLayer::Calendar));
         cx.notify();
     }
 
@@ -1863,7 +1864,7 @@ impl MainView {
         if let Some(b) = &mut self.search_ui.calendar {
             b.month = Some(MonthPicker::new(month, &b.grid));
             b.focus_pending = true;
-            self.layers.show_layer(LayerBox::CalendarMonth);
+            self.layers.show_layer(LayerBox::Search(SearchLayer::Month));
             cx.notify();
         }
     }
@@ -2110,7 +2111,7 @@ impl MainView {
 
     /// Esc leaves the choosing of days first.
     pub(super) fn calendar_cancel_selection(&mut self) -> bool {
-        self.layers.shows(LayerBox::Calendar)
+        self.layers.shows(LayerBox::Search(SearchLayer::Calendar))
             && (self.search_ui.calendar.as_mut()).is_some_and(|b| b.selecting.take().is_some())
     }
 
@@ -2622,7 +2623,7 @@ impl MainView {
                         let b = this.search_ui.calendar.as_ref();
                         if b.and_then(|b| b.selecting).is_some_and(|s| s.count() > 0) {
                             this.clear_revoke = false;
-                            this.layers.show_layer(LayerBox::CalendarClear);
+                            this.layers.show_layer(LayerBox::Search(SearchLayer::Clear));
                         }
                         cx.notify();
                     },
@@ -2669,6 +2670,48 @@ fn paint_triangle(bounds: gpui::Bounds<gpui::Pixels>, color: gpui::Rgba, window:
         color,
         window,
     );
+}
+
+/// The boxes of the search and the calendar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SearchLayer {
+    /// "Show messages from" (`SearchUi::from_box`).
+    From,
+    /// The calendar over the chat (`SearchUi::calendar`).
+    Calendar,
+    /// Its month and year (`FillMonthYearPicker`), back to it when closed.
+    Month,
+    /// "Clear history" for the days chosen in the calendar.
+    Clear,
+    /// "Do you want to clear your search history?"
+    ClearRecent,
+    /// "Remove all & Disable" of the frequent contacts.
+    DisableTop,
+}
+
+impl SearchLayer {
+    /// The box it stands over.
+    pub(in crate::ui) fn under(self) -> Option<LayerBox> {
+        matches!(self, Self::Month | Self::Clear).then_some(LayerBox::Search(Self::Calendar))
+    }
+}
+
+impl MainView {
+    pub(in crate::ui) fn render_search_layer(
+        &mut self,
+        layer: SearchLayer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match layer {
+            SearchLayer::From => self.render_from_box(window, cx),
+            SearchLayer::Calendar => self.render_calendar(window, cx),
+            SearchLayer::Month => self.render_calendar_month(window, cx),
+            SearchLayer::Clear => self.render_calendar_clear(window, cx),
+            SearchLayer::ClearRecent => self.render_search_question(false, window, cx),
+            SearchLayer::DisableTop => self.render_search_question(true, window, cx),
+        }
+    }
 }
 
 #[cfg(test)]

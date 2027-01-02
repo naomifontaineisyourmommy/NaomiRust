@@ -1,6 +1,7 @@
 //! The boxes of a phone number and a username bought on Fragment
 //! (`CollectibleInfoBox`, `CollectibleUsernameBox`).
 
+use crate::ui::ProfileLayer;
 use std::sync::LazyLock;
 
 use gpui::{
@@ -117,7 +118,8 @@ impl MainView {
         match info {
             Some(info) => {
                 self.info.nft.shown = Some((item, shown, *info));
-                self.layers.show_layer(LayerBox::Bought);
+                self.layers
+                    .show_layer(LayerBox::Profile(ProfileLayer::Bought));
             }
             None => self.copy_bought(&item, &shown, cx),
         }

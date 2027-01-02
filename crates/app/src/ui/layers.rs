@@ -8,6 +8,7 @@
 //! easeOutCirc and out linearly; a box showing while the menu hides is moved right
 //! by half the menu's visible width.
 
+use crate::ui::{CommunityLayer, ProfileLayer};
 use gpui::{
     AnyElement, BoxShadow, Context, FontWeight, HighlightStyle, InteractiveElement,
     InteractiveText, IntoElement, MouseButton, ParentElement, StatefulInteractiveElement, Styled,
@@ -75,33 +76,22 @@ pub(super) enum Special {
 /// A box over everything.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum LayerBox {
-    /// An answer of ours for a poll (`ui/polls.rs`).
-    PollOption,
-    StopPoll,
+    Stars(crate::ui::StarsLayer),
+    StarRef(crate::ui::StarRefLayer),
+    Ai(crate::ui::AiLayer),
+    Gift(crate::ui::GiftLayer),
+    Profile(crate::ui::ProfileLayer),
+    Poll(crate::ui::PollLayer),
+    Community(crate::ui::CommunityLayer),
+    Speech(crate::ui::SpeechLayer),
+    Search(crate::ui::SearchLayer),
+    Downloads(crate::ui::DownloadsLayer),
+    Message(crate::ui::MessageLayer),
+    Emoji(crate::ui::EmojiLayer),
     /// How a giveaway works or how it ended (`ui/cards.rs`).
     Giveaway,
-    /// A phone number or a username bought on Fragment (`info/nft.rs`).
-    Bought,
-    /// What a rating is made of.
-    Rating(tdr_data::tdr_storage::PeerKey),
-    /// A person's public wallet.
-    WalletCard(tdr_data::tdr_storage::PeerKey),
     /// About a person's emoji status.
     Status,
-    /// Stars given or received (`GiftedCreditsBox`).
-    GiftedStars,
-    /// A transaction of Stars, a subscription, the packages and the friends to give
-    /// them to (`ui/stars.rs`).
-    StarEntry,
-    StarSubscription,
-    StarPackages,
-    StarFriends,
-    /// A program of a mini app, its link and leaving it (`ui/star_ref.rs`).
-    StarRefJoin,
-    StarRefLink,
-    StarRefRevoke,
-    /// The QR code of a profile.
-    Qr(tdr_data::tdr_storage::PeerKey),
     /// "Open this link?" (`Layers::open_link`).
     OpenLink,
     About,
@@ -111,90 +101,30 @@ pub(super) enum LayerBox {
     Countries,
     /// "Are you sure you want to leave this group?" (`DeleteChatBox`).
     Leave(tdr_data::tdr_storage::PeerKey),
-    /// "Do you want to reset recent emoji?" (the emoji panel's menu).
-    ResetRecentEmoji,
-    /// An emoji set (`MainView::emoji_set_box`).
-    EmojiSet,
-    /// "Send GIF with caption" (`MainView::gif_caption`).
-    GifCaption,
-    /// "Remove "<set>"?" (`MainView::emoji_set_removing`).
-    RemoveEmojiSet,
     /// "Send message as..." for a chat (`Ui::ChooseSendAsBox`).
     SendAs(tdr_data::tdr_storage::PeerKey),
-    /// "Transcription" (`DictationBox`, `ui/dictation.rs`).
-    Transcription,
     /// `ChooseMediaDeviceBox` of a kind (`ui/devices.rs`).
     ChooseDevice(tdr_devices::Kind),
-    /// A community's box (`ui/community.rs`).
-    Community(tdr_data::tdr_storage::PeerKey),
-    /// "Do you want to join ...?" (`ShowCommunityChatJoinConfirm`), over the box.
-    CommunityJoin,
-    /// "Ungroup Chats" of a community's row.
-    Ungroup(tdr_data::tdr_storage::PeerKey),
-    /// "Private by Design" (`DictationInfoBox`), over the Transcription box.
-    DictationInfo,
-    /// "Delete the downloaded speech models?", over the Transcription box.
-    DeleteSpeechModels,
     /// "Do you want to stop recording and discard your voice message?"
     /// (`VoiceRecordBar::showDiscardBox`).
     DiscardRecording,
-    /// The AI Editor (`ComposeAiBox`, `ui/ai_compose.rs`).
-    AiCompose,
-    /// "Do you want to block ...?" (`MainView::info.asked`).
-    InfoBlock,
-    /// "Are you sure you want to delete ... from your contact list?".
-    InfoDeleteContact,
-    /// A gift of a profile and the boxes over it (`ui/info/gift_box.rs`).
-    Gift,
-    GiftValue,
-    GiftTraits,
-    ShortInfo,
-    /// Its language list (`ChooseLanguageBox`), over the AI Editor.
-    AiLanguage,
-    /// "New Style" (`CreateAiToneBox`), over the AI Editor.
-    AiNewStyle,
-    /// "Style Icon" (`ChooseToneIconBox`), over "New Style".
-    AiToneIcon,
-    /// "Cocoon" (`AboutCocoonBox`), over the AI Editor.
-    Cocoon,
-    /// "Delete Style" / "Remove Style" (`ConfirmDeleteAiTone`).
-    AiDeleteTone,
-    /// The apply hotkey's recorder (ours: tdesktop opens Shortcuts).
-    AiHotkey,
-    /// A style by its link (`PreviewAiToneBox`).
-    AiPreviewTone,
-    /// "Do you want to delete this message?" (`MainView::deleting`).
-    DeleteMessages,
     /// "Share to" (`MainView::share_box`).
     Share,
-    /// "Forward to…" (`MainView::forward_box`).
-    Forward,
-    /// "Show messages from" (`SearchUi::from_box`).
-    SearchFrom,
-    /// The calendar over the chat (`SearchUi::calendar`).
-    Calendar,
-    /// Its month and year (`FillMonthYearPicker`), back to it when closed.
-    CalendarMonth,
-    /// "Clear history" for the days chosen in the calendar.
-    CalendarClear,
-    /// "Forward Messages" (`MainView::forward_options`).
-    ForwardOptions,
-    /// "Cancel editing?".
-    CancelEdit,
-    /// "Do you want to delete this file?" (the Downloads).
-    DeleteDownloads,
-    /// "Do you want to clear your search history?"
-    ClearRecent,
-    /// "Remove all & Disable" of the frequent contacts.
-    DisableTop,
-    /// "Are you sure you want to open it?" (`LaunchWithWarning`).
-    LaunchFile,
-    /// Pin or unpin a message (`PinMessageBox`).
-    Pin {
-        peer: tdr_data::tdr_storage::PeerKey,
-        id: i32,
-        unpin: bool,
-    },
+}
+
+impl LayerBox {
+    /// The box a box stands over and goes back to (the layer stack keeps one box here).
+    fn under(self, layers: &mut Layers) -> Option<Self> {
+        match self {
+            Self::Share => layers.under_share.take(),
+            Self::Stars(layer) => layer.under(layers),
+            Self::Ai(layer) => layer.under(layers),
+            Self::Gift(layer) => layer.under(),
+            Self::Speech(layer) => layer.under(),
+            Self::Search(layer) => layer.under(),
+            _ => None,
+        }
+    }
 }
 
 /// A page of Settings (`Settings::Type`).
@@ -245,6 +175,8 @@ pub(super) struct Layers {
     under_share: Option<LayerBox>,
     /// The packages stand over the list of friends and go back to it.
     pub(super) packages_from_friends: bool,
+    /// What the examples stand over.
+    pub(super) under_examples: Option<LayerBox>,
     /// Still drawn while they fade out.
     special_drawn: Option<Special>,
     layer_drawn: Option<LayerBox>,
@@ -256,6 +188,7 @@ pub(super) struct Layers {
     pub link_hover: Option<(&'static str, usize)>,
     pub settings_scroll: gpui::ScrollHandle,
     pub community_scroll: gpui::ScrollHandle,
+    pub examples_scroll: gpui::ScrollHandle,
     /// The pages Settings went through (`Info::WrapWidget`'s stack; the last
     /// is shown, back goes to the one before), the slide between two pages
     /// (start, the page left, forward), and the pages' heights at their last
@@ -333,7 +266,9 @@ impl Layers {
         if layer.is_some() != self.layer.is_some() {
             self.a_layer = fade(layer.is_some());
             // The wallet's card goes back into its pill meanwhile.
-            if let (Some(LayerBox::WalletCard(_)), Some(a)) = (self.layer, &mut self.a_layer) {
+            if let (Some(LayerBox::Profile(ProfileLayer::WalletCard(_))), Some(a)) =
+                (self.layer, &mut self.a_layer)
+            {
                 *a = Simple::new(1., 0., super::info::WALLET_CLOSING, anim::linear);
             }
         }
@@ -397,7 +332,10 @@ impl Layers {
 
     /// The wallet's card is there or goes away.
     pub(super) fn wallet_drawn(&self) -> bool {
-        matches!(self.layer_drawn, Some(LayerBox::WalletCard(_)))
+        matches!(
+            self.layer_drawn,
+            Some(LayerBox::Profile(ProfileLayer::WalletCard(_)))
+        )
     }
 
     /// This box is on top.
@@ -430,64 +368,16 @@ impl Layers {
         self.layer
     }
 
-    /// Closes the box; a box shown over the Transcription box goes back to it
-    /// (the layer stack keeps one box here).
     pub(super) fn layer_shown(&self, layer: LayerBox) -> bool {
         self.layer == Some(layer)
     }
 
+    /// Closes the box, or goes back to the one under it.
     pub fn hide_layer(&mut self) {
-        if self.layer == Some(LayerBox::Share)
-            && let Some(under) = self.under_share.take()
-        {
-            self.start(Action::ShowLayer(under));
-            return;
+        match self.layer.and_then(|layer| layer.under(self)) {
+            Some(under) => self.start(Action::ShowLayer(under)),
+            None => self.start(Action::HideLayer),
         }
-        if matches!(
-            self.layer,
-            Some(LayerBox::DictationInfo | LayerBox::DeleteSpeechModels)
-        ) {
-            self.start(Action::ShowLayer(LayerBox::Transcription));
-            return;
-        }
-        if matches!(
-            self.layer,
-            Some(
-                LayerBox::AiLanguage
-                    | LayerBox::AiNewStyle
-                    | LayerBox::Cocoon
-                    | LayerBox::AiDeleteTone
-                    | LayerBox::AiHotkey
-            )
-        ) && self.ai_editor_open
-        {
-            self.start(Action::ShowLayer(LayerBox::AiCompose));
-            return;
-        }
-        if matches!(
-            self.layer,
-            Some(LayerBox::CalendarMonth | LayerBox::CalendarClear)
-        ) {
-            self.start(Action::ShowLayer(LayerBox::Calendar));
-            return;
-        }
-        if matches!(
-            self.layer,
-            Some(LayerBox::GiftValue | LayerBox::GiftTraits | LayerBox::ShortInfo)
-        ) {
-            self.start(Action::ShowLayer(LayerBox::Gift));
-            return;
-        }
-        if self.layer == Some(LayerBox::StarPackages) && self.packages_from_friends {
-            self.packages_from_friends = false;
-            self.start(Action::ShowLayer(LayerBox::StarFriends));
-            return;
-        }
-        if self.layer == Some(LayerBox::AiToneIcon) {
-            self.start(Action::ShowLayer(LayerBox::AiNewStyle));
-            return;
-        }
-        self.start(Action::HideLayer);
     }
 
     /// The box goes, and the one it stands on.
@@ -498,7 +388,7 @@ impl Layers {
     /// The community whose box is shown.
     pub fn community(&self) -> Option<tdr_data::tdr_storage::PeerKey> {
         match self.layer {
-            Some(LayerBox::Community(peer)) => Some(peer),
+            Some(LayerBox::Community(CommunityLayer::Info(peer))) => Some(peer),
             _ => None,
         }
     }
@@ -1112,7 +1002,11 @@ impl MainView {
     }
 
     /// `MakeConfirmBox` of the emoji panel's "Reset recents".
-    fn render_reset_recent_emoji(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_reset_recent_emoji(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = self.palette();
         let font = scale::font(14.);
         let [pl, pt, pr, pb] = BOX_PADDING;
@@ -1269,7 +1163,7 @@ impl MainView {
     }
 
     /// `ConfirmUngroupCommunityChats`: "Show as One Chat" is turned off.
-    fn render_ungroup(
+    pub(super) fn render_ungroup(
         &self,
         peer: tdr_data::tdr_storage::PeerKey,
         window: &Window,
@@ -1352,7 +1246,7 @@ impl MainView {
             return None;
         }
         // The wallet's card dims and blurs what is under it by itself.
-        let wallet = matches!(layer, Some(LayerBox::WalletCard(_)));
+        let wallet = matches!(layer, Some(LayerBox::Profile(ProfileLayer::WalletCard(_))));
         let bg = if wallet && special.is_none() { 0. } else { bg };
         let p = self.palette();
         let size = window.viewport_size();
@@ -1550,70 +1444,29 @@ impl MainView {
         }
         if let Some(b) = layer {
             let content = match b {
+                LayerBox::Stars(b) => self.render_stars_layer(b, window, cx),
+                LayerBox::StarRef(b) => self.render_star_ref_layer(b, window, cx),
+                LayerBox::Ai(b) => self.render_ai_layer(b, window, cx),
+                LayerBox::Gift(b) => self.render_gift_layer(b, window, cx),
+                LayerBox::Profile(b) => self.render_profile_layer(b, window, cx),
+                LayerBox::Poll(b) => self.render_poll_layer(b, window, cx),
+                LayerBox::Community(b) => self.render_community_layer(b, window, cx),
+                LayerBox::Speech(b) => self.render_speech_layer(b, window, cx),
+                LayerBox::Search(b) => self.render_search_layer(b, window, cx),
+                LayerBox::Downloads(b) => self.render_downloads_layer(b, window, cx),
+                LayerBox::Message(b) => self.render_message_layer(b, window, cx),
+                LayerBox::Emoji(b) => self.render_emoji_layer(b, window, cx),
                 LayerBox::About => self.render_about(window, cx),
-                LayerBox::InfoBlock => self.render_info_question(true, window, cx),
-                LayerBox::InfoDeleteContact => self.render_info_question(false, window, cx),
-                LayerBox::Gift => self.render_gift_box(window, cx),
                 LayerBox::Status => self.render_status_box(window, cx),
-                LayerBox::GiftedStars => self.render_gifted_stars(window, cx),
-                LayerBox::Bought => self.render_bought(window, cx),
-                LayerBox::StarEntry => self.render_star_entry(window, cx),
-                LayerBox::StarSubscription => self.render_star_subscription(window, cx),
-                LayerBox::StarPackages => self.render_star_packages(window, cx),
-                LayerBox::StarFriends => self.render_star_friends(window, cx),
-                LayerBox::StarRefJoin => self.render_star_ref_join(window, cx),
-                LayerBox::StarRefLink => self.render_star_ref_link(window, cx),
-                LayerBox::StarRefRevoke => self.render_star_ref_revoke(window, cx),
-                LayerBox::Rating(peer) => self.render_rating_box(peer, window, cx),
-                LayerBox::WalletCard(peer) => self.render_wallet_card(peer, window, cx),
-                LayerBox::PollOption => self.render_poll_option(window, cx),
-                LayerBox::StopPoll => self.render_stop_poll(window, cx),
                 LayerBox::Giveaway => self.render_giveaway(window, cx),
-                LayerBox::Qr(peer) => self.render_qr_box(peer, window, cx),
-                LayerBox::GiftValue => self.render_gift_value(window, cx),
-                LayerBox::GiftTraits => self.render_gift_traits(window, cx),
-                LayerBox::ShortInfo => self.render_short_info(window, cx),
                 LayerBox::OpenLink => self.render_open_link(window, cx),
-                LayerBox::Community(peer) => self.render_community_box(peer, window, cx),
-                LayerBox::Ungroup(peer) => self.render_ungroup(peer, window, cx),
-                LayerBox::CommunityJoin => self.render_community_join(window, cx),
                 LayerBox::LogOut(id) => self.render_logout(id, window, cx),
                 LayerBox::Leave(peer) => self.render_leave(peer, window, cx),
-                LayerBox::ResetRecentEmoji => self.render_reset_recent_emoji(window, cx),
                 LayerBox::DiscardRecording => self.render_discard_recording(window, cx),
                 LayerBox::Countries => self.render_country_box(window, cx),
-                LayerBox::EmojiSet => self.render_emoji_set_box(window, cx),
-                LayerBox::GifCaption => self.render_gif_caption(window, cx),
-                LayerBox::RemoveEmojiSet => self.render_remove_emoji_set(window, cx),
                 LayerBox::SendAs(peer) => self.render_send_as_box(peer, window, cx),
-                LayerBox::Transcription => self.render_transcription_box(window, cx),
                 LayerBox::ChooseDevice(kind) => self.render_device_box(kind, window, cx),
-                LayerBox::DictationInfo => self.render_dictation_info(window, cx),
-                LayerBox::DeleteSpeechModels => self.render_delete_speech_models(window, cx),
-                LayerBox::AiCompose => self.render_ai_editor(window, cx),
-                LayerBox::AiLanguage => self.render_ai_language(window, cx),
-                LayerBox::AiNewStyle => self.render_ai_new_style(window, cx),
-                LayerBox::AiToneIcon => self.render_ai_tone_icon(window, cx),
-                LayerBox::Cocoon => self.render_cocoon(window, cx),
-                LayerBox::AiDeleteTone => self.render_ai_delete_tone(window, cx),
-                LayerBox::AiHotkey => self.render_ai_hotkey(window, cx),
-                LayerBox::AiPreviewTone => self.render_ai_preview_tone(window, cx),
-                LayerBox::DeleteMessages => self.render_delete_box(window, cx),
-                LayerBox::Forward => self.render_forward_box(window, cx),
                 LayerBox::Share => self.render_share_box(window, cx),
-                LayerBox::SearchFrom => self.render_from_box(window, cx),
-                LayerBox::Calendar => self.render_calendar(window, cx),
-                LayerBox::CalendarMonth => self.render_calendar_month(window, cx),
-                LayerBox::CalendarClear => self.render_calendar_clear(window, cx),
-                LayerBox::ForwardOptions => self.render_forward_options(window, cx),
-                LayerBox::CancelEdit => self.render_cancel_edit(window, cx),
-                LayerBox::DeleteDownloads => self.render_delete_downloads(window, cx),
-                LayerBox::ClearRecent => self.render_search_question(false, window, cx),
-                LayerBox::DisableTop => self.render_search_question(true, window, cx),
-                LayerBox::LaunchFile => self.render_launch_file(window, cx),
-                LayerBox::Pin { peer, id, unpin } => {
-                    self.render_pin_box(peer, id, unpin, window, cx)
-                }
             };
             root = root.child(
                 div()

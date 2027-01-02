@@ -1,6 +1,7 @@
 //! `Ui::StarsRating`: the badge before a profile's status and the box that says
 //! what it is made of.
 
+use crate::ui::ProfileLayer;
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div,
@@ -224,7 +225,8 @@ impl MainView {
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.info.rating_ahead = None;
-                this.layers.show_layer(LayerBox::Rating(peer));
+                this.layers
+                    .show_layer(LayerBox::Profile(ProfileLayer::Rating(peer)));
                 cx.notify();
             }))
             .into_any_element()
