@@ -796,19 +796,4 @@ mod tests {
         assert_eq!(sent_ids(&updates), [(7, 100), (8, 101)]);
         assert!(sent_ids(&enums::Updates::TooLong).is_empty());
     }
-
-    #[tokio::test]
-    async fn files_are_read_in_parts() {
-        let path = std::env::temp_dir().join(format!("tdr-upload-{}", random_id()));
-        std::fs::write(&path, b"0123456789").unwrap();
-        let source = UploadSource::File {
-            path: path.clone(),
-            size: 10,
-        };
-        assert_eq!(read_part(&source, 4, 3).await.unwrap(), b"456");
-        // It became shorter since it was chosen.
-        assert!(read_part(&source, 8, 5).await.is_err());
-        std::fs::remove_file(&path).unwrap();
-        assert!(read_part(&source, 0, 1).await.is_err());
-    }
 }

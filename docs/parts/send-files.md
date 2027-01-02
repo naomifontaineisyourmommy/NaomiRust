@@ -18,7 +18,20 @@
 - A document's thumbnail is uploaded only when the server can't make it
   (`FileThumbnailUploadRequired`: over 5 MB or a type it doesn't know).
 - Uploading (`send_files::upload`) reads the disk part by part, parts as in
-  `Uploader::Entry::setDocSize`, about 512 KB in flight; dropping its future cancels it.
+  `Uploader::Entry::setDocSize`; dropping its future cancels it. `Window` is how much is in flight:
+  from 1 MB, up to 4 while parts are answered within a second, less when they take over three,
+  because files share the connection with everything else. A part is repeated after the server's
+  own errors and a lost connection (`send_part`).
+- Files of an album go one after another by a `Turn`: the next one starts once all parts of the one
+  before are on their way (`chooseEntryForNextRequest`), so small ones don't wait for answers.
+- Songs (`song.rs`, symphonia: tags, length, cover) and videos (`video.rs`) are read as
+  `ReadMediaInformation` does, songs first. A video's first frame comes from `tdr-webm`, Windows
+  only: elsewhere videos go as files. Whether it has sound and can be streamed is read from the
+  MP4's own boxes. What can't be read goes as a plain file.
+- A GIF is a silent MP4 of up to 10 MB that isn't in an album (`PreparedFile::goes_as_gif`): it plays
+  in the box and in its copy from a `StreamFile` of its own (`give_stream`).
+- The sent document is told where its file is (`PicJob::SentFile`, tdesktop's `setLocation`): it opens
+  from there and isn't downloaded. The demo plays what was sent in it (`demo_file`).
   `upload_file` (voice messages, the QR code) goes through it.
 - Albums: every file is uploaded, then given to `upload_album_media` (`messages.uploadMedia`), then
   all go in one `Sync::send_files` (`messages.sendMultiMedia`). One file is `messages.sendMedia`.
@@ -79,3 +92,7 @@
 - 02.01.2027. Неотправленный файл остаётся в ленте с часами и удаляется из меню, как в оригинале;
   подпись остаётся при нём и в поле не возвращается.
 - 02.01.2027. Папка, перетащенная в чат, отправляется файлами: области «архивом» нет, пока нет архивов.
+- 02.01.2027. Видео не перекодируется: `.mov`, `.webm` и немые не-MP4 уходят как есть. Оригинал
+  переделывает их в MP4; это задача 5 из `ROADMAP.md`.
+- 02.01.2027. Часть файла при ошибке сервера или обрыве связи отправляется заново до шести раз,
+  прежде чем отправка считается неудачной.
