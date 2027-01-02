@@ -1101,8 +1101,10 @@ pub(super) async fn run(
                         id,
                         text,
                         entities,
+                        change,
                     } => {
-                        let error = match sync.edit_message(peer, id, &text, &entities).await {
+                        let edited = sync.edit_message(peer, id, &text, &entities, change).await;
+                        let error = match edited {
                             Ok(applied) => {
                                 after_applied(
                                     &mut sync,

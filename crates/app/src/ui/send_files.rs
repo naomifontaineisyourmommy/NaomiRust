@@ -36,9 +36,11 @@ use crate::text_input::{FieldMenu, Submit, SubmitEmpty, TagSpan, TextInput};
 
 mod album;
 mod drop;
+mod edit;
 mod uploads;
 
 pub(super) use album::blurred;
+use edit::{MediaEdit, Replacing};
 pub(crate) use uploads::KeptUploads;
 use uploads::{Echo, StopUploads};
 
@@ -51,6 +53,10 @@ const TITLE_HEIGHT: f32 = 48.;
 const ROW_SKIP: f32 = 10.;
 const CHECK_SKIP: f32 = 20.;
 const CAPTION_SKIP: f32 = 8.;
+/// boxPhotoPadding.top: the box of an edited message has no title.
+const EDIT_TOP: f32 = 28.;
+/// sendBoxAlbumSmallGroupSize.width, sendBoxAlbumSmallGroupCircleSize.
+const EDIT_CONTROLS: (f32, f32) = (30., 27.);
 /// A checkbox of the settings: its height without margins, its left and top margins.
 const CHECK_HEIGHT: f32 = 22.;
 const CHECK_MARGIN: (f32, f32) = (22., 10.);
@@ -117,8 +123,12 @@ pub(crate) enum SendFilesAct {
     Spoiler(Option<usize>),
     /// "Move Caption Up", "Move Caption Down".
     Caption,
-    /// Of a local copy.
+    /// Of a local copy, or of a message's new media.
     CancelUpload(PeerKey, i32),
+    /// Of the message being edited: its media goes under a spoiler or comes out, its
+    /// caption is moved.
+    EditSpoiler,
+    EditCaption,
 }
 
 /// What the files being chosen are for.
@@ -127,6 +137,14 @@ enum Pick {
     Open,
     Add,
     Replace(usize),
+    /// Opens the box for the message being edited.
+    Edit,
+}
+
+impl Pick {
+    fn opens(self) -> bool {
+        matches!(self, Pick::Open | Pick::Edit)
+    }
 }
 
 type Shown = (Arc<RenderImage>, (u32, u32));
@@ -142,6 +160,8 @@ struct Chosen {
 struct SendBox {
     serial: u64,
     peer: PeerKey,
+    /// The message its only file goes into (`EditCaptionBox`).
+    edit: Option<Replacing>,
     files: Vec<PreparedFile>,
     /// The pictures of `files`.
     pictures: Vec<Option<Shown>>,
@@ -178,6 +198,8 @@ pub(super) struct SendFilesUi {
     choosing: bool,
     /// The local copies.
     echoes: HashMap<i32, Echo>,
+    /// Messages with new media on its way.
+    edits: Vec<MediaEdit>,
     drop: drop::DropUi,
     /// Of the files being read for a new box: pictures go as photos or not, what is
     /// inserted when nothing is sent.
@@ -317,7 +339,7 @@ impl MainView {
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: !matches!(pick, Pick::Replace(_)),
+            multiple: matches!(pick, Pick::Open | Pick::Add),
             prompt: None,
         });
         cx.spawn(async move |this, cx| {
@@ -371,7 +393,7 @@ impl MainView {
     /// and the quality of the previews.
     fn start_reading(&mut self, pick: Pick, count: usize) -> Option<((u64, PeerKey), u32, bool)> {
         let peer = self.selected?;
-        if pick == Pick::Open {
+        if pick.opens() {
             self.send_files.serial += 1;
         } else {
             let open = self.send_files.open.as_mut().filter(|b| !b.sent);
@@ -397,7 +419,7 @@ impl MainView {
         }
         let count = read.len();
         let opening = self.send_files.open.as_ref().map(|b| b.serial) != Some(serial);
-        if opening && (pick != Pick::Open || self.selected != Some(peer)) {
+        if opening && (!pick.opens() || self.selected != Some(peer)) {
             return false;
         }
         let mut chosen = Vec::new();
@@ -417,10 +439,17 @@ impl MainView {
                 return false;
             }
         }
+        if opening && pick == Pick::Edit {
+            return self.open_media_edit((serial, peer), chosen, cx);
+        }
         if opening {
             return self.open_send_files((serial, peer), chosen, left, cx);
         }
-        self.add_files(pick, chosen);
+        if self.send_files.replacing() {
+            self.replace_chosen(chosen);
+        } else {
+            self.add_files(pick, chosen);
+        }
         let pending = (self.send_files.open.as_ref())
             .filter(|b| b.waiting == 0 && b.send_pending)
             .map(|b| b.silent);
@@ -522,6 +551,24 @@ impl MainView {
         if restrict::refusal(&files, waits, &bans, Some(way.images_as_photos)).is_some() {
             way.set_images_as_photos(!way.images_as_photos, stickers);
         }
+        let way = (way, waiting);
+        self.show_send_box((serial, peer), None, (files, pictures, gifs), way, cx);
+        true
+    }
+
+    /// The box with the field's text as the caption.
+    fn show_send_box(
+        &mut self,
+        (serial, peer): (u64, PeerKey),
+        edit: Option<Replacing>,
+        (files, pictures, gifs): (
+            Vec<PreparedFile>,
+            Vec<Option<Shown>>,
+            HashMap<gpui::ImageId, Arc<StreamFile>>,
+        ),
+        (way, waiting): (SendFilesWay, usize),
+        cx: &mut Context<Self>,
+    ) {
         let palette = self.palette();
         let (text, tags) = {
             let input = self.input.read(cx);
@@ -560,6 +607,7 @@ impl MainView {
         self.send_files.open = Some(SendBox {
             serial,
             peer,
+            edit,
             files,
             pictures,
             way,
@@ -583,7 +631,6 @@ impl MainView {
         });
         self.layers
             .show_layer(LayerBox::SendFiles(SendFilesLayer::Box));
-        true
     }
 
     /// The box is gone: what was written without sending is the field's again.
@@ -612,7 +659,7 @@ impl MainView {
         }
         let field = b.field.read(cx);
         let (text, tags) = (field.text(), field.tags());
-        if self.selected == Some(b.peer) {
+        if self.selected == Some(b.peer) && b.edit.is_none() {
             self.set_draft_text(text, tags, cx);
             if !b.insert.is_empty() && self.editing.is_none() {
                 self.input.update(cx, |i, cx| i.insert_text(&b.insert, cx));
@@ -636,7 +683,7 @@ impl MainView {
         let Some(b) = self.send_files.open.as_mut().filter(|b| !b.sent) else {
             return;
         };
-        let caption = list::can_add_caption(&b.files, b.way.images_as_photos);
+        let caption = b.takes_caption();
         let wait = b.waiting > 0;
         b.send_pending = wait;
         // The field has emptied itself.
@@ -659,7 +706,13 @@ impl MainView {
             return;
         }
         if caption {
+            let edit = b.edit;
             let entities = crate::text_input::out_entities_with(&e.text, &e.tags, &e.languages);
+            if let Some(edit) = edit {
+                self.save_media_edit(edit, (e.text.clone(), entities), cx);
+                cx.notify();
+                return;
+            }
             self.send_chosen((e.text.clone(), entities), (String::new(), Vec::new()), cx);
         } else {
             // `takeTextWithTagsRequests`: it stays in the field.
@@ -763,6 +816,7 @@ impl MainView {
                     clear_draft: n == 0,
                     ..options.clone()
                 },
+                edit: None,
             };
             let request = Request::Send(Box::new(sending));
             let _ = self.commands.send(Command::SendFiles(request));
@@ -814,6 +868,7 @@ impl MainView {
                     self.text_back(peer, caption as FailedText, None, cx);
                 }
             }
+            Answer::Edited { peer, id, error } => self.media_edited(peer, id, error),
             // (`Accounts` keeps it.)
             Answer::Active(_) => {}
         }
@@ -864,6 +919,16 @@ impl MainView {
                 }
             }
             SendFilesAct::CancelUpload(peer, id) => self.cancel_upload(peer, id),
+            SendFilesAct::EditSpoiler => {
+                if let Some(e) = &mut self.editing {
+                    e.spoiler.1 = !e.spoiler.1;
+                }
+            }
+            SendFilesAct::EditCaption => {
+                if let Some(e) = &mut self.editing {
+                    e.above.1 = !e.above.1;
+                }
+            }
         }
         cx.notify();
     }
@@ -894,7 +959,8 @@ impl MainView {
         change(&mut way, stickers);
         let photos = Some(way.images_as_photos);
         let bans = self.send_bans(b.peer);
-        if let Some(refusal) = restrict::refusal(&b.files, false, &bans, photos) {
+        let refusal = restrict::refusal(&b.files, false, &bans, photos);
+        if let Some(refusal) = refusal.filter(|_| b.edit.is_none()) {
             self.show_toast(&refusal_text(refusal), None);
         } else if let Some(b) = &mut self.send_files.open {
             b.cancel_drag();
@@ -932,8 +998,10 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette();
-        let slowmode = self.send_bans(b.peer).slowmode;
-        let caption = list::can_add_caption(&b.files, b.way.images_as_photos);
+        let edits = b.edit.is_some();
+        let slowmode = self.send_bans(b.peer).slowmode && !edits;
+        let caption = b.takes_caption();
+        let top = if edits { EDIT_TOP } else { TITLE_HEIGHT };
         if std::mem::take(&mut b.focus_pending) {
             window.focus(&if caption {
                 b.field.focus_handle(cx)
@@ -951,7 +1019,7 @@ impl MainView {
         let room = f32::from(window.viewport_size().height)
             - lg(super::TITLE_HEIGHT)
             - 2. * lg(BOX_MARGIN)
-            - lg(TITLE_HEIGHT + footer + BUTTONS);
+            - lg(top + footer + BUTTONS);
 
         let mut column = div()
             .flex()
@@ -973,15 +1041,15 @@ impl MainView {
         let font = scale::font(TITLE_FONT);
         let heading = div()
             .flex_none()
-            .h(px(TITLE_HEIGHT))
+            .h(px(top))
             .pl(px(LEFT))
             .pt(px(TITLE_POSITION.1))
             .text_size(font.size)
             .line_height(font.line_height())
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(c(p.box_title_fg))
-            .child(title(&b.files));
-        let more = (!self.send_menu_entries(b).is_empty()).then(|| {
+            .children((!edits).then(|| title(&b.files)));
+        let more = (!edits && !self.send_menu_entries(b, cx).is_empty()).then(|| {
             self.icon_button(
                 "send-files-menu",
                 Icon::MenuDots,
@@ -992,7 +1060,7 @@ impl MainView {
                 window,
                 cx,
                 move |this, window, cx| {
-                    this.open_send_menu(window.mouse_position(), true);
+                    this.open_send_menu(window.mouse_position(), true, cx);
                     cx.notify();
                 },
             )
@@ -1032,7 +1100,7 @@ impl MainView {
         let send = self
             .box_button(
                 "send-files-send",
-                "Send",
+                if edits { "Save" } else { "Send" },
                 false,
                 window,
                 cx,
@@ -1041,7 +1109,7 @@ impl MainView {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
-                    this.open_send_menu(e.position, false);
+                    this.open_send_menu(e.position, false, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -1054,13 +1122,18 @@ impl MainView {
             cx,
             |this, _, _| this.layers.hide_layer(),
         );
-        let add = self
-            .box_button("send-files-add", "Add", false, window, cx, |this, _, cx| {
+        let add = (!edits).then(|| {
+            self.box_button("send-files-add", "Add", false, window, cx, |this, _, cx| {
                 this.pick_files(Pick::Add, cx)
             })
-            .ml(px(10.));
-        let space = div().id("send-files-space").flex_1();
-        let frame = self.box_frame(WIDTH, body, vec![send, cancel, space, add]);
+            .ml(px(10.))
+        });
+        let mut buttons = vec![send, cancel];
+        if let Some(add) = add {
+            buttons.push(div().id("send-files-space").flex_1());
+            buttons.push(add);
+        }
+        let frame = self.box_frame(WIDTH, body, buttons);
         Self::follow_files(frame, true, cx)
             .relative()
             .children(areas)
@@ -1081,7 +1154,7 @@ impl MainView {
     }
 
     /// `FillSendMenu`.
-    fn send_menu_entries(&self, b: &SendBox) -> Vec<Entry> {
+    fn send_menu_entries(&self, b: &SendBox, cx: &gpui::App) -> Vec<Entry> {
         let act = MenuAction::SendFiles;
         let photos = b.way.images_as_photos;
         let mut edit = Vec::new();
@@ -1105,7 +1178,12 @@ impl MainView {
             ));
         }
         let album = b.way.group_files || self.send_bans(b.peer).slowmode;
-        if list::can_move_caption(&b.files, album, photos) {
+        let moves = if b.edit.is_some() {
+            photos && b.visual(0) && !b.field.read(cx).text().is_empty()
+        } else {
+            list::can_move_caption(&b.files, album, photos)
+        };
+        if moves {
             let (label, glyph) = if b.caption_above {
                 ("Move Caption Down", Icon::MenuBelow)
             } else {
@@ -1116,7 +1194,7 @@ impl MainView {
         // To oneself everything goes without sound.
         let saved = self.chat_item(b.peer).is_some_and(|c| c.is_saved);
         let mut all = Vec::new();
-        if !saved {
+        if !saved && b.edit.is_none() {
             let of = act(SendFilesAct::Silent);
             all.push(Entry::action("Send without sound", Icon::MenuMute, of));
             if !edit.is_empty() {
@@ -1127,11 +1205,11 @@ impl MainView {
         all
     }
 
-    fn open_send_menu(&mut self, at: gpui::Point<Pixels>, from_button: bool) {
+    fn open_send_menu(&mut self, at: gpui::Point<Pixels>, from_button: bool, cx: &gpui::App) {
         let Some(b) = self.send_files.open.as_ref().filter(|b| !b.sent) else {
             return;
         };
-        let entries = self.send_menu_entries(b);
+        let entries = self.send_menu_entries(b, cx);
         if entries.is_empty() {
             return;
         }
@@ -1153,9 +1231,11 @@ impl MainView {
     ) -> Vec<gpui::Div> {
         let (way, saved) = (b.way, self.send_way());
         let group = list::has_group_option(&b.files, slowmode);
-        let photos = list::has_photos_option(&b.files, slowmode);
-        let changed = (group && way.group_files != saved.group_files)
-            || (photos && way.images_as_photos != saved.images_as_photos);
+        let photos = list::has_photos_option(&b.files, slowmode)
+            && b.edit.is_none_or(|e| e.album == AlbumType::None);
+        let changed = b.edit.is_none()
+            && ((group && way.group_files != saved.group_files)
+                || (photos && way.images_as_photos != saved.images_as_photos));
         let place = |check: gpui::Stateful<gpui::Div>| {
             // The checkbox of the settings has margins around it.
             div()
@@ -1228,7 +1308,8 @@ impl MainView {
                     self.render_single(b, i, picture, whole, window, cx)
                 }
                 None => {
-                    self.render_attached_file(i, &b.files[i], b.pictures[i].as_ref(), window, cx)
+                    let shown = (b.pictures[i].as_ref(), b.edit.is_some());
+                    self.render_attached_file(i, &b.files[i], shown, window, cx)
                 }
             });
         }
@@ -1274,7 +1355,9 @@ impl MainView {
             Corners::default()
         };
         let hidden = b.hides(i);
-        let moving = (b.gifs.get(&picture.0.id)).filter(|_| !whole && !hidden);
+        // (A silent video of an album is no GIF.)
+        let gifs = b.edit.is_none_or(|e| e.album == AlbumType::None);
+        let moving = (b.gifs.get(&picture.0.id)).filter(|_| gifs && !whole && !hidden);
         let moving = moving.and_then(|stream| {
             let view = local_view(GIF_ID - picture.0.id.0 as i64, file, (true, false), false);
             let MediaView::Document { doc, .. } = &view else {
@@ -1285,7 +1368,7 @@ impl MainView {
             self.gif_cell_of(doc, (doc.file(), size), (w, h), corners)
         });
         // A GIF plays, whatever moves otherwise has the button.
-        let gif = b.gifs.contains_key(&picture.0.id) && !whole;
+        let gif = gifs && b.gifs.contains_key(&picture.0.id) && !whole;
         let play = (video && !gif && !hidden).then(|| self.render_play((w, h), window));
         div()
             .relative()
@@ -1304,7 +1387,7 @@ impl MainView {
                     .child(moving.unwrap_or_else(|| b.thumb(i, picture, corners)))
                     .children(play),
             )
-            .children(self.render_controls(i, (full, frame), window, cx))
+            .children(self.render_controls((i, b.edit.is_some()), (full, frame), window, cx))
             .into_any_element()
     }
 
@@ -1332,13 +1415,25 @@ impl MainView {
     /// `AttachControls` over a picture: its menu and the cross (roundedBg is radialBg).
     fn render_controls(
         &self,
-        i: usize,
+        (i, edits): (usize, bool),
         (w, h): (f32, f32),
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
         let p = self.palette();
-        let vertical = lg(CONTROLS.0) > w;
+        // (A message's only file isn't removed: a circle with the menu.)
+        let (ew, side) = (lg(EDIT_CONTROLS.0), lg(EDIT_CONTROLS.1));
+        let circle = edits.then(|| {
+            let (x, y) = (
+                w - lg(CONTROLS_SKIP) - ew + (ew - side) / 2.,
+                lg(CONTROLS_SKIP),
+            );
+            (
+                x.min((w - side) / 2.).max(0.),
+                y.min((h - side) / 2.).max(0.),
+            )
+        });
+        let vertical = lg(CONTROLS.0) > w && !edits;
         if vertical && lg(CONTROLS.1) > h {
             return None;
         }
@@ -1369,6 +1464,10 @@ impl MainView {
                 .cursor_pointer()
                 .child(icon(glyph, p.radial_fg, window))
         };
+        let (x, y, cw, ch) = match circle {
+            Some((x, y)) => (x, y, side, side),
+            None => (x, y, cw, ch),
+        };
         Some(
             div()
                 .absolute()
@@ -1390,14 +1489,14 @@ impl MainView {
                         },
                     )),
                 )
-                .child(
+                .children((!edits).then(|| {
                     half("send-media-cross", Icon::SendMediaCross).on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.remove_file(i);
                             cx.notify();
                         },
-                    )),
-                ),
+                    ))
+                })),
         )
     }
 
@@ -1416,6 +1515,14 @@ impl MainView {
                 file.spoiler,
             ));
         }
+        if let Some(b) = open.filter(|b| b.edit.is_some())
+            && list::has_large_option(&b.files, b.way.images_as_photos)
+        {
+            let of = MenuAction::SendFiles(SendFilesAct::Large);
+            let large = b.way.large_photos;
+            let entry = Entry::checked("High Quality", Icon::MenuQualityHd, of, large);
+            entries.insert(1, entry);
+        }
         self.open_popup(PopupMenu::new(entries, true, at).top_right_origin());
     }
 
@@ -1424,7 +1531,7 @@ impl MainView {
         &self,
         i: usize,
         file: &PreparedFile,
-        picture: Option<&Shown>,
+        (picture, edits): (Option<&Shown>, bool),
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1543,7 +1650,11 @@ impl MainView {
         }));
         let more = button(
             "send-file-more",
-            FILE_BUTTON_RIGHT + FILE_BUTTON + FILE_BUTTON_SKIP,
+            if edits {
+                FILE_BUTTON_RIGHT
+            } else {
+                FILE_BUTTON_RIGHT + FILE_BUTTON + FILE_BUTTON_SKIP
+            },
             Icon::SendMediaMore,
             cx,
         )
@@ -1577,7 +1688,7 @@ impl MainView {
                     .child(one_line(status)),
             )
             .child(more)
-            .child(cross)
+            .children((!edits).then_some(cross))
             .into_any_element()
     }
 

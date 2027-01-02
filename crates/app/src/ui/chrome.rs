@@ -2113,7 +2113,7 @@ impl MainView {
                     .into_any_element();
             }
         };
-        self.icon_button_rippled(
+        let button = self.icon_button_rippled(
             "compose-attach",
             glyph,
             (COMPOSE_BUTTON_WIDTH, COMPOSE_BUTTON_HEIGHT),
@@ -2124,13 +2124,20 @@ impl MainView {
             cx,
             move |this, window, cx| {
                 if attach.is_some() {
-                    this.show_toast("Replacing files isn't supported yet.", None);
+                    this.choose_edit_media(cx);
                 } else {
                     this.choose_attach(window, cx);
                 }
             },
-        )
-        .into_any_element()
+        );
+        button
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+                    this.open_edit_media_menu(e.position, cx);
+                }),
+            )
+            .into_any_element()
     }
 
     /// `historySilentToggle` (`HistoryWidget::hasSilentToggle`): a channel we

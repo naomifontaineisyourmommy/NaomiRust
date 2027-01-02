@@ -135,7 +135,7 @@ pub(super) struct ForwardBox {
 #[derive(Clone)]
 pub(super) struct Editing {
     pub(super) peer: PeerKey,
-    id: i32,
+    pub(super) id: i32,
     /// The text as it was: unchanged, nothing is sent.
     was: (String, Vec<TagSpan>),
     /// Its first line in the bar.
@@ -144,8 +144,26 @@ pub(super) struct Editing {
     media: bool,
     /// What the attach button does meanwhile.
     pub(super) attach: EditAttach,
+    /// Its photo or video: whether it can be hidden and its caption can be moved.
+    pub(super) visual: bool,
+    /// Under a spoiler, the caption above: as they were and now (`MediaEditManager`).
+    pub(super) spoiler: (bool, bool),
+    pub(super) above: (bool, bool),
     /// The field before.
     pub(super) draft: (String, Vec<TagSpan>),
+}
+
+impl Editing {
+    /// What changes besides the text.
+    fn change(&self) -> Option<tdr_data::message_actions::MediaChange> {
+        let changed = |(was, now): (bool, bool)| (was != now).then_some(now);
+        let (spoiler, invert) = (changed(self.spoiler), changed(self.above));
+        (spoiler.is_some() || invert.is_some()).then_some(tdr_data::message_actions::MediaChange {
+            media: None,
+            spoiler,
+            invert,
+        })
+    }
 }
 
 /// The attach button of a message being edited (`updateReplaceMediaButton`).
@@ -986,6 +1004,13 @@ impl MainView {
             let input = self.input.read(cx);
             (input.text(), input.tags())
         };
+        use tdr_data::media::MediaView;
+        let spoiler = matches!(
+            item.media_view.as_deref(),
+            Some(
+                MediaView::Photo { spoiler: true, .. } | MediaView::Document { spoiler: true, .. }
+            )
+        );
         self.editing = Some(Editing {
             peer,
             id: item.id,
@@ -995,7 +1020,14 @@ impl MainView {
                 .media_view
                 .as_deref()
                 .is_some_and(|m| !matches!(m, tdr_data::media::MediaView::WebPage(_))),
-            attach: EditAttach::of(item.media_view.as_deref()),
+            attach: if item.is_article() {
+                EditAttach::No
+            } else {
+                EditAttach::of(item.media_view.as_deref())
+            },
+            visual: item.media_view.as_deref().is_some_and(|m| m.is_visual()),
+            spoiler: (spoiler, spoiler),
+            above: (item.invert_media, item.invert_media),
             draft,
         });
         cx.notify();
@@ -1030,7 +1062,8 @@ impl MainView {
             return false;
         };
         let input = self.input.read(cx);
-        if input.text() == editing.was.0 && input.tags() == editing.was.1 {
+        let same_media = editing.change().is_none();
+        if same_media && input.text() == editing.was.0 && input.tags() == editing.was.1 {
             self.end_editing(cx);
         } else {
             self.layers
@@ -1059,7 +1092,8 @@ impl MainView {
             return;
         }
         self.end_editing(cx);
-        if text == editing.was.0.trim() && tags == editing.was.1 {
+        let change = editing.change();
+        if change.is_none() && text == editing.was.0.trim() && tags == editing.was.1 {
             return;
         }
         let _ = self.commands.send(Command::Edit {
@@ -1067,6 +1101,7 @@ impl MainView {
             id: editing.id,
             text: text.to_string(),
             entities: crate::text_input::out_entities_with(text, tags, languages),
+            change: change.unwrap_or_default(),
         });
         self.edits_sent
             .push((editing, text.to_string(), tags.to_vec()));

@@ -186,6 +186,9 @@ impl MainView {
     /// The cross on a local copy's upload (`cancelUpload`): the copy goes
     /// away and its file is never sent.
     pub(super) fn cancel_upload(&mut self, peer: PeerKey, msg_id: i32) {
+        if self.cancel_media_edit(peer, msg_id) {
+            return;
+        }
         let Some(at) = self
             .pending_sends
             .iter()

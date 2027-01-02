@@ -557,6 +557,7 @@ impl MainView {
         let fresh = crate::present::server_now() - i64::from(item.date) < EDIT_TIME_LIMIT;
         item.id > 0
             && item.perms.editable
+            && !self.send_files.edits_media(peer, item.id)
             && self.chat_item(peer).is_some_and(|c| {
                 if c.kind == tdr_data::describe::PeerKind::Channel {
                     c.rights.edit_messages || (item.perms.mine && c.rights.can_post && fresh)

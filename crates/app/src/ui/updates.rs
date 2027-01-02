@@ -312,6 +312,7 @@ impl MainView {
                     }
                     self.polls_came(&messages);
                     let mut messages = self.merge_pending(peer, messages);
+                    self.show_media_edits(peer, &mut messages);
                     self.apply_transcripts(&mut messages, true);
                     self.set_messages(messages);
                     // A short chat may not fill the view, so no scroll would ever ask for more.
@@ -434,6 +435,7 @@ impl MainView {
                 self.info_deleted(peer, &ids);
                 self.media_view_deleted(peer, &ids, cx);
                 self.player_deleted(peer, &ids);
+                self.media_edits_deleted(peer, &ids);
                 if self.selected == Some(peer) {
                     self.dissolve.deleted(ids);
                 }

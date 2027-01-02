@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tdr_attach::{FileType, Media, PreparedFile, photo};
 use tdr_data::media::{DocKind, DocRef, FileLoc, MediaView, PhotoRef, SizeRef};
+use tdr_data::message_actions::MediaChange;
 use tdr_data::send_files::{self, OutFile, OutItem, OutMedia, OutOptions, Turn};
 use tdr_data::tdr_tl::enums::InputPeer;
 
@@ -38,6 +39,12 @@ pub enum Answer {
         random_ids: Vec<i64>,
         caption: Option<FailedText>,
     },
+    /// A message has its new media (the history with it comes next), or why it hasn't.
+    Edited {
+        peer: PeerKey,
+        id: i32,
+        error: Option<String>,
+    },
     /// Whether anything is uploaded or waits for it (`uploadsInProgress`).
     Active(bool),
 }
@@ -51,6 +58,22 @@ pub struct Sending {
     pub compress: bool,
     pub large: bool,
     pub options: OutOptions,
+    /// Its only file goes into this message (`replaceMediaOf`).
+    pub edit: Option<EditOf>,
+}
+
+/// A message whose media is replaced.
+#[derive(Debug, Clone, Copy)]
+pub struct EditOf {
+    pub id: i32,
+    /// It is in an album.
+    pub grouped: bool,
+}
+
+impl Sending {
+    fn grouped(&self) -> bool {
+        self.parts.len() > 1 || self.edit.is_some_and(|e| e.grouped)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -188,14 +211,14 @@ async fn upload_part(
     client: &tdr_api::Client,
     album: Option<InputPeer>,
     part: &Part,
-    way: (bool, bool),
+    (way, grouped): ((bool, bool), bool),
     tx: &mpsc::UnboundedSender<Update>,
     turn: Turn,
 ) -> Result<OutMedia, String> {
-    let file = encode(part, way, album.is_some()).await?;
+    let file = encode(part, way, grouped).await?;
     tell_size(tx, &part.key, &file);
     let progress = |loaded: u64| report(tx, &part.key, loaded);
-    let media = send_files::upload_out(client, &file, album.is_some(), &progress, Some(turn))
+    let media = send_files::upload_out(client, &file, grouped, &progress, Some(turn))
         .await
         .map_err(|e| format!("Not sent: {e}"))?;
     match album {
@@ -214,7 +237,7 @@ async fn upload_all(
     (sending, stops): (&Sending, &Stops),
     tx: &mpsc::UnboundedSender<Update>,
 ) -> Result<Vec<(usize, OutMedia)>, String> {
-    let way = (sending.compress, sending.large);
+    let way = ((sending.compress, sending.large), sending.grouped());
     let turns = Arc::new(tokio::sync::Mutex::new(()));
     let mut running = tokio::task::JoinSet::new();
     let mut all = Vec::new();
@@ -292,6 +315,10 @@ fn left(uploaded: Uploaded, cancelled: &[bool]) -> (Sending, Result<Vec<OutItem>
 }
 
 fn fail(sending: &Sending, error: String, tx: &mpsc::UnboundedSender<Update>) {
+    if let Some(edit) = sending.edit {
+        tell_edited(sending.peer, edit.id, Some(error), tx);
+        return;
+    }
     let caption = (sending.parts.iter())
         .find(|p| !p.caption.is_empty())
         .map(|p| FailedText {
@@ -305,6 +332,48 @@ fn fail(sending: &Sending, error: String, tx: &mpsc::UnboundedSender<Update>) {
         random_ids: sending.parts.iter().map(|p| p.random_id).collect(),
         caption,
     }));
+}
+
+fn tell_edited(peer: PeerKey, id: i32, error: Option<String>, tx: &mpsc::UnboundedSender<Update>) {
+    let _ = tx.send(Update::SendFiles(Answer::Edited { peer, id, error }));
+}
+
+/// `EditMessageWithUploadedMedia`.
+async fn put_into(
+    edit: EditOf,
+    sending: &Sending,
+    item: OutItem,
+    sync: &mut tdr_data::Sync,
+    (tx, pics): (
+        &mpsc::UnboundedSender<Update>,
+        &std::sync::mpsc::Sender<PicJob>,
+    ),
+) -> Option<(PeerKey, tdr_data::Applied)> {
+    let (peer, id) = (sending.peer, edit.id);
+    let change = MediaChange {
+        media: Some(item.media),
+        invert: Some(sending.options.invert_media),
+        ..Default::default()
+    };
+    let edited = sync.edit_message(peer, id, &item.caption, &item.entities, change);
+    match edited.await {
+        Ok(applied) => {
+            tell_edited(peer, id, None, tx);
+            let row = sync.store().message(peer, id).ok().flatten();
+            if let Some(MediaView::Document { doc, .. }) =
+                row.and_then(|row| tdr_data::media::of_message(&row.raw))
+                && let Some(part) = sending.parts.first()
+            {
+                keep(&part.file, doc.file(), pics);
+            }
+            Some((peer, applied))
+        }
+        Err(e) => {
+            error!("edit media: {e}");
+            tell_edited(peer, id, Some(e.to_string()), tx);
+            None
+        }
+    }
 }
 
 /// The chat and what came when something was sent.
@@ -345,7 +414,7 @@ async fn handle_request(
     start(sync, state, back, tx);
     let (sending, items) = left(uploaded, &cancelled);
     let peer = sending.peer;
-    let items = match items {
+    let mut items = match items {
         Ok(items) if items.is_empty() => return None,
         Ok(items) => items,
         Err(e) => {
@@ -354,6 +423,10 @@ async fn handle_request(
             return None;
         }
     };
+    if let Some(edit) = sending.edit {
+        let item = items.pop()?;
+        return put_into(edit, &sending, item, sync, (tx, pics)).await;
+    }
     let random_ids: Vec<i64> = items.iter().map(|i| i.random_id).collect();
     match sync.send_files(peer, items, sending.options.clone()).await {
         Ok(sent) => {
@@ -532,6 +605,53 @@ pub(super) fn demo_file(loc: &FileLoc) -> Option<Arc<crate::stream::StreamFile>>
     ))
 }
 
+/// The media of a demo's message, which plays for real.
+fn demo_view(message: i32, sending: &Sending, file: &PreparedFile) -> MediaView {
+    // (The demo's even files are downloaded.)
+    let id = 900_000 + 2 * i64::from(message);
+    let way = (sending.compress, sending.large);
+    if let Some(path) = &file.path {
+        DEMO_FILES.lock().unwrap().insert(id, path.clone());
+    }
+    local_view(id, file, way, sending.grouped())
+}
+
+/// What edits changed in the demo's messages.
+#[derive(Default)]
+struct DemoChange {
+    view: Option<Arc<MediaView>>,
+    spoiler: Option<bool>,
+    invert: Option<bool>,
+}
+
+static DEMO_CHANGES: std::sync::LazyLock<std::sync::Mutex<HashMap<(PeerKey, i32), DemoChange>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(super) fn demo_change(peer: PeerKey, id: i32, change: &MediaChange) {
+    let mut all = DEMO_CHANGES.lock().unwrap();
+    let now = all.entry((peer, id)).or_default();
+    now.spoiler = change.spoiler.or(now.spoiler);
+    now.invert = change.invert.or(now.invert);
+}
+
+pub(super) fn demo_changed(peer: PeerKey, m: &mut MessageItem) {
+    let all = DEMO_CHANGES.lock().unwrap();
+    let Some(change) = all.get(&(peer, m.id)) else {
+        return;
+    };
+    if let Some(view) = &change.view {
+        m.media_view = Some(view.clone());
+        m.media = None;
+    }
+    if let (Some(on), Some(view)) = (change.spoiler, &mut m.media_view)
+        && let MediaView::Photo { spoiler, .. } | MediaView::Document { spoiler, .. } =
+            Arc::make_mut(view)
+    {
+        *spoiler = on;
+    }
+    m.invert_media = change.invert.unwrap_or(m.invert_media);
+}
+
 /// The demo: files are encoded, their upload is made up (two seconds each), and the
 /// messages come to the open chat (a file called "fail..." isn't sent). Whether the
 /// history changed.
@@ -572,6 +692,31 @@ fn demo_request(
             return false;
         }
     };
+    if let (Some(edit), Some(item)) = (sending.edit, items.first()) {
+        *next_id += 1;
+        let view = demo_view(*next_id, &sending, &sending.parts[0].file);
+        let now = DemoChange {
+            view: Some(Arc::new(view)),
+            ..Default::default()
+        };
+        let of = (sending.peer, edit.id);
+        DEMO_CHANGES.lock().unwrap().insert(of, now);
+        tell_edited(sending.peer, edit.id, None, tx);
+        // (Its text comes with the new history.)
+        if let Some(back) = back.upgrade() {
+            let _ = back.send(Command::Edit {
+                peer: sending.peer,
+                id: edit.id,
+                text: item.caption.clone(),
+                entities: item.entities.clone(),
+                change: MediaChange {
+                    invert: Some(sending.options.invert_media),
+                    ..Default::default()
+                },
+            });
+        }
+        return false;
+    }
     let album = (items.len() > 1).then(|| items[0].random_id);
     let mut ids = Vec::new();
     for item in &items {
@@ -581,13 +726,7 @@ fn demo_request(
         *next_id += 1;
         let author = super::demo::demo_author(true);
         let mut message = local_echo(*next_id, &item.caption, &item.entities, author, None);
-        // (The demo's even files are downloaded.)
-        let id = 900_000 + 2 * i64::from(*next_id);
-        let way = (sending.compress, sending.large);
-        let view = local_view(id, &part.file, way, sending.parts.len() > 1);
-        if let Some(path) = &part.file.path {
-            DEMO_FILES.lock().unwrap().insert(id, path.clone());
-        }
+        let view = demo_view(*next_id, &sending, &part.file);
         message.media_view = Some(Arc::new(view));
         message.sending = false;
         message.grouped_id = album;
@@ -612,7 +751,7 @@ fn demo_start(
         let mut media = Vec::new();
         let mut failed = None;
         for (i, (part, (_, stop))) in sending.parts.iter().zip(&stops).enumerate() {
-            let grouped = sending.parts.len() > 1;
+            let grouped = sending.grouped();
             let way = (sending.compress, sending.large);
             let file = match tdr_attach::outgoing(&part.file, way.0, way.1, grouped) {
                 Ok(file) => file,
@@ -667,6 +806,7 @@ mod tests {
             compress: true,
             large: false,
             options: OutOptions::default(),
+            edit: None,
         }
     }
 

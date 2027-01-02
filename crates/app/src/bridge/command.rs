@@ -140,6 +140,7 @@ pub enum Command {
         id: i32,
         text: String,
         entities: Vec<tdr_data::OutEntity>,
+        change: tdr_data::message_actions::MediaChange,
     },
     /// Forwards messages to a chat (into its thread `top_id`); `toast` is
     /// shown once they are sent.
