@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, Bounds, Context, CursorStyle, DispatchPhase, HitboxBehavior, IntoElement,
-    MouseButton, Pixels, Styled, Window, canvas, px,
+    MouseButton, Pixels, Styled, Window, canvas,
 };
 use resvg::tiny_skia::{
     FillRule, GradientStop, LineCap, Paint, PathBuilder, Pixmap, Point, RadialGradient, SpreadMode,

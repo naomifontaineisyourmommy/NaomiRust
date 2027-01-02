@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Bounds, Context, CursorStyle, DispatchPhase, HitboxBehavior, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Pixels, Styled, Window, canvas, div, point, px,
+    AnyElement, Bounds, Context, CursorStyle, DispatchPhase, HitboxBehavior, IntoElement,
+    MouseButton, ParentElement, Pixels, Styled, Window, canvas, div, point, px,
 };
 
 use super::pictures::{Pictures, Shown};
