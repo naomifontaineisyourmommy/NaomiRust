@@ -1001,7 +1001,7 @@ impl MainView {
             Update::DocumentState {
                 key, loaded: true, ..
             } => {
-                for playing in self.playing_file(account, key) {
+                for playing in self.players_of(account, key) {
                     if matches!(playing.sound, Sound::Asked { .. }) {
                         playing.ask_file();
                     }
@@ -1009,7 +1009,7 @@ impl MainView {
             }
             Update::MediaFailed(key) => {
                 let failed: Vec<Kind> =
-                    (self.playing_file(account, key).iter().map(|p| p.kind)).collect();
+                    (self.players_of(account, key).iter().map(|p| p.kind)).collect();
                 for kind in failed {
                     self.player_failed(kind);
                 }
@@ -1025,7 +1025,7 @@ impl MainView {
         }
     }
 
-    fn playing_file(&mut self, account: u32, key: &str) -> Vec<&mut Playing> {
+    fn players_of(&mut self, account: u32, key: &str) -> Vec<&mut Playing> {
         [&mut self.player.voice, &mut self.player.song]
             .into_iter()
             .flatten()
@@ -1042,7 +1042,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         let (wake, beside) = (self.player.wake.clone(), self.player.beside());
-        for playing in self.playing_file(account, key) {
+        for playing in self.players_of(account, key) {
             let Sound::Asked { from, paused } = playing.sound else {
                 continue;
             };
