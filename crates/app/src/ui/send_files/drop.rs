@@ -234,6 +234,8 @@ impl MainView {
             }
             return;
         }
+        // (The mouse doesn't leave the message under it while files are dragged.)
+        self.corner_clear();
         let photos_first = self.send_way().images_as_photos;
         let d = &mut self.send_files.drop;
         d.size = (bounds.size.width.into(), bounds.size.height.into());
