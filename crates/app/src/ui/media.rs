@@ -514,6 +514,75 @@ impl Plan {
     }
 }
 
+/// The upload of a local copy and the picture it shows.
+#[derive(Clone, Default)]
+pub(super) struct UploadState {
+    pub uploading: bool,
+    pub loaded: usize,
+    pub size: usize,
+    pub picture: Option<(Arc<RenderImage>, (u32, u32))>,
+}
+
+impl MediaUi {
+    pub(super) fn upload_state(&self, view: &MediaView) -> UploadState {
+        use crate::bridge::send_files::{picture_key, upload_key};
+        let picture = picture_key(view).and_then(|key| self.pictures.get(&key));
+        let key = upload_key(view).unwrap_or_default();
+        UploadState {
+            uploading: self.uploading.contains(&key),
+            loaded: self.progress.get(&key).copied().unwrap_or(0),
+            size: self.upload_files.get(&key).map_or(0, |f| f.1),
+            picture: picture.map(|p| (p.image.clone(), p.size)),
+        }
+    }
+
+    pub(super) fn restore_upload(&mut self, view: &MediaView, state: UploadState) {
+        use crate::bridge::send_files::{picture_key, upload_key};
+        let Some(key) = upload_key(view) else {
+            return;
+        };
+        let picture_key = picture_key(view);
+        if let Some((key, (image, size))) = picture_key.clone().zip(state.picture) {
+            let used = Cell::new(Instant::now());
+            self.pictures.insert(key, Picture { image, size, used });
+        }
+        (self.upload_files).insert(key.clone(), (picture_key, state.size));
+        self.blur_ours(view);
+        if state.uploading {
+            self.progress.insert(key.clone(), state.loaded);
+            self.uploading.insert(key);
+        } else {
+            self.upload_stopped(view);
+        }
+    }
+
+    /// The upload has failed: the copy stays, with the file we have.
+    pub(super) fn upload_stopped(&mut self, view: &MediaView) {
+        if let Some(key) = crate::bridge::send_files::upload_key(view) {
+            self.uploading.remove(&key);
+            self.progress.remove(&key);
+            self.docs.insert(key, true);
+        }
+    }
+
+    /// What our photo shows under its spoiler, made of the photo itself.
+    fn blur_ours(&self, view: &MediaView) {
+        let MediaView::Photo {
+            photo,
+            spoiler: true,
+        } = view
+        else {
+            return;
+        };
+        let key = crate::bridge::send_files::picture_key(view);
+        if let Some(picture) = key.and_then(|key| self.pictures.get(&key)) {
+            let blurred = super::send_files::blurred(&picture.image);
+            let key = format!("stripped:photo:{}", photo.id);
+            self.blurred.borrow_mut().insert(key, blurred);
+        }
+    }
+}
+
 /// A photo under a spoiler: its sizes kept (for the layout) but never
 /// downloaded.
 fn hidden_photo(photo: &PhotoRef) -> PhotoRef {
@@ -826,9 +895,9 @@ impl MainView {
     pub(super) fn forget_upload(&mut self, item: &crate::bridge::MessageItem) {
         let view = item.media_view.as_deref();
         if let Some(key) = view.and_then(crate::bridge::send_files::upload_key)
-            && self.media_ui.uploading.remove(&key)
+            && (self.media_ui.uploading.remove(&key)
+                | self.media_ui.upload_files.remove(&key).is_some())
         {
-            self.media_ui.upload_files.remove(&key);
             self.media_ui.progress.remove(&key);
             self.media_ui.videos_asked.borrow_mut().remove(&key);
             if let Some(image) = self.media_ui.posters.remove(&key) {
@@ -858,6 +927,7 @@ impl MainView {
         });
         self.media_ui.uploading.insert(key.clone());
         self.media_ui.upload_files.insert(key, (picture_key, 0));
+        self.media_ui.blur_ours(view);
     }
 
     /// How many bytes an upload has in all.
@@ -868,13 +938,14 @@ impl MainView {
     }
 
     /// The server's message shows the picture of its local copy: it isn't downloaded.
-    pub(super) fn take_picture(&mut self, from: &MediaView, to: &MediaView) {
+    pub(super) fn take_picture(&mut self, from: &MediaView, to_view: &MediaView) {
         use crate::bridge::send_files::picture_key;
-        if let (Some(from), Some(to)) = (picture_key(from), picture_key(to))
+        if let (Some(from), Some(to)) = (picture_key(from), picture_key(to_view))
             && !self.media_ui.pictures.contains_key(&to)
             && let Some(picture) = self.media_ui.pictures.remove(&from)
         {
             self.media_ui.pictures.insert(to, picture);
+            self.media_ui.blur_ours(to_view);
         }
     }
 
@@ -2272,8 +2343,15 @@ impl MainView {
             .get()
             .unwrap_or(tdr_data::auto_download::Source::User);
         let auto = large.is_some_and(|s| tdr_data::auto_download::photo(source, i64::from(s.size)));
-        let uploading = large
-            .map(|s| photo.file(s).key())
+        let uploading = (photo.large())
+            .map(|s| {
+                let mut size = s.clone();
+                // (A hidden one has no name of its size.)
+                if size.kind.is_empty() {
+                    size.kind = "y".into();
+                }
+                photo.file(&size).key()
+            })
             .filter(|k| self.media_ui.uploading.contains(k));
         let loc = large.filter(|_| auto).map(|s| photo.file(s));
         let stripped = photo

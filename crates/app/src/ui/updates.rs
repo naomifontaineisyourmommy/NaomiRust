@@ -236,6 +236,7 @@ impl MainView {
                 {
                     self.start_opening(peer);
                 }
+                self.open_uploads_chat();
             }
             Update::CommentsFailed { channel } => {
                 let opening = self.thread.as_ref().is_some_and(|t| {
