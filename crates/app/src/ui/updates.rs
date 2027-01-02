@@ -166,6 +166,7 @@ impl MainView {
                 cx.notify();
             }
             Update::Stickers(answer) => self.stickers_answer(answer, cx),
+            Update::SendFiles(answer) => self.send_files_answer(answer, cx),
             Update::EmojiSetLoaded { set, found } => {
                 if let Some(found) = &found {
                     self.sticker_set_loaded(found);

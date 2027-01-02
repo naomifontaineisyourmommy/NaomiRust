@@ -89,6 +89,7 @@ pub(super) enum LayerBox {
     Downloads(crate::ui::DownloadsLayer),
     Message(crate::ui::MessageLayer),
     Emoji(crate::ui::EmojiLayer),
+    SendFiles(crate::ui::SendFilesLayer),
     /// How a giveaway works or how it ended (`ui/cards.rs`).
     Giveaway,
     /// About a person's emoji status.
@@ -123,6 +124,7 @@ impl LayerBox {
             Self::Gift(layer) => layer.under(),
             Self::Speech(layer) => layer.under(),
             Self::Search(layer) => layer.under(),
+            Self::SendFiles(layer) => layer.under(),
             _ => None,
         }
     }
@@ -1236,6 +1238,7 @@ impl MainView {
         self.layers.settle();
         self.ai_layers_settled();
         self.gif_caption_settled(cx);
+        self.send_files_settled(window, cx);
         if self.layers.animating() {
             window.request_animation_frame();
         }
@@ -1437,7 +1440,10 @@ impl MainView {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            this.layers.hide_layer();
+                            // `setCloseByOutsideClick(false)`.
+                            if !this.send_files_shown() {
+                                this.layers.hide_layer();
+                            }
                             cx.notify();
                         }),
                     ),
@@ -1458,6 +1464,7 @@ impl MainView {
                 LayerBox::Downloads(b) => self.render_downloads_layer(b, window, cx),
                 LayerBox::Message(b) => self.render_message_layer(b, window, cx),
                 LayerBox::Emoji(b) => self.render_emoji_layer(b, window, cx),
+                LayerBox::SendFiles(b) => self.render_send_files_layer(b, window, cx),
                 LayerBox::About => self.render_about(window, cx),
                 LayerBox::Status => self.render_status_box(window, cx),
                 LayerBox::Giveaway => self.render_giveaway(window, cx),

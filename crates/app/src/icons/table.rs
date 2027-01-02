@@ -380,6 +380,8 @@ icons! {
     EmojiDeleteBg = png("emoji__emoji_delete_bg"),
     StickersEmpty = png("stickers_empty"),
     SendMediaMore = svg("send_media__send_media_more", 24, 24),
+    SendMediaCross = svg("send_media__send_media_cross", 24, 24),
+    MenuQualityHd = svg("menu__quality_hd", 24, 24),
     MenuFavorite = png("menu__favorite"),
     MenuUnfavorite = png("menu__unfavorite"),
     MenuGif = png("menu__gif"),

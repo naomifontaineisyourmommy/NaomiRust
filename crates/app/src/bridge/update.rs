@@ -9,6 +9,7 @@ pub enum Update {
     Poll(polls::Answer),
     Player(player::Answer),
     Stickers(stickers::Answer),
+    SendFiles(send_files::Answer),
     /// Someone is typing (recording, ...) in a chat or its thread `root`;
     /// `None`: not any more.
     SendAction {

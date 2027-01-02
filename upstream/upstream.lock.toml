@@ -1510,6 +1510,11 @@ upstream = "Telegram/Resources/icons/menu/qr_code@3x.png"
 sha256 = "3aee0b9cceb94623165fb865d8b0e0cb3451ef018fe887999881326a35825bff"
 
 [[vendored]]
+path = "assets/tdesktop-icons/menu__quality_hd.svg"
+upstream = "Telegram/Resources/icons/menu/quality_hd.svg"
+sha256 = "54599f7df104c6c4165ec932c37baa83b21abe4e9a61a4c4e16cc451677404ce"
+
+[[vendored]]
 path = "assets/tdesktop-icons/menu__lock.png"
 upstream = "Telegram/Resources/icons/menu/lock.png"
 sha256 = "62c3fd3b6a532311fcffe62478e49f2d75b7f31be577f0c51081a889f91033c8"
@@ -3342,6 +3347,11 @@ sha256 = "811d44ef1d87e70e3c37a7e8656fa25624323ebe4c4042ef7faf3b657f203cfb"
 path = "assets/tdesktop-icons/replies_userpic@3x.png"
 upstream = "Telegram/Resources/icons/replies_userpic@3x.png"
 sha256 = "203c58a7b3d56cec3fae981d8f276b4df37ea7c019047b5905daab3afd2a0166"
+
+[[vendored]]
+path = "assets/tdesktop-icons/send_media__send_media_cross.svg"
+upstream = "Telegram/Resources/icons/send_media/send_media_cross.svg"
+sha256 = "f75b995fdfefe7bff9035e6bea0909840190e8da2e789cd19e9fd79c4a5ee57c"
 
 [[vendored]]
 path = "assets/tdesktop-icons/pinned_show_all.png"

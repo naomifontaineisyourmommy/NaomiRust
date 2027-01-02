@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 tdr-api.workspace = true
 tdr-data.workspace = true
+tdr-attach.workspace = true
 tdr-theme.workspace = true
 tdr-prism.workspace = true
 tdr-emoji.workspace = true

@@ -162,80 +162,15 @@ impl Uploaded {
     }
 }
 
-/// `upload.saveFilePart` parts in flight at once (`FileUploader`'s
-/// parallel requests).
-pub(super) const UPLOAD_PARALLEL: usize = 4;
-
-/// Uploads a file in 128 KB parts (`upload.saveFilePart`, or
-/// `saveBigFilePart` past 10 MB, as `FileLoader`'s limits), several at a
-/// time; `progress(bytes sent)` after each part.
+/// Uploads bytes at hand ([`send_files::upload`]); `progress(bytes sent)` after each part.
 pub async fn upload_file(
     client: &Client,
     bytes: &[u8],
     name: &str,
     progress: &(dyn Fn(usize) + Send + std::marker::Sync),
 ) -> Result<Uploaded> {
-    const PART: usize = 128 * 1024;
-    const BIG: usize = 10 * 1024 * 1024;
-    let file_id = i64::from_le_bytes(tdr_crypto_random());
-    let parts: Vec<Vec<u8>> = bytes.chunks(PART).map(<[u8]>::to_vec).collect();
-    let total = parts.len().max(1) as i32;
-    let big = bytes.len() > BIG;
-    let mut pending = parts.into_iter().enumerate();
-    let mut running = tokio::task::JoinSet::new();
-    let mut sent = 0usize;
-    loop {
-        while running.len() < UPLOAD_PARALLEL
-            && let Some((i, part)) = pending.next()
-        {
-            let client = client.clone();
-            running.spawn(async move {
-                let size = part.len();
-                let result = if big {
-                    client
-                        .invoke(&functions::upload::SaveBigFilePart {
-                            file_id,
-                            file_part: i as i32,
-                            file_total_parts: total,
-                            bytes: part.into(),
-                        })
-                        .await
-                } else {
-                    client
-                        .invoke(&functions::upload::SaveFilePart {
-                            file_id,
-                            file_part: i as i32,
-                            bytes: part.into(),
-                        })
-                        .await
-                };
-                result.map(|_| size)
-            });
-        }
-        let Some(done) = running.join_next().await else {
-            break;
-        };
-        let size =
-            done.map_err(|e| Error::Io(std::io::Error::other(format!("upload task: {e}"))))??;
-        sent += size;
-        progress(sent);
-    }
-    Ok(Uploaded(if big {
-        types::InputFileBig {
-            id: file_id,
-            parts: total,
-            name: name.to_string(),
-        }
-        .into()
-    } else {
-        types::InputFile {
-            id: file_id,
-            parts: total,
-            name: name.to_string(),
-            md5_checksum: String::new(),
-        }
-        .into()
-    }))
+    let source = send_files::UploadSource::Bytes(bytes.into());
+    send_files::upload(client, &source, name, &|sent| progress(sent as usize)).await
 }
 
 /// What someone is doing in a chat (`Api::SendProgressType`).

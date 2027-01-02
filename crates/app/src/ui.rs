@@ -102,6 +102,7 @@ mod selection;
 mod send_action;
 mod send_as_box;
 mod send_effects;
+mod send_files;
 mod send_flight;
 mod settings;
 mod share_box;
@@ -152,6 +153,7 @@ pub(crate) use player::PlayerLayer;
 pub(crate) use polls::{PollAct, PollLayer};
 pub(crate) use search::SearchAct;
 pub(crate) use search_in::SearchLayer;
+pub(crate) use send_files::{SendFilesAct, SendFilesLayer};
 pub(crate) use settings::SettingsAct;
 pub(crate) use star_ref::StarRefAct;
 pub(crate) use star_ref::StarRefLayer;
@@ -541,6 +543,7 @@ pub struct MainView {
     /// What the panel's open menu is for.
     panel_menu: Option<panel_send::PanelMenu>,
     gif_caption: Option<gif_caption_box::GifCaption>,
+    send_files: send_files::SendFilesUi,
     /// The open emoji set box.
     emoji_set_box: Option<emoji_set_box::SetBox>,
     /// The held custom emoji's large preview.
@@ -1051,6 +1054,7 @@ impl MainView {
             effects: send_effects::Effects::default(),
             panel_menu: None,
             gif_caption: None,
+            send_files: Default::default(),
             emoji_set_box: None,
             emoji_suggest,
             custom_locked,

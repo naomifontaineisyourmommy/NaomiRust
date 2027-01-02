@@ -49,6 +49,7 @@ mod reactions;
 mod replies;
 pub mod search;
 mod send_as;
+pub mod send_files;
 pub mod service_message;
 pub mod stars;
 pub mod stickers;

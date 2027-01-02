@@ -78,7 +78,7 @@ impl MainView {
             .detach();
         cx.subscribe(&field, |this: &mut Self, _, e: &Submit, cx| {
             let entities = crate::text_input::out_entities_with(&e.text, &e.tags, &e.languages);
-            let over = e.text.encode_utf16().count() as i64 - this.caption_limit(cx) as i64;
+            let over = this.caption_over(&e.text, cx);
             if over > 0 {
                 let characters = if over == 1 { "character" } else { "characters" };
                 this.show_toast(
@@ -123,9 +123,10 @@ impl MainView {
             .show_layer(LayerBox::Emoji(EmojiLayer::GifCaption));
     }
 
-    /// `PremiumLimits::captionLengthCurrent`.
-    fn caption_limit(&self, cx: &Context<Self>) -> usize {
-        if self.have_premium(cx) { 4096 } else { 1024 }
+    /// How much longer a caption is than `PremiumLimits::captionLengthCurrent`.
+    pub(super) fn caption_over(&self, text: &str, cx: &Context<Self>) -> i64 {
+        let limit = tdr_data::send_files::caption_limit(self.have_premium(cx));
+        text.encode_utf16().count() as i64 - limit as i64
     }
 
     /// The "Send" button, or its menu's "Send without sound".
@@ -307,83 +308,23 @@ impl MainView {
                     ),
             );
 
-        // The field: its label over the text while it is active or not empty.
-        let active = field.focus_handle(cx).is_focused(window);
-        let empty = field.read(cx).is_empty();
-        let up = active || !empty;
-        let label = scale::font(if up { 12.6 } else { 14. });
-        let text = scale::font(14.);
-        let line_h = if active { 2. } else { 1. };
-        let smile = if emoji_over || self.emoji_panel.in_box() {
-            p.history_compose_icon_fg_over
-        } else {
-            p.history_compose_icon_fg
+        let look = CaptionLook {
+            id: "gif-caption-emoji",
+            width: w,
+            font: 14.,
+            emoji_top: EMOJI_TOP,
+            emoji_at,
+            emoji_over,
         };
-        let caption = div()
-            .relative()
-            .w(gpx(w))
-            .mt(px(8.))
-            .pt(px(FIELD_TOP))
-            .pl(px(1.))
-            .pr(px(FIELD_RIGHT))
-            .pb(px(FIELD_BOTTOM + 2.))
-            .cursor_text()
-            .text_size(text.size)
-            .line_height(text.line_height())
-            .on_mouse_down(MouseButton::Left, {
-                let field = field.clone();
-                move |_, window, cx| {
-                    window.prevent_default();
-                    window.focus(&field.focus_handle(cx));
+        let caption = self
+            .render_caption_field(&field, look, window, cx, |this, over, cx| {
+                if let Some(b) = &mut this.gif_caption {
+                    b.emoji_over = over;
+                    let (field, at) = (b.field.clone(), b.emoji_at.get());
+                    this.box_emoji_hovered(over, field, at, cx);
                 }
             })
-            .child(
-                div()
-                    .absolute()
-                    .left(px(1.))
-                    .top(px(if up { LABEL_TOP } else { FIELD_TOP }))
-                    .text_size(label.size)
-                    .line_height(label.line_height())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(if active {
-                        p.window_active_text_fg
-                    } else {
-                        p.window_sub_text_fg
-                    }))
-                    .child("Caption"),
-            )
-            .child(field.clone())
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .bottom_0()
-                    .w_full()
-                    .h(px(line_h))
-                    .bg(c(if active {
-                        p.active_line_fg
-                    } else {
-                        p.input_border_fg
-                    })),
-            )
-            .child(
-                div()
-                    .id("gif-caption-emoji")
-                    .absolute()
-                    .right_0()
-                    .top(px(EMOJI_TOP))
-                    .size(px(EMOJI_SIDE))
-                    .cursor_pointer()
-                    .child(emoji_button(smile, emoji_at.clone(), window))
-                    .on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                        if let Some(b) = &mut this.gif_caption {
-                            b.emoji_over = *over;
-                            let (field, at) = (b.field.clone(), b.emoji_at.get());
-                            this.box_emoji_hovered(*over, field, at, cx);
-                        }
-                        cx.notify();
-                    })),
-            );
+            .mt(px(8.));
         let title = self.box_title("Send GIF with caption");
         let body = div()
             .flex()
@@ -429,6 +370,101 @@ impl MainView {
         self.box_frame(WIDTH, body, vec![send, cancel])
             .into_any_element()
     }
+
+    /// The caption of a box: its label, the field and the emoji button, which opens the
+    /// panel over the box (`hover`).
+    pub(super) fn render_caption_field(
+        &self,
+        field: &Entity<TextInput>,
+        look: CaptionLook,
+        window: &Window,
+        cx: &mut Context<Self>,
+        hover: fn(&mut Self, bool, &mut Context<Self>),
+    ) -> gpui::Div {
+        let p = self.palette();
+        // The field: its label over the text while it is active or not empty.
+        let active = field.focus_handle(cx).is_focused(window);
+        let empty = field.read(cx).is_empty();
+        let up = active || !empty;
+        let label = scale::font(if up { 12.6 } else { 14. });
+        let text = scale::font(look.font);
+        let line_h = if active { 2. } else { 1. };
+        let smile = if look.emoji_over || self.emoji_panel.in_box() {
+            p.history_compose_icon_fg_over
+        } else {
+            p.history_compose_icon_fg
+        };
+        div()
+            .relative()
+            .w(gpx(look.width))
+            .pt(px(FIELD_TOP))
+            .pl(px(1.))
+            .pr(px(FIELD_RIGHT))
+            .pb(px(FIELD_BOTTOM + 2.))
+            .cursor_text()
+            .text_size(text.size)
+            .line_height(text.line_height())
+            .on_mouse_down(MouseButton::Left, {
+                let field = field.clone();
+                move |_, window, cx| {
+                    window.prevent_default();
+                    window.focus(&field.focus_handle(cx));
+                }
+            })
+            .child(
+                div()
+                    .absolute()
+                    .left(px(1.))
+                    .top(px(if up { LABEL_TOP } else { FIELD_TOP }))
+                    .text_size(label.size)
+                    .line_height(label.line_height())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(if active {
+                        p.window_active_text_fg
+                    } else {
+                        p.window_sub_text_fg
+                    }))
+                    .child("Caption"),
+            )
+            .child(field.clone())
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .bottom_0()
+                    .w_full()
+                    .h(px(line_h))
+                    .bg(c(if active {
+                        p.active_line_fg
+                    } else {
+                        p.input_border_fg
+                    })),
+            )
+            .child(
+                div()
+                    .id(look.id)
+                    .absolute()
+                    .right_0()
+                    .top(px(look.emoji_top))
+                    .size(px(EMOJI_SIDE))
+                    .cursor_pointer()
+                    .child(emoji_button(smile, look.emoji_at, window))
+                    .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                        hover(this, *over, cx);
+                        cx.notify();
+                    })),
+            )
+    }
+}
+
+/// How a box's caption looks: the emoji button's id and place, the text's font.
+pub(super) struct CaptionLook {
+    pub(super) id: &'static str,
+    pub(super) width: f32,
+    pub(super) font: f32,
+    pub(super) emoji_top: f32,
+    pub(super) emoji_at: Rc<Cell<Bounds<Pixels>>>,
+    pub(super) emoji_over: bool,
 }
 
 /// `EmojiButton::paintEvent`: the smile in the middle, the circle around it.
