@@ -1095,6 +1095,7 @@ impl MainView {
         self.player = player;
         self.player.account = account;
         self.player.bar.moved();
+        self.panel_changed();
         if let Some(open) = self.player.bar.open_message.take() {
             self.text_ui.pending_open = Some((open.0, Some(open.1)));
         }

@@ -94,6 +94,7 @@ struct Line {
     play: Fade,
     /// The line of the song under the mouse.
     line: Fade,
+    line_over: bool,
     controls: Fade,
     over: bool,
 }
@@ -105,6 +106,7 @@ impl Default for Line {
             shown: None,
             play: Fade::new(0., MORPH),
             line: Fade::new(0., SLIDE),
+            line_over: false,
             controls: Fade::new(1., SLIDE),
             over: false,
         }
@@ -438,9 +440,8 @@ impl MainView {
             line.over = false;
         }
         let shown = line.shown.clone()?;
-        if bar.held != Some(Held::Song) && !line.over {
-            line.line.set(0.);
-        }
+        let wide_line = bar.held == Some(Held::Song) || (line.over && line.line_over);
+        line.line.set(if wide_line { 1. } else { 0. });
         let over = line.over || bar.drops.open_of(shown.kind) || bar.held.is_some();
         let wide = width >= lg(WIDE);
         line.controls.set(if over || wide { 1. } else { 0. });
@@ -936,9 +937,7 @@ impl MainView {
             .bottom_0()
             .h(px(LINE_OVER))
             .on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                this.player.bar.lines[ix]
-                    .line
-                    .set(if *over { 1. } else { 0. });
+                this.player.bar.lines[ix].line_over = *over;
                 cx.notify();
             }))
             .child(part(0., played, p.media_player_active_fg, 1.))
