@@ -136,6 +136,8 @@ pub struct DocRef {
     pub stripped: Option<Vec<u8>>,
     /// A GIF's small video (`videoThumbnail`): its `thumb_size` and bytes.
     pub small_video: Option<(String, i32)>,
+    /// To be played once (`ttlSeconds` of the message's media).
+    pub once: bool,
     /// The document as sent (stickers are downloaded like custom emoji).
     pub raw: Option<enums::Document>,
 }
@@ -597,6 +599,7 @@ pub fn doc_ref(
             enums::VideoSize::VideoSize(v) if v.r#type == "v" => Some((v.r#type.clone(), v.size)),
             _ => None,
         }),
+        once: false,
         raw: None,
     };
     let (mut is_voice, mut is_round, mut is_video) = (voice, round, video);
@@ -719,7 +722,10 @@ pub fn media_view(media: &enums::MessageMedia) -> Option<MediaView> {
             spoiler: p.spoiler,
         },
         M::Document(d) => MediaView::Document {
-            doc: doc_ref(d.document.as_ref()?, d.voice, d.round, d.video)?,
+            doc: DocRef {
+                once: d.ttl_seconds.is_some(),
+                ..doc_ref(d.document.as_ref()?, d.voice, d.round, d.video)?
+            },
             spoiler: d.spoiler,
         },
         M::WebPage(w) => {

@@ -85,6 +85,7 @@ mod navigation;
 mod panel_search;
 mod panel_send;
 mod pinned_bar;
+mod player;
 mod polls;
 mod premium;
 mod premium_fx;
@@ -141,9 +142,11 @@ pub(crate) use info::gift_box::GiftLayer;
 pub(crate) use info::{ListAct, Place};
 pub(crate) use info::{ProfileAct, ProfileLayer};
 pub(crate) use live_text::LiveAct;
+pub(crate) use media::format_duration;
 pub(crate) use media_list::{ListId, RowAct};
 pub(crate) use menus::{ChatAct, FieldAct};
 pub(crate) use message_actions::{MessageAct, MessageLayer};
+pub(crate) use player::PlayerLayer;
 pub(crate) use polls::{PollAct, PollLayer};
 pub(crate) use search::SearchAct;
 pub(crate) use search_in::SearchLayer;
@@ -601,6 +604,7 @@ pub struct MainView {
     info_bar: Scrollbar,
     info: info::InfoUi,
     polls: polls::PollsUi,
+    player: player::PlayerUi,
     gift_cards: gift_card::GiftCards,
     stars: stars::StarsUi,
     star_ref: star_ref::StarRefUi,
@@ -1087,6 +1091,7 @@ impl MainView {
             share_bar: Default::default(),
             info_bar: Default::default(),
             polls: Default::default(),
+            player: Default::default(),
             gift_cards: Default::default(),
             stars: Default::default(),
             star_ref: Default::default(),

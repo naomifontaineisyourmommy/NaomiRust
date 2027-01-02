@@ -534,11 +534,12 @@ pub(super) fn demo_document() -> tdr_data::media::DocRef {
         thumbs: Vec::new(),
         stripped: None,
         small_video: None,
+        once: false,
         raw: None,
     }
 }
 
-pub(super) fn demo_media_history(start: i32) -> Vec<MessageItem> {
+pub(crate) fn demo_media_history(start: i32) -> Vec<MessageItem> {
     use tdr_data::media::{
         ContactView, DocKind, DocRef, GeoView, MediaView as V, PhotoRef, PollAnswerView, PollView,
         SizeRef, StickerFormat, WebPageView,
@@ -1029,6 +1030,13 @@ pub(super) fn demo_media_history(start: i32) -> Vec<MessageItem> {
             None,
         ));
     }
+    for (out, doc) in player::demo_voices() {
+        let view = V::Document {
+            doc,
+            spoiler: false,
+        };
+        entries.push((out, String::new(), Some(view), None));
+    }
     let count = entries.len() as i32;
     entries
         .into_iter()
@@ -1073,7 +1081,8 @@ pub(super) fn demo_media_history(start: i32) -> Vec<MessageItem> {
                 views_text: None,
                 via: None,
                 badge: None,
-                media_unread: false,
+                media_unread: matches!(&view, Some(V::Document { doc, .. })
+                    if player::demo_unread(out, doc)),
                 community: None,
                 gift: None,
                 card: None,
@@ -2050,6 +2059,10 @@ pub fn start_demo(
                     );
                     continue;
                 }
+                Command::Player(request) => {
+                    player::demo(request, &demo_sent, &up_tx);
+                    continue;
+                }
                 Command::Poll(request) => {
                     std::thread::sleep(Duration::from_millis(350));
                     for answer in polls::demo(&request, &mut demo_sent) {
@@ -2387,7 +2400,8 @@ pub fn start_demo(
                     });
                     continue;
                 }
-                Command::ReadContents { peer, .. } => {
+                Command::ReadContents { peer, ids } => {
+                    player::demo_read(&mut demo_sent, peer, &ids);
                     if let Some(d) = dialogs.iter_mut().find(|d| d.peer == peer) {
                         d.unread_reactions = 0;
                     }
@@ -2699,6 +2713,11 @@ pub fn start_demo(
                 // Every demo video plays the test pattern of `tdr-webm`'s tests;
                 // Daniel's video "streams" for seven seconds first (the radial).
                 Command::StreamVideo { loc, .. } => {
+                    if let Some(file) = player::demo_file(&loc) {
+                        let key = loc.key();
+                        let _ = up_tx.send(Update::VideoStream { key, file });
+                        continue;
+                    }
                     let bytes = include_bytes!("../../../webm/tests/data/test.mp4").to_vec();
                     let slow = matches!(loc, tdr_data::media::FileLoc::Demo { id: 520, .. });
                     // (The radial repaints the window meanwhile.)

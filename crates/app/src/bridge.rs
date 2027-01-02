@@ -40,6 +40,7 @@ pub mod gifts;
 mod history;
 mod messages;
 mod online;
+pub mod player;
 pub mod polls;
 mod previews;
 pub mod profile;

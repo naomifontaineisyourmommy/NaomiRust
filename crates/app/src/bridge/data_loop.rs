@@ -600,6 +600,9 @@ pub(super) async fn run(
                             let _ = tx.send(Update::Poll(polls::Answer::Done(poll, None)));
                         }
                     }
+                    Command::Player(request) => {
+                        player::handle(request, &mut sync, &client, &self_tx, &tx)?;
+                    }
                     Command::Poll(request) => {
                         let input = request.peer().and_then(|p| sync.input_peer(p));
                         polls::ask(client.clone(), input, request, self_tx.clone(), tx.clone());

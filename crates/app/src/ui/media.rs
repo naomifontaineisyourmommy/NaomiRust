@@ -5,8 +5,7 @@
 //! messages (`Document`), polls (`Poll`), link previews (`WebPage`), places
 //! (`Location`), contacts (`Contact`) and cards for the rest.
 //!
-//! Nothing here reacts to clicks yet: the media look as in tdesktop before
-//! anything is downloaded (only pictures are: photos, thumbnails, maps).
+//! Files open and download by a click (`downloads`), voice messages play (`player`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -204,6 +203,11 @@ fn paint_outline_arc(
 const TRANSCRIBE_SKIP: f32 = 10.;
 const TRANSCRIBE_SIZE: (f32, f32) = (28., 22.);
 const TRANSCRIBE_RADIUS: f32 = 4.;
+/// `dialogsTTLBadgeSize`, `...InnerMargins`, `...Skip`, `kPenWidth`.
+const ONCE_BADGE: f32 = 20.;
+const ONCE_BADGE_INNER: f32 = 2.;
+const ONCE_BADGE_SKIP: f32 = 1.;
+const ONCE_BADGE_LINE: f32 = 1.5;
 /// `kWaveformSamplesCount`.
 const WAVE_BAR: f32 = 2.;
 const WAVE_SKIP: f32 = 1.;
@@ -309,6 +313,8 @@ pub(super) struct MediaUi {
     pub(super) transcript: Cell<Option<(bool, Option<Instant>)>>,
     /// Its button is locked (`TranscribeButton::hasLock`).
     pub(super) locked: Cell<bool>,
+    /// It is drawn in the layer of a message played once (`Context::TTLViewer`).
+    once_layer: Cell<bool>,
     /// Our profile photo's video: asked for, and what came.
     video_userpic_asked: Cell<bool>,
     video_userpic: RefCell<Option<(FileLoc, usize)>>,
@@ -527,7 +533,7 @@ pub(super) fn format_size(size: i64) -> String {
 }
 
 /// `FormatDurationText`: "m:ss" or "h:mm:ss".
-pub(super) fn format_duration(seconds: i64) -> String {
+pub(crate) fn format_duration(seconds: i64) -> String {
     let seconds = seconds.max(0);
     let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     if h > 0 {
@@ -1091,6 +1097,9 @@ impl MainView {
     pub(super) fn document_state_came(&mut self, key: String, loaded: bool) {
         self.media_ui.docs_asked.borrow_mut().remove(&key);
         self.media_ui.progress.remove(&key);
+        if loaded {
+            self.player_file_loaded(&key);
+        }
         self.media_ui.docs.insert(key, loaded);
     }
 
@@ -1170,6 +1179,7 @@ impl MainView {
                 );
             }
             None => {
+                self.player_file_failed(&key);
                 self.media_ui.failed.insert(key);
             }
         }
@@ -1524,7 +1534,7 @@ impl MainView {
                     + lg(layout.padding[2])
                     + lg(layout.thumb)
                     + lg(layout.thumb_skip)
-                    + lg(TRANSCRIBE_SKIP + TRANSCRIBE_SIZE.0),
+                    + transcribe_width(doc),
             );
         } else {
             let name = text_width(window, &file_name(doc), FONT, FontWeight::SEMIBOLD);
@@ -2939,6 +2949,26 @@ impl MainView {
         };
         let thumbed = layout.thumb > FILE.thumb;
         let mut root = div().relative().w(gpui::px(w)).h(gpui::px(h));
+        // A voice message, maybe the one played now.
+        let voice = super::player::is_voice(doc);
+        let key = self.media_ui.item.get().filter(|_| voice);
+        let heard = key.and_then(|key| self.voice_heard(key));
+        let once_layer = self.media_ui.once_layer.get();
+        let play_glyph = if heard.as_ref().is_some_and(|h| h.pause) {
+            Icon::HistoryFilePause
+        } else {
+            Icon::HistoryFilePlay
+        };
+        if let Some(key) = key
+            && !self.media_ui.uploading.contains(&doc.file().key())
+        {
+            let till = name_left + name_w - transcribe_width(doc);
+            root = root.children(self.voice_click(key, (till, h)));
+            if !once_layer && doc.kind == DocKind::Voice {
+                root =
+                    root.children(self.voice_blobs(key, &doc.waveform, (tx, ty, thumb), file_bg));
+            }
+        }
         if thumbed {
             let loc = doc.thumb().map(|t| doc.thumb_file(t));
             let corners = Corners::all(gpui::px(lg(THUMB_RADIUS)));
@@ -3037,19 +3067,28 @@ impl MainView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(icon(
-                                    Icon::HistoryFilePlay,
-                                    p.history_file_thumb_icon_fg,
-                                    window,
-                                )),
+                                .child(icon(play_glyph, p.history_file_thumb_icon_fg, window)),
                         )
+                        .into_any_element()
+                }
+                _ if once_layer => {
+                    let side = crate::icons::style_size(Icon::HistoryFilePause);
+                    let flame = super::player::flame(icon_fg, lg(side.0.min(side.1)));
+                    div()
+                        .size(gpui::px(thumb))
+                        .rounded_full()
+                        .bg(c(file_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .children(flame.map(|f| div().flex_none().child(f)))
                         .into_any_element()
                 }
                 _ => {
                     // `historyFilePlay` for music and voice; a downloaded file
                     // shows what it is (`historyFileImage`/`Document`).
                     let glyph = match (doc.kind, state) {
-                        (DocKind::Voice | DocKind::Audio, _) => Icon::HistoryFilePlay,
+                        (DocKind::Voice | DocKind::Audio, _) => play_glyph,
                         (_, DocState::Loaded) if doc.is_image() => Icon::HistoryFileImage,
                         (_, DocState::Loaded) => Icon::HistoryFileDocument,
                         _ => Icon::HistoryFileDownload,
@@ -3075,6 +3114,26 @@ impl MainView {
                     .children(click(act))
                     .children(self.upload_cancel(doc)),
             );
+            // `TTLRectFromInner`: to be played once.
+            if voice && doc.once && !once_layer {
+                let size = lg(ONCE_BADGE);
+                let at = thumb - size + 2. * lg(ONCE_BADGE_INNER) - lg(ONCE_BADGE_SKIP);
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(gpui::px(tx + at))
+                        .top(gpui::px(ty + at))
+                        .size(gpui::px(size))
+                        .rounded_full()
+                        .bg(c(file_bg))
+                        .border(gpui::px(lg(ONCE_BADGE_LINE)))
+                        .border_color(c(bubble_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(Icon::VoiceOnceBadge, icon_fg, window)),
+                );
+            }
             // `drawCornerDownload`: music streams, its download is a small
             // button at the corner of the play one.
             if doc.kind == DocKind::Audio && state != DocState::Loaded {
@@ -3102,7 +3161,7 @@ impl MainView {
                 );
             }
         }
-        if matches!(doc.kind, DocKind::Voice | DocKind::Round) {
+        if voice {
             let active = if out {
                 p.msg_waveform_out_active
             } else {
@@ -3120,7 +3179,7 @@ impl MainView {
             };
             // `TranscribeButton` after the waveform (`historyTranscribeSkip`),
             // as tall as its top line.
-            let transcribe_w = lg(TRANSCRIBE_SKIP + TRANSCRIBE_SIZE.0);
+            let transcribe_w = transcribe_width(doc);
             let wave_w = name_w - transcribe_w + lg(WAVE_SKIP);
             let file_fg = if out {
                 p.msg_file_out_bg
@@ -3156,7 +3215,7 @@ impl MainView {
                 .absolute()
                 .size_full()
             });
-            root = root.child(
+            let transcribe = (!doc.once).then(|| {
                 div()
                     .id(gpui::SharedString::from(format!("transcribe-{}", doc.id)))
                     .absolute()
@@ -3203,28 +3262,66 @@ impl MainView {
                             this.toggle_transcript(peer, id);
                             cx.notify();
                         });
-                    }),
-            );
+                    })
+            });
+            root = root.children(transcribe);
             // An incoming voice message not listened to yet is drawn as
             // played through (`progress` 1 with `hasUnreadMediaFlag`).
-            let progress = if !out && self.media_ui.unread.get() {
-                1.
-            } else {
-                0.
+            let (progress, hover) = match &heard {
+                Some(heard) => (heard.progress, heard.hover),
+                None if !out && self.media_ui.unread.get() => (1., None),
+                None => (0., None),
             };
-            root = root.child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        paint_waveform(window, bounds, &waveform, c(active), c(inactive), progress);
+            let wave_h = lg(WAVE_MAX) + lg(1.);
+            if let Some(flames) = self.once_flames().filter(|_| once_layer) {
+                // What is left burns down from its end.
+                let left = 1. - progress;
+                root = root.child(super::player::burning(
+                    flames,
+                    (tx, ty, thumb),
+                    (name_left, ty, wave_w, wave_h),
+                    left,
+                    (bubble_bg, active),
+                    move |bounds, window| {
+                        let none = gpui::Rgba {
+                            a: 0.,
+                            ..c(inactive)
+                        };
+                        paint_waveform(window, bounds, &waveform, c(active), none, left)
                     },
-                )
-                .absolute()
-                .left(gpui::px(name_left))
-                .top(gpui::px(ty))
-                .w(gpui::px(wave_w))
-                .h(gpui::px(lg(WAVE_MAX) + lg(1.))),
-            );
+                ));
+            } else {
+                root = root.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let (on, off) = (c(active), c(inactive));
+                            paint_waveform(window, bounds, &waveform, on, off, progress);
+                            if let Some(hover) = hover {
+                                paint_waveform_hover(
+                                    window, bounds, &waveform, on, progress, hover,
+                                );
+                            }
+                        },
+                    )
+                    .absolute()
+                    .left(gpui::px(name_left))
+                    .top(gpui::px(ty))
+                    .w(gpui::px(wave_w))
+                    .h(gpui::px(wave_h)),
+                );
+                let zone_top = lg(layout.name_top) - top_minus;
+                let zone_bottom = ty + lg(WAVE_MAX) + lg(WAVE_MIN);
+                root = root.children(key.and_then(|key| {
+                    let zone = (
+                        name_left,
+                        zone_top,
+                        name_w - transcribe_w,
+                        zone_bottom - zone_top,
+                    );
+                    self.voice_seek_zone(key, zone)
+                }));
+            }
         } else {
             // `elisionMiddle`: a long name keeps its end (the extension).
             root = root.child(
@@ -3241,6 +3338,7 @@ impl MainView {
             );
         }
         let status = match state {
+            _ if heard.is_some() => heard.map(|h| h.status).unwrap_or_default(),
             DocState::Loading(bytes) => format_download(bytes, doc.size.max(0) as usize),
             // tdesktop: only the duration once it is here, and voice messages
             // come by themselves.
@@ -3254,7 +3352,6 @@ impl MainView {
         };
         // `isUnreadMedia`: a voice message not listened to has a dot after its
         // status (`mediaUnreadSize` at `mediaUnreadSkip`, `mediaUnreadTop`).
-        let voice = matches!(doc.kind, DocKind::Voice | DocKind::Round);
         let dot = (voice && self.media_ui.unread.get()).then(|| {
             let status_w = text_width(window, &status, FONT, FontWeight::NORMAL).ceil();
             div()
@@ -3280,6 +3377,41 @@ impl MainView {
                     .child(one_line(status)),
             )
             .into_any_element()
+    }
+
+    /// The bubble of a voice message alone with its time, `time_w` wide.
+    pub(super) fn voice_bubble_size(
+        &self,
+        doc: &DocRef,
+        item: &MessageItem,
+        time_w: f32,
+        window: &Window,
+    ) -> (f32, f32) {
+        let info_skip = lg(super::MSG_DATE_SPACE) + time_w - lg(super::MSG_DATE_DELTA_X);
+        let w = self.file_max_width(doc, (item, false), info_skip, window);
+        (
+            w.ceil(),
+            lg(FILE.padding[1]) + lg(FILE.thumb) + lg(FILE.padding[3]),
+        )
+    }
+
+    /// The message of the layer where it is played once.
+    pub(super) fn render_once_voice(
+        &self,
+        doc: &DocRef,
+        key: (PeerKey, i32),
+        size: (f32, f32),
+        out: bool,
+        window: &Window,
+    ) -> AnyElement {
+        self.media_ui.origin.set(Some(key));
+        self.media_ui.item.set(Some(key));
+        self.media_ui.unread.set(false);
+        self.media_ui.transcript.set(None);
+        self.media_ui.once_layer.set(true);
+        let bubble = self.render_file(doc, size, (out, true, false), window);
+        self.media_ui.once_layer.set(false);
+        bubble
     }
 
     /// `GroupedMedia` in `Mode::Column`: the files under each other in their
@@ -4536,15 +4668,8 @@ fn round_waveform(id: i64) -> Vec<u8> {
     wave
 }
 
-pub(super) fn paint_waveform(
-    window: &mut Window,
-    bounds: Bounds<Pixels>,
-    waveform: &[u8],
-    active: gpui::Rgba,
-    inactive: gpui::Rgba,
-    progress: f32,
-) {
-    let width = f32::from(bounds.size.width);
+/// The bars of a waveform `width` wide: the left, the top and the height of each.
+fn waveform_bars(width: f32, waveform: &[u8]) -> Vec<(f32, f32, f32)> {
     let bar = lg(WAVE_BAR);
     let step = bar + lg(WAVE_SKIP);
     let samples = if waveform.is_empty() {
@@ -4558,40 +4683,103 @@ pub(super) fn paint_waveform(
     let count = ((width / step).floor() as usize).max(1);
     let max_value = waveform.iter().copied().max().unwrap_or(0) as f32 + 1.;
     let delta = lg(WAVE_MAX) - lg(WAVE_MIN);
-    let active_w = width * progress;
     let sample = |i: usize| waveform.get(i.min(samples - 1)).copied().unwrap_or(0) as f32;
-    for k in 0..count {
-        let value = if count <= samples {
-            // Each bar takes the peak of its share of the samples.
-            let from = k * samples / count;
-            let to = ((k + 1) * samples / count).max(from + 1);
-            waveform
-                .get(from..to.min(waveform.len()))
-                .and_then(|s| s.iter().max())
-                .copied()
-                .unwrap_or(0) as f32
-        } else {
-            // Between the two nearest samples.
-            let at = (k as f32 + 0.5) * samples as f32 / count as f32 - 0.5;
-            let i = at.max(0.).floor() as usize;
-            let f = (at - i as f32).clamp(0., 1.);
-            sample(i) + (sample(i + 1) - sample(i)) * f
-        };
-        let bar_value = (value * delta + max_value / 2.) / max_value;
-        let bar_h = lg(WAVE_MIN) + bar_value;
-        let left = k as f32 * step;
-        let top = lg(1.) + (lg(WAVE_MAX) - bar_value) / 2.;
-        let color = if left < active_w { active } else { inactive };
-        window.paint_quad(gpui::fill(
-            Bounds::new(
-                point(
-                    bounds.origin.x + gpui::px(left),
-                    bounds.origin.y + gpui::px(top),
-                ),
-                gpui::size(gpui::px(bar), gpui::px(bar_h)),
-            ),
-            color,
-        ));
+    (0..count)
+        .map(|k| {
+            let value = if count <= samples {
+                // Each bar takes the peak of its share of the samples.
+                let from = k * samples / count;
+                let to = ((k + 1) * samples / count).max(from + 1);
+                waveform
+                    .get(from..to.min(waveform.len()))
+                    .and_then(|s| s.iter().max())
+                    .copied()
+                    .unwrap_or(0) as f32
+            } else {
+                // Between the two nearest samples.
+                let at = (k as f32 + 0.5) * samples as f32 / count as f32 - 0.5;
+                let i = at.max(0.).floor() as usize;
+                let f = (at - i as f32).clamp(0., 1.);
+                sample(i) + (sample(i + 1) - sample(i)) * f
+            };
+            let bar_value = (value * delta + max_value / 2.) / max_value;
+            let top = lg(1.) + (lg(WAVE_MAX) - bar_value) / 2.;
+            (k as f32 * step, top, lg(WAVE_MIN) + bar_value)
+        })
+        .collect()
+}
+
+/// The part of a bar from `from` to `till`.
+fn paint_bar(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    (top, height): (f32, f32),
+    (from, till): (f32, f32),
+    color: gpui::Rgba,
+) {
+    if till > from && color.a > 0. {
+        let origin = bounds.origin + point(gpui::px(from), gpui::px(top));
+        let size = gpui::size(gpui::px(till - from), gpui::px(height));
+        window.paint_quad(gpui::fill(Bounds::new(origin, size), color));
+    }
+}
+
+/// Returns the last bar with a played part: its left, top, width and height.
+pub(super) fn paint_waveform(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    waveform: &[u8],
+    active: gpui::Rgba,
+    inactive: gpui::Rgba,
+    progress: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let width = f32::from(bounds.size.width);
+    // Whole device pixels: the bar being played has both colors.
+    let active_w = (width * progress * scale::get()).round() / scale::get();
+    let bar = lg(WAVE_BAR);
+    let mut edge = None;
+    for (left, top, height) in waveform_bars(width, waveform) {
+        let middle = active_w.clamp(left, left + bar);
+        paint_bar(window, bounds, (top, height), (left, middle), active);
+        paint_bar(
+            window,
+            bounds,
+            (top, height),
+            (middle, left + bar),
+            inactive,
+        );
+        if left < active_w {
+            edge = Some((left, top, bar, height));
+        }
+    }
+    edge
+}
+
+/// The bars between the place played and the one under the mouse, tinted.
+fn paint_waveform_hover(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    waveform: &[u8],
+    active: gpui::Rgba,
+    progress: f32,
+    hover: f32,
+) {
+    let width = f32::from(bounds.size.width);
+    let (from, till) = (width * progress.min(hover), width * progress.max(hover));
+    let bar = lg(WAVE_BAR);
+    let color = gpui::Rgba { a: 0.3, ..active };
+    for (left, top, height) in waveform_bars(width, waveform) {
+        let part = (left.max(from), (left + bar).min(till));
+        paint_bar(window, bounds, (top, height), part, color);
+    }
+}
+
+/// The transcribe button's room; a message to be played once has none.
+fn transcribe_width(doc: &DocRef) -> f32 {
+    if doc.once {
+        0.
+    } else {
+        lg(TRANSCRIBE_SKIP + TRANSCRIBE_SIZE.0)
     }
 }
 

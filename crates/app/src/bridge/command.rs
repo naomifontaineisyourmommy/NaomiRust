@@ -22,6 +22,8 @@ pub enum Command {
     Search(search::Request),
     /// Votes and the like (`bridge::polls`).
     Poll(polls::Request),
+    /// What the player needs (`bridge::player`).
+    Player(player::Request),
     /// The panel's stickers and GIFs.
     Stickers(stickers::Request),
     /// The server's stories (`bridge::stories`).

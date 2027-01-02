@@ -34,6 +34,13 @@ pub fn after_ms(ms: u64) {
     at(Instant::now() + Duration::from_millis(ms));
 }
 
+/// The same whether the window is active or not: what is heard goes on.
+pub fn always_after_ms(ms: u64) {
+    let at = Instant::now() + Duration::from_millis(ms);
+    let mut next = NEXT.lock().unwrap();
+    *next = Some(next.map_or(at, |n| n.min(at)));
+}
+
 /// Paint once more, whether the window is active or not: something was asked for while
 /// painting, and it is sent with the next paint.
 pub fn soon() {

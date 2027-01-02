@@ -29,6 +29,7 @@ impl MainView {
         self.trim_userpics(window);
         crate::video::drop_replaced(window);
         self.record_tick(window, cx);
+        self.player_tick();
         self.trim_text_cache();
         crate::vector::begin_frame(window);
         self.flush_media(window);
