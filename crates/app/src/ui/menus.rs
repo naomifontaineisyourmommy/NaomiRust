@@ -1132,10 +1132,13 @@ impl MainView {
             MenuAction::Live(act) => self.live_act(act, window, cx),
             MenuAction::Ai(act) => self.tone_act(act, window, cx),
             MenuAction::Emoji(act) => self.emoji_act(act, window, cx),
+            MenuAction::SendFiles(act) => self.send_files_act(act, window, cx),
             MenuAction::Profile(act) => self.profile_act(act, window, cx),
             MenuAction::Community(act) => self.community_act(act, window, cx),
             MenuAction::Archive(act) => self.archive_act(act, window, cx),
             MenuAction::Download(act) => self.download_act(act, window, cx),
+            // (The viewer's menu is its own.)
+            MenuAction::MediaView(_) => {}
             MenuAction::Settings(act) => self.settings_act(act, window, cx),
             MenuAction::None => {}
             MenuAction::Panel(act) => self.panel_act(act, window, cx),

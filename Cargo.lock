@@ -5855,6 +5855,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tdr-api",
+ "tdr-attach",
  "tdr-audio",
  "tdr-data",
  "tdr-devices",
@@ -5874,6 +5875,16 @@ dependencies = [
  "unicode-script",
  "unicode-segmentation",
  "windows 0.61.3",
+]
+
+[[package]]
+name = "tdr-attach"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "image",
+ "tdr-data",
+ "tracing",
 ]
 
 [[package]]

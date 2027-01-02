@@ -194,12 +194,12 @@ impl MainView {
             return;
         };
         let (_, item, _) = self.pending_sends.remove(at);
-        if let Some(tdr_data::media::MediaView::Document { doc, .. }) = item.media_view.as_deref() {
-            let _ = self.commands.send(crate::bridge::Command::CancelUpload {
-                key: doc.file().key(),
-            });
+        let view = item.media_view.as_deref();
+        if let Some(key) = view.and_then(crate::bridge::send_files::upload_key) {
+            let _ = (self.commands).send(crate::bridge::Command::CancelUpload { key });
         }
         self.forget_upload(&item);
+        self.send_files.forget(item.id);
         if self.selected == Some(peer) {
             let list: Vec<_> = self
                 .messages
@@ -250,9 +250,19 @@ impl MainView {
             }
             reply = item.reply;
         }
-        let Some(failed) = failed.filter(|f| f.typed) else {
-            return;
-        };
+        if let Some(failed) = failed.filter(|f| f.typed) {
+            self.text_back(peer, failed, reply, cx);
+        }
+    }
+
+    /// A text that was not sent goes back to the field.
+    pub(super) fn text_back(
+        &mut self,
+        peer: PeerKey,
+        failed: crate::bridge::FailedText,
+        reply: Option<crate::bridge::ReplyLine>,
+        cx: &mut gpui::Context<Self>,
+    ) {
         let open = self.selected == Some(peer);
         let (now, now_tags) = if let Some(e) = self.editing.as_ref().filter(|_| open) {
             e.draft.clone()
@@ -292,14 +302,45 @@ impl MainView {
     }
 
     fn push_echo(&mut self, peer: PeerKey, item: crate::bridge::MessageItem) {
+        self.push_echoes(peer, vec![item]);
+    }
+
+    /// Several at once: they slide in together.
+    pub(super) fn push_echoes(&mut self, peer: PeerKey, items: Vec<crate::bridge::MessageItem>) {
+        let now = Instant::now();
         self.pending_sends
-            .push((peer, item.clone(), Instant::now()));
+            .extend(items.iter().map(|item| (peer, item.clone(), now)));
         let mut list = self.messages.clone();
-        list.push(item);
+        list.extend(items);
         self.set_messages(list);
     }
 
-    fn echo_item(
+    /// Local copies go away: their messages were not sent.
+    pub(super) fn drop_echoes(
+        &mut self,
+        peer: PeerKey,
+        ids: &[i32],
+    ) -> Vec<crate::bridge::MessageItem> {
+        let mut gone = Vec::new();
+        self.pending_sends.retain(|(p, item, _)| {
+            let drop = *p == peer && ids.contains(&item.id);
+            if drop {
+                gone.push(item.clone());
+            }
+            !drop
+        });
+        for item in &gone {
+            self.forget_upload(item);
+        }
+        if self.selected == Some(peer) && !gone.is_empty() {
+            let mut list = self.messages.clone();
+            list.retain(|m| !ids.contains(&m.id));
+            self.set_messages(list);
+        }
+        gone
+    }
+
+    pub(super) fn echo_item(
         &mut self,
         peer: PeerKey,
         text: &str,
@@ -364,9 +405,13 @@ impl MainView {
                 keep.push((p, item, at));
                 continue;
             }
-            let real = list
-                .iter()
+            // A file's message is told by the server's answer.
+            let file = self.send_files.echo(item.id);
+            let real = (list.iter())
                 .find(|m| {
+                    if let Some(sent) = file {
+                        return sent == Some(m.id);
+                    }
                     m.out
                         && m.id > 0
                         && !known.contains(&m.id)
@@ -378,6 +423,14 @@ impl MainView {
             match real {
                 Some(real) => {
                     used.insert(real);
+                    let came = list.iter().find(|m| m.id == real);
+                    let views = came
+                        .and_then(|m| m.media_view.clone())
+                        .zip(item.media_view.clone());
+                    if let Some((real, ours)) = views.filter(|_| file.is_some()) {
+                        self.take_picture(&ours, &real);
+                    }
+                    self.send_files.forget(item.id);
                     self.forget_upload(&item);
                     if let Some(f) = &mut self.send_flight
                         && f.msg_id == Some(item.id)
@@ -405,7 +458,10 @@ impl MainView {
                 // Given up after a while (the server's copy came changed); a
                 // file may upload for longer.
                 None if at.elapsed() > Duration::from_secs(60) && item.media_view.is_none() => {}
-                None if at.elapsed() > Duration::from_secs(600) => self.forget_upload(&item),
+                // (Files of the "Send files" box end with an answer.)
+                None if at.elapsed() > Duration::from_secs(600) && file.is_none() => {
+                    self.forget_upload(&item);
+                }
                 None => {
                     list.push(item.clone());
                     keep.push((p, item, at));

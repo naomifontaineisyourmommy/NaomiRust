@@ -1647,6 +1647,14 @@ impl MainView {
             }
             return;
         }
+        if act != MediaAct::Download
+            && let Some(message) = &row.message
+        {
+            let from = (row.key.0, self.list_topic(row.key.0));
+            if self.open_found_media(message, from, window, cx) {
+                return;
+            }
+        }
         if let Some(photo) = &row.photo {
             if let Some(size) = photo.large() {
                 let loc = photo.file(size);

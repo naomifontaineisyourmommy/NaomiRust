@@ -94,6 +94,14 @@ pub fn start(
                                 autoload,
                             });
                         }
+                        Command::MediaView(media_view::Request::Picture(loc, origin)) => {
+                            let _ = pics_tx.send(PicJob::WantFull(loc, origin));
+                        }
+                        Command::MediaView(request) => {
+                            use profile::reader::Job;
+                            let request = profile::Request::MediaView(request);
+                            let _ = profiles.send(Job::Ask(request, profiles.clone()));
+                        }
                         cmd => {
                             use profile::reader::{Job, takes};
                             if let Command::Profile(request) = &cmd
@@ -503,6 +511,7 @@ pub(super) async fn run(
     // cancelled (maybe before their file was ready).
     let mut uploads: HashMap<String, tokio::task::AbortHandle> = HashMap::new();
     let mut cancelled_uploads: HashSet<String> = HashSet::new();
+    let mut sending_files = send_files::State::default();
     // Documents known without `getCustomEmojiDocuments` (the reactions'
     // animations, stickers): downloaded like custom emoji when one is painted.
     let known_docs: &'static std::sync::Mutex<HashMap<i64, tdr_data::tdr_tl::enums::Document>> =
@@ -583,6 +592,18 @@ pub(super) async fn run(
                                 error!("send from panel: {e}");
                                 let _ = tx.send(Update::Toast(format!("Not sent: {e}")));
                                 let _ = tx.send(Update::SendFailed { peer, text: None });
+                            }
+                        }
+                    }
+                    Command::SendFiles(request) => {
+                        let out = (&tx, &pics);
+                        if let Some((peer, applied)) =
+                            send_files::handle(request, &mut sync, &mut sending_files, &self_tx, out).await
+                        {
+                            absorb_into_thread(&mut shown, peer, &applied.new_messages);
+                            send_dialogs(sync.store(), shown_dialogs, &mut folders, &tx)?;
+                            if open == Some(peer) {
+                                send_history(sync.store(), peer, &shown, None, &tx)?;
                             }
                         }
                     }
@@ -1485,6 +1506,7 @@ pub(super) async fn run(
                     },
                     Command::LoadCustomEmoji(_) => {}
                     Command::LoadMedia(..)
+                    | Command::MediaView(_)
                     | Command::Download { .. }
                     | Command::CancelDownload(_)
                     | Command::LoadDownloads
@@ -2441,6 +2463,7 @@ pub(super) async fn run(
                         let _ = tx.send(Update::Toast("Not sent: the video could not be made".into()));
                         let _ = tx.send(Update::SendFailed { peer, text: None });
                     }
+                    Command::CancelUpload { key } if sending_files.cancel(&key) => {}
                     Command::CancelUpload { key } => {
                         if let Some(task) = uploads.remove(&key) {
                             task.abort();

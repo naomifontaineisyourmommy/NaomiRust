@@ -117,10 +117,12 @@ pub enum MenuAction {
     Live(crate::ui::LiveAct),
     Ai(crate::ui::ToneAct),
     Emoji(crate::ui::EmojiAct),
+    SendFiles(crate::ui::SendFilesAct),
     Profile(crate::ui::ProfileAct),
     Community(crate::ui::CommunityAct),
     Archive(crate::ui::ArchiveAct),
     Download(crate::ui::DownloadAct),
+    MediaView(crate::ui::ViewAct),
     Settings(crate::ui::SettingsAct),
     /// A submenu's row: opens the submenu.
     None,

@@ -67,5 +67,10 @@ a `tdr patch` comment.
    ("Default interface scale" of the settings), taken by open windows at once. The
    smallest size of a window never exceeds the display's work area.
 
+13. `Window::paint_image_turned` (`src/window.rs`,
+   `src/platform/windows/shaders.hlsl`): an image turned about its center by any
+   angle, kept in the unused `PolychromeSprite::pad` (the media viewer's rotation).
+   On Linux and macOS it is painted straight.
+
 To update GPUI: copy the new release here, drop its examples the same way and
 apply the patches again.

@@ -131,6 +131,8 @@ pub enum Request {
     },
     /// Stars and affiliate programs.
     Stars(super::stars::Request),
+    /// The media viewer's pages.
+    MediaView(super::media_view::Request),
     DeleteContact(PeerKey),
     AddContact {
         peer: PeerKey,
@@ -216,6 +218,7 @@ pub enum Got {
     Bought(BoughtItem, Option<(Bought, Vec<PeerRow>)>),
     TonConfig(profile::TonConfig),
     Stars(super::stars::Got),
+    MediaView(super::media_view::Got),
     /// Only to be kept.
     Peers(Vec<PeerRow>),
 }
@@ -859,6 +862,7 @@ async fn received(
         | Got::Music { .. }
         | Got::TonConfig(..)
         | Got::Stars(..)
+        | Got::MediaView(..)
         | Got::Bought(..) => {}
         Got::Members {
             peer,
@@ -1150,6 +1154,8 @@ pub(super) fn demo(
             }));
         }
         Request::Stars(request) => super::stars::demo(request, chats, tx),
+        // (Answered without the profiles: `bridge/media_view.rs`.)
+        Request::MediaView(_) => {}
         Request::Collections(peer) => {
             let list = super::gifts::demo_collections(peer);
             let _ = tx.send(Update::Profile(Answer::Collections(peer, list)));
@@ -1587,6 +1593,10 @@ fn demo_view(
                 })
         },
         collectible_names: alice.then(|| "alicej".into()).into_iter().collect(),
+        photo: (super::media_view::demo_portraits(key.peer)
+            .into_iter()
+            .next())
+        .map(|p| p.photo),
         wallet: alice.then(super::gifts::demo_wallet),
         music: (alice.then(|| demo_songs(1).pop()).flatten()).map(Box::new),
         verified_by: alice.then(|| {

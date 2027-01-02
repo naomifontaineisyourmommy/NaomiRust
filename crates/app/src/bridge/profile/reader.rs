@@ -55,6 +55,7 @@ pub fn takes(request: &Request) -> bool {
             | Request::Bought(_)
             | Request::TonConfig
             | Request::Stars(_)
+            | Request::MediaView(_)
     )
 }
 
@@ -244,6 +245,10 @@ impl Reader {
             Request::Stars(request) => {
                 let job = crate::bridge::stars::run(request, store, client);
                 self.spawn(back, async move { job.await.map(Got::Stars) });
+            }
+            Request::MediaView(request) => {
+                let job = crate::bridge::media_view::run(request, store, client);
+                self.spawn(back, async move { job.await.map(Got::MediaView) });
             }
             Request::QrBackdrops => self.spawn(back, async move {
                 let found = profile::share_backdrops(&client).await;
@@ -602,6 +607,11 @@ impl Reader {
                 for answer in crate::bridge::stars::answers(got, know) {
                     self.answer(Answer::Stars(answer));
                 }
+            }
+            Got::MediaView(got) => {
+                let (answer, peers) = crate::bridge::media_view::answer(got, store);
+                let _ = self.tx.send(Update::MediaView(answer));
+                self.keep(Got::Peers(peers));
             }
             Got::QrBackdrops(list) => self.answer(Answer::QrBackdrops(list)),
             Got::Traits(kind, traits, docs) => {

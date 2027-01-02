@@ -194,10 +194,28 @@ impl MainView {
         _name: &str,
         origin: (PeerKey, i32),
         act: MediaAct,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = loc.key();
+        if act == MediaAct::Open {
+            let opened = self.open_media_view(loc, origin, window, cx);
+            // In a link's preview: a photo opens the link, the preview's own click.
+            let in_page = self.selected == Some(origin.0)
+                && (self.messages.iter().find(|m| m.id == origin.1)).is_some_and(|m| {
+                    matches!(
+                        m.media_view.as_deref(),
+                        Some(tdr_data::media::MediaView::WebPage(_))
+                    )
+                });
+            if in_page {
+                self.media_ui.page_taken.set(opened);
+            }
+            let photo = matches!(loc, FileLoc::Photo { .. } | FileLoc::Demo { w: 1.., .. });
+            if opened || (in_page && photo) {
+                return;
+            }
+        }
         if self.downloads_ui.loading(&key) {
             if act != MediaAct::Open {
                 self.cancel_file_download(&key);

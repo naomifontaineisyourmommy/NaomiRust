@@ -317,6 +317,8 @@ pub(super) enum PicJob {
     },
     /// The UI wants this media picture.
     WantMedia(tdr_data::media::FileLoc, Option<(PeerKey, i32)>),
+    /// The media viewer wants it at its full size.
+    WantFull(tdr_data::media::FileLoc, Option<(PeerKey, i32)>),
     /// The UI wants a video to play: from the cache, else streamed.
     WantStream {
         loc: tdr_data::media::FileLoc,
@@ -378,13 +380,15 @@ pub(crate) fn media_image(bytes: &[u8]) -> Option<(Arc<RenderImage>, (u32, u32))
 }
 
 pub(super) fn bgra_image(decoded: image::RgbaImage) -> (Arc<RenderImage>, (u32, u32)) {
+    render_image(decoded, MEDIA_SIDE_MAX)
+}
+
+/// The picture for GPUI, at most `most` long on its longer side.
+pub(super) fn render_image(decoded: image::RgbaImage, most: u32) -> (Arc<RenderImage>, (u32, u32)) {
     let (w, h) = decoded.dimensions();
     let side = w.max(h);
-    let mut scaled = if side > MEDIA_SIDE_MAX {
-        let (nw, nh) = (
-            (w * MEDIA_SIDE_MAX / side).max(1),
-            (h * MEDIA_SIDE_MAX / side).max(1),
-        );
+    let mut scaled = if side > most {
+        let (nw, nh) = ((w * most / side).max(1), (h * most / side).max(1));
         image::imageops::resize(&decoded, nw, nh, image::imageops::FilterType::Triangle)
     } else {
         decoded
@@ -436,6 +440,8 @@ pub(super) fn spawn_userpics(
                 crate::downloads::remember_files(keys);
             }
             let mut from_cache = 0usize;
+            // Pictures the media viewer waits for.
+            let mut full = std::collections::HashSet::new();
             for job in jobs {
                 match job {
                     PicJob::Want {
@@ -497,6 +503,22 @@ pub(super) fn spawn_userpics(
                             }
                         }
                     }
+                    PicJob::WantFull(loc, origin) => {
+                        let key = loc.key();
+                        let saved = || match downloads.lock().unwrap().locate(&key) {
+                            crate::downloads::Located::Saved(path) => std::fs::read(path).ok(),
+                            _ => None,
+                        };
+                        match files.get(&key).or_else(saved) {
+                            Some(bytes) => {
+                                let _ = tx.send(super::media_view::picture(key, &bytes));
+                            }
+                            None => {
+                                full.insert(key);
+                                let _ = misses_cmd.send(Command::FetchMedia(loc, origin));
+                            }
+                        }
+                    }
                     PicJob::StreamPart { key, part, bytes } => {
                         if let Err(e) = files.put(&stream_part_key(&key, part), &bytes) {
                             error!("file cache: {e}");
@@ -504,6 +526,9 @@ pub(super) fn spawn_userpics(
                     }
                     PicJob::MediaDownloaded { loc, origin, bytes } => {
                         let key = loc.key();
+                        if full.remove(&key) {
+                            let _ = tx.send(super::media_view::picture(key.clone(), &bytes));
+                        }
                         let path = downloads.lock().unwrap().save_auto(&key, origin, &bytes);
                         let document = matches!(loc, tdr_data::media::FileLoc::Document { .. });
                         // A video in the Downloads folder is played from there.

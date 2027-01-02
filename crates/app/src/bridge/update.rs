@@ -9,6 +9,7 @@ pub enum Update {
     Poll(polls::Answer),
     Player(player::Answer),
     Stickers(stickers::Answer),
+    SendFiles(send_files::Answer),
     /// Someone is typing (recording, ...) in a chat or its thread `root`;
     /// `None`: not any more.
     SendAction {
@@ -180,6 +181,7 @@ pub enum Update {
     },
     Community(Box<community::CommunityView>),
     Profile(profile::Answer),
+    MediaView(media_view::Answer),
     /// The chat list of a folder (0: all chats); the window shows the open one's.
     Dialogs {
         folder: i32,

@@ -26,6 +26,8 @@ pub enum Command {
     Player(player::Request),
     /// The panel's stickers and GIFs.
     Stickers(stickers::Request),
+    /// Files and media (`bridge::send_files`).
+    SendFiles(send_files::Request),
     /// The server's stories (`bridge::stories`).
     StoriesLoaded(Arc<tdr_data::stories::Loaded>),
     /// A chat's context menu: archive, pin, mark read or unread.
@@ -459,6 +461,7 @@ pub enum Command {
     },
     /// What profiles show and do (`bridge/profile.rs`).
     Profile(profile::Request),
+    MediaView(media_view::Request),
 }
 
 /// A download to the disk on its way to the data loop.
