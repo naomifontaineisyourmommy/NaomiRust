@@ -122,7 +122,7 @@ impl MainView {
         let Some((kept, show)) = taken else {
             return;
         };
-        self.send_files.show = kept.current().filter(|_| show).map(|(peer, _)| peer);
+        self.send_files.show = kept.current().filter(|_| show);
         for Kept {
             peer,
             item,
@@ -142,11 +142,19 @@ impl MainView {
 
     /// The list of chats came: the chat with the uploads opens, if it was asked for.
     pub(in crate::ui) fn open_uploads_chat(&mut self) {
-        let known = |peer: &PeerKey| self.dialogs.iter().any(|d| d.peer == *peer);
-        if let Some(peer) = self.send_files.show.filter(known) {
+        let known = |(peer, _): &(PeerKey, i32)| self.dialogs.iter().any(|d| d.peer == *peer);
+        if let Some((peer, id)) = self.send_files.show.filter(known) {
             self.send_files.show = None;
-            self.start_opening(peer);
+            self.open_at_copy(peer, id);
         }
+    }
+
+    /// Opens a chat at a local copy, which is among its newest messages.
+    fn open_at_copy(&mut self, peer: PeerKey, id: i32) {
+        self.start_opening(peer);
+        self.unread_target = None;
+        self.stick_to_bottom = false;
+        self.pending_focus = Some(id);
     }
 
     /// Local copies were not sent: they stay, without progress.
@@ -279,7 +287,7 @@ impl MainView {
                     if this.selected == Some(peer) && this.messages.iter().any(|m| m.id == id) {
                         this.show_message(peer, id, window, cx);
                     } else {
-                        this.start_opening(peer);
+                        this.open_at_copy(peer, id);
                     }
                 },
             );

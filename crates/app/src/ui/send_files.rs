@@ -175,8 +175,8 @@ pub(super) struct SendFilesUi {
     /// inserted when nothing is sent.
     photos: Option<bool>,
     insert: String,
-    /// This chat opens with the list of chats: files are uploaded there.
-    show: Option<PeerKey>,
+    /// This copy is shown once the list of chats comes: "Show file" of another account.
+    show: Option<(PeerKey, i32)>,
 }
 
 impl SendFilesUi {
