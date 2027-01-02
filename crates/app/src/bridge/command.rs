@@ -457,6 +457,7 @@ pub enum Command {
     },
     /// What profiles show and do (`bridge/profile.rs`).
     Profile(profile::Request),
+    MediaView(media_view::Request),
 }
 
 /// A download to the disk on its way to the data loop.

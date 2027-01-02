@@ -94,6 +94,14 @@ pub fn start(
                                 autoload,
                             });
                         }
+                        Command::MediaView(media_view::Request::Picture(loc, origin)) => {
+                            let _ = pics_tx.send(PicJob::WantFull(loc, origin));
+                        }
+                        Command::MediaView(request) => {
+                            use profile::reader::Job;
+                            let request = profile::Request::MediaView(request);
+                            let _ = profiles.send(Job::Ask(request, profiles.clone()));
+                        }
                         cmd => {
                             use profile::reader::{Job, takes};
                             if let Command::Profile(request) = &cmd
@@ -1482,6 +1490,7 @@ pub(super) async fn run(
                     },
                     Command::LoadCustomEmoji(_) => {}
                     Command::LoadMedia(..)
+                    | Command::MediaView(_)
                     | Command::Download { .. }
                     | Command::CancelDownload(_)
                     | Command::LoadDownloads

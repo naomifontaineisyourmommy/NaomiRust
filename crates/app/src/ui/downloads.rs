@@ -194,9 +194,12 @@ impl MainView {
         _name: &str,
         origin: (PeerKey, i32),
         act: MediaAct,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if act == MediaAct::Open && self.open_media_view(loc, origin, window, cx) {
+            return;
+        }
         let key = loc.key();
         if self.downloads_ui.loading(&key) {
             if act != MediaAct::Open {

@@ -81,12 +81,15 @@ impl MainView {
                 cx.notify();
             }
             Update::MediaFailed(key) => {
+                self.media_view_loading(&key, None, cx);
                 self.media_picture_came(key, None);
             }
             Update::MediaProgress { key, loaded } => {
+                self.media_view_loading(&key, Some(loaded), cx);
                 self.media_progress_came(key, loaded);
                 cx.notify();
             }
+            Update::MediaView(answer) => self.media_view_answered(answer, cx),
             Update::VideoUserpic(found) => {
                 self.video_userpic_came(found);
                 cx.notify();

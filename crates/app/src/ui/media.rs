@@ -753,6 +753,12 @@ impl MainView {
     }
 
     /// A picture or a document is coming: `loaded` bytes so far.
+    /// A picture as the chat shows it (at most 1024 px), if it is there.
+    pub(super) fn chat_picture(&self, key: &str) -> Option<(Arc<RenderImage>, (u32, u32))> {
+        let p = self.media_ui.pictures.get(key)?;
+        Some((p.image.clone(), p.size))
+    }
+
     pub(super) fn media_progress_came(&mut self, key: String, loaded: usize) {
         self.media_ui.progress.insert(key, loaded);
     }
@@ -4398,7 +4404,7 @@ enum BlurSource<'a> {
 
 /// `Images::Blur` of a small picture (an inline thumbnail is a JPEG: RGBA,
 /// swapped to BGRA; a decoded picture already is BGRA).
-fn blur_rgba(small: image::RgbaImage, swap: bool) -> Arc<RenderImage> {
+pub(super) fn blur_rgba(small: image::RgbaImage, swap: bool) -> Arc<RenderImage> {
     let (w, h) = small.dimensions();
     let up = image::imageops::resize(
         &small,

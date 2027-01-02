@@ -257,7 +257,7 @@ const RESERVED: &[&str] = &[
 
 impl ArticleColors {
     /// `messageMarkdown` and its outgoing variant.
-    fn of(out: bool, p: &tdr_theme::Palette) -> Self {
+    pub(super) fn of(out: bool, p: &tdr_theme::Palette) -> Self {
         use super::c;
         let with = |color, alpha: f32| {
             let mut color = c(color);
@@ -921,7 +921,7 @@ impl MainView {
         self.text_ui.selection.take().is_some()
     }
 
-    fn activate_link(
+    pub(super) fn activate_link(
         &mut self,
         key: TextKey,
         link: Link,

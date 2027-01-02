@@ -228,6 +228,30 @@ pub fn write(plain: &str, tagged: Option<&Tagged>) -> bool {
     true
 }
 
+/// Puts data in these formats on the clipboard: named ones, or by number when the name
+/// is empty.
+#[cfg(windows)]
+pub fn write_data(data: &[(&str, u32, &[u8])]) -> bool {
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard};
+    // SAFETY: the clipboard is opened, filled and closed on this thread.
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        for (name, number, bytes) in data {
+            let to = if name.is_empty() {
+                *number
+            } else {
+                format(name)
+            };
+            set_data(to, bytes);
+        }
+        let _ = CloseClipboard();
+    }
+    true
+}
+
 #[cfg(not(windows))]
 pub fn write(_plain: &str, _tagged: Option<&Tagged>) -> bool {
     false

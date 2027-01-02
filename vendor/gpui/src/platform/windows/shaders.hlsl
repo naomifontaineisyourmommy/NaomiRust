@@ -1151,12 +1151,25 @@ struct PolychromeSpriteFragmentInput {
 
 StructuredBuffer<PolychromeSprite> poly_sprites: register(t1);
 
+// tdr patch: `pad` is the sprite's turn about its center, radians (see
+// `Window::paint_image_turned`).
+float2 turn_about(float2 position, Bounds bounds, float angle) {
+    float2 center = bounds.origin + bounds.size * 0.5;
+    float2 v = position - center;
+    float s, c;
+    sincos(angle, s, c);
+    return center + float2(v.x * c - v.y * s, v.x * s + v.y * c);
+}
+
 PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexID, uint sprite_id: SV_InstanceID) {
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
     PolychromeSprite sprite = poly_sprites[sprite_id];
-    float4 device_position = to_device_position(unit_vertex, sprite.bounds);
-    float4 clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds,
-                                                    sprite.content_mask);
+    float2 position = unit_vertex * sprite.bounds.size + sprite.bounds.origin;
+    if (sprite.pad != 0u) {
+        position = turn_about(position, sprite.bounds, asfloat(sprite.pad));
+    }
+    float4 device_position = to_device_position_impl(position);
+    float4 clip_distance = distance_from_clip_rect_impl(position, sprite.content_mask);
     float2 tile_position = to_tile_position(unit_vertex, sprite.tile);
 
     PolychromeSpriteVertexOutput output;
@@ -1170,7 +1183,11 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
     PolychromeSprite sprite = poly_sprites[input.sprite_id];
     float4 sample = t_sprite.Sample(s_sprite, input.tile_position);
-    float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+    float2 position = input.position.xy;
+    if (sprite.pad != 0u) {
+        position = turn_about(position, sprite.bounds, -asfloat(sprite.pad));
+    }
+    float distance = quad_sdf(position, sprite.bounds, sprite.corner_radii);
 
     float4 color = sample;
     if ((sprite.grayscale & 0xFFu) != 0u) {

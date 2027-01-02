@@ -6,6 +6,10 @@ use super::*;
 /// colors from `id`.
 pub(super) fn demo_picture(id: i64, w: i32, h: i32) -> (Arc<RenderImage>, (u32, u32)) {
     let (w, h) = (w.clamp(16, 1024) as u32, h.clamp(16, 1024) as u32);
+    bgra_image(demo_pixels(id, w, h))
+}
+
+pub(super) fn demo_pixels(id: i64, w: u32, h: u32) -> image::RgbaImage {
     let palette: [([u8; 3], [u8; 3]); 6] = [
         ([255, 153, 102], [255, 94, 98]),
         ([86, 204, 242], [47, 128, 237]),
@@ -31,7 +35,7 @@ pub(super) fn demo_picture(id: i64, w: i32, h: i32) -> (Arc<RenderImage>, (u32, 
         }
         *px = image::Rgba([c[0], c[1], c[2], 255]);
     }
-    bgra_image(img)
+    img
 }
 
 /// The demo's third-party verification icon (a demo custom emoji).
@@ -2057,6 +2061,7 @@ pub fn start_demo(
                     }
                     continue;
                 }
+                Command::MediaView(request) => media_view::demo(request, &up_tx),
                 Command::Profile(request) => {
                     profile::demo(
                         request,

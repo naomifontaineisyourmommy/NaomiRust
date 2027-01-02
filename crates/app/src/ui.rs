@@ -76,6 +76,7 @@ mod main_menu;
 mod media;
 mod media_flight;
 mod media_list;
+mod media_view;
 mod menus;
 mod message;
 mod message_actions;
@@ -142,6 +143,7 @@ pub(crate) use info::{ListAct, Place};
 pub(crate) use info::{ProfileAct, ProfileLayer};
 pub(crate) use live_text::LiveAct;
 pub(crate) use media_list::{ListId, RowAct};
+pub(crate) use media_view::ViewAct;
 pub(crate) use menus::{ChatAct, FieldAct};
 pub(crate) use message_actions::{MessageAct, MessageLayer};
 pub(crate) use polls::{PollAct, PollLayer};
@@ -602,6 +604,7 @@ pub struct MainView {
     info: info::InfoUi,
     polls: polls::PollsUi,
     gift_cards: gift_card::GiftCards,
+    media_view: media_view::MediaViewUi,
     stars: stars::StarsUi,
     star_ref: star_ref::StarRefUi,
     cards: cards::Cards,
@@ -1088,6 +1091,7 @@ impl MainView {
             info_bar: Default::default(),
             polls: Default::default(),
             gift_cards: Default::default(),
+            media_view: Default::default(),
             stars: Default::default(),
             star_ref: Default::default(),
             cards: Default::default(),
