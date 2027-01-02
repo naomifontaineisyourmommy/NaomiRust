@@ -582,6 +582,8 @@ impl MainView {
             return;
         };
         b.sent = true;
+        // Enter reaches the caption under an open menu of the box.
+        self.text_ui.menu = None;
         let (peer, way, remember) = (b.peer, b.way, b.remember);
         let (files, pictures) = (b.files.clone(), b.pictures.clone());
         // Only the quality is kept without being asked to.

@@ -39,8 +39,11 @@
   (`render_send_files_layer`): helpers called from there don't see `send_files.open`.
 - The message field keeps its text under the open box: a crash or a closed box loses nothing.
 - The caption field with its emoji button is `render_caption_field`, shared with the GIF box.
-- A check in the demo: click the attach button, `text` the path into the system's dialog
-  and press Enter (the dialog belongs to the demo's process, so the guard lets it).
+- A check in the demo: click the attach button and type into the system's dialog (it belongs to
+  the demo's process, so the guard lets it): first `text` the folder and Enter, then the names,
+  `"a.jpg" "b.jpg"`, and Enter. The dialog's line takes 260 characters and starts in Documents
+  every time. A file over 2 GB is made sparse (`fsutil sparse setflag`, then truncated).
+- The box moves when its content changes: take the next click's place from a fresh shot.
 
 ## Решения
 
@@ -50,3 +53,7 @@
   прогрессивных JPEG.
 - 02.01.2027. Анимированная картинка в чат, где запрещены GIF, не отправляется сразу. Оригинал
   проверку пропускает, и отказывает уже сервер после загрузки.
+- 02.01.2027. Поле сообщения под открытым окном отправки не очищается: текст уходит подписью только
+  вместе с файлами, а закрытое окно или сбой ничего не теряют (tdesktop забирает текст сразу).
+- 02.01.2027. Копии файлов в ленте узнают свои сообщения по `random_id` из ответа сервера, а не по
+  тексту, как у обычных сообщений: одинаковых файлов без подписи может быть много.
