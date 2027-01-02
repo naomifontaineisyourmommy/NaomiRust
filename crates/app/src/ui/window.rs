@@ -808,6 +808,7 @@ impl MainView {
                     .child(self.keep_focus_layer(dialogs_width + self.filters_width(), cx))
                     .children(self.render_folders(window, cx))
                     .children(main_columns)
+                    .children(self.render_round_float(window))
                     // The column edge (`_firstColumnResizeArea`): at the chat's left
                     // side, under the line over the chat (`_sideShadow`).
                     .when(!one_column, |d| {

@@ -91,6 +91,8 @@ const FILE_THUMB_GROUPED: FileLayout = FileLayout {
 pub(super) const REPLY_PREVIEW: f32 = 32.;
 const REPLY_PREVIEW_RADIUS: f32 = 3.;
 /// `mediaUnreadSize`, `mediaUnreadSkip`, `mediaUnreadTop`.
+/// `historyVideoMessageMuteSize`.
+const ROUND_MUTE_SIZE: f32 = 25.;
 const MEDIA_UNREAD_SIZE: f32 = 7.;
 const MEDIA_UNREAD_SKIP: f32 = 5.;
 const MEDIA_UNREAD_TOP: f32 = 6.;
@@ -2699,13 +2701,29 @@ impl MainView {
             .clone()
             .map(|b| (format!("stripped:doc:{}", doc.id), b));
         let corners = Corners::all(gpui::px(side / 2.));
-        let playing = self.video_frame(doc, (side, side));
+        let key = self.media_ui.item.get();
+        let once_layer = self.media_ui.once_layer.get();
+        let ring_fg = p.history_video_message_progress_fg;
+        let heard = key.and_then(|key| self.round_heard(key, doc.id, once_layer, ring_fg));
+        // (Until its first picture with the sound is there, the one without goes on.)
+        let (heard_frame, heard) = match heard {
+            Some(h) => (h.frame, Some((h.left, h.ring))),
+            None => (None, None),
+        };
+        let playing = match &heard_frame {
+            Some(_) => None,
+            None => self.video_frame(doc, (side, side)),
+        };
+        let muted = heard.is_none() && playing.as_ref().is_some_and(|p| p.frame.is_some());
+        let unread = self.media_ui.unread.get();
         // `Gif::updateStatusText`: a round video playing by itself (muted,
         // looped) keeps its duration; only the round player (a click, with
         // the sound) counts down.
-        let shown = doc.duration.floor() as i64;
+        let shown = (heard.as_ref()).map_or(doc.duration.floor() as i64, |(left, _)| *left);
         let poster = self.media_ui.posters.get(&doc.file().key());
-        let picture = match (playing.as_ref().and_then(|p| p.frame.as_ref()), poster) {
+        let frame = heard_frame.as_ref();
+        let frame = frame.or_else(|| playing.as_ref().and_then(|p| p.frame.as_ref()));
+        let picture = match (frame, poster) {
             (Some((image, size)), _) => frame_canvas(image.clone(), *size, corners),
             (None, Some(image)) => {
                 let side = crate::round::SIDE;
@@ -2757,7 +2775,29 @@ impl MainView {
             .children(glow.map(|(_, rim)| {
                 super::transcripts::glow_rim(rim, Corners::all(gpui::px(side / 2.)), None)
             }))
+            .children(muted.then(|| {
+                let badge = lg(ROUND_MUTE_SIZE);
+                div()
+                    .absolute()
+                    .left(gpui::px(((side - badge) / 2.).round()))
+                    .top(gpui::px(lg(DATE_IMG_DELTA)))
+                    .size(gpui::px(badge))
+                    .rounded_full()
+                    .bg(c(p.msg_date_img_bg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(Icon::VideoMute, p.history_file_thumb_icon_fg, window))
+            }))
+            .children(heard.map(|(_, ring)| ring))
             .children(radial)
+            .children(match key {
+                // (Seen from a layer it only plays.)
+                Some(key) if !once_layer && uploading.is_none() => self
+                    .round_zone(key, doc)
+                    .or_else(|| self.voice_click(key, doc, (side, side))),
+                _ => None,
+            })
             .children(self.upload_cancel(doc))
             .child(
                 date_pill(
@@ -2768,7 +2808,18 @@ impl MainView {
                     true,
                 )
                 .top_auto()
-                .bottom(gpui::px(0.)),
+                .bottom(gpui::px(0.))
+                .when(unread, |d| {
+                    d.flex().items_start().child(
+                        div()
+                            .flex_none()
+                            .ml(gpui::px(lg(MEDIA_UNREAD_SKIP)))
+                            .mt(gpui::px(lg(MEDIA_UNREAD_TOP)))
+                            .size(gpui::px(lg(MEDIA_UNREAD_SIZE)))
+                            .rounded_full()
+                            .bg(c(p.msg_service_fg)),
+                    )
+                }),
             )
             .into_any_element()
     }
@@ -3597,6 +3648,9 @@ impl MainView {
         time_w: f32,
         window: &Window,
     ) -> (f32, f32) {
+        if doc.kind == DocKind::Round {
+            return (lg(MAX_VIDEO_MESSAGE_SIZE), lg(MAX_VIDEO_MESSAGE_SIZE));
+        }
         let info_skip = lg(super::MSG_DATE_SPACE) + time_w - lg(super::MSG_DATE_DELTA_X);
         let w = self.file_max_width(doc, (item, false), info_skip, window);
         (
@@ -3619,7 +3673,10 @@ impl MainView {
         self.media_ui.unread.set(false);
         self.media_ui.transcript.set(None);
         self.media_ui.once_layer.set(true);
-        let bubble = self.render_file(doc, size, (out, true, false), window);
+        let bubble = match doc.kind {
+            DocKind::Round => self.render_round(doc, size.0, window),
+            _ => self.render_file(doc, size, (out, true, false), window),
+        };
         self.media_ui.once_layer.set(false);
         bubble
     }
@@ -4732,7 +4789,7 @@ fn page_box_padding((top, bottom): (bool, bool)) -> (f32, f32, f32, f32) {
 }
 
 /// A playing video's frame, cropped to cover the media's place.
-fn frame_canvas(
+pub(super) fn frame_canvas(
     image: Arc<RenderImage>,
     (w, h): (u32, u32),
     corners: Corners<Pixels>,

@@ -55,6 +55,10 @@ Read before any UI work.
 - GPUI: an `absolute()` child without `top`/`left` stays at its place in the flow
   (after its siblings), not at the parent's corner: always give it `top_0().left_0()`
   (the upload cross was unclickable because of this).
+- While a `list` lays out or paints its items its state is borrowed: what draws a message must not call
+  any method of `messages_state` (`viewport_bounds`, `bounds_for_item`, `logical_scroll_top`, `splice`,
+  `scroll_to`), it panics. What a message needs of it is counted before the frame and kept
+  (`Rounds::limit` by `rounds_tick`).
 - Animated images drawn by the CPU: `ui/premium_fx.rs` (the 3D star, particles of the
   Premium cover, the settings rows, Cocoon) and `ui/dictation_header.rs`; a frame goes
   through `vector::paint_animated(key, ..)`, which replaces the key's last image.
