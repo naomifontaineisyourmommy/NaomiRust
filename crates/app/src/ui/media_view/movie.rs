@@ -80,6 +80,8 @@ impl Movie {
             from,
             paused: true,
             at_least: Some(length),
+            // (Tests run side by side: they would pause each other.)
+            exclusive: !cfg!(test),
             ..Default::default()
         };
         Movie {
@@ -106,6 +108,7 @@ impl Movie {
             paused: true,
             volume: self.clock.volume(),
             speed: self.clock.speed(),
+            exclusive: !cfg!(test),
             ..Default::default()
         };
         self.silent = true;
