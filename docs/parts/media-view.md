@@ -84,7 +84,8 @@ Ported from `media/view/media_view_overlay_widget.cpp` and `media_view.style`.
   second) loads for 2 seconds. A person has eight profile photos, coming by five, a chat three
   (`demo_portraits`); every GIF and video is the
   test pattern (the chat's video 520, or its 480p one 5202, comes after 7 seconds; 5204 has no other qualities, so
-  its menu offers speeds: `sound.mp4`, twenty seconds with a
+  its menu offers speeds; it is `phone.mp4`, `sound.mp4` marked as turned, and plays from the disk
+  (`data/demo-phone.mp4`): `sound.mp4`, twenty seconds with a
   clock in the picture and a tone, silent in the demo). In `scripts/demo.ps1` the step `screen` makes coordinates and
   shots those of the whole screen.
 

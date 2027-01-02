@@ -16,8 +16,11 @@ use tdr_data::media::DOWNLOAD_PART as PART;
 /// Told when a saved file fails while it plays.
 pub const LOST: &str = "The file can't be read: it was changed or deleted.";
 
-/// Saved files that failed, as they were then: not opened again.
-static BROKEN: Mutex<Option<HashSet<(PathBuf, Option<SystemTime>)>>> = Mutex::new(None);
+/// A saved file and when it was changed last.
+type Version = (PathBuf, Option<SystemTime>);
+
+/// Those that failed: not opened again.
+static BROKEN: Mutex<Option<HashSet<Version>>> = Mutex::new(None);
 
 struct OnDisk {
     file: File,
@@ -380,7 +383,7 @@ mod tests {
         assert!(file.is_complete() && file.state.lock().unwrap().data.is_empty());
         assert_eq!(file.ahead(), (bytes.len(), true));
         let whole = |file: &StreamFile| {
-            let (mut out, mut buf) = (Vec::new(), [0u8; 70_000]);
+            let (mut out, mut buf) = (Vec::<u8>::new(), [0u8; 70_000]);
             while let Some(n @ 1..) = file.read_at(out.len() as u64, &mut buf) {
                 out.extend(&buf[..n]);
             }
