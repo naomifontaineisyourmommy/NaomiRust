@@ -275,6 +275,8 @@ pub(super) struct MediaUi {
     /// The message whose media draws now (an expired file reference is
     /// refreshed from it) and its chat's kind for the auto-download rules.
     origin: Cell<Option<(PeerKey, i32)>>,
+    /// A click on a preview's picture was for the picture, not for the link.
+    pub(super) page_taken: Cell<bool>,
     source: Cell<Option<tdr_data::auto_download::Source>>,
     /// Bytes received of pictures and documents being downloaded (or sent).
     progress: HashMap<String, usize>,
@@ -3616,6 +3618,10 @@ impl MainView {
                     .cursor_pointer()
                     .on_click(move |_, window, cx| {
                         let _ = me.update(cx, |this, cx| {
+                            // Its picture was clicked and is open.
+                            if this.media_ui.page_taken.take() {
+                                return;
+                            }
                             if let Some(file) = &file
                                 && let Some(peer) = this.selected
                                 && this.open_media_view(file, (peer, id), window, cx)

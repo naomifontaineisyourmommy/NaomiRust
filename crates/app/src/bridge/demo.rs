@@ -977,6 +977,31 @@ pub(super) fn demo_media_history(start: i32) -> Vec<MessageItem> {
         })),
         None,
     );
+    push(
+        false,
+        "https://example.com/waves",
+        Some(V::WebPage(WebPageView {
+            url: "https://example.com/waves".into(),
+            kind: "gif".into(),
+            site_name: "Example".into(),
+            title: "Waves, again and again".into(),
+            description: String::new(),
+            author: String::new(),
+            photo: None,
+            document: Some(DocRef {
+                name: "waves.mp4".into(),
+                ..video(522, DocKind::Gif, 480, 270, 3., 820_000)
+            }),
+            large_media: true,
+            duration: None,
+            iv: false,
+            set_stickers: Vec::new(),
+            emoji_set: false,
+            gift: None,
+            gift_docs: Vec::new(),
+        })),
+        None,
+    );
     for (k, (name, size)) in [("notes.txt", 184), ("report-final.pdf", 9_830_000)]
         .into_iter()
         .enumerate()
